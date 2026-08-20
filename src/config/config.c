@@ -741,6 +741,13 @@ void initConfig(struct config *conf)
 	conf->dns.hosts.d.json = cJSON_CreateArray();
 	conf->dns.hosts.c = validate_dns_hosts;
 
+	conf->dns.hostsLocal.k = "dns.hostsLocal";
+	conf->dns.hostsLocal.h = "If set, the names defined in dns.hosts are considered local and queries for them are never forwarded upstream.\n\n If unset, a query for a record type that has no local answer (e.g., AAAA when only an A address is defined) is forwarded and a public answer for the same name can shadow your local address. Note that this setting also covers subdomains of the configured names.";
+	conf->dns.hostsLocal.t = CONF_BOOL;
+	conf->dns.hostsLocal.f = FLAG_RESTART_FTL;
+	conf->dns.hostsLocal.d.b = true;
+	conf->dns.hostsLocal.c = validate_stub;
+
 	conf->dns.domainNeeded.k = "dns.domainNeeded";
 	conf->dns.domainNeeded.h = "If set, queries for plain names, without dots or domain parts, are never forwarded to upstream nameservers";
 	conf->dns.domainNeeded.t = CONF_BOOL;
@@ -3314,6 +3321,14 @@ bool merge_config_file(void)
 			restart = true;
 		}
 
+		// The local= lines are derived from dns.hosts. They are
+		// written on startup, so changed records need a restart
+		if(rewrite_hosts && merged.dns.hostsLocal.v.b)
+		{
+			log_info("Custom DNS records changed, restarting FTL");
+			restart = true;
+		}
+
 		// The file as read is what the next change is compared against
 		if(have_last_seen)
 			free_config(&last_seen, false);
@@ -3702,7 +3717,14 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 		// The custom HOSTS file is generated from this item rather than
 		// read from the configuration when a query arrives
 		if(item == &config.dns.hosts)
+		{
 			result->rewrite_hosts = true;
+
+			// The local= lines are derived from dns.hosts, so the
+			// dnsmasq config has to follow whenever the records change
+			if(newconf->dns.hostsLocal.v.b)
+				result->dnsmasq_changed = true;
+		}
 
 		// A lowered privacy level only takes effect once the queries
 		// hidden until now are read back in
