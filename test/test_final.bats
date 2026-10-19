@@ -83,7 +83,7 @@ load 'bats_helper.bash'
   # pytest: 2x pihole.toml writes (top_domains exclude filter set + reset)
   # pytest: 3x pihole.toml writes (v5 Teleporter import migration, restart + ZIP restore)
   # pytest: 4x pihole.toml writes (v5 setupVars.conf import twice, migration + restart each)
-  # pytest: 8x pihole.toml writes (v5 Teleporter import: migration, restart and restoring the config, twice; Prometheus token generate/store + reset)
+  # pytest: 6x pihole.toml writes (v5 Teleporter import: migration, restart and restoring the config, twice)
   # webserver_acl.bats: 10x pihole.toml writes (five ACLs + restore, two proxy ACLs + restore each)
   # webserver_tls_ports.bats: 12x pihole.toml writes (ten port lists, two with another certificate, + two restores)
   # webserver_tls_ports.bats: 2x pihole.toml writes (webserver.tls.minVersion and groups set + restore)
@@ -91,6 +91,7 @@ load 'bats_helper.bash'
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
   # pytest: 2x pihole.toml writes (auth workflow test 07k debug.api enable + restore)
+  # pytest: 5x pihole.toml writes (Prometheus token generate + reset, per-entity test token, enable + restore)
   run bash -c 'grep -c "INFO: Config file written to /etc/pihole/pihole.toml" /var/log/pihole/FTL.log'
   printf "pihole.toml write count: %s\n" "${lines[0]}"
   # On RISCV64, pytest AND both encrypted-DNS suites are skipped (too
@@ -102,7 +103,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "40"
   else
-    [[ ${lines[0]} == "162" ]]
+    [[ ${lines[0]} == "165" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
