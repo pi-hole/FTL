@@ -28,6 +28,22 @@ bool __attribute__((const)) validate_stub(union conf_value *val, const char *key
 	return true;
 }
 
+// Returns true when a JSON string array exceeds the hard size limit enforced by
+// the vendored tomlc17 parser (ARRAY_MAX). Such arrays can be built in memory
+// but cannot be parsed back from pihole.toml, so they must be rejected before
+// they are applied.
+bool config_array_too_large(const struct conf_item *item, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(item->t != CONF_JSON_STRING_ARRAY || item->v.json == NULL)
+		return false;
+
+	if(cJSON_GetArraySize(item->v.json) <= CONF_ARRAY_MAX)
+		return false;
+
+	snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: array too large", item->k);
+	return true;
+}
+
 static void set_error(char err[VALIDATOR_ERRBUF_LEN], const char *key, const int i,
                       const char *reason, const char *value, const char *detail)
 {
