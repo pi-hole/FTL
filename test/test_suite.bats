@@ -2500,6 +2500,18 @@ EOF
   run bash -c "rm ${filename} ${filename}.db.zip \"/tmp/grav'ity.db\""
 }
 
+@test "Teleporter import via CLI is refused in read-only mode" {
+  # Exporting changes nothing and keeps working
+  run env FTLCONF_misc_readOnly=true ./pihole-FTL --teleporter
+  assert_success
+  filename="${lines[-1]}"
+  run env FTLCONF_misc_readOnly=true ./pihole-FTL --teleporter "${filename}"
+  assert_line --partial 'Config is in read-only mode, changes are not allowed (misc.readOnly = true)'
+  refute_output --partial "Imported etc/pihole/pihole.toml"
+  assert_failure
+  run rm "${filename}"
+}
+
 # NOTE: Config file rotation count test moved to test_final.bats
 
 @test "Suggest expected completions" {
