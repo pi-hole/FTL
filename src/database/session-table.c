@@ -179,15 +179,15 @@ bool backup_db_sessions(struct session *sessions, const uint16_t max_sessions)
 		// 5: sid
 		if(sqlite3_bind_text(stmt, 5, sess->sid, -1, SQLITE_STATIC) != SQLITE_OK)
 		{
-			log_err("Cannot bind sid = %s in backup_db_sessions(): %s (%d)",
-			        sess->sid, sqlite3_errmsg(db), sqlite3_errcode(db));
+			log_err("Cannot bind sid in backup_db_sessions(): %s (%d)",
+			        sqlite3_errmsg(db), sqlite3_errcode(db));
 			goto backup_db_sessions_end;
 		}
 		// 6: csrf
 		if(sqlite3_bind_text(stmt, 6, sess->csrf, -1, SQLITE_STATIC) != SQLITE_OK)
 		{
-			log_err("Cannot bind csrf = %s in backup_db_sessions(): %s (%d)",
-			        sess->csrf, sqlite3_errmsg(db), sqlite3_errcode(db));
+			log_err("Cannot bind csrf in backup_db_sessions(): %s (%d)",
+			        sqlite3_errmsg(db), sqlite3_errcode(db));
 			goto backup_db_sessions_end;
 		}
 		// 7: tls_login
