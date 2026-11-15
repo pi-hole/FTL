@@ -399,6 +399,17 @@ int api_metrics(struct ftl_conn *api)
 	fputs("# TYPE pihole_query_frequency gauge\n", fp);
 	fprintf(fp, "pihole_query_frequency %f\n", qps);
 
+	// Blocking state, the same effective status as GET /api/dns/blocking: a
+	// temporary (timed) status overrides the configured one. Every state other
+	// than "enabled" (disabled, dnsmasq failed to start, unknown) is exported as
+	// 0: the series must not vanish exactly when clients may have fallen back to
+	// a resolver that does not block, or an alert on it would go stale instead
+	// of firing
+	const enum blocking_status blocking = get_blockingstatus();
+	fputs("# HELP pihole_blocking_enabled Whether DNS blocking is currently enabled (1) or not (0), e.g., disabled or dnsmasq failed to start\n", fp);
+	fputs("# TYPE pihole_blocking_enabled gauge\n", fp);
+	fprintf(fp, "pihole_blocking_enabled %d\n", blocking == BLOCKING_ENABLED ? 1 : 0);
+
 	// Query types (gauge - see note on the query totals above)
 	fputs("# HELP pihole_queries_by_type DNS queries by record type in FTL's history window\n", fp);
 	fputs("# TYPE pihole_queries_by_type gauge\n", fp);
