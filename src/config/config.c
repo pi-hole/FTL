@@ -321,6 +321,7 @@ void duplicate_config(struct config *dst, struct config *src)
 			case CONF_ENUM_TEMP_UNIT:
 			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
+			case CONF_ENUM_DESIGNATED_RESOLVER:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
 			case CONF_ALL_DEBUG_BOOL:
@@ -360,6 +361,7 @@ bool compare_config_item(const enum conf_type t, const union conf_value *val1, c
 		case CONF_ENUM_TEMP_UNIT:
 		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
+		case CONF_ENUM_DESIGNATED_RESOLVER:
 		case CONF_STRUCT_IN_ADDR:
 		case CONF_STRUCT_IN6_ADDR:
 		case CONF_ALL_DEBUG_BOOL:
@@ -417,6 +419,7 @@ void free_config(struct config *conf, const bool terminating)
 			case CONF_ENUM_TEMP_UNIT:
 			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
+			case CONF_ENUM_DESIGNATED_RESOLVER:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
 			case CONF_ALL_DEBUG_BOOL:
@@ -778,9 +781,18 @@ void initConfig(struct config *conf)
 	conf->dns.specialDomains.iCloudPrivateRelay.c = validate_stub; // Only type-based checking
 
 	conf->dns.specialDomains.designatedResolver.k = "dns.specialDomains.designatedResolver";
-	conf->dns.specialDomains.designatedResolver.h = "Should Pi-hole always reply with NODATA to all queries to zone resolver.arpa to prevent devices from bypassing Pi-hole using Discovery of Designated Resolvers?\n\n This is based on recommendations at the end of RFC 9462, section 4.";
-	conf->dns.specialDomains.designatedResolver.t = CONF_BOOL;
-	conf->dns.specialDomains.designatedResolver.d.b = true;
+	conf->dns.specialDomains.designatedResolver.h = "How to answer the resolver.arpa zone, which devices use to find encrypted DNS servers (RFC 9462).";
+	{
+		struct enum_options designatedResolver[] =
+		{
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_FORWARD), "Forward to upstream servers (devices may bypass Pi-hole)" },
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_BLOCK), "Reply with NODATA" },
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_SYNTHESIZE), "Advertise Pi-hole's own encrypted DNS. Most devices ignore it, as Pi-hole's certificate has no IP address" }
+		};
+		CONFIG_ADD_ENUM_OPTIONS(conf->dns.specialDomains.designatedResolver.a, designatedResolver);
+	}
+	conf->dns.specialDomains.designatedResolver.t = CONF_ENUM_DESIGNATED_RESOLVER;
+	conf->dns.specialDomains.designatedResolver.d.designated_resolver_mode = DESIGNATED_RESOLVER_BLOCK;
 	conf->dns.specialDomains.designatedResolver.c = validate_stub; // Only type-based checking
 
 	// sub-struct dns.reply_addr
@@ -2315,6 +2327,7 @@ const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type
 		case CONF_ENUM_TEMP_UNIT:
 		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
+		case CONF_ENUM_DESIGNATED_RESOLVER:
 			return "enum (string)";
 		case CONF_ENUM_PRIVACY_LEVEL:
 			return "enum (unsigned integer)";
