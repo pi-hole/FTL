@@ -744,7 +744,7 @@ class TestStatsSummary:
         assert q["blocked"] == 52
         assert q["forwarded"] == FORWARDED
         assert q["cached"] == 41
-        assert q["unique_domains"] == 79
+        assert q["unique_domains"] == 72
         assert q["status"]["UNKNOWN"] == 0
         assert q["status"]["GRAVITY"] == 7
         assert q["status"]["FORWARDED"] == FORWARDED

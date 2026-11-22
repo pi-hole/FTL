@@ -273,6 +273,17 @@ static bool cmp_domain(const struct lookup_table *entry, const struct lookup_dat
 	return strcmp(getstr(domain->domainpos), lookup_data->domain) == 0;
 }
 
+// Get the ID of a known domain without creating a record, -1 if unknown
+int lookupDomainID(const char *domainString)
+{
+	const struct lookup_data lookup_data = { .domain = domainString };
+	unsigned int domainID = 0;
+	if(lookup_find_id(DOMAINS_LOOKUP, hashStr(domainString), &lookup_data, &domainID, cmp_domain))
+		return domainID;
+
+	return -1;
+}
+
 int _findDomainID(const char *domainString, const bool count, int line, const char *func, const char *file)
 {
 	// Get domain hash
