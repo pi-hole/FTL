@@ -17,6 +17,9 @@ the order-dependent workflow in test_z_auth.py:
 3. A login still being checked against a password that is replaced meanwhile
    gets no session once the change logged everybody out.
 
+4. A Teleporter archive carrying another password or app password logs
+   everybody out, as the same change through the API does.
+
 Usage:
     pytest test/api/test_z_auth_security.py -v
 """
@@ -24,9 +27,12 @@ Usage:
 import base64
 import hashlib
 import hmac
+import io
+import re
 import threading
 import time
 import warnings
+import zipfile
 
 import pytest
 import requests
@@ -42,6 +48,8 @@ except ImportError:  # pragma: no cover - fallback for bundled urllib3
 
 FTL_URL = "http://127.0.0.1"
 FTL_URL_TLS = "https://127.0.0.1"
+PIHOLE_TOML = "/etc/pihole/pihole.toml"
+FTL_LOG = "/var/log/pihole/FTL.log"
 PASSWORD = "sec-regress-pw"
 # Valid base32 TOTP secret (same shape as the stress-test suite)
 TOTP_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
@@ -99,6 +107,53 @@ def _login_rate_limited(pw, totp=None, base=FTL_URL, verify=True, attempts=6):
         time.sleep(0.5)
         r = _login(pw, totp=totp, base=base, verify=verify)
     return r
+
+
+def _session_valid(sid):
+    r = requests.get(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": sid}, timeout=10)
+    return r.status_code == 200
+
+
+def _log_end():
+    with open(FTL_LOG, "r") as f:
+        f.seek(0, 2)
+        return f.tell()
+
+
+def _import_toml(sid, toml_text, timeout=30):
+    """Import an archive carrying only this pihole.toml and wait for the
+    restart the import triggers."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("etc/pihole/pihole.toml", toml_text)
+    pos = _log_end()
+    r = requests.post(f"{FTL_URL}/api/teleporter", headers={"X-FTL-SID": sid},
+                      files={"file": ("teleporter.zip", buf.getvalue(), "application/zip")},
+                      timeout=30)
+    assert r.status_code == 200, f"import: {r.status_code} {r.text}"
+    # The API can still answer from the process going away, the log line is
+    # written by the new one
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with open(FTL_LOG, "r") as f:
+            f.seek(pos)
+            if any("CLI password set and stored in file" in line for line in f):
+                return
+        time.sleep(0.25)
+    raise AssertionError(f"FTL did not come back within {timeout}s of an import")
+
+
+def _current_toml(key=None, value=None):
+    """pihole.toml as FTL wrote it, optionally with the string value of key
+    replaced."""
+    with open(PIHOLE_TOML, "r", encoding="utf-8") as f:
+        text = f.read()
+    if key is None:
+        return text
+    text, n = re.subn(r'(?m)^(\s*' + re.escape(key) + r' = )"[^"]*"',
+                      lambda m: f'{m.group(1)}"{value}"', text)
+    assert n == 1, f"{key} not found in {PIHOLE_TOML}"
+    return text
 
 
 def _totp_code(secret, now=None):
@@ -268,3 +323,45 @@ class TestLoginDuringPasswordChange:
 
         assert not survived, \
             f"sessions of the replaced password survived (rounds {survived})"
+
+
+class TestTeleporterImportCredentials:
+    """An imported archive replacing a password logs everybody out."""
+
+    def test_unchanged_archive_keeps_sessions(self):
+        sid = _admin_sid()
+        assert sid, "could not obtain an admin session"
+        _import_toml(sid, _current_toml())
+        assert _session_valid(sid), "re-importing the same configuration ended the session"
+
+    def test_archive_with_other_password_ends_sessions(self):
+        sid = _admin_sid()
+        assert sid, "could not obtain an admin session"
+        new_pw, new_hash = _new_app_password(sid)
+        try:
+            _import_toml(sid, _current_toml("pwhash", new_hash))
+            assert _login_rate_limited(PASSWORD).status_code == 401, \
+                "the replaced password still logs in"
+            assert not _session_valid(sid), "session survived the imported password"
+        finally:
+            r = _login_rate_limited(new_pw)
+            if r.status_code != 200:
+                r = _login_rate_limited(PASSWORD)
+            _set_password(PASSWORD, sid=r.json()["session"]["sid"])
+
+    def test_archive_with_other_app_password_ends_sessions(self):
+        sid = _admin_sid()
+        assert sid, "could not obtain an admin session"
+        r = requests.get(f"{FTL_URL}/api/config/webserver/api/app_pwhash",
+                         headers={"X-FTL-SID": sid}, timeout=10)
+        assert r.status_code == 200, f"app_pwhash: {r.status_code} {r.text}"
+        app_pwhash = r.json()["config"]["webserver"]["api"]["app_pwhash"]
+        _, new_hash = _new_app_password(sid)
+        try:
+            _import_toml(sid, _current_toml("app_pwhash", new_hash))
+            assert not _session_valid(sid), "session survived the imported app password"
+        finally:
+            requests.patch(
+                f"{FTL_URL}/api/config/webserver/api/app_pwhash",
+                json={"config": {"webserver": {"api": {"app_pwhash": app_pwhash}}}},
+                headers={"X-FTL-SID": _admin_sid()}, timeout=20)
