@@ -2178,6 +2178,27 @@ setup() {
   assert_line --index 0 '/var/www/html'
 }
 
+@test "Config validation: a path not created yet is judged by where its parent leads" {
+  # /proc/self/root leads to /, so the file would be created in the webroot
+  run bash -c './pihole-FTL --config -t files.log.ftl /proc/self/root/var/www/html/FTL.lp'
+  assert_line --index 0 'Invalid value: files.log.ftl ("/proc/self/root/var/www/html/FTL.lp") must not be inside webserver.paths.webroot ("/var/www/html")'
+  assert_failure 3
+
+  # The same with a directory that does not exist yet either
+  run bash -c './pihole-FTL --config -t files.pcap /proc/self/root/var/www/html/new/dump.pcap'
+  assert_line --index 0 'Invalid value: files.pcap ("/proc/self/root/var/www/html/new/dump.pcap") must not be inside webserver.paths.webroot ("/var/www/html")'
+  assert_failure 3
+
+  # Outside the webroot, the same spelling stays configurable
+  run bash -c './pihole-FTL --config -t files.log.ftl /proc/self/root/var/log/pihole/FTL-new.log'
+  assert_success
+
+  # A new document root is checked against the configuration directory alike
+  run bash -c './pihole-FTL --config -t webserver.paths.webroot /proc/self/root/etc/pihole/web'
+  assert_line --index 0 'Invalid value: webserver.paths.webroot: "/proc/self/root/etc/pihole/web" resolves to "/etc/pihole/web", which must not be "/" or overlap Pi-hole'"'"'s configuration directory ("/etc/pihole")'
+  assert_failure 3
+}
+
 @test "DNS hosts sanitization: Whitespace is normalized when saving" {
   # Set dns.hosts with various whitespace formatting issues
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
