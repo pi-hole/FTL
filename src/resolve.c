@@ -1203,6 +1203,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		bool newflag = client->flags.new;
 		size_t ippos = client->ippos;
 		size_t oldnamepos = client->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Copy, do not keep pointing. Everything below runs with the
 		// lock released, and a concurrent mremap(MREMAP_MAYMOVE) of the
@@ -1322,8 +1323,9 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		}
 
 		// The slot may have been recycled and handed to another client
-		// while the lock was released, the name belongs to ipaddr only
-		if(client->ippos != ippos)
+		// while the lock was released, the name belongs to ipaddr only.
+		// A compacted string pool moved all positions, try again later
+		if(client->ippos != ippos || get_strings_generation() != strgen)
 		{
 			log_debug(DEBUG_RESOLVER, "Client ID %u no longer is %s, skipping the result", clientID, ipaddr);
 			skipped++;
@@ -1400,6 +1402,7 @@ static void resolveUpstreams(const bool onlynew)
 		bool newflag = upstream->flags.new;
 		size_t ippos = upstream->ippos;
 		size_t oldnamepos = upstream->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Only try to resolve host names of upstream servers which were recently active
 		// Limit for a "recently active" upstream server is two hours ago
@@ -1445,6 +1448,14 @@ static void resolveUpstreams(const bool onlynew)
 		if(upstream == NULL)
 		{
 			log_warn("Unable to get upstream pointer (2) with ID %i in resolveUpstreams(), skipping...", upstreamID);
+			skipped++;
+			unlock_shm();
+			continue;
+		}
+
+		// A compacted string pool moved all positions, try again later
+		if(get_strings_generation() != strgen)
+		{
 			skipped++;
 			unlock_shm();
 			continue;

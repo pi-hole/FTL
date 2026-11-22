@@ -265,6 +265,11 @@ keep_cache:
 		counters->dns_cache_lookup_size = kwrite;
 	}
 
+	// The string pool only grows otherwise, drop the strings of what was
+	// recycled
+	if(pressure)
+		compact_strings();
+
 	// Scan number of recycled clients, domains, and cache entries if in
 	// debug mode
 	if(config.debug.gc.v.b)

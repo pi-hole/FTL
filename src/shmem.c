@@ -524,6 +524,127 @@ const char *_getstr(const size_t pos, const char *func, const int line, const ch
 	}
 }
 
+// Raised by compact_strings(), a string position held across an unlocked
+// section is stale once this changed
+static unsigned int strings_generation = 0;
+unsigned int __attribute__((pure)) get_strings_generation(void)
+{
+	return strings_generation;
+}
+
+// Old -> new string positions of one compact_strings() run
+static struct {
+	size_t *old_pos, *new_pos;
+	size_t cap;
+	char *buf;
+	size_t end, max;
+} cs = { 0 };
+
+// Copy the string at pos into the new pool once, return its new position or 0
+// if it does not fit
+static size_t move_string(const size_t pos)
+{
+	if(pos == 0 || pos >= shmSettings->next_str_pos)
+		return 0;
+
+	size_t idx = (pos * 2654435761u) & (cs.cap - 1);
+	while(cs.old_pos[idx] != 0)
+	{
+		if(cs.old_pos[idx] == pos)
+			return cs.new_pos[idx];
+		idx = (idx + 1) & (cs.cap - 1);
+	}
+
+	const char *str = (const char *)shm_strings.ptr + pos;
+	const size_t len = strlen(str) + 1;
+	if(cs.end + len > cs.max)
+		return 0;
+
+	memcpy(cs.buf + cs.end, str, len);
+	cs.old_pos[idx] = pos;
+	cs.new_pos[idx] = cs.end;
+	cs.end += len;
+	return cs.new_pos[idx];
+}
+
+// Move the strings any record still refers to to the front of the string pool,
+// dropping those of recycled records. Called with the lock held
+void compact_strings(void)
+{
+	// Every string position field, each needs one slot in the map
+	size_t fields = 2*counters->upstreams + 3*counters->clients +
+	                counters->domains + counters->dns_cache_size;
+	cs.cap = 1;
+	while(cs.cap < 2*fields + 2)
+		cs.cap <<= 1;
+
+	cs.max = shmSettings->next_str_pos;
+	cs.end = 1; // position 0 is the empty string
+	cs.old_pos = calloc(cs.cap, sizeof(*cs.old_pos));
+	cs.new_pos = calloc(cs.cap, sizeof(*cs.new_pos));
+	cs.buf = calloc(cs.max, 1);
+
+	// Copy each string once, nothing in shared memory changes before all fit
+	bool fits = cs.old_pos != NULL && cs.new_pos != NULL && cs.buf != NULL;
+	for(unsigned int i = 0; fits && i < counters->upstreams; i++)
+		if(upstreams[i].magic != 0x00)
+			fits = (upstreams[i].ippos == 0 || move_string(upstreams[i].ippos) != 0) &&
+			       (upstreams[i].namepos == 0 || move_string(upstreams[i].namepos) != 0);
+	for(unsigned int i = 0; fits && i < counters->clients; i++)
+		if(clients[i].magic != 0x00)
+			fits = (clients[i].ippos == 0 || move_string(clients[i].ippos) != 0) &&
+			       (clients[i].namepos == 0 || move_string(clients[i].namepos) != 0) &&
+			       (clients[i].ifacepos == 0 || move_string(clients[i].ifacepos) != 0);
+	for(unsigned int i = 0; fits && i < counters->domains; i++)
+		if(domains[i].magic != 0x00)
+			fits = domains[i].domainpos == 0 || move_string(domains[i].domainpos) != 0;
+	for(unsigned int i = 0; fits && i < counters->dns_cache_size; i++)
+		if(dns_cache[i].magic != 0x00)
+			fits = dns_cache[i].cname_strpos == 0 || move_string(dns_cache[i].cname_strpos) != 0;
+
+	// Only worth it if it frees at least a tenth of the pool
+	if(fits && cs.end <= cs.max / 10 * 9)
+	{
+		// All strings are in the map now, so this only looks them up
+		for(unsigned int i = 0; i < counters->upstreams; i++)
+		{
+			if(upstreams[i].magic == 0x00)
+				continue;
+			upstreams[i].ippos = move_string(upstreams[i].ippos);
+			upstreams[i].namepos = move_string(upstreams[i].namepos);
+		}
+		for(unsigned int i = 0; i < counters->clients; i++)
+		{
+			if(clients[i].magic == 0x00)
+				continue;
+			clients[i].ippos = move_string(clients[i].ippos);
+			clients[i].namepos = move_string(clients[i].namepos);
+			clients[i].ifacepos = move_string(clients[i].ifacepos);
+		}
+		for(unsigned int i = 0; i < counters->domains; i++)
+			if(domains[i].magic != 0x00)
+				domains[i].domainpos = move_string(domains[i].domainpos);
+		for(unsigned int i = 0; i < counters->dns_cache_size; i++)
+			if(dns_cache[i].magic != 0x00)
+				dns_cache[i].cname_strpos = (uint32_t)move_string(dns_cache[i].cname_strpos);
+
+		log_info("Compacted the string pool from %zu to %zu bytes", cs.max, cs.end);
+		memcpy(shm_strings.ptr, cs.buf, cs.end);
+		memset((char *)shm_strings.ptr + cs.end, 0, cs.max - cs.end);
+		shmSettings->next_str_pos = cs.end;
+
+		// The process-local deduplication table points into the old
+		// layout, it is built again from the new one when needed
+		str_hash_reset();
+		strings_generation++;
+	}
+
+	free(cs.old_pos);
+	free(cs.new_pos);
+	free(cs.buf);
+	memset(&cs, 0, sizeof(cs));
+}
+
 // Add an integer array to shared memory.
 // Storage format: [count:int32][id0:int32][id1:int32]...
 // Returns the position (in int32 units) of the stored array.
