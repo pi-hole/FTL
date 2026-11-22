@@ -14,6 +14,58 @@
 #include "config/config.h"
 // get_memdb()
 #include "database/query-table.h"
+// SHA-256
+#include <nettle/sha2.h>
+#include <nettle/version.h>
+
+// SHA-256 over the password, app password and 2FA secret. Only used at startup
+// and shutdown, when no other thread can replace the configuration
+static void credentials_fingerprint(uint8_t digest[SHA256_DIGEST_SIZE])
+{
+	struct sha256_ctx ctx;
+	sha256_init(&ctx);
+	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+	{
+		const struct conf_item *item = get_conf_item(&config, i);
+		if(!(item->f & FLAG_INVALIDATE_SESSIONS) || item->f & FLAG_PSEUDO_ITEM ||
+		   (item->t != CONF_STRING && item->t != CONF_STRING_ALLOCATED))
+			continue;
+		// With the terminator, two values cannot be shifted into each other
+		sha256_update(&ctx, strlen(item->v.s) + 1, (const uint8_t *)item->v.s);
+	}
+#if NETTLE_VERSION_MAJOR >= 4
+	sha256_digest(&ctx, digest);
+#else
+	sha256_digest(&ctx, SHA256_DIGEST_SIZE, digest);
+#endif
+}
+
+// Whether the fingerprint stored with the sessions matches the credentials
+static bool stored_credentials_match(sqlite3 *memdb)
+{
+	uint8_t digest[SHA256_DIGEST_SIZE];
+	credentials_fingerprint(digest);
+
+	sqlite3_stmt *stmt = NULL;
+	if(sqlite3_prepare_v2(memdb, "SELECT value FROM disk.ftl WHERE id = ?;", -1, &stmt, 0) != SQLITE_OK)
+	{
+		log_err("SQL error in restore_db_sessions(): %s (%d)",
+		        sqlite3_errmsg(memdb), sqlite3_errcode(memdb));
+		return false;
+	}
+
+	bool match = false;
+	if(sqlite3_bind_int(stmt, 1, DB_SESSIONS_CREDENTIALS) == SQLITE_OK &&
+	   sqlite3_step(stmt) == SQLITE_ROW)
+	{
+		const void *stored = sqlite3_column_blob(stmt, 0);
+		match = stored != NULL && sqlite3_column_bytes(stmt, 0) == SHA256_DIGEST_SIZE &&
+		        memcmp(stored, digest, SHA256_DIGEST_SIZE) == 0;
+	}
+	sqlite3_finalize(stmt);
+
+	return match;
+}
 
 bool create_session_table(sqlite3 *db)
 {
@@ -245,6 +297,21 @@ bool backup_db_sessions(struct session *sessions, const uint16_t max_sessions)
 		api_sessions++;
 	}
 
+	// Remember which credentials these sessions belong to
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	uint8_t digest[SHA256_DIGEST_SIZE];
+	credentials_fingerprint(digest);
+	if(sqlite3_prepare_v2(db, "INSERT INTO ftl (id, value) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value;", -1, &stmt, 0) != SQLITE_OK ||
+	   sqlite3_bind_int(stmt, 1, DB_SESSIONS_CREDENTIALS) != SQLITE_OK ||
+	   sqlite3_bind_blob(stmt, 2, digest, sizeof(digest), SQLITE_STATIC) != SQLITE_OK ||
+	   sqlite3_step(stmt) != SQLITE_DONE)
+	{
+		log_err("SQL error in backup_db_sessions(): %s (%d)",
+		        sqlite3_errmsg(db), sqlite3_errcode(db));
+		goto backup_db_sessions_end;
+	}
+
 	success = true;
 	log_info("Stored %u API session%s in the database",
 	         api_sessions, api_sessions == 1 ? "" : "s");
@@ -271,6 +338,9 @@ bool restore_db_sessions(struct session *sessions, const uint16_t max_sessions)
 	// Remove expired sessions from database
 	SQL_bool(memdb, "DELETE FROM disk.session WHERE valid_until < unixepoch();");
 
+	// A credential may have changed while FTL was not running
+	const bool same_credentials = stored_credentials_match(memdb);
+
 	// Get all sessions from database
 	sqlite3_stmt *stmt = NULL;
 	if(sqlite3_prepare_v2(memdb, "SELECT login_at, valid_until, remote_addr, user_agent, sid, csrf, tls_login, tls_mixed, app, cli, x_forwarded_for FROM disk.session;", -1, &stmt, 0) != SQLITE_OK)
@@ -281,9 +351,15 @@ bool restore_db_sessions(struct session *sessions, const uint16_t max_sessions)
 	}
 
 	// Iterate over all still valid sessions
-	unsigned int i = 0;
+	unsigned int i = 0, dropped = 0;
 	while(sqlite3_step(stmt) == SQLITE_ROW && i < max_sessions)
 	{
+		if(!same_credentials)
+		{
+			dropped++;
+			continue;
+		}
+
 		// Allocate memory for new session
 		struct session *sess = &sessions[i];
 
@@ -352,6 +428,9 @@ bool restore_db_sessions(struct session *sessions, const uint16_t max_sessions)
 		i++;
 	}
 
+	if(dropped > 0)
+		log_info("Not restoring %u API session%s, they were stored for a different password, app password or 2FA secret",
+		         dropped, dropped == 1 ? "" : "s");
 	log_info("Restored %u API session%s from the database",
 	         i, i == 1 ? "" : "s");
 

@@ -838,3 +838,46 @@ first_start_stop() {
   run bash -c 'grep "CRIT:" /tmp/FTL.type0.log | grep -v "CRIT: pihole-FTL is already running"'
   refute_output
 }
+
+# Start FTL and wait until its API answers
+sessions_start_ftl() {
+  su pihole -s /bin/sh -c /home/pihole/pihole-FTL || true
+  for i in $(seq 1 60); do
+    [[ "$(curl -s -m 1 -o /dev/null -w '%{http_code}' http://127.0.0.1/api/auth)" != "000" ]] && break
+    sleep 0.5
+  done
+}
+
+sessions_stop_ftl() {
+  local logsize
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  kill "$(cat /run/pihole-FTL.pid)" || true
+  ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}" > /dev/null || true
+}
+
+@test "Sessions stored at shutdown are not restored once the password changed while FTL was stopped" {
+  ./pihole-FTL --config webserver.api.password SESSIONS_PW1 > /dev/null
+  sessions_start_ftl
+  sid="$(curl -s -X POST 127.0.0.1/api/auth -d '{"password":"SESSIONS_PW1"}' | jq -r '.session.sid')"
+  sessions_stop_ftl
+
+  # A restart alone keeps the session
+  sessions_start_ftl
+  kept="$(curl -s -o /dev/null -w '%{http_code}' -H "X-FTL-SID: ${sid}" 127.0.0.1/api/auth)"
+  sessions_stop_ftl
+
+  logsize_change=$(stat -c%s /var/log/pihole/FTL.log)
+  ./pihole-FTL --config webserver.api.password SESSIONS_PW2 > /dev/null
+  sessions_start_ftl
+  dropped="$(curl -s -o /dev/null -w '%{http_code}' -H "X-FTL-SID: ${sid}" 127.0.0.1/api/auth)"
+  sessions_stop_ftl
+  tail -c +$((logsize_change + 1)) /var/log/pihole/FTL.log > /tmp/FTL.sessions.log
+  ./pihole-FTL --config webserver.api.password "" > /dev/null
+
+  printf "after a restart: %s, after a password change while stopped: %s\n" "${kept}" "${dropped}"
+  [[ -n "${sid}" && "${sid}" != "null" ]]
+  assert_equal "${kept}" "200"
+  assert_equal "${dropped}" "401"
+  run grep -c "INFO: Not restoring 1 API session, they were stored for a different password" /tmp/FTL.sessions.log
+  assert_output "1"
+}
