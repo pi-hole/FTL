@@ -51,6 +51,20 @@
 // opportunity
 bool doGC = false;
 
+// Set when shared memory runs full, the next garbage collection then shortens
+// the history kept in memory and recycles what no query refers to anymore
+static bool shm_pressure = false;
+
+// Queries younger than this [seconds] are kept even under memory pressure, as
+// they may still be waiting for a reply or for being stored in the database
+#define SHM_PRESSURE_MIN_AGE 60
+
+void request_pressure_gc(void)
+{
+	shm_pressure = true;
+	doGC = true;
+}
+
 // The garbage collection interval [seconds]
 // Default: 600 seconds (10 minutes)
 static unsigned int GCinterval = 600;
@@ -70,7 +84,7 @@ bool db_import_done = false;
 // This has the side-effect of recycling intermediate domains
 // seen during CNAME inspection, too, as they are never referenced
 // by any query (only head and tail of the CNAME chain are)
-static void recycle(void)
+static void recycle(const bool pressure)
 {
 	// Get current time
 	const double now = double_time();
@@ -101,6 +115,11 @@ static void recycle(void)
 		if(client->flags.aliasclient)
 			goto keep_client;
 
+		// A full recycle table would lose the slot for good, keep the
+		// client for a later run instead
+		if(!set_next_recycled_ID(CLIENTS, clientID))
+			goto keep_client;
+
 		if(config.debug.gc.v.b)
 		{
 			char timestring[TIMESTR_SIZE];
@@ -109,9 +128,6 @@ static void recycle(void)
 			log_debug(DEBUG_GC, "Recycling client %s (ID %u, last query was %s)",
 			          getstr(client->ippos), clientID, timestring);
 		}
-
-		// Add ID of recycled client to recycle table
-		set_next_recycled_ID(CLIENTS, clientID);
 
 		// Wipe client's memory
 		memset(client, 0, sizeof(clientsData));
@@ -151,8 +167,14 @@ keep_client:
 		// Only recycle domains when their last query was more than 24
 		// hours ago. This ensures that we do not recycle domains that
 		// have recently been seen but which are not part of any query
-		// (e.g., intermediate domains during CNAME inspection)
-		if(domain->lastQuery > twentyfour_hrs_ago)
+		// (e.g., intermediate domains during CNAME inspection), unless
+		// shared memory runs full
+		if(!pressure && domain->lastQuery > twentyfour_hrs_ago)
+			goto keep_domain;
+
+		// A full recycle table would lose the slot for good, keep the
+		// domain for a later run instead
+		if(!set_next_recycled_ID(DOMAINS, domainID))
 			goto keep_domain;
 
 		if(config.debug.gc.v.b)
@@ -163,9 +185,6 @@ keep_client:
 			log_debug(DEBUG_GC, "Recycling domain %s (ID %u, last query was %s)",
 			          getstr(domain->domainpos), domainID, timestring);
 		}
-
-		// Add ID of recycled domain to recycle table
-		set_next_recycled_ID(DOMAINS, domainID);
 
 		// Wipe domain's memory
 		memset(domain, 0, sizeof(domainsData));
@@ -206,6 +225,11 @@ keep_domain:
 		if(cache->refcount > 0)
 			goto keep_cache;
 
+		// A full recycle table would lose the slot for good, keep the
+		// entry and its CNAME reference for a later run instead
+		if(!set_next_recycled_ID(DNS_CACHE, cacheID))
+			goto keep_cache;
+
 		// If this cache entry held a CNAME domain reference, decrement
 		// that domain's cname_refcount. CNAME_domainID is initialized
 		// to (unsigned int)-1 in findCacheID() and only set to a valid
@@ -222,9 +246,6 @@ keep_domain:
 		}
 
 		log_debug(DEBUG_GC, "Recycling cache entry with ID %u", cacheID);
-
-		// Add ID of recycled cache entry to recycle table
-		set_next_recycled_ID(DNS_CACHE, cacheID);
 
 		// Wipe cache entry's memory
 		memset(cache, 0, sizeof(DNSCacheData));
@@ -427,6 +448,26 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 		mintime -= mintime % GCinterval;
 	}
 
+	// When shared memory runs full, remove the older half of the queries
+	// in memory, too, but none younger than SHM_PRESSURE_MIN_AGE. The
+	// database keeps them
+	const bool pressure = shm_pressure && !flush;
+	shm_pressure = false;
+	time_t removetime = mintime;
+	const queriesData *oldest = pressure && counters->queries > 0 ? getQuery(0, true) : NULL;
+	if(oldest != NULL)
+	{
+		time_t half = (time_t)oldest->timestamp + (now - (time_t)oldest->timestamp) / 2;
+		if(half > now - SHM_PRESSURE_MIN_AGE)
+			half = now - SHM_PRESSURE_MIN_AGE;
+		if(half > removetime)
+			removetime = half;
+
+		char timestring[TIMESTR_SIZE];
+		get_timestr(timestring, removetime, false, false);
+		log_warn("Shared memory is running full, keeping only queries after %s in memory", timestring);
+	}
+
 	if(config.debug.gc.v.b)
 	{
 		timer_start(GC_TIMER);
@@ -445,7 +486,12 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 			continue;
 
 		// Test if this query is too new
-		if(query->timestamp > mintime)
+		if(query->timestamp > removetime)
+			break;
+
+		// Under pressure, remove no more queries than the recycle table
+		// takes the domains and cache entries of in one run
+		if(query->timestamp > mintime && removed >= RECYCLE_ARRAY_LEN)
 			break;
 
 		// Check if this query is blocked
@@ -548,7 +594,7 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 		lock_shm();
 
 	// Recycle old clients and domains
-	recycle();
+	recycle(pressure);
 
 	// Determine if overTime memory needs to get moved. A flush keeps the
 	// current window, the removed queries were already subtracted above

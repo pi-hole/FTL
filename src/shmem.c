@@ -34,6 +34,8 @@
 #include "database/message-table.h"
 // struct lookup_table
 #include "lookup-table.h"
+// request_pressure_gc()
+#include "gc.h"
 
 /// The version of shared memory used
 #define SHARED_MEMORY_VERSION 19
@@ -101,6 +103,13 @@ ASSERT_SHM_SIZE(countersStruct,        356,    356,    356);
 // the next lock round
 #define STRINGS_ALLOC_STEP (10*pagesize)
 #define INTARRAYS_ALLOC_STEP (2*pagesize)
+
+// Usage of /dev/shm [%] from which the garbage collection makes room
+#define SHM_PRESSURE_PERCENTAGE 90u
+
+// Set once /dev/shm reached the usage above. The objects do not shrink again,
+// so the garbage collection then makes room before they have to grow
+static bool shm_pressure_mode = false;
 
 // Global counters struct
 countersStruct *counters = NULL;
@@ -1254,6 +1263,14 @@ static bool realloc_shm(SharedMemory *sharedMemory, const size_t size1, const si
 	if(config.misc.check.shmem.v.ui > 0 && percentage > config.misc.check.shmem.v.ui)
 		log_resource_shortage(-1.0, 0, percentage, -1, SHMEM_PATH, df);
 
+	// Have the garbage collection make room before /dev/shm is full. A
+	// segment grown by a forked process is seen here when it is remapped
+	if(percentage >= SHM_PRESSURE_PERCENTAGE)
+	{
+		shm_pressure_mode = true;
+		request_pressure_gc();
+	}
+
 	// Resize shard memory object if requested
 	// If not, we only remap a shared memory object which might have changed
 	// in another process. This happens when pihole-FTL forks due to incoming
@@ -1460,6 +1477,12 @@ void shm_ensure_client_size(void)
 // Enlarge shared memory to be able to hold at least one new record
 static void shm_ensure_size(void)
 {
+	// Make room before the queries or the strings fill what they have
+	if(shm_pressure_mode &&
+	   (counters->queries >= counters->queries_MAX / 10 * 9 ||
+	    shmSettings->next_str_pos >= shm_strings.size / 10 * 9))
+		request_pressure_gc();
+
 	if(counters->queries + counters->queries_offset >= counters->queries_MAX-1)
 	{
 		// Try to compact before growing: reclaim dead space at the front

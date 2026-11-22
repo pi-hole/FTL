@@ -106,6 +106,12 @@ typedef struct {
 
 extern countersStruct *counters;
 
+// Number of elements in the recycle arrays
+// Default: 65535 (which is 2^16 - 1)
+// Total RAM estimate of struct recycler_tables is ~ RECYCLE_ARRAY_LEN * 12 bytes
+// (roughly 786 KB for the default value)
+#define RECYCLE_ARRAY_LEN 65535u
+
 #ifdef SHMEM_PRIVATE
 /// Create shared memory
 ///
@@ -128,12 +134,6 @@ static bool realloc_shm(SharedMemory *sharedMemory, const size_t size1, const si
 ///
 /// \param sharedMemory the shared memory struct
 static void delete_shm(SharedMemory *sharedMemory);
-
-// Number of elements in the recycle arrays
-// Default: 65535 (which is 2^16 - 1)
-// Total RAM estimate of struct recycler_tables is ~ RECYCLE_ARRAY_LEN * 12 bytes
-// (roughly 786 KB for the default value)
-#define RECYCLE_ARRAY_LEN 65535u
 
 /**
  * struct recycle_table - Structure to hold recycling information.
