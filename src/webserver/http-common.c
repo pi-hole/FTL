@@ -15,6 +15,8 @@
 #include "webserver/json_macros.h"
 // no_password_hint
 #include "api/api.h"
+// password_is_set()
+#include "config/password.h"
 // UINT_MAX
 #include <limits.h>
 // HUGE_VAL
@@ -79,7 +81,7 @@ int send_http_code(struct ftl_conn *api, const char *mime_type,
 int send_json_unauthorized(struct ftl_conn *api)
 {
 	// Without a password, only a refused browser request ends up here
-	const bool no_password = config.webserver.api.pwhash.v.s[0] == '\0';
+	const bool no_password = !password_is_set();
 
 	// Log API warnings only if debug.api is true
 	return send_json_error_free(api, 401,

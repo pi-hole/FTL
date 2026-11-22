@@ -192,7 +192,7 @@ int check_client_auth(struct ftl_conn *api, const bool is_api)
 {
 	// When the pwhash is unset, authentication is disabled, but not for
 	// other websites using the API through a browser on the network
-	if(config.webserver.api.pwhash.v.s[0] == '\0')
+	if(!password_is_set())
 	{
 		if(cross_site_request(api) || !known_host(mg_get_header(api->conn, "Host")))
 		{
@@ -611,7 +611,7 @@ int api_auth(struct ftl_conn *api)
 	const time_t now = time(NULL);
 	// Taken before any credential is read, see sessions_generation
 	const unsigned int generation = sessions_generation;
-	const bool empty_password = config.webserver.api.pwhash.v.s[0] == '\0';
+	const bool empty_password = !password_is_set();
 
 	if(api->item != NULL && strlen(api->item) > 0)
 	{
