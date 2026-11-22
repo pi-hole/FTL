@@ -706,7 +706,7 @@ int api_auth(struct ftl_conn *api)
 							NULL);
 			}
 
-			enum totp_status totp = verifyTOTP(json_totp->valueint);
+			enum totp_status totp = verifyTOTP(json_totp->valueint, api->request->remote_addr);
 			if(totp == TOTP_REUSED)
 			{
 				// 2FA token has been reused
@@ -722,6 +722,14 @@ int api_auth(struct ftl_conn *api)
 				                       "rate_limiting",
 				                       "Rate-limiting 2FA token requests, try again later",
 				                       NULL);
+			}
+			else if(totp == TOTP_LOCKED)
+			{
+				// Too many invalid 2FA tokens in a row
+				return send_json_error(api, 429,
+				                       "rate_limiting",
+				                       "Too many invalid 2FA tokens, try again later",
+				                       "wait a few minutes");
 			}
 			else if(totp != TOTP_CORRECT)
 			{
