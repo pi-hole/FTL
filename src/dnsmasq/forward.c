@@ -99,8 +99,10 @@ int send_from(int fd, int nowild, char *packet, size_t len,
   if (errno != 0)
     {
 #ifdef HAVE_LINUX_NETWORK
-      /* If interface is still in DAD, EINVAL results - ignore that. */
-      if (errno != EINVAL)
+      /* If interface is still in DAD, EINVAL results - ignore that.
+	 Sending an IPv6 packet via an interface with only deprecated address(es)
+	 results in EACCESS, ignore that too. */
+      if (errno != EINVAL && errno != EACCES)
 	{
 	  /********** Pi-hole modification **********/
 	  FTL_connection_error("failed to send UDP reply", to, -1);
