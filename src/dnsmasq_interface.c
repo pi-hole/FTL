@@ -107,6 +107,10 @@ static int pihole_dest_id = -1;
 // Source address family of the current query, used as a fallback when the local
 // destination address is not known (plain Do53)
 static sa_family_t pihole_query_family = AF_UNSPEC;
+// Local destination address of the current query (captured from FTL_iface for Do53)
+static bool query_dest_v4_set = false, query_dest_v6_set = false;
+static struct in_addr query_dest_v4;
+static struct in6_addr query_dest_v6;
 
 // Whether a query source address is loopback (127.0.0.0/8 or ::1). The private
 // client/dest attribution options are trusted only from a loopback source, as
@@ -863,41 +867,17 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 		(pihole_dest_v6_set && pihole_dest_id == (int)daemon->log_display_id) ?
 		&pihole_dest_v6 : NULL;
 
-	// For plain Do53, the destination address is not carried by EDNS. If there
-	// is exactly one DNS listener for the query family bound to a specific
-	// address, use it as a best-effort fallback.
+	// For plain Do53, use the destination address captured by FTL_iface
 	if(!have_local_v4 && local_dest_v6 == NULL)
 	{
-		const struct in_addr *v4_candidate = NULL;
-		const struct in6_addr *v6_candidate = NULL;
-		unsigned int v4_count = 0, v6_count = 0;
-		for(struct listener *l = daemon->listeners; l != NULL; l = l->next)
+		if(query_dest_v4_set)
 		{
-			if(l->fd < 0 && l->tcpfd < 0)
-				continue;
-			if(l->addr.sa.sa_family == AF_INET)
-			{
-				if(l->addr.in.sin_addr.s_addr == INADDR_ANY)
-					continue;
-				v4_candidate = &l->addr.in.sin_addr;
-				v4_count++;
-			}
-			else if(l->addr.sa.sa_family == AF_INET6)
-			{
-				if(IN6_IS_ADDR_UNSPECIFIED(&l->addr.in6.sin6_addr))
-					continue;
-				v6_candidate = &l->addr.in6.sin6_addr;
-				v6_count++;
-			}
-		}
-		if(pihole_query_family == AF_INET && v4_count == 1)
-		{
-			memcpy(&local_dest_v4.addr4, v4_candidate, sizeof(local_dest_v4.addr4));
 			have_local_v4 = true;
+			memcpy(&local_dest_v4.addr4, &query_dest_v4, sizeof(local_dest_v4.addr4));
 		}
-		else if(pihole_query_family == AF_INET6 && v6_count == 1)
+		else if(query_dest_v6_set)
 		{
-			local_dest_v6 = v6_candidate;
+			local_dest_v6 = &query_dest_v6;
 		}
 	}
 
@@ -1731,6 +1711,25 @@ void _FTL_iface(struct irec *recviface, const union all_addr *addr, const sa_fam
 {
 	// Debug logging
 	log_debug(DEBUG_NETWORKING, "Interfaces: Called from %s:%d", short_path(file), line);
+
+	// Remember local destination address for DDR/SVCB port advertisement.
+	// A NULL addr means the caller has no destination address (e.g. the TCP
+	// worker path, which captures it from confd in FTL_TCP_worker_created()).
+	// Do not clear a destination already captured for this connection.
+	if(addr != NULL)
+	{
+		query_dest_v4_set = query_dest_v6_set = false;
+		if(addrfamily == AF_INET && addr->addr4.s_addr != INADDR_ANY)
+		{
+			query_dest_v4 = addr->addr4;
+			query_dest_v4_set = true;
+		}
+		else if(addrfamily == AF_INET6 && !IN6_IS_ADDR_UNSPECIFIED(&addr->addr6))
+		{
+			query_dest_v6 = addr->addr6;
+			query_dest_v6_set = true;
+		}
+	}
 
 	// Check if we need to identify the receiving interface by its address
 	// before testing the cache (we need the resolved recviface pointer)
@@ -4861,6 +4860,34 @@ void FTL_TCP_worker_created(const int confd)
 		dotdoh_fd_close_inherited(confd);
 		// Do not keep the webserver ports bound in this worker
 		http_close_inherited_listeners();
+	}
+
+	// Remember local destination address for DDR/SVCB port advertisement.
+	// TCP workers handle one connection on confd; the later FTL_iface() call
+	// has no destination address, so capture it here.
+	query_dest_v4_set = query_dest_v6_set = false;
+	{
+		union mysockaddr local_sockaddr = {};
+		socklen_t local_len = sizeof(union mysockaddr);
+		if(getsockname(confd, (struct sockaddr *)&local_sockaddr, &local_len) == 0)
+		{
+			if(local_sockaddr.sa.sa_family == AF_INET)
+			{
+				if(local_sockaddr.in.sin_addr.s_addr != INADDR_ANY)
+				{
+					query_dest_v4 = local_sockaddr.in.sin_addr;
+					query_dest_v4_set = true;
+				}
+			}
+			else if(local_sockaddr.sa.sa_family == AF_INET6)
+			{
+				if(!IN6_IS_ADDR_UNSPECIFIED(&local_sockaddr.in6.sin6_addr))
+				{
+					query_dest_v6 = local_sockaddr.in6.sin6_addr;
+					query_dest_v6_set = true;
+				}
+			}
+		}
 	}
 
 	// Print this if debugging is enabled
