@@ -213,7 +213,7 @@
   #       for advanced users only, support for this option may be limited.
   listeningMode = "LOCAL"
 
-  # Log DNS queries and replies to pihole.log
+  # Log DNS queries and replies to pihole.log, or to syslog if files.log.dnsmasq is empty
   #
   # Allowed values are:
   #     true or false
@@ -689,7 +689,7 @@
   # Enable logging for DHCP. This will log all relevant DHCP-related activity, including,
   # e.g., all the options sent to DHCP clients and the tags used to determine them (if
   # any). This can be useful for debugging DHCP issues. The generated output is saved to
-  # the file specified by files.log.dnsmasq below.
+  # the file specified by files.log.dnsmasq below, or sent to syslog if it is empty.
   #
   # Allowed values are:
   #     true or false
@@ -925,7 +925,8 @@
   # IP address. If this value is not set (empty string), all accesses are allowed.
   # Otherwise, the default setting is to deny all accesses. On each request the full
   # list is traversed, and the last (!) match wins. IPv6 addresses may be specified in
-  # CIDR-form [a:b::c]/64.
+  # CIDR-form [a:b::c]/64. IPv4 clients are matched as IPv4 also on a dual-stack port
+  # ("+80"), and [::ffff:a.b.c.d] is the same entry as a.b.c.d.
   #
   # DNS-over-HTTPS on the webserver's HTTPS port follows dns.listeningMode instead, like
   # DNS-over-TLS on port 853. A client the ACL refuses can still send DNS-over-HTTPS
@@ -1407,6 +1408,9 @@
     ftl = "/var/log/pihole/FTL.log"
 
     # The log file used by the embedded dnsmasq DNS server
+    #
+    # Setting this to an empty string disables pihole.log. Everything dnsmasq logs,
+    # including queries and DHCP activity, then goes to syslog.
     #
     # Allowed values are:
     #     Any writable file
