@@ -16,8 +16,7 @@ set(CMAKE_C_STANDARD 17)
 
 project(PIHOLE_FTL C)
 
-set(DNSMASQ_VERSION pi-hole-v2.93+30)
-
+set(DNSMASQ_VERSION pi-hole-v2.93+42)
 # Base directory holding Pi-hole's configuration and state (pihole.toml,
 # dnsmasq.conf, the databases, ...). Packagers can relocate the whole tree with
 #   cmake -DPIHOLE_INSTALL_DIR=/opt/pihole/etc ...
@@ -39,5 +38,16 @@ if(PIHOLE_INSTALL_DIR MATCHES "%")
     message(FATAL_ERROR "PIHOLE_INSTALL_DIR must not contain a percent sign, got \"${PIHOLE_INSTALL_DIR}\"")
 endif()
 add_compile_definitions(PIHOLE_INSTALL_DIR="${PIHOLE_INSTALL_DIR}")
+
+set(PIHOLE_SCRIPT "/usr/local/bin/pihole" CACHE STRING "Path of the pihole script FTL runs for gravity updates")
+if(NOT PIHOLE_SCRIPT MATCHES "^/")
+    message(FATAL_ERROR "PIHOLE_SCRIPT must be an absolute path, got \"${PIHOLE_SCRIPT}\"")
+endif()
+add_compile_definitions(PIHOLE_SCRIPT="${PIHOLE_SCRIPT}")
+
+option(FTL_EXIT_ON_RESTART "Exit with the restart code instead of re-executing FTL, leaving the restart to a supervisor" OFF)
+if(FTL_EXIT_ON_RESTART)
+    add_compile_definitions(FTL_EXIT_ON_RESTART)
+endif()
 
 add_subdirectory(src)

@@ -27,6 +27,8 @@
 #include "registry.h"
 #include "tls_client.h"
 #include "quic_client.h"
+#include "quic_common.h"
+#include "doq_client.h"
 #include "framing.h"
 #include "edns_pad.h"
 // global config
@@ -57,6 +59,7 @@ struct proxy_up {
 	struct proxy_listener listener; // bound UDP+TCP pair
 	struct tls_pool *pool;          // per-upstream TCP pool (DoT/DoH over TLS)
 	struct quic_pool *qpool;        // per-upstream QUIC pool (DoH3 only)
+	struct doq_pool *dpool;         // per-upstream QUIC pool (DoQ only)
 	char target[INET_ADDRSTRLEN + 8]; // "127.47.11.N#P", for logging
 };
 
@@ -67,16 +70,19 @@ static const char *ustype_name(enum ustype t)
 	if(t == UST_DOT)  return "DoT";
 	if(t == UST_DOH)  return "DoH";
 	if(t == UST_DOH3) return "DoH3";
+	if(t == UST_DOQ)  return "DoQ";
 	return "?";
 }
 
-// Route one exchange to this upstream's transport: DoH3 over QUIC, else the TCP
-// TLS pool. Returns the answer length or -1.
+// Route one exchange to this upstream's transport: DoH3 and DoQ over QUIC, else
+// the TCP TLS pool. Returns the answer length or -1.
 static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, size_t qlen,
                            uint8_t *answer, size_t answer_sz)
 {
 	if(up->uri.type == UST_DOH3)
 		return quic_pool_exchange(up->qpool, query, qlen, answer, answer_sz);
+	if(up->uri.type == UST_DOQ)
+		return doq_pool_exchange(up->dpool, query, qlen, answer, answer_sz);
 	return tls_pool_exchange(up->pool, query, qlen, answer, answer_sz);
 }
 
@@ -199,7 +205,9 @@ void dotdoh_init(void)
 		if(it != NULL && cJSON_IsString(it) && it->valuestring != NULL &&
 		   (strncmp(it->valuestring, "tls://", 6) == 0 ||
 		    strncmp(it->valuestring, "https://", 8) == 0 ||
-		    strncmp(it->valuestring, "h3://", 5) == 0))
+		    strncmp(it->valuestring, "h3://", 5) == 0 ||
+		    strncmp(it->valuestring, "doq://", 6) == 0 ||
+		    strncmp(it->valuestring, "quic://", 7) == 0))
 			n_encrypted++;
 	if(n_encrypted == 0)
 		return; // fail-closed: nothing to arm, no plaintext fallback
@@ -208,9 +216,9 @@ void dotdoh_init(void)
 	if(!tls_ok)
 		log_err("dotdoh: TLS init failed - encrypted upstreams are disabled");
 
-	// Bring up the QUIC context for h3:// (separate OpenSSL ctx, same trust store).
-	// Failure fails closed: h3:// pools stay un-armed, DoT/DoH keep working. No-op
-	// stub without QUIC/nghttp3.
+	// Bring up the QUIC context for h3:// and doq:// (separate OpenSSL ctx, same
+	// trust store). Failure fails closed: the QUIC pools stay un-armed, DoT/DoH
+	// keep working. No-op stub in a build without QUIC.
 	quic_client_global_init(config.dns.upstreamCA.v.s);
 
 	compute_scale(n_encrypted);
@@ -247,12 +255,18 @@ void dotdoh_init(void)
 		// queries fail over, never downgrade to plaintext.
 		if(tls_ok && proxy_listener_bind(enc, &up->listener))
 		{
-			// DoH3 uses the QUIC pool; DoT/DoH share the TCP pool - only one is non-NULL.
+			// DoH3 and DoQ each use their own QUIC pool; DoT/DoH share the TCP
+			// pool - exactly one of the three is non-NULL.
 			bool pool_ok;
 			if(u.type == UST_DOH3)
 			{
 				up->qpool = quic_pool_new(&u, g_pool_k);
 				pool_ok = (up->qpool != NULL);
+			}
+			else if(u.type == UST_DOQ)
+			{
+				up->dpool = doq_pool_new(&u, g_pool_k);
+				pool_ok = (up->dpool != NULL);
 			}
 			else
 			{
@@ -436,10 +450,10 @@ static bool write_full(int fd, const uint8_t *buf, size_t len, uint64_t deadline
 static size_t dns_truncated_response(const uint8_t *answer, size_t alen,
                                      uint8_t *out, size_t out_sz)
 {
-	if(alen < 12)
+	if(alen < DNS_HEADER_LEN)
 		return 0;
 	const unsigned qd = ((unsigned)answer[4] << 8) | answer[5];
-	size_t off = 12;
+	size_t off = DNS_HEADER_LEN;
 	for(unsigned q = 0; q < qd && off < alen; q++)
 	{
 		// Walk the QNAME labels; compression is not legal in a question.
@@ -465,15 +479,18 @@ static size_t dns_truncated_response(const uint8_t *answer, size_t alen,
 // back to the same source. On failure we drop it (see the file header).
 static void handle_udp(struct proxy_up *up)
 {
-	// 64 KiB each - too large for the worker's thread stack, declared
-	// thread-local instead (one set per worker thread).
-	static _Thread_local uint8_t query[DNS_MSG_MAX];
-	static _Thread_local uint8_t answer[DNS_MSG_MAX];
+	// 64 KiB each - too large for the worker's thread stack and for static TLS,
+	// so one heap set per worker thread
+	static _Thread_local uint8_t *bufs = NULL;
+	uint8_t *query = dotdoh_thread_buf(&bufs, 2 * DNS_MSG_MAX);
+	if(query == NULL)
+		return;
+	uint8_t *answer = query + DNS_MSG_MAX;
 	struct sockaddr_in src;
 	socklen_t sl = sizeof(src);
 	// Non-blocking listener: another worker may have taken the datagram, in
 	// which case recvfrom() returns EAGAIN (n < 0) and we simply return.
-	const ssize_t n = recvfrom(up->listener.udp_fd, query, sizeof(query), 0,
+	const ssize_t n = recvfrom(up->listener.udp_fd, query, DNS_MSG_MAX, 0,
 	                           (struct sockaddr *)&src, &sl);
 	if(n <= 0)
 		return;
@@ -492,8 +509,8 @@ static void handle_udp(struct proxy_up *up)
 	// Pad the query to a block boundary (RFC 8467) before it is encrypted, so the
 	// ciphertext size no longer leaks the query. Only this encrypted leg is
 	// padded; the plaintext dnsmasq spoke to us over loopback is left untouched.
-	const size_t qlen = edns_pad_query(query, (size_t)n, sizeof(query));
-	const ssize_t a = up_exchange(up, query, qlen, answer, sizeof(answer));
+	const size_t qlen = edns_pad_query(query, (size_t)n, DNS_MSG_MAX);
+	const ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX);
 	if(a < 0)
 		return; // drop -> dnsmasq times out and fails over
 
@@ -634,9 +651,16 @@ static void handle_tcp(struct proxy_up *up)
 	setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	// See handle_udp(): keep these 64 KiB buffers off the thread stack.
-	static _Thread_local uint8_t query[DNS_MSG_MAX];
-	static _Thread_local uint8_t answer[DNS_MSG_MAX];
-	static _Thread_local uint8_t out[2 + DNS_MSG_MAX];
+	static _Thread_local uint8_t *bufs = NULL;
+	uint8_t *query = dotdoh_thread_buf(&bufs, 3 * DNS_MSG_MAX + 2);
+	if(query == NULL)
+	{
+		dotdoh_fd_close(cfd);
+		release_tcp_slot();
+		return;
+	}
+	uint8_t *answer = query + DNS_MSG_MAX;
+	uint8_t *out = answer + DNS_MSG_MAX;
 	// Bound one connection's hold on a worker: any local process can reach the
 	// listener, so cap both total lifetime and query count or a peer could stream
 	// valid queries forever and starve other work. dnsmasq simply reconnects.
@@ -669,8 +693,8 @@ static void handle_tcp(struct proxy_up *up)
 			break;
 
 		// Pad before encrypting (see handle_udp()); the loopback leg stays plain.
-		const size_t plen = edns_pad_query(query, qlen, sizeof(query));
-		const ssize_t a = up_exchange(up, query, plen, answer, sizeof(answer));
+		const size_t plen = edns_pad_query(query, qlen, DNS_MSG_MAX);
+		const ssize_t a = up_exchange(up, query, plen, answer, DNS_MSG_MAX);
 		if(a < 0)
 			break; // drop: closing the connection makes dnsmasq retry/fail over
 
@@ -706,6 +730,12 @@ static void emit_summary(void)
 			if(g_ups[i].qpool == NULL)
 				continue;
 			quic_pool_get_stats(g_ups[i].qpool, &s);
+		}
+		else if(g_ups[i].uri.type == UST_DOQ)
+		{
+			if(g_ups[i].dpool == NULL)
+				continue;
+			doq_pool_get_stats(g_ups[i].dpool, &s);
 		}
 		else
 		{
@@ -816,6 +846,8 @@ void dotdoh_cleanup(void)
 			tls_pool_free(g_ups[i].pool);
 		if(g_ups[i].qpool != NULL)
 			quic_pool_free(g_ups[i].qpool);
+		if(g_ups[i].dpool != NULL)
+			doq_pool_free(g_ups[i].dpool);
 		if(g_ups[i].active)
 			proxy_listener_close(&g_ups[i].listener);
 		memset(&g_ups[i], 0, sizeof(g_ups[i]));

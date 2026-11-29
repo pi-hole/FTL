@@ -106,7 +106,7 @@ static struct {
 		.doh = { "https://dns.quad9.net@9.9.9.9/dns-query", "https://dns.quad9.net@[2620:fe::fe]/dns-query" }
 	},
 	{
-		.name = "Quad9 (unfiltered, no DNSSEC)",
+		.name = "Quad9 (unfiltered, DNSSEC)",
 		.v4 = { "9.9.9.10", "149.112.112.10" },
 		.v6 = {	"2620:fe::10", "2620:fe::fe:10" },
 		.dot = { "tls://dns10.quad9.net@9.9.9.10", "tls://dns10.quad9.net@[2620:fe::10]" },
@@ -126,6 +126,7 @@ static struct {
 		.dot = { "tls://one.one.one.one@1.1.1.1", "tls://one.one.one.one@[2606:4700:4700::1111]" },
 		.doh = { "https://cloudflare-dns.com@1.1.1.1/dns-query", "https://cloudflare-dns.com@[2606:4700:4700::1111]/dns-query" }
 	}
+
 };
 
 // The following functions are used to create the JSON output
@@ -327,7 +328,8 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 			// Set item
 			conf_item->v.s = strdup(elem->valuestring);
 			conf_item->t = CONF_STRING_ALLOCATED; // allocated now
-			log_web_debug(DEBUG_CONFIG, "%s = \"%s\"", conf_item->k, conf_item->v.s);
+			log_web_debug(DEBUG_CONFIG, "%s = \"%s\"", conf_item->k,
+			              is_secret_conf_item(conf_item) ? "(hidden)" : conf_item->v.s);
 			break;
 		}
 		case CONF_PASSWORD:
@@ -530,6 +532,10 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 
 int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed)
 {
+	// App sessions without app_sudo may not change the configuration, so they
+	// do not get the password hashes either
+	const bool read_only = api->session.used && api->session.app && !config.webserver.api.app_sudo.v.b;
+
 	// Create root config object
 	cJSON *config_j = JSON_NEW_OBJECT();
 
@@ -602,8 +608,9 @@ int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed)
 			const char *typestr = get_conf_type_str(conf_item->t);
 			JSON_REF_STR_IN_OBJECT(leaf, "type", typestr);
 
-			// Special case: write-only values
-			if(conf_item->f & FLAG_WRITE_ONLY)
+			// Special case: write-only values, and secrets for sessions
+			// that may not change the configuration
+			if((conf_item->f & FLAG_WRITE_ONLY) || (read_only && is_secret_conf_item(conf_item)))
 				JSON_REF_STR_IN_OBJECT(leaf, "value", PASSWORD_VALUE);
 			else
 			{
@@ -644,8 +651,9 @@ int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed)
 		}
 		else
 		{
-			// Special case: write-only values
-			if(conf_item->f & FLAG_WRITE_ONLY)
+			// Special case: write-only values, and secrets for sessions
+			// that may not change the configuration
+			if((conf_item->f & FLAG_WRITE_ONLY) || (read_only && is_secret_conf_item(conf_item)))
 				JSON_REF_STR_IN_OBJECT(parent, conf_item->p[level - 1], PASSWORD_VALUE);
 			else
 			{
@@ -738,8 +746,12 @@ static int api_config_get(struct ftl_conn *api)
 		get_bool_var(api->request->query_string, "detailed", &detailed);
 	}
 
+	// A concurrent change frees the strings of the config it replaces. The
+	// JSON holds copies, so only building it needs the lock, not sending it
 	cJSON *json = JSON_NEW_OBJECT();
+	lock_config();
 	get_json_config(api, json, detailed);
+	unlock_config();
 
 	// Build and return JSON response
 	JSON_SEND_OBJECT(json);
