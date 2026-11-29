@@ -14,6 +14,7 @@ Usage:
 """
 
 import json
+import time
 from urllib.parse import quote
 
 import pytest
@@ -164,6 +165,21 @@ def _gravity_sql(sql):
                           capture_output=True, text=True, timeout=10).stdout.strip()
 
 
+def _wait_for_lists(api_session, lists):
+    """Wait until a reload has counted the given number of enabled lists.
+
+    The reload holds the lock /api/info/ftl reads under, so it is done with
+    gravity.db once the new count shows up.
+    """
+    for _ in range(100):
+        r = api_session.get(f"{FTL_URL}/api/info/ftl", timeout=5)
+        assert r.status_code == 200, r.text
+        if r.json()["ftl"]["database"]["lists"] == lists:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"lists not reloaded, expected {lists}: {r.text}")
+
+
 class TestDeleteLists:
 
     def test_delete_list_returns_204(self, api_session):
@@ -200,19 +216,26 @@ class TestDeleteLists:
         # the views stop exposing them at once
         address = "https://pytest-orphans.example.com/list.txt"
         url = f"{FTL_URL}/api/lists/{quote(address, safe='')}"
-        for kind in ("block", "allow"):
-            r = api_session.put(f"{url}?type={kind}",
-                                json={"comment": "pytest orphans", "groups": [0],
-                                      "enabled": True},
-                                timeout=10)
-            assert r.status_code in (200, 201), \
-                f"PUT {kind} failed: {r.status_code} {r.text}"
-
-        counts = ("SELECT (SELECT count(*) FROM gravity WHERE domain = 'orphan-block.example')"
-                  " || ' ' || (SELECT count(*) FROM vw_gravity WHERE domain = 'orphan-block.example')"
-                  " || ' ' || (SELECT count(*) FROM antigravity WHERE domain = 'orphan-allow.example')"
-                  " || ' ' || (SELECT count(*) FROM vw_antigravity WHERE domain = 'orphan-allow.example');")
+        # FTL reloads without a busy timeout after each list change, so
+        # gravity.db is only written directly once that reload is done
+        lists = int(_gravity_sql("SELECT count(*) FROM adlist WHERE enabled != 0;"))
+        _wait_for_lists(api_session, lists)
+        created = []
         try:
+            for kind in ("block", "allow"):
+                r = api_session.put(f"{url}?type={kind}",
+                                    json={"comment": "pytest orphans", "groups": [0],
+                                          "enabled": True},
+                                    timeout=10)
+                assert r.status_code in (200, 201), \
+                    f"PUT {kind} failed: {r.status_code} {r.text}"
+                created.append(kind)
+                _wait_for_lists(api_session, lists + len(created))
+
+            counts = ("SELECT (SELECT count(*) FROM gravity WHERE domain = 'orphan-block.example')"
+                      " || ' ' || (SELECT count(*) FROM vw_gravity WHERE domain = 'orphan-block.example')"
+                      " || ' ' || (SELECT count(*) FROM antigravity WHERE domain = 'orphan-allow.example')"
+                      " || ' ' || (SELECT count(*) FROM vw_antigravity WHERE domain = 'orphan-allow.example');")
             _gravity_sql("INSERT INTO gravity (domain, adlist_id) SELECT 'orphan-block.example', id"
                          f" FROM adlist WHERE address = '{address}' AND type = 0;"
                          "INSERT INTO antigravity (domain, adlist_id) SELECT 'orphan-allow.example', id"
@@ -223,12 +246,15 @@ class TestDeleteLists:
                 r = api_session.delete(f"{url}?type={kind}", timeout=10)
                 assert r.status_code == 204, \
                     f"DELETE {kind}: expected 204, got {r.status_code} {r.text}"
+                created.remove(kind)
             assert _gravity_sql(counts) == "1 0 1 0"
         finally:
+            # A DELETE reloads even if nothing was left to delete
+            for kind in created:
+                api_session.delete(f"{url}?type={kind}", timeout=10)
+            _wait_for_lists(api_session, lists)
             _gravity_sql("DELETE FROM gravity WHERE domain = 'orphan-block.example';"
                          "DELETE FROM antigravity WHERE domain = 'orphan-allow.example';")
-            for kind in ("block", "allow"):
-                api_session.delete(f"{url}?type={kind}", timeout=10)
 
     def test_delete_nonexistent_list_returns_404(self, api_session):
         encoded = quote("https://no-such.invalid/block.txt", safe="")
