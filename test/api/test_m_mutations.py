@@ -159,6 +159,29 @@ class TestDeleteClients:
 # DELETE lists
 # ---------------------------------------------------------------------------
 
+def _gravity_sql(sql):
+    """Run sql on gravity.db and return its output."""
+    import subprocess
+    return subprocess.run(["./pihole-FTL", "sqlite3", "/etc/pihole/gravity.db",
+                           ".timeout 5000", sql],
+                          capture_output=True, text=True, timeout=10).stdout.strip()
+
+
+def _wait_for_lists(api_session, lists):
+    """Wait until a reload has counted the given number of enabled lists.
+
+    The reload holds the lock /api/info/ftl reads under, so it is done with
+    gravity.db once the new count shows up.
+    """
+    for _ in range(100):
+        r = api_session.get(f"{FTL_URL}/api/info/ftl", timeout=5)
+        assert r.status_code == 200, r.text
+        if r.json()["ftl"]["database"]["lists"] == lists:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"lists not reloaded, expected {lists}: {r.text}")
+
+
 class TestDeleteLists:
 
     def test_delete_list_returns_204(self, api_session):
@@ -189,6 +212,51 @@ class TestDeleteLists:
         # Verify gone
         r = api_session.get(f"{url}?type=block", timeout=5)
         assert r.status_code == 404 or _j(r).get("lists", []) == []
+
+    def test_delete_list_leaves_its_domains_to_the_next_gravity_run(self, api_session):
+        # The domains of a deleted list stay in gravity and antigravity, but
+        # the views stop exposing them at once
+        address = "https://pytest-orphans.example.com/list.txt"
+        url = f"{FTL_URL}/api/lists/{quote(address, safe='')}"
+        # FTL reloads without a busy timeout after each list change, so
+        # gravity.db is only written directly once that reload is done
+        lists = int(_gravity_sql("SELECT count(*) FROM adlist WHERE enabled != 0;"))
+        _wait_for_lists(api_session, lists)
+        created = []
+        try:
+            for kind in ("block", "allow"):
+                r = api_session.put(f"{url}?type={kind}",
+                                    json={"comment": "pytest orphans", "groups": [0],
+                                          "enabled": True},
+                                    timeout=10)
+                assert r.status_code in (200, 201), \
+                    f"PUT {kind} failed: {r.status_code} {r.text}"
+                created.append(kind)
+                _wait_for_lists(api_session, lists + len(created))
+
+            counts = ("SELECT (SELECT count(*) FROM gravity WHERE domain = 'orphan-block.example')"
+                      " || ' ' || (SELECT count(*) FROM vw_gravity WHERE domain = 'orphan-block.example')"
+                      " || ' ' || (SELECT count(*) FROM antigravity WHERE domain = 'orphan-allow.example')"
+                      " || ' ' || (SELECT count(*) FROM vw_antigravity WHERE domain = 'orphan-allow.example');")
+            _gravity_sql("INSERT INTO gravity (domain, adlist_id) SELECT 'orphan-block.example', id"
+                         f" FROM adlist WHERE address = '{address}' AND type = 0;"
+                         "INSERT INTO antigravity (domain, adlist_id) SELECT 'orphan-allow.example', id"
+                         f" FROM adlist WHERE address = '{address}' AND type = 1;")
+            assert _gravity_sql(counts) == "1 1 1 1"
+
+            for kind in ("block", "allow"):
+                r = api_session.delete(f"{url}?type={kind}", timeout=10)
+                assert r.status_code == 204, \
+                    f"DELETE {kind}: expected 204, got {r.status_code} {r.text}"
+                created.remove(kind)
+            assert _gravity_sql(counts) == "1 0 1 0"
+        finally:
+            # A DELETE reloads even if nothing was left to delete
+            for kind in created:
+                api_session.delete(f"{url}?type={kind}", timeout=10)
+            _wait_for_lists(api_session, lists)
+            _gravity_sql("DELETE FROM gravity WHERE domain = 'orphan-block.example';"
+                         "DELETE FROM antigravity WHERE domain = 'orphan-allow.example';")
 
     def test_delete_nonexistent_list_returns_404(self, api_session):
         encoded = quote("https://no-such.invalid/block.txt", safe="")
@@ -660,6 +728,56 @@ class TestPutLists:
         api_session.delete(f"{url}?type=allow", timeout=10)
 
 
+class TestGroupLocation:
+    """Location names a group by ?item= unless it is a plain path segment."""
+
+    @staticmethod
+    def _delete(api_session, name):
+        r = api_session.delete(f"{FTL_URL}/api/groups?item={quote(name, safe='')}",
+                               timeout=10)
+        assert r.status_code == 204, f"DELETE failed: {r.status_code} {r.text}"
+
+    @pytest.mark.parametrize("name,location", [
+        (".", "/api/groups?item=."),
+        ("..", "/api/groups?item=.."),
+        ("a b", "/api/groups?item=a%20b"),
+        ("_pytest_loc_plain", "/api/groups/_pytest_loc_plain"),
+    ])
+    def test_post_location(self, api_session, name, location):
+        r = api_session.post(f"{FTL_URL}/api/groups",
+                             json={"name": name, "comment": "pytest location"},
+                             timeout=10)
+        assert r.status_code == 201, f"POST failed: {r.status_code} {r.text}"
+        assert r.headers.get("Location") == location
+        assert [g["name"] for g in _j(r)["groups"]] == [name]
+        self._delete(api_session, name)
+
+    @pytest.mark.parametrize("old,via_query,new,location", [
+        ("..", True, "renamed one", "/api/groups?item=renamed%20one"),
+        ("_pytest_loc_src", True, ".", "/api/groups?item=."),
+        ("_pytest_loc_src", False, ".", "/api/groups?item=."),
+        ("_pytest_loc_src", False, "a b", "/api/groups?item=a%20b"),
+        ("_pytest_loc_src", False, "_pytest_loc_dst", "/api/groups/_pytest_loc_dst"),
+    ])
+    def test_rename_location(self, api_session, old, via_query, new, location):
+        r = api_session.post(f"{FTL_URL}/api/groups",
+                             json={"name": old, "comment": "pytest location"},
+                             timeout=10)
+        assert r.status_code == 201, f"POST failed: {r.status_code} {r.text}"
+
+        if via_query:
+            url = f"{FTL_URL}/api/groups?item={quote(old, safe='')}"
+        else:
+            url = f"{FTL_URL}/api/groups/{quote(old, safe='')}"
+        r = api_session.put(url,
+                            json={"name": new, "comment": "pytest renamed"},
+                            timeout=10)
+        assert r.status_code == 200, f"PUT failed: {r.status_code} {r.text}"
+        assert r.headers.get("Location") == location
+        assert [g["name"] for g in _j(r)["groups"]] == [new]
+        self._delete(api_session, new)
+
+
 # ===========================================================================
 # Error-case tests
 # ===========================================================================
@@ -683,6 +801,87 @@ class TestPutErrors:
             timeout=5)
         assert r.status_code == 400, \
             f"Expected 400, got {r.status_code} {r.text}"
+
+    def test_put_and_delete_group_via_item_query(self, api_session):
+        """A name browsers strip from the path is carried by ?item=."""
+        name = "."
+        url = f"{FTL_URL}/api/groups?item={quote(name)}"
+
+        r = api_session.put(url,
+                            json={"comment": "pytest dot", "enabled": True},
+                            timeout=10)
+        assert r.status_code in (200, 201), f"PUT failed: {r.status_code} {r.text}"
+        groups = _j(r)["groups"]
+        assert len(groups) == 1
+        assert groups[0]["name"] == name
+        # A path form "/api/groups/." would resolve to "/api/groups/"
+        assert r.headers.get("Location") == "/api/groups?item=."
+
+        # GET narrows the collection to the item, too
+        r = api_session.get(url, timeout=10)
+        assert r.status_code == 200, f"GET failed: {r.status_code} {r.text}"
+        assert [g["name"] for g in _j(r)["groups"]] == [name]
+
+        # Clean up
+        r = api_session.delete(url, timeout=10)
+        assert r.status_code == 204
+
+    def test_put_group_with_agreeing_item_query(self, api_session):
+        """The path and ?item= may both be given if they are identical."""
+        name = "_pytest_agree_group"
+        url = f"{FTL_URL}/api/groups/{name}?item={name}"
+
+        r = api_session.put(url,
+                            json={"comment": "pytest agree", "enabled": True},
+                            timeout=10)
+        assert r.status_code in (200, 201), f"PUT failed: {r.status_code} {r.text}"
+        assert _j(r)["groups"][0]["name"] == name
+        assert r.headers.get("Location") == f"/api/groups/{name}"
+
+        # Clean up
+        r = api_session.delete(f"{FTL_URL}/api/groups/{name}", timeout=10)
+        assert r.status_code == 204
+
+    def test_put_group_with_conflicting_item_query_returns_400(self, api_session):
+        """A path item disagreeing with ?item= is rejected, not resolved."""
+        r = api_session.put(
+            f"{FTL_URL}/api/groups/_pytest_path_group?item=_pytest_query_group",
+            json={"comment": "err"},
+            timeout=5)
+        assert r.status_code == 400, \
+            f"Expected 400, got {r.status_code} {r.text}"
+
+    def test_put_and_delete_group_with_percent_in_name(self, api_session):
+        """A '%' survives: path and ?item= are both decoded exactly once."""
+        name = "_pytest_%41_group"
+        url = f"{FTL_URL}/api/groups/{quote(name)}?item={quote(name)}"
+
+        r = api_session.put(url,
+                            json={"comment": "pytest percent", "enabled": True},
+                            timeout=10)
+        assert r.status_code in (200, 201), f"PUT failed: {r.status_code} {r.text}"
+        assert _j(r)["groups"][0]["name"] == name
+        assert r.headers.get("Location") == "/api/groups?item=_pytest_%2541_group"
+
+        # Clean up
+        r = api_session.delete(url, timeout=10)
+        assert r.status_code == 204
+
+    def test_put_and_delete_group_with_space_via_item_query(self, api_session):
+        """A space in ?item= is part of the value, not a decoding error."""
+        name = "_pytest space group"
+        url = f"{FTL_URL}/api/groups?item={quote(name)}"
+
+        r = api_session.put(url,
+                            json={"comment": "pytest space", "enabled": True},
+                            timeout=10)
+        assert r.status_code in (200, 201), f"PUT failed: {r.status_code} {r.text}"
+        assert _j(r)["groups"][0]["name"] == name
+        assert r.headers.get("Location") == "/api/groups?item=_pytest%20space%20group"
+
+        # Clean up
+        r = api_session.delete(url, timeout=10)
+        assert r.status_code == 204
 
 
 # ===========================================================================
