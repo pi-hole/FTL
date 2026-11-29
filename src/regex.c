@@ -649,6 +649,10 @@ void resolve_regex_cnames(void)
 	}
 	unlock_shm();
 
+	// No regex has a CNAME target
+	if(jobs == NULL)
+		return;
+
 	for(unsigned int i = 0; i < num_jobs; i++)
 	{
 		struct cname_job *job = &jobs[i];
