@@ -42,6 +42,8 @@
 #include "signals.h"
 // inet_pton()
 #include <arpa/inet.h>
+// opendir(), readdir(), dirfd()
+#include <dirent.h>
 // isxdigit()
 #include <ctype.h>
 
@@ -990,6 +992,80 @@ static bool find_backend_port(void)
 	return true;
 }
 
+// CivetWeb's listening sockets, tracked so a dnsmasq TCP worker closes them.
+// A worker is forked for every TCP DNS connection and lives for up to
+// CHILD_LIFETIME seconds; if it keeps a copy of these sockets, restarting the
+// webserver (e.g. after renewing the TLS certificate) cannot bind the ports
+// again and fails with EADDRINUSE (#3368).
+#define MAX_WEB_LISTEN_FDS 32
+static int web_listen_fds[MAX_WEB_LISTEN_FDS];
+static unsigned n_web_listen_fds = 0;
+
+static int sockaddr_port(const struct sockaddr_storage *sa)
+{
+	if(sa->ss_family == AF_INET)
+		return ntohs(((const struct sockaddr_in *)sa)->sin_port);
+	if(sa->ss_family == AF_INET6)
+		return ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+	return -1;
+}
+
+static void track_webserver_listeners(void)
+{
+	n_web_listen_fds = 0;
+	struct mg_server_port mgports[MAXPORTS] = { 0 };
+	const int ports = mg_get_server_ports(ctx, MAXPORTS, mgports);
+	if(ports < 1)
+		return;
+
+	// CivetWeb does not expose its socket fds, so find the listening TCP
+	// sockets bound to one of its ports among our open fds
+	DIR *dir = opendir("/proc/self/fd");
+	if(dir == NULL)
+	{
+		log_warn("Cannot list open file descriptors: %s", strerror(errno));
+		return;
+	}
+	const struct dirent *de;
+	while((de = readdir(dir)) != NULL && n_web_listen_fds < MAX_WEB_LISTEN_FDS)
+	{
+		char *end = NULL;
+		const long fd = strtol(de->d_name, &end, 10);
+		if(end == de->d_name || *end != '\0' || fd == dirfd(dir))
+			continue;
+
+		int val = 0;
+		socklen_t len = sizeof(val);
+		if(getsockopt((int)fd, SOL_SOCKET, SO_ACCEPTCONN, &val, &len) != 0 || val == 0)
+			continue;
+		len = sizeof(val);
+		if(getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &val, &len) != 0 || val != SOCK_STREAM)
+			continue;
+		struct sockaddr_storage sa = { 0 };
+		len = sizeof(sa);
+		if(getsockname((int)fd, (struct sockaddr *)&sa, &len) != 0)
+			continue;
+		const int port = sockaddr_port(&sa);
+		for(int i = 0; i < ports; i++)
+		{
+			if(mgports[i].port != port)
+				continue;
+			dotdoh_fd_track((int)fd);
+			web_listen_fds[n_web_listen_fds++] = (int)fd;
+			break;
+		}
+	}
+	closedir(dir);
+}
+
+// Untrack before CivetWeb closes them, as their numbers will be reused
+static void untrack_webserver_listeners(void)
+{
+	for(unsigned i = 0; i < n_web_listen_fds; i++)
+		dotdoh_fd_untrack(web_listen_fds[i]);
+	n_web_listen_fds = 0;
+}
+
 // Fill a port table row for a terminator listener from its own bind address
 // ("" = all interfaces), not from an unrelated plaintext socket
 static void tls_port_row(struct serverports *row, const char *a, const int port,
@@ -1169,8 +1245,7 @@ static bool get_server_ports(void)
 	// no plaintext port to mirror - a TLS-only "443s" config, or only a redirect
 	// plaintext port ("80r,443s") - register it explicitly here. Otherwise
 	// get_server_ports() would report failure (aborting the whole web interface)
-	// or leave https_port at 0, which mis-reports the port in /info and skips
-	// certificate auto-renewal (letting an FTL-generated cert silently expire).
+	// or leave https_port at 0, which mis-reports the port in /info.
 	if(terminator_port > 0 && !mirrored && n < MAXPORTS)
 	{
 		tls_port_row(&server_ports[n], terminator_addr, terminator_port, terminator_bound,
@@ -2088,6 +2163,9 @@ void http_init(void)
 		return;
 	}
 
+	// Keep forked dnsmasq TCP workers from holding the webserver ports
+	track_webserver_listeners();
+
 	// Success: Print used options only if in debug mode
 	if(config.debug.webserver.v.b)
 		print_webserver_opts(true, idx, (const char **)conf_opts);
@@ -2283,6 +2361,7 @@ void http_terminate(void)
 #endif
 
 	/* Stop the server */
+	untrack_webserver_listeners();
 	mg_stop(ctx);
 
 	/* Un-initialize the library */
@@ -2369,6 +2448,20 @@ void get_all_supported_ciphersuites(void)
 }
 
 #ifdef HAVE_TLS
+// Whether FTL serves the certificate at cert (webserver.tls.cert): on the TLS
+// ports of webserver.port, also while none of them could be bound, or for DoT
+// and DoQ, which load it independently of the web server
+static bool tls_cert_in_use(const char *cert)
+{
+	if(cert == NULL || cert[0] == '\0')
+		return false;
+
+	// http_init() creates a missing certificate for the TLS ports only, DoT
+	// and DoQ use the file if it is there
+	return terminator_port > 0 ||
+	       ((config.dns.dot.v.b || config.dns.doq.v.b) && file_readable(cert));
+}
+
 void *webserver_thread(void *val)
 {
 	(void)val;
@@ -2384,10 +2477,10 @@ void *webserver_thread(void *val)
 	while(!killed)
 	{
 		// Check if the certificate is about to expire soon
-		// We check only if HTTPS is enabled (https_port > 0)
-		const enum cert_check status = https_port == 0 ?
+		const char *cert = config.webserver.tls.cert.v.s;
+		const enum cert_check status = !tls_cert_in_use(cert) ?
 			CERT_NOT_IN_USE :
-			cert_currently_valid(config.webserver.tls.cert.v.s, 2);
+			cert_currently_valid(cert, 2);
 
 		if(status == CERT_EXPIRES_SOON &&
 		   config.webserver.tls.validity.v.ui > 0)
