@@ -1,7 +1,8 @@
 #!/usr/bin/env bats
 # A temporary blocking status (set with a timer) is kept in memory only, a
-# permanent one in pihole.toml. Run after pytest, as the restarts perturb the
-# query statistics the API tests assert on.
+# permanent one in pihole.toml. FTL also restarts while its web server could not
+# bind any port. Run after pytest, as the restarts perturb the query statistics
+# the API tests assert on.
 
 bats_load_library 'bats-support'
 bats_load_library 'bats-assert'
@@ -101,6 +102,33 @@ wait_for_blocking() {
   assert_failure
   run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -c 'Blocking status is disabled' || true"
   assert_output "0"
+}
+
+@test "FTL restarts while none of the web server ports could be bound" {
+  # Another process holds 8085, the only port of the list
+  python3 -c 'import socket, time
+s = socket.socket(socket.AF_INET)
+s.bind(("0.0.0.0", 8085))
+s.listen()
+time.sleep(120)' > /dev/null 2>&1 3>&- &
+  holder=$!
+  run bash -c 'for _ in $(seq 1 300); do netstat -ltn | grep -q ":8085 " && exit 0; sleep 0.1; done; exit 1'
+  assert_success
+  ports="$(./pihole-FTL --config webserver.port | head -n 1)"
+  before=$(stat -c%s "$FTL_LOG")
+  run ./pihole-FTL --config webserver.port "8085o"
+  assert_success
+  run ./pihole-FTL wait-for "Start of webserver failed!" "$FTL_LOG" 60 "$before"
+  assert_success
+
+  # Without the API, restore the list through the CLI. The restart stops a web
+  # server that has no listening port
+  before=$(stat -c%s "$FTL_LOG")
+  run ./pihole-FTL --config webserver.port "$ports"
+  assert_success
+  run ./pihole-FTL wait-for "Web server ports:" "$FTL_LOG" 60 "$before"
+  kill "$holder"
+  assert_success
 }
 
 @test "A temporary blocking status ends when FTL restarts" {
