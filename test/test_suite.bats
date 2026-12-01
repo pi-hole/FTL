@@ -1611,6 +1611,12 @@ except socket.timeout:
   assert_output "free"
 }
 
+@test "A config backup gets the mode of the original file" {
+  # Both PATCHes above went through the running FTL, the restore copied the
+  # file written for the first one into config_backups/
+  assert_equal "$(stat -c '%a' /etc/pihole/config_backups/pihole.toml.1)" "$(stat -c '%a' /etc/pihole/pihole.toml)"
+}
+
 @test "Pi-hole uses dns.reply.host.IPv4/6 replies inside CNAME chains" {
   run bash -c "dig A pihole.mydomain.net +short @127.0.0.1"
   assert_line --index 0 "pi.hole."
