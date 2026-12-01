@@ -244,7 +244,7 @@ struct cluster_peer_status {
 struct cluster_state {
 	unsigned int num_peers;
 	struct cluster_peer_status peers[CLUSTER_MAX_PEERS];
-	char leader[CLUSTER_STRLEN];     // reachable node with the lowest identity
+	char leader[CLUSTER_STRLEN];     // node holding the VIP, else the lowest reachable identity
 	char dhcp_owner[CLUSTER_STRLEN]; // node serving DHCP ("" if none)
 	bool vip_held;                   // this node holds the virtual IP
 	double last_round;

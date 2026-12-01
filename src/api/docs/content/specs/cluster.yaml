@@ -537,8 +537,9 @@ components:
             leader:
               type: string
               description: |
-                The reachable node with the lowest identity. It anchors the
-                virtual IP address when DHCP failover does not; it does not
+                The node holding the virtual IP address, or else the reachable
+                node with the lowest identity. It anchors the virtual IP
+                address when DHCP failover does not; it does not
                 decide what the cluster's configuration is - every node may
                 publish a change, and the newest one wins.
               example: "pi-hole-1"

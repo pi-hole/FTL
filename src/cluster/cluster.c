@@ -1548,8 +1548,8 @@ static void restart_due(void)
 	restart_ftl(restart_reason != NULL ? restart_reason : "cluster: config synchronized");
 }
 
-// The reachable node with the lowest identity. It decides nothing about the
-// content -
+// The node holding the virtual IP, or else the reachable node with the lowest
+// identity. It decides nothing about the content -
 // with every node able to publish a change, there is no such thing as a
 // configuration master - but the virtual IP address needs an anchor when DHCP
 // failover is not what places it
@@ -1618,9 +1618,23 @@ static void elect_leader(void)
 	cluster_vip_note_holder(somebody_holds_it);
 
 	const bool i_qualify = !anybody_resolves || cluster_vip_capable();
+
+	// The node holding the address keeps it. Identities are random, so moving
+	// it to a lower one that comes back gains nothing and costs the clients
+	// the rounds it is on nobody. Two holders after a partition keep the lower
+	char address[CLUSTER_STRLEN] = "";
+	cluster_vip_address(address);
+	const bool i_hold = strlen(address) > 0 && vip_present(address);
+	bool anybody_holds = i_qualify && i_hold;
+	for(unsigned int i = 0; i < num_peers && !anybody_holds; i++)
+		if(!peers[i].is_self && peer_answers(&peers[i]) &&
+		   (!anybody_resolves || peer_anchors(&peers[i])) &&
+		   (peers[i].reachable ? peers[i].vip_held : peers[i].relayed_vip_held))
+			anybody_holds = true;
+
 	const char *best_name = myname;
 	const char *best_id = cluster_node_id();
-	bool have_best = i_qualify;
+	bool have_best = i_qualify && (i_hold || !anybody_holds);
 
 	int best_idx = -1;
 
@@ -1631,6 +1645,9 @@ static void elect_leader(void)
 			continue;
 
 		if(anybody_resolves && !peer_anchors(peer))
+			continue;
+
+		if(anybody_holds && !(peer->reachable ? peer->vip_held : peer->relayed_vip_held))
 			continue;
 
 		const char *name = strlen(peer->name) > 0 ? peer->name : peer->url;
