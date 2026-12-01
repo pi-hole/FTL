@@ -198,6 +198,9 @@ struct cluster_peer {
 	bool relayed_vip_capable;          // ...and that it could hold the address
 	bool relayed_vip_held;             // ...and that it is holding it now
 	bool vip_held;                   // peer currently holds the virtual IP
+	char stopped_run[CLUSTER_HASHLEN]; // the run that said it is stopping, gone until another answers
+	double stopped_at;               // ...when it said so
+	bool stopped_held;               // ...and whether it served DHCP or held the address then
 };
 
 // What the cluster thread publishes after every round. This is a plain value
@@ -303,6 +306,10 @@ bool cluster_running(void);
 void cluster_note_poll(const char *from, const bool idle);
 // ...when this member last did so, 0 if never
 double cluster_polled_by(const struct cluster_peer *peer, bool *idle);
+// A member said it is stopping, so the others take over without waiting
+void cluster_note_stopping(const char *from, const char *run);
+// ...whether one that served DHCP or held the address did so recently
+bool cluster_holder_stopped(void);
 
 // Set when more than one member answers with this node's identity - two machines
 // carrying the same cluster.state. Read where a node decides whether to serve

@@ -169,6 +169,8 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
     polls = 0
     url = ""
     down = False
+    # The token of its running FTL, which a stopping notice names
+    run = "1" * 32
 
     def log_message(self, *args):
         pass
@@ -207,7 +209,8 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
         self._answer({"cluster": {
             "enabled": True,
             "node": {
-                "name": "fake", "id": FAKE_NODE, "time": time.time(), "interval": 10,
+                "name": "fake", "id": FAKE_NODE, "run": _FakePeer.run,
+                "time": time.time(), "interval": 10,
                 "resolving": True, "vip_capable": False,
                 "dhcp": {"active": False, "failover": False, "capable": False,
                          "configured": False},
@@ -1067,6 +1070,90 @@ class TestClusterPollIdentity:
                 pytest.fail("the member polling this node did not count")
         finally:
             _FakePeer.down = False
+
+
+class TestClusterStopping:
+
+    def test_a_stopping_member_is_gone_until_it_runs_again(self, signed):
+        """A member on its way down says so, and is gone at once rather than
+        after missed polls - also while its web server still answers under the
+        run that said it. It counts again when it answers under a new run, and
+        the notice does not prove it alive the way a poll does."""
+        if signed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        secret = signed["secret"]
+
+        def stand_in():
+            status = _poll(secret, OTHER_NODE)
+            return status, next(p for p in status["peers"] if p["url"] == _FakePeer.url)
+
+        status, entry = stand_in()
+        interval = status["node"]["interval"]
+        deadline = time.time() + 3 * interval + 10
+        while not entry["reachable"] and time.time() < deadline:
+            time.sleep(1)
+            status, entry = stand_in()
+        assert entry["reachable"], "the stand-in peer is not reachable to begin with"
+
+        old_run = _FakePeer.run
+        try:
+            _poll(secret, FAKE_NODE, f"?stopping={old_run}")
+            # The notice asks for a round straight away, not at the next one
+            deadline = time.time() + interval / 2
+            while time.time() < deadline:
+                status, entry = stand_in()
+                if not entry["reachable"]:
+                    break
+                time.sleep(0.5)
+            assert not entry["reachable"], "the stopping member still counts"
+            assert entry["error"] == "stopping", entry["error"]
+
+            _FakePeer.run = "2" * 32
+            deadline = time.time() + 3 * interval + 10
+            while time.time() < deadline:
+                status, entry = stand_in()
+                if entry["reachable"]:
+                    break
+                time.sleep(1)
+            assert entry["reachable"], "the member never counted again under a new run"
+        finally:
+            # A new run either way, so a failure here leaves nothing stopped
+            _FakePeer.run = "2" * 32 if old_run != "2" * 32 else "3" * 32
+
+    def test_a_stopping_member_no_longer_proves_itself_alive(self, signed):
+        """In a pair, the other member counts against this node while it polls
+        this node and cannot be polled. One that said it is stopping does not:
+        its last poll is from before, and holding this node back on it is the
+        wait the notice is there to save."""
+        if signed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        secret = signed["secret"]
+        _FakePeer.down = True
+        try:
+            status = _poll(secret, OTHER_NODE)
+            interval = status["node"]["interval"]
+            deadline = time.time() + 3 * interval + 10
+            while time.time() < deadline:
+                status = _poll(secret, FAKE_NODE, "?dhcp=false&vip=false")
+                if status["node"]["quorum"] is False:
+                    break
+                time.sleep(2)
+            else:
+                pytest.fail("the member polling this node did not count")
+
+            _poll(secret, FAKE_NODE, f"?stopping={_FakePeer.run}")
+            deadline = time.time() + interval / 2
+            while time.time() < deadline:
+                status = _poll(secret, OTHER_NODE)
+                if status["node"]["quorum"] is True:
+                    break
+                time.sleep(0.5)
+            assert status["node"]["quorum"] is True, "a stopping member still counted as polling"
+        finally:
+            _FakePeer.down = False
+            _FakePeer.run = "4" * 32
 
 # ---------------------------------------------------------------------------
 # A two-factor code used on a peer

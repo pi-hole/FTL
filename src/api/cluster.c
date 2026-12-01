@@ -70,7 +70,14 @@ int api_cluster_status(struct ftl_conn *api)
 
 	// A signed poll proves the sender alive, also where this node cannot reach
 	// it, and says whether it serves DHCP or holds the virtual IP
-	if(api->session.used && api->session.cluster)
+	char stopping[CLUSTER_HASHLEN] = "";
+	if(api->session.used && api->session.cluster && api->request->query_string != NULL &&
+	   GET_VAR("stopping", stopping, api->request->query_string) > 0)
+	{
+		// ...and a stopping one says it is gone, which is not a poll
+		cluster_note_stopping(mg_get_header(api->conn, CLUSTER_HDR_FROM), stopping);
+	}
+	else if(api->session.used && api->session.cluster)
 	{
 		bool dhcp = true, vip = true;
 		const bool told = get_bool_var(api->request->query_string, "dhcp", &dhcp) &&

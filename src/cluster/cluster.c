@@ -550,6 +550,20 @@ static void poll_peer(struct cluster_peer *peer)
 			peer->answered_as_other = true;
 	}
 
+	// A run that said it is stopping is gone, also while its web server still
+	// answers on the way down. Not a refusal either, which would hold DHCP
+	if(strlen(peer->stopped_run) > 0)
+	{
+		if(strcmp(peer->run, peer->stopped_run) == 0)
+		{
+			cJSON_Delete(json);
+			peer->answered = false;
+			mark_unreachable(peer, "stopping");
+			return;
+		}
+		peer->stopped_run[0] = '\0';
+	}
+
 	// How far apart the two clocks are. The peer stamped its answer somewhere
 	// between this node sending the request and having the answer in hand, so
 	// the middle of those two is when it stamped it by this node's clock -
@@ -690,6 +704,15 @@ static void poll_peer(struct cluster_peer *peer)
 			knows_us = true;
 			continue;
 		}
+
+		// ...and what it last heard from a member that said it is stopping
+		// is older than what that member told us
+		bool stopped = false;
+		for(unsigned int k = 0; k < num_peers && cJSON_IsString(purl); k++)
+			if(peers[k].url != NULL && strcmp(peers[k].url, purl->valuestring) == 0)
+				stopped = strlen(peers[k].stopped_run) > 0;
+		if(stopped)
+			continue;
 
 		// How old what this peer says about the member is, on its own clock:
 		// when it says it last reached it, against what time it says it is.
@@ -1219,6 +1242,109 @@ double cluster_polled_by(const struct cluster_peer *peer, bool *idle)
 	pthread_mutex_unlock(&polled_lock);
 
 	return when;
+}
+
+// Members that said they are stopping, written by the web server and moved onto
+// their entries by the cluster thread at its next round
+static struct {
+	char from[CLUSTER_HASHLEN];
+	char run[CLUSTER_HASHLEN];
+} stopping_notes[CLUSTER_MAX_PEERS];
+
+void cluster_note_stopping(const char *from, const char *run)
+{
+	if(from == NULL || run == NULL || !cluster_plain_id(from) || !cluster_plain_id(run) ||
+	   strcmp(from, cluster_node_id()) == 0)
+		return;
+
+	pthread_mutex_lock(&polled_lock);
+
+	// Its last poll no longer says it is alive
+	for(unsigned int i = 0; i < ArraySize(polls); i++)
+		if(strcmp(polls[i].from, from) == 0)
+			polls[i].at = 0.0;
+
+	unsigned int slot = 0;
+	for(unsigned int i = ArraySize(stopping_notes); i-- > 0;)
+		if(strlen(stopping_notes[i].from) == 0 || strcmp(stopping_notes[i].from, from) == 0)
+			slot = i;
+	strncpy(stopping_notes[slot].from, from, sizeof(stopping_notes[slot].from) - 1);
+	strncpy(stopping_notes[slot].run, run, sizeof(stopping_notes[slot].run) - 1);
+
+	pthread_mutex_unlock(&polled_lock);
+
+	round_now = true;
+}
+
+// How long a member that said it is stopping stays gone without answering under
+// a new run. Its web server answers for a moment on the way down, and a node
+// that never comes back is unreachable by then anyway
+#define CLUSTER_STOPPED_MEMORY 300.0
+
+static void take_stopping_notes(void)
+{
+	const double now = double_time();
+	pthread_mutex_lock(&polled_lock);
+	for(unsigned int i = 0; i < num_peers; i++)
+	{
+		struct cluster_peer *peer = &peers[i];
+		for(unsigned int s = 0; s < ArraySize(stopping_notes); s++)
+		{
+			if(peer->is_self || strlen(stopping_notes[s].from) == 0 ||
+			   strcmp(peer->last_id, stopping_notes[s].from) != 0)
+				continue;
+
+			log_info("cluster: %s is stopping", peer->url);
+			memcpy(peer->stopped_run, stopping_notes[s].run, sizeof(peer->stopped_run));
+			peer->stopped_at = now;
+			peer->stopped_held = peer->dhcp_active || peer->vip_held;
+		}
+
+		if(strlen(peer->stopped_run) > 0 && now - peer->stopped_at > CLUSTER_STOPPED_MEMORY)
+			peer->stopped_run[0] = '\0';
+	}
+	memset(stopping_notes, 0, sizeof(stopping_notes));
+	pthread_mutex_unlock(&polled_lock);
+}
+
+// One missed answer is no reason to move DHCP or the address, which is why the
+// others wait a few rounds. A member that said it is stopping is
+bool cluster_holder_stopped(void)
+{
+	const unsigned int interval = cluster_interval();
+	const double window = CLUSTER_DHCP_DEACTIVATE_ROUNDS * interval;
+	for(unsigned int i = 0; i < num_peers; i++)
+		if(strlen(peers[i].stopped_run) > 0 && peers[i].stopped_held &&
+		   double_time() - peers[i].stopped_at <= window)
+			return true;
+
+	return false;
+}
+
+// Sent by this thread on its way out: the peers take over now rather than after
+// missed polls. Not on a restart, which is back before anybody would
+static void say_goodbye(void)
+{
+	if(exit_code == RESTART_FTL_CODE || left || strlen(cluster_run_token()) == 0)
+		return;
+
+	char path[128] = "";
+	snprintf(path, sizeof(path), "/api/cluster/status?stopping=%s", cluster_run_token());
+
+	for(unsigned int i = 0; i < num_peers; i++)
+	{
+		struct cluster_peer *peer = &peers[i];
+		if(!peer->reachable || peer->is_self)
+			continue;
+
+		cJSON *answer = NULL;
+		char err[CLUSTER_STRLEN] = "";
+		if(cluster_http_json(peer, path, &answer, err, sizeof(err), NULL, 0))
+			cJSON_Delete(answer);
+		else
+			log_debug(DEBUG_CLUSTER, "cluster: cannot tell %s that this node is stopping: %s",
+			          peer->url, err);
+	}
 }
 
 void cluster_leave(void)
@@ -3567,6 +3693,7 @@ static void cluster_round(void)
 	refresh_config_facts();
 
 	update_peers();
+	take_stopping_notes();
 
 	// Every entry, including the one that turned out to be this node: what
 	// that costs is one request per round, and it means a single answer -
@@ -3819,6 +3946,7 @@ static void *run_cluster_thread(void *val)
 		thread_sleepms(CLUSTER, CLUSTER_TICK_MS);
 	}
 
+	say_goodbye();
 
 	cluster_beacon_close();
 

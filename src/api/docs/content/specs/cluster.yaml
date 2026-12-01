@@ -32,6 +32,18 @@ components:
             required: false
             example: false
           - $ref: 'cluster.yaml#/components/parameters/totp'
+          - name: stopping
+            in: query
+            description: |
+              Sent by a peer on its way down, with the token of its running FTL
+              (`run`): the peer is stopping, so this node treats it as gone and
+              takes over DHCP or the virtual IP without waiting for missed polls.
+              It stays gone until it answers under another token. Not counted
+              as a poll. Only read from a signed request.
+            schema:
+              type: string
+            required: false
+            example: "3f0c5b1e9a7d4c2e8b6a1f0d9c8e7b6a"
         responses:
           '200':
             description: OK

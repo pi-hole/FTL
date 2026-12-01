@@ -1137,7 +1137,7 @@ void cluster_dhcp_round(struct cluster_peer *peers, const unsigned int num_peers
 		}
 		warned_refused_takes = false;
 
-		if(++rounds_wanting < CLUSTER_DHCP_ACTIVATE_ROUNDS)
+		if(++rounds_wanting < CLUSTER_DHCP_ACTIVATE_ROUNDS && !cluster_holder_stopped())
 		{
 			log_debug(DEBUG_CLUSTER, "cluster: would take DHCP over (%u/%u rounds)",
 			          rounds_wanting, CLUSTER_DHCP_ACTIVATE_ROUNDS);
@@ -1257,7 +1257,8 @@ void cluster_vip_round(bool mine)
 	// An address the previous run left here, across a restart, is held already
 	static unsigned int rounds_wanting_vip = 0;
 	const bool left_here = vip_was_placed(address) && vip_present(address);
-	if(mine && !vip_claimed() && !left_here && !config.dhcp.active.v.b)
+	if(mine && !vip_claimed() && !left_here && !config.dhcp.active.v.b &&
+	   !cluster_holder_stopped())
 	{
 		if(++rounds_wanting_vip < CLUSTER_DHCP_ACTIVATE_ROUNDS)
 		{
