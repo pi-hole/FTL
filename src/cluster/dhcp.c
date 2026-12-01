@@ -1228,6 +1228,13 @@ void cluster_vip_round(bool mine)
 
 	char address[CLUSTER_STRLEN] = "";
 	cluster_vip_address(address);
+
+	// An address placed under an earlier cluster.vip.address goes back, also
+	// when it was placed by the run before a restart
+	char placed[CLUSTER_STRLEN] = "";
+	if(vip_placed_address(placed, sizeof(placed)) && strcmp(placed, address) != 0)
+		vip_release(placed);
+
 	if(strlen(address) == 0)
 		return;
 
