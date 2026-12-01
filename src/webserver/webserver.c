@@ -2388,8 +2388,13 @@ void *webserver_thread(void *val)
 				             config.webserver.domain.v.s,
 				             config.webserver.tls.validity.v.ui))
 				{
-					log_web(LOG_INFO, "Restarting HTTP server");
-					restart_http();
+					// Only the terminator needs a restart to serve the new
+					// certificate, DoT and DoQ reload the file on their own
+					if(terminator_port > 0)
+					{
+						log_web(LOG_INFO, "Restarting HTTP server");
+						restart_http();
+					}
 
 					log_web(LOG_INFO, "Done. The new certificate is valid for %u days",
 					         config.webserver.tls.validity.v.ui);
