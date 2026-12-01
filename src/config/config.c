@@ -1152,7 +1152,10 @@ void initConfig(struct config *conf)
 	conf->dhcp.hosts.h = "Per host parameters for the DHCP server. This allows a machine with a particular hardware address to be always allocated the same hostname, IP address and lease time or to specify static DHCP leases\n\n Example: [ \"00:20:e0:3b:13:af,192.168.0.123,laptop,24h\", \"00:20:e0:ab:cd:ef,192.168.0.124,desktop,24h\"]";
 	conf->dhcp.hosts.a = cJSON_CreateStringReference("Array of static leases each one in the following form: \"[<hwaddr>][,id:<client_id>|*][,set:<tag>][,tag:<tag>][,<ipaddr>][,<hostname>][,<lease_time>][,ignore]\"");
 	conf->dhcp.hosts.t = CONF_JSON_STRING_ARRAY;
-	conf->dhcp.hosts.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
+	// Unlike the range, static leases belong to the clients rather than to the
+	// node, and the node taking DHCP over needs them. FTL writes them only
+	// while DHCP is active, so they do nothing on a node that does not serve
+	conf->dhcp.hosts.f = FLAG_RESTART_FTL;
 	conf->dhcp.hosts.d.json = cJSON_CreateArray();
 	conf->dhcp.hosts.c = validate_array_no_newline;
 
@@ -1294,7 +1297,7 @@ void initConfig(struct config *conf)
 	conf->cluster.sync.credentials.c = validate_stub; // Only type-based checking
 
 	conf->cluster.dhcp.failover.k = "cluster.dhcp.failover";
-	conf->cluster.dhcp.failover.h = "Hand DHCP over to another node when this one fails? One node serves DHCP and the others keep their DHCP server switched off until they are needed. The node that serves keeps it, also when a node with a lower identity joins or comes back, and when none serves the node identities decide, so every node reaches the same answer on its own and there is nothing to configure. Only enable this when Pi-hole is your DHCP server on all cluster nodes.\n\n With three or more members, a node only serves DHCP while it reaches a majority of them, so a node cut off from the others does not start a second DHCP server. A cluster of three needs two of them running. A node that served DHCP when it stopped asks the other nodes before it serves again, so a plain restart of that node costs about one cluster.interval without DHCP and a second restart.\n\n The dhcp.* settings are not synchronized, as they describe the network of each node, so they have to be the same on every node by hand - static leases in particular. Serving DHCP needs the CAP_NET_ADMIN capability, which a container only has when it is granted.";
+	conf->cluster.dhcp.failover.h = "Hand DHCP over to another node when this one fails? One node serves DHCP and the others keep their DHCP server switched off until they are needed. The node that serves keeps it, also when a node with a lower identity joins or comes back, and when none serves the node identities decide, so every node reaches the same answer on its own and there is nothing to configure. Only enable this when Pi-hole is your DHCP server on all cluster nodes.\n\n With three or more members, a node only serves DHCP while it reaches a majority of them, so a node cut off from the others does not start a second DHCP server. A cluster of three needs two of them running. A node that served DHCP when it stopped asks the other nodes before it serves again, so a plain restart of that node costs about one cluster.interval without DHCP and a second restart.\n\n The static leases in dhcp.hosts are synchronized. The other dhcp.* settings are not, as they describe the network of each node, so the range, router and lease time have to be the same on every node by hand. Serving DHCP needs the CAP_NET_ADMIN capability, which a container only has when it is granted.";
 	conf->cluster.dhcp.failover.t = CONF_BOOL;
 	conf->cluster.dhcp.failover.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
 	conf->cluster.dhcp.failover.d.b = false;

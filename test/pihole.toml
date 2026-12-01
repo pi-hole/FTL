@@ -920,10 +920,10 @@
     # asks the other nodes before it serves again, so a plain restart of that node costs
     # about one cluster.interval without DHCP and a second restart.
     #
-    # The dhcp.* settings are not synchronized, as they describe the network of each node,
-    # so they have to be the same on every node by hand - static leases in particular.
-    # Serving DHCP needs the CAP_NET_ADMIN capability, which a container only has when it
-    # is granted.
+    # The static leases in dhcp.hosts are synchronized. The other dhcp.* settings are not,
+    # as they describe the network of each node, so the range, router and lease time have
+    # to be the same on every node by hand. Serving DHCP needs the CAP_NET_ADMIN
+    # capability, which a container only has when it is granted.
     #
     # Allowed values are:
     #     true or false

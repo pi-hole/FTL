@@ -850,6 +850,36 @@ class TestClusterPush:
 
         assert not any(sent), f"starting points handed over again: {sorted(set().union(*sent))[:10]}"
 
+    def test_static_leases_travel(self, signed, api_session):
+        """Static leases belong to the clients rather than to the node, and the
+        node taking DHCP over needs them. dhcp.hosts goes to the peers like any
+        other synchronized setting, while the rest of dhcp.* stays local."""
+        if signed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        lease = "00:11:22:33:44:55,192.168.0.123,laptop"
+        start = len(_FakePeer.pushes)
+        # Without the restart a static lease asks for: DHCP is off here, so it
+        # changes nothing dnsmasq does, and the next tests need this node up
+        r = api_session.patch(f"{FTL_URL}/api/config?restart=false",
+                              json={"config": {"dhcp": {"hosts": [lease]}}}, timeout=25)
+        assert r.status_code == 200, r.text[:200]
+        try:
+            document = None
+            deadline = time.time() + 45
+            while time.time() < deadline and document is None:
+                for _, body in _FakePeer.pushes[start:]:
+                    if "dhcp.hosts" in json.loads(body).get("changed", {}):
+                        document = json.loads(body)
+                time.sleep(1)
+            assert document is not None, "dhcp.hosts never reached the peer"
+            assert document["config"]["dhcp"]["hosts"] == [lease], json.dumps(document)[:300]
+            assert "dhcp.active" not in document["changed"], json.dumps(document)[:300]
+        finally:
+            r = api_session.patch(f"{FTL_URL}/api/config?restart=false",
+                                  json={"config": {"dhcp": {"hosts": []}}}, timeout=25)
+            assert r.status_code == 200, r.text[:200]
+
 
 # ---------------------------------------------------------------------------
 # The lists
