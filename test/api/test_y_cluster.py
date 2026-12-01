@@ -728,6 +728,24 @@ class TestClusterPushAnswer:
         for key in ("dns.port", "webserver.port", "cluster.name", "debug.api", "dhcp.active"):
             assert key not in items, f"{key} carries a cluster stamp"
 
+    def test_a_default_is_no_starting_point(self, addressed):
+        """A node offers what it holds as the starting point only for settings
+        somebody changed. An item that starts to travel with an upgrade is
+        undated everywhere, and a default offered as one would replace a real
+        value settled by identity, e.g., an empty dhcp.hosts on a standby
+        wiping the static leases of the node serving DHCP."""
+        data = _j(addressed["session"].get(f"{FTL_URL}/api/cluster/status", timeout=10))
+        items = data["cluster"]["node"]["sync"]["config"]["items"]
+        baseline = [key for key, stamp in items.items() if 0.0 < stamp <= 1.0]
+        assert baseline, "this node offered no starting point at all"
+
+        detailed = _j(addressed["session"].get(f"{FTL_URL}/api/config?detailed=true", timeout=10))
+        for key in baseline:
+            leaf = detailed["config"]
+            for part in key.split("."):
+                leaf = leaf[part]
+            assert leaf["modified"], f"{key} is offered as a starting point at its default"
+
 
 # ---------------------------------------------------------------------------
 # Handing a cluster over

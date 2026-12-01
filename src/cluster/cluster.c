@@ -2867,6 +2867,18 @@ static void baseline_config(void)
 		somebody_answers = true;
 	}
 
+	// A default is no starting point. A setting that starts to travel with an
+	// upgrade is undated everywhere, and the empty dhcp.hosts of a standby
+	// would otherwise replace the static leases of the node serving DHCP
+	cluster_sync_lock();
+	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+	{
+		const struct conf_item *item = get_conf_item(&config, i);
+		if(unversioned[i] && compare_config_item(item->t, &item->v, &item->d))
+			unversioned[i] = false;
+	}
+	cluster_sync_unlock();
+
 	unsigned int count = 0;
 	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 		if(unversioned[i])
