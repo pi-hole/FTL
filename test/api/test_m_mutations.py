@@ -783,6 +783,25 @@ class TestGroupLocation:
 # ===========================================================================
 
 
+class TestDeleteErrors:
+
+    @pytest.mark.parametrize("path", [
+        "/api/groups",
+        "/api/groups?item=",
+        "/api/clients",
+        "/api/domains/allow/exact",
+        "/api/domains/deny/regex?item=",
+        "/api/lists?type=block",
+        "/api/lists?type=block&item=",
+    ])
+    def test_delete_without_item_returns_400(self, api_session, path):
+        """DELETE names its item in the path or in ?item=, like PUT."""
+        r = api_session.delete(f"{FTL_URL}{path}", timeout=5)
+        assert r.status_code == 400, \
+            f"Expected 400, got {r.status_code} {r.text}"
+        assert _j(r)["error"]["key"] == "uri_error"
+
+
 class TestPutErrors:
 
     def test_put_group_without_body_returns_400(self, api_session):
