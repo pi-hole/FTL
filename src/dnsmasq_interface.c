@@ -4359,7 +4359,11 @@ void FTL_TCP_worker_created(const int confd)
 	// Close every inherited FTL-side socket, including the peer of confd, so
 	// this worker sees EOF when FTL closes its end (confd is dnsmasq's side)
 	if(main_pid() != getpid())
+	{
 		dotdoh_fd_close_inherited(confd);
+		// Do not keep the webserver ports bound in this worker
+		http_close_inherited_listeners();
+	}
 
 	// Print this if debugging is enabled
 	if(config.debug.queries.v.b)

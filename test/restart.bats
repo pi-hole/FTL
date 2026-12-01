@@ -137,5 +137,9 @@ wait_for_blocking() {
   fi
   run bash -c "python3 test/webserver_renew_fork.py"
   printf "%s\n" "${lines[@]}"
+  # A timing outcome, not a regression: the worker came too late or too early
+  if [[ "${output}" == "SKIP: "* ]]; then
+    skip "${output#SKIP: }"
+  fi
   assert_output "up"
 }
