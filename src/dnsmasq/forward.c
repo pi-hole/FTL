@@ -3008,10 +3008,13 @@ static int random_sock(struct server *s)
 	    }
 	}
 
-      if (connect(fd, &s->addr.sa, sa_len(&s->addr)) == -1)
-	connecterr = 1;
-      else if (local_bind(fd, &s->source_addr, s->interface, s->ifindex, 0))
-	return fd;
+      if (local_bind(fd, &s->source_addr, s->interface, s->ifindex, 0))
+	{
+	  if (connect(fd, &s->addr.sa, sa_len(&s->addr)) == -1)
+	    connecterr = 1;
+	  else
+	    return fd;
+	}
 
       /* don't log errors due to running out of available ports, we handle those. */
       if (connecterr || !sockaddr_isnull(&s->source_addr) || errno != EADDRINUSE)
