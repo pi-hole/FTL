@@ -545,7 +545,10 @@ static void listeners_close(void)
 		if(g_listeners[i].ssl != NULL)
 			SSL_free(g_listeners[i].ssl);
 		if(g_listeners[i].fd >= 0)
+		{
+			dotdoh_fd_untrack(g_listeners[i].fd);
 			close(g_listeners[i].fd);
+		}
 		g_listeners[i].ssl = NULL;
 		g_listeners[i].fd = -1;
 	}
@@ -567,6 +570,8 @@ static int listeners_open(void)
 			close(fd);
 			continue;
 		}
+		// A forked dnsmasq TCP worker must not keep the port bound
+		dotdoh_fd_track(fd);
 		g_listeners[g_nlisten].fd = fd;
 		g_listeners[g_nlisten].ssl = l;
 		g_nlisten++;

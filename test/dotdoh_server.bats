@@ -890,6 +890,33 @@ setup_file() {
   [[ "$after" -le "$((before + 2))" ]]
 }
 
+@test "dotdoh-server: DoQ binds UDP port 853 again after a certificate change while a TCP worker is alive" {
+  # dnsmasq forks a worker for every TCP DNS connection. If the worker keeps a
+  # copy of the DoQ sockets, rebinding them after a certificate change fails
+  local log_off holder i
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  log_off=$(stat -c%s /var/log/pihole/FTL.log)
+  python3 -c 'import socket, struct, time
+c = socket.create_connection(("127.0.0.1", 53), timeout=5)
+q = struct.pack("!HHHHHH", 1, 0x100, 1, 0, 0, 0) + b"\x02pi\x04hole\x00" + struct.pack("!HH", 1, 1)
+c.sendall(struct.pack("!H", len(q)) + q); c.recv(4096); time.sleep(120)' &
+  holder=$!
+  sleep 1
+  touch /etc/pihole/test.pem
+  # The DoQ server checks the certificate once a minute
+  for i in $(seq 1 75); do
+    tail -c +"$((log_off + 1))" /var/log/pihole/FTL.log | grep -q -E "reloaded DoQ certificate|DoQ could not rebind" && break
+    sleep 1
+  done
+  kill "$holder"
+  run bash -c "tail -c +$((log_off + 1)) /var/log/pihole/FTL.log | grep -E 'DoQ'"
+  printf "%s\n" "${lines[@]}"
+  assert_output --partial "reloaded DoQ certificate"
+  refute_output --partial "could not rebind"
+  run python3 test/dotdoh_query.py doq 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP"
+  assert_output "OK"
+}
+
 # Serve slow.ftl on port 5556, answering after 1.5 s and logging each name to $1.
 # Waits for an earlier server on the port to go away, exits after 40 s at most
 slow_upstream() {
