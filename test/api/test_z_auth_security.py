@@ -17,8 +17,8 @@ the order-dependent workflow in test_z_auth.py:
 3. A login still being checked against a password that is replaced meanwhile
    gets no session once the change logged everybody out.
 
-4. A Teleporter archive carrying another password or app password logs
-   everybody out, as the same change through the API does.
+4. A Teleporter archive (ZIP or v5 TAR.GZ) carrying another password or app
+   password logs everybody out, as the same change through the API does.
 
 Usage:
     pytest test/api/test_z_auth_security.py -v
@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import io
 import re
+import tarfile
 import threading
 import time
 import warnings
@@ -141,6 +142,42 @@ def _import_toml(sid, toml_text, timeout=30):
                 return
         time.sleep(0.25)
     raise AssertionError(f"FTL did not come back within {timeout}s of an import")
+
+
+def _import_v5_setupvars(sid, setupvars, timeout=30):
+    """Import a v5 archive carrying this setupVars.conf and wait for the
+    restart the import triggers."""
+    files = {
+        "setupVars.conf": setupvars.encode(),
+        # The config migration warns if there is no legacy file to read
+        "pihole-FTL.conf": b"# v5 import test\n",
+    }
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    pos = _log_end()
+    r = requests.post(f"{FTL_URL}/api/teleporter", headers={"X-FTL-SID": sid},
+                      files={"file": ("teleporter.tar.gz", buf.getvalue(), "application/gzip")},
+                      timeout=30)
+    assert r.status_code == 200, f"import: {r.status_code} {r.text}"
+    # The migrated configuration has none of the debug flags the marker of
+    # _import_toml() needs, so wait for the start line of the new process
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with open(FTL_LOG, "r") as f:
+            f.seek(pos)
+            started = any("########## FTL started on" in line for line in f)
+        if started:
+            try:
+                if requests.get(f"{FTL_URL}/api/auth", timeout=2).status_code in (200, 401):
+                    return
+            except requests.RequestException:
+                pass
+        time.sleep(0.25)
+    raise AssertionError(f"FTL did not come back within {timeout}s of a v5 import")
 
 
 def _current_toml(key=None, value=None):
@@ -365,3 +402,26 @@ class TestTeleporterImportCredentials:
                 f"{FTL_URL}/api/config/webserver/api/app_pwhash",
                 json={"config": {"webserver": {"api": {"app_pwhash": app_pwhash}}}},
                 headers={"X-FTL-SID": _admin_sid()}, timeout=20)
+
+    def test_v5_archive_with_other_password_ends_sessions(self):
+        sid = _admin_sid()
+        assert sid, "could not obtain an admin session"
+        saved = _current_toml()
+        new_pw = "sec-regress-v5-pw"
+        # v5 stored the password as SHA256^2 in hex
+        legacy_hash = hashlib.sha256(
+            hashlib.sha256(new_pw.encode()).hexdigest().encode()).hexdigest()
+        try:
+            # The live upstream, so DNS keeps working until the restore
+            _import_v5_setupvars(sid, f"WEBPASSWORD={legacy_hash}\n"
+                                      "PIHOLE_DNS_1=127.0.0.1#5555\n")
+            assert _login_rate_limited(PASSWORD).status_code == 401, \
+                "the replaced password still logs in"
+            assert not _session_valid(sid), "session survived the imported password"
+        finally:
+            # A v5 import rebuilds the whole configuration, put back the one
+            # the remaining tests expect
+            r = _login_rate_limited(new_pw)
+            if r.status_code != 200:
+                r = _login_rate_limited(PASSWORD)
+            _import_toml(r.json()["session"]["sid"], saved)
