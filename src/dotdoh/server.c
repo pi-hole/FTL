@@ -43,6 +43,8 @@ unsigned int dnsmasq_max_tcp_children(void) __attribute__ ((pure));
 #include "edns_pad.h"
 // get_gateway_name(), MAXIFACESTRLEN
 #include "tools/netlink.h"
+// lock_shm(), unlock_shm()
+#include "shmem.h"
 #include "FTL.h"
 
 
@@ -67,6 +69,15 @@ static pthread_once_t resolved_iface_once = PTHREAD_ONCE_INIT;
 static void resolve_gateway_iface(void)
 {
 	get_gateway_name(resolved_iface);
+}
+
+char *dotdoh_cert_path(void)
+{
+	lock_shm();
+	const char *cert = config.webserver.tls.cert.v.s;
+	char *copy = cert != NULL && cert[0] != '\0' ? strdup(cert) : NULL;
+	unlock_shm();
+	return copy;
 }
 
 bool dotdoh_source_allowed(const char *client_ip)
