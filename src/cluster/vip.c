@@ -555,10 +555,10 @@ static int probe_address(const int family, const unsigned char *addr, const char
 			break;
 
 		const double until = double_time() + 0.25;
-		for(double left = 0.25; left > 0.0; left = until - double_time())
+		for(int left = 250; left > 0; left = (int)((until - double_time()) * 1000.0))
 		{
 			struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-			if(poll(&pfd, 1, (int)(left * 1000.0) + 1) <= 0)
+			if(poll(&pfd, 1, left) <= 0)
 				break;
 
 			unsigned char in[128] = { 0 };
