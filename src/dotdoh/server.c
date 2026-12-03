@@ -83,7 +83,15 @@ char *dotdoh_cert_path(void)
 bool dotdoh_source_allowed(const char *client_ip)
 {
 	const enum listening_mode mode = config.dns.listeningMode.v.listeningMode;
-	const char *iface = config.dns.interface.v.s;
+
+	// replace_config() frees the config strings under the SHM lock, so copy it
+	// under the same lock
+	char iface_conf[MAXIFACESTRLEN];
+	lock_shm();
+	const char *conf_iface = config.dns.interface.v.s;
+	snprintf(iface_conf, sizeof(iface_conf), "%s", conf_iface != NULL ? conf_iface : "");
+	unlock_shm();
+	const char *iface = iface_conf;
 
 	// SINGLE/BIND scope to one interface; with an empty dns.interface dnsmasq binds
 	// to the default gateway's interface (see get_gateway_name() in
