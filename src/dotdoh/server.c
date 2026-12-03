@@ -566,7 +566,8 @@ static bool loopback_udp_send(const int fd, const uint8_t *query, const size_t q
 
 // Send the query to dnsmasq over loopback UDP and wait for its answer. Unanswered
 // after LOOPBACK_UDP_RESEND_MS, it is sent once more, which dnsmasq forwards to all
-// servers. Returns the answer length, 0 if the answer was truncated, or -1
+// servers. Returns the answer length, 0 if the query has to go over TCP (a
+// truncated answer or a socket error, as for DoT), or -1 if no answer came in time
 static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
                                      uint8_t *answer, const size_t answer_sz)
 {
@@ -574,13 +575,13 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 	{
 		udp_fd = loopback_udp_open();
 		if(udp_fd < 0)
-			return -1;
+			return 0;
 		pthread_once(&udp_fd_once, udp_fd_key_init);
 		pthread_setspecific(udp_fd_key, &udp_fd);
 	}
 
 	if(!loopback_udp_send(udp_fd, query, qlen))
-		return -1;
+		return 0;
 
 	// Wait as long as the TCP handoff does
 	const int64_t start = monotonic_msec();
@@ -605,7 +606,7 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 			if(errno == EINTR)
 				continue;
 			log_debug(DEBUG_RESOLVER, "dotdoh: poll on loopback DNS failed: %s", strerror(errno));
-			return -1;
+			return 0;
 		}
 
 		const ssize_t rlen = recv_nowarn(udp_fd, answer, answer_sz, MSG_DONTWAIT);
@@ -614,7 +615,7 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 			if(errno == EAGAIN || errno == EINTR)
 				continue;
 			log_debug(DEBUG_RESOLVER, "dotdoh: read from loopback DNS failed: %s", strerror(errno));
-			return -1;
+			return 0;
 		}
 		if(!answers_query(query, qlen, answer, (size_t)rlen))
 			continue;
@@ -737,8 +738,8 @@ ssize_t dotdoh_server_resolve(const char *client, const char *dest,
 		return -1;
 
 	// Over UDP, dnsmasq answers from the cache of its main process and needs no
-	// fork. A truncated answer, or a query longer than dnsmasq reads from a UDP
-	// datagram, goes over TCP
+	// fork. A truncated answer, a failed UDP socket, or a query longer than dnsmasq
+	// reads from a UDP datagram, goes over TCP
 	ssize_t alen = 0;
 	if(msg_len <= FTL_dnsmasq_udp_query_max())
 		alen = loopback_udp_exchange(framed + 2, msg_len, answer, answer_sz);
