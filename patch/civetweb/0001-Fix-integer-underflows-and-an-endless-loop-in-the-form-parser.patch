@@ -1,0 +1,59 @@
+diff --git a/src/webserver/civetweb/handle_form.inl b/src/webserver/civetweb/handle_form.inl
+index ec75e2f7b..accdcd2a7 100644
+--- a/src/webserver/civetweb/handle_form.inl
++++ b/src/webserver/civetweb/handle_form.inl
+@@ -579,7 +579,12 @@ mg_handle_form_request(struct mg_connection *conn,
+ 							 * Content-Length has been reached, or if chunked
+ 							 * encoding is used and the end marker has been
+ 							 * read, or if the connection has been closed. */
+-							all_data_read = (buf_fill == 0);
++							/* "used == 0" together with "r == 0" means the
++							 * connection is closed, the buffered residue
++							 * could not be parsed and no more data will
++							 * arrive: no progress is possible, so terminate
++							 * instead of spinning on the same bytes. */
++							all_data_read = (buf_fill == 0) || (used == 0);
+ 						}
+ 						buf_fill += r;
+ 						buf[buf_fill] = 0;
+@@ -748,16 +753,19 @@ mg_handle_form_request(struct mg_connection *conn,
+ 				/* skip over the preamble until we find a complete boundary
+ 				 * limit the preamble length to prevent abuse */
+ 				/* +2 for the -- preceding the boundary */
++				/* buf_fill may be shorter than the boundary, do not let the
++				 * scan run past the data read */
+ 				while (preamble_length < 1024
+-				       && (preamble_length < buf_fill - bl)
++				       && (preamble_length + bl < buf_fill)
+ 				       && strncmp(buf + preamble_length + 2, boundary, bl)) {
+ 					preamble_length++;
+ 				}
+ 				/* reset the start of buf to remove the preamble */
+-				if (0 == strncmp(buf + preamble_length + 2, boundary, bl)) {
++				if ((preamble_length + 2 + bl <= buf_fill)
++				    && (0 == strncmp(buf + preamble_length + 2, boundary, bl))) {
+ 					memmove(buf,
+ 					        buf + preamble_length,
+-					        (unsigned)buf_fill - (unsigned)preamble_length);
++					        buf_fill - preamble_length);
+ 					buf_fill -= preamble_length;
+ 					buf[buf_fill] = 0;
+ 				}
+@@ -1062,7 +1070,16 @@ mg_handle_form_request(struct mg_connection *conn,
+ 				}
+ 			}
+ 
+-			towrite = (next ? (size_t)(next - hend) : 0);
++			/* "next" may point before "hend" when the boundary delimiter
++			 * overlaps the part header/body separator - e.g. a malformed
++			 * part whose empty body is directly followed by the boundary,
++			 * so search_boundary() matches the "\r\n" of the "\r\n\r\n"
++			 * separator, which lies before the body start "hend". Guard the
++			 * pointer subtraction: an unchecked (size_t)(next - hend) would
++			 * underflow to a huge value that is then passed to the field_get
++			 * callback as the value length (and to fwrite() as the store
++			 * size), causing an out-of-bounds read of the 8 KB stack buffer. */
++			towrite = (next && (next >= hend)) ? (size_t)(next - hend) : 0;
+ 
+ 			if (field_storage == MG_FORM_FIELD_STORAGE_GET) {
+ 				/* Call callback */
