@@ -40,12 +40,14 @@ static void credentials_fingerprint(uint8_t digest[SHA256_DIGEST_SIZE])
 #endif
 }
 
-// Whether the fingerprint stored with the sessions matches the credentials
-static bool stored_credentials_match(sqlite3 *memdb)
+// Whether the fingerprint stored with the sessions matches the credentials,
+// found tells whether there is a fingerprint at all
+static bool stored_credentials_match(sqlite3 *memdb, bool *found)
 {
 	uint8_t digest[SHA256_DIGEST_SIZE];
 	credentials_fingerprint(digest);
 
+	*found = false;
 	sqlite3_stmt *stmt = NULL;
 	if(sqlite3_prepare_v2(memdb, "SELECT value FROM disk.ftl WHERE id = ?;", -1, &stmt, 0) != SQLITE_OK)
 	{
@@ -58,6 +60,7 @@ static bool stored_credentials_match(sqlite3 *memdb)
 	if(sqlite3_bind_int(stmt, 1, DB_SESSIONS_CREDENTIALS) == SQLITE_OK &&
 	   sqlite3_step(stmt) == SQLITE_ROW)
 	{
+		*found = true;
 		const void *stored = sqlite3_column_blob(stmt, 0);
 		match = stored != NULL && sqlite3_column_bytes(stmt, 0) == SHA256_DIGEST_SIZE &&
 		        memcmp(stored, digest, SHA256_DIGEST_SIZE) == 0;
@@ -339,7 +342,8 @@ bool restore_db_sessions(struct session *sessions, const uint16_t max_sessions)
 	SQL_bool(memdb, "DELETE FROM disk.session WHERE valid_until < unixepoch();");
 
 	// A credential may have changed while FTL was not running
-	const bool same_credentials = stored_credentials_match(memdb);
+	bool have_fingerprint = false;
+	const bool same_credentials = stored_credentials_match(memdb, &have_fingerprint);
 
 	// Get all sessions from database
 	sqlite3_stmt *stmt = NULL;
@@ -428,7 +432,11 @@ bool restore_db_sessions(struct session *sessions, const uint16_t max_sessions)
 		i++;
 	}
 
-	if(dropped > 0)
+	// Versions before the fingerprint stored none
+	if(dropped > 0 && !have_fingerprint)
+		log_info("Not restoring %u API session%s, they were stored by an older version of FTL",
+		         dropped, dropped == 1 ? "" : "s");
+	else if(dropped > 0)
 		log_info("Not restoring %u API session%s, they were stored for a different password, app password or 2FA secret",
 		         dropped, dropped == 1 ? "" : "s");
 	log_info("Restored %u API session%s from the database",

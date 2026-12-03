@@ -882,3 +882,24 @@ sessions_stop_ftl() {
   run grep -c "INFO: Not restoring 1 API session, they were stored for a different password" /tmp/FTL.sessions.log
   assert_output "1"
 }
+
+@test "Sessions stored without a credentials fingerprint are not restored" {
+  ./pihole-FTL --config webserver.api.password SESSIONS_PW1 > /dev/null
+  sessions_start_ftl
+  sid="$(curl -s -X POST 127.0.0.1/api/auth -d '{"password":"SESSIONS_PW1"}' | jq -r '.session.sid')"
+  sessions_stop_ftl
+
+  # As stored by a version before the fingerprint
+  ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" "DELETE FROM ftl WHERE id = 3;"
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  sessions_start_ftl
+  dropped="$(curl -s -o /dev/null -w '%{http_code}' -H "X-FTL-SID: ${sid}" 127.0.0.1/api/auth)"
+  sessions_stop_ftl
+  tail -c +$((logsize + 1)) /var/log/pihole/FTL.log > /tmp/FTL.sessions-old.log
+  ./pihole-FTL --config webserver.api.password "" > /dev/null
+
+  [[ -n "${sid}" && "${sid}" != "null" ]]
+  assert_equal "${dropped}" "401"
+  run grep -c "INFO: Not restoring 1 API session, they were stored by an older version of FTL" /tmp/FTL.sessions-old.log
+  assert_output "1"
+}
