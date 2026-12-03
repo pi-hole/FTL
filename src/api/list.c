@@ -1434,6 +1434,14 @@ int api_list(struct ftl_conn *api)
 			}
 		}
 	}
+	else if(can_modify && api->method == HTTP_DELETE && item != NULL && strlen(item) == 0)
+	{
+		// Delete without an item in the URI or in ?item=
+		ret = send_json_error(api, 400,
+		                      "uri_error",
+		                      "Invalid request: Specify item in URI",
+		                      NULL);
+	}
 	else if(can_modify && (api->method == HTTP_DELETE || (api->method == HTTP_POST && batchDelete)))
 	{
 		// Delete item from list, under the lock: it writes

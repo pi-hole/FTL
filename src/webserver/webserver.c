@@ -2263,7 +2263,14 @@ void http_terminate(void)
 
 	/* Stop the server */
 	untrack_webserver_listeners();
-	mg_stop(ctx);
+	// When none of the (all optional) ports could be bound, CivetWeb's master
+	// thread ends at once and mg_stop() would wait for it forever. Such a
+	// context serves nothing, so it is left behind instead
+	struct mg_server_port mgports[MAXPORTS] = { 0 };
+	if(mg_get_server_ports(ctx, MAXPORTS, mgports) > 0)
+		mg_stop(ctx);
+	else
+		log_web(LOG_INFO, "Not stopping the web server, it has no listening port");
 
 	/* Un-initialize the library */
 	mg_exit_library();
@@ -2394,8 +2401,13 @@ void *webserver_thread(void *val)
 				             config.webserver.domain.v.s,
 				             config.webserver.tls.validity.v.ui))
 				{
-					log_web(LOG_INFO, "Restarting HTTP server");
-					restart_http();
+					// Only the terminator needs a restart to serve the new
+					// certificate, DoT and DoQ reload the file on their own
+					if(terminator_port > 0)
+					{
+						log_web(LOG_INFO, "Restarting HTTP server");
+						restart_http();
+					}
 
 					log_web(LOG_INFO, "Done. The new certificate is valid for %u days",
 					         config.webserver.tls.validity.v.ui);
