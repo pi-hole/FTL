@@ -71,6 +71,13 @@ setup() {
   assert_line --index 1 ""
 }
 
+@test "libcurl options as expected" {
+  run bash -c './pihole-FTL -vv | grep -A3 " libcurl "'
+  assert_line --index 1 --regexp '^Version:         [0-9]+\.[0-9]+\.[0-9]+$'
+  assert_line --index 2 --regexp '^TLS backend:     OpenSSL/'
+  assert_line --index 3 "Features:        libz: Yes, HTTP/2: Yes, HTTP/3: No, IPv6: Yes, Async DNS: Yes"
+}
+
 @test "Initial blocking status is enabled" {
   run bash -c 'grep -c "Blocking status is enabled" /var/log/pihole/FTL.log'
   refute_line --index 0 "0"

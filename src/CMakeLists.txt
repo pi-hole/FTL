@@ -693,6 +693,7 @@ if(LIBSSL AND LIBCRYPTO AND USE_TLS)
     find_library(LIBCURL NAMES libcurl${LIBRARY_SUFFIX} curl)
     if(LIBCURL)
         message(STATUS "Building FTL with cluster support: YES")
+        target_compile_definitions(core PRIVATE HAVE_CURL)
         target_compile_definitions(cluster PRIVATE HAVE_CURL)
         target_compile_definitions(api PRIVATE HAVE_CURL)
         # A shared libcurl names its own dependencies, an archive does not.
