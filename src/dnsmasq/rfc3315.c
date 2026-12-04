@@ -90,7 +90,7 @@ unsigned short dhcp6_reply(struct dhcp_context *context, int multicast_dest, int
   /* Mark these so we only match each at most once, to avoid tangled linked lists */
   for (vendor = daemon->dhcp_vendors; vendor; vendor = vendor->next)
     vendor->netid.next = &vendor->netid;
-  
+
   reset_counter();
   state.context = context;
   state.interface = interface;
@@ -224,7 +224,7 @@ static int dhcp6_maybe_relay(struct state *state, unsigned char *inbuff, size_t 
       if ((opt = opt6_find(opts, end, mopt, 1)) &&
 	  vendor->len == opt6_len(opt) &&
 	  memcmp(vendor->data, opt6_ptr(opt, 0), vendor->len) == 0 &&
-	  vendor->netid.next != &vendor->netid)
+	  vendor->netid.next == &vendor->netid)
 	{
 	  vendor->netid.next = state->tags;
 	  state->tags = &vendor->netid;
@@ -399,7 +399,8 @@ static int dhcp6_no_relay(struct state *state, int msg_type, unsigned char *inbu
 		continue;
 
 	      /* matching enterprise, no string match. */
-	      if (vendor->enterprise != 0 && vendor->len == 0)
+	      if (vendor->enterprise != 0 && vendor->len == 0 &&
+		  vendor->netid.next == &vendor->netid)
 		{
 		  vendor->netid.next = state->tags;
 		  state->tags = &vendor->netid;
@@ -418,7 +419,8 @@ static int dhcp6_no_relay(struct state *state, int msg_type, unsigned char *inbu
 	  for (enc_opt = opt6_user_vendor_first(opt6_ptr(opt, offset), enc_end);
 	       enc_opt; enc_opt = opt6_user_vendor_next(enc_opt, enc_end))
 	    for (i = 0; i <= (opt6_user_vendor_len(enc_opt) - vendor->len); i++)
-	      if (memcmp(vendor->data, opt6_user_vendor_ptr(enc_opt, i), vendor->len) == 0)
+	      if (memcmp(vendor->data, opt6_user_vendor_ptr(enc_opt, i), vendor->len) == 0 &&
+		  vendor->netid.next == &vendor->netid)
 		{
 		  vendor->netid.next = state->tags;
 		  state->tags = &vendor->netid;
