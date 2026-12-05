@@ -419,17 +419,25 @@ static void poll_peer(struct cluster_peer *peer)
 	{
 		// A key this peer published before and then did not serve is not
 		// taken again: pinning it would fail the same way every round.
-		// The connection stays unpinned - still signed, so nobody can
-		// change what travels, but readable to whoever sits on it
+		// The connection stays unpinned and carries the status poll only,
+		// see push_refused() and read_refused()
 		const bool refused = strcmp(pin->valuestring, peer->pin_refused) == 0 &&
 		                     peer->pin_failures >= CLUSTER_PIN_FAILURES &&
 		                     cluster_waiting(peer->pin_rearm_at, double_time(), CLUSTER_PIN_REARM);
 
 		if(refused)
 		{
+			// On the messages page too: the nodes stop syncing, and
+			// somebody has to look at the certificate
 			if(!peer->pin_warned)
+			{
 				log_warn("cluster: %s does not serve the certificate it publishes, connections to it are not identified",
 				         peer->url);
+				char msg[CLUSTER_STRLEN + 96] = "";
+				snprintf(msg, sizeof(msg), "%s shows a different certificate than it announced, so this Pi-hole does not sync with it",
+				         strlen(peer->name) > 0 ? peer->name : peer->url);
+				log_cluster_message(msg);
+			}
 			peer->pin_warned = true;
 		}
 		else
@@ -1028,24 +1036,21 @@ static bool peer_identified(const struct cluster_peer *peer)
 	return strlen(peer->pin) > 0 || have_ca;
 }
 
-// A peer we cannot identify is one this node stops handing configuration to
-// while that document has passwords in it. Not a narrower document - a document
-// built to a narrower rule than the fingerprint the two nodes compare is one
-// they can never agree they hold, and the difference is then reconciled in
-// whichever direction the timestamps happen to fall. Said once per peer: it is
-// a state somebody has to fix, not an event
+// An https:// peer we cannot identify is one this node stops handing its
+// configuration to, as whoever answers in its place would read it. An http://
+// member is handed it as always, which is the administrator's choice. Said once
+// per peer: it is a state somebody has to fix, not an event
 static bool push_refused(struct cluster_peer *peer)
 {
-	if(!credentials_travel || peer_identified(peer))
+	if(peer->url == NULL || strncmp(peer->url, "https://", 8) != 0 || peer_identified(peer))
 	{
 		peer->push_warned = false;
 		return false;
 	}
 
 	if(!peer->push_warned)
-		log_warn("cluster: not handing the configuration to %s - it cannot be identified and "
-		         "the document carries this cluster's passwords. Set cluster.tls.ca, or switch "
-		         "cluster.sync.credentials off", peer->url);
+		log_warn("cluster: not handing the configuration to %s - it cannot be identified. "
+		         "Set cluster.tls.ca, or check the certificate it serves", peer->url);
 	peer->push_warned = true;
 
 	return true;
