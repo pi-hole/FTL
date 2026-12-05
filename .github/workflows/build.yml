@@ -199,7 +199,9 @@ jobs:
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 #v4.0.0
         with:
           max_attempts: 3
-          timeout_minutes: 20
+          timeout_minutes: 60
+          # A retry runs on the same runner, so it would only time out again
+          retry_on: error
           command: |
             STATIC="true"
             if [ "${{ matrix.build_opts }}" = "clang" ]; then STATIC="false"; fi
