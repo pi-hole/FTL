@@ -1099,7 +1099,14 @@ void http_terminate(void)
 		return;
 
 	/* Stop the server */
-	mg_stop(ctx);
+	// When none of the (all optional) ports could be bound, CivetWeb's master
+	// thread ends at once and mg_stop() would wait for it forever. Such a
+	// context serves nothing, so it is left behind instead
+	struct mg_server_port mgports[MAXPORTS] = { 0 };
+	if(mg_get_server_ports(ctx, MAXPORTS, mgports) > 0)
+		mg_stop(ctx);
+	else
+		log_info("Not stopping the web server, it has no listening port");
 
 	/* Un-initialize the library */
 	mg_exit_library();
