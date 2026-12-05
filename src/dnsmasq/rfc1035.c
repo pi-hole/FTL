@@ -593,7 +593,8 @@ static int find_soa(struct dns_header *header, size_t qlen, char *name, int *sub
 		    }
 		}
 
-	      if (!CHECK_LEN(header, p, qlen, 20))
+	      if (!CHECK_LEN(header, p, qlen, 20) ||
+		  (p - psave + 20 > rdlen))
 		{
 		  if (cache)
 		    blockdata_free(addr.rrblock.rrdata);
