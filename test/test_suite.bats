@@ -1894,6 +1894,14 @@ setup() {
   assert_success
 }
 
+@test "Files written by the running FTL are not world-writable" {
+  run bash -c 'grep Umask /proc/$(cat /run/pihole-FTL.pid)/status'
+  assert_output --regexp '^Umask:[[:space:]]+0022$'
+  # custom.list was last written by the running FTL, reloading the restore above
+  run stat -c '%a' /etc/pihole/hosts/custom.list
+  assert_output "644"
+}
+
 @test "Gravity stores internationalized domains as punycode" {
   # A query carries the punycode form of a name, so this is what has to end up
   # in the database - the UTF-8 spelling of the list could never match
