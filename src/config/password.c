@@ -932,7 +932,7 @@ bool adopt_cluster_secret(const char *secret)
 	unlink(tmpfile);
 
 	const int fd = open(tmpfile, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
-	                    S_IRUSR | S_IWUSR | S_IRGRP);
+	                    S_IRUSR | S_IWUSR);
 	if(fd < 0)
 	{
 		log_err("Failed to create %s: %s", tmpfile, strerror(errno));
@@ -1018,7 +1018,7 @@ bool create_cluster_secret(void)
 	// which is a window a local user can grab the secret in. O_EXCL because
 	// we only get here when the file does not exist
 	const int fd = open(CLUSTER_SECRET_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
-	                    S_IRUSR | S_IWUSR | S_IRGRP);
+	                    S_IRUSR | S_IWUSR);
 	if(fd < 0)
 	{
 		log_err("Failed to create %s: %s", CLUSTER_SECRET_FILE, strerror(errno));

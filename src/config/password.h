@@ -27,7 +27,8 @@ bool remove_cli_password(void);
 
 // The shared secret the nodes of a cluster authenticate to each other with. It
 // is stored in its own file instead of in pihole.toml so it is neither
-// world-readable nor served by the API
+// world-readable nor served by the API. Only its owner may read it, as it can
+// set the web interface password while the credentials are synchronized
 #define CLUSTER_SECRET_FILE "/etc/pihole/cluster_secret"
 
 // One signed request is enough to test guesses of the secret against offline,
