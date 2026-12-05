@@ -25,6 +25,7 @@ import os
 import secrets
 import socket
 import sqlite3
+import ssl
 import subprocess
 import threading
 import time
@@ -44,6 +45,7 @@ FTL_URL = "http://127.0.0.1"
 FTL_URL_TLS = "https://127.0.0.1"
 
 SECRET_FILE = "/etc/pihole/cluster_secret"
+TLS_PEM = "/etc/pihole/test.pem"
 
 # Mirrors src/cluster/auth.{c,h}. Kept here rather than derived, so that a
 # change to the wire format has to be made twice on purpose
@@ -171,9 +173,16 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
     down = False
     # The token of its running FTL, which a stopping notice names
     run = "1" * 32
+    # An HTTP status to refuse every poll with, and how far its clock is off
+    refuse = 0
+    clock_offset = 0
 
     def log_message(self, *args):
         pass
+
+    def date_time_string(self, timestamp=None):
+        # The Date header, which tells a wrong clock apart from a wrong secret
+        return super().date_time_string(time.time() + _FakePeer.clock_offset)
 
     def _answer(self, document):
         secret = _read_secret()
@@ -198,6 +207,15 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
         if _FakePeer.down:
             # No answer at all, as from a node that is not there
             self.close_connection = True
+            return
+        if _FakePeer.refuse:
+            # FTL's own error document, as from a Pi-hole without clustering
+            body = b'{"error":{"key":"not_found","message":"Not found","hint":null}}' \
+                if _FakePeer.refuse == 404 else b""
+            self.send_response(_FakePeer.refuse)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if not self.path.startswith("/api/cluster/status"):
             self.send_response(404)
@@ -456,6 +474,40 @@ class TestClusterJoin:
                 listener.accept()
         finally:
             listener.close()
+
+    def test_join_with_a_wrong_pin_names_the_fingerprint(self, api_session):
+        """A fingerprint that does not match is most likely mistyped, so the
+        hint says that rather than what TLS calls it."""
+        # A stand-in with the test certificate: only the handshake happens
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(TLS_PEM)
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(30)
+
+        def handshake():
+            try:
+                conn, _ = listener.accept()
+                with context.wrap_socket(conn, server_side=True):
+                    pass
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=handshake, daemon=True)
+        thread.start()
+        try:
+            port = listener.getsockname()[1]
+            r = api_session.post(f"{FTL_URL_TLS}/api/cluster/join",
+                                 json={"url": f"https://127.0.0.1:{port}", "password": "x",
+                                       "pin": "A" * 43 + "="},
+                                 timeout=30, verify=False)
+            assert r.status_code == 400, r.text[:300]
+            assert _j(r)["error"]["hint"] == "The fingerprint does not match that Pi-hole", \
+                r.text[:300]
+        finally:
+            listener.close()
+            thread.join(5)
 
 
 class TestClusterStatus:
@@ -1154,6 +1206,46 @@ class TestClusterStopping:
         finally:
             _FakePeer.down = False
             _FakePeer.run = "4" * 32
+
+
+class TestClusterPeerErrors:
+
+    @pytest.mark.parametrize("code, offset, error", [
+        (404, 0, "Too old for clustering"),
+        (401, 0, "Not accepted - clustering is off there, or it is in another cluster"),
+        (401, 3600, "Not accepted - the clocks differ too much"),
+        (502, 0, "Unexpected answer"),
+    ])
+    def test_a_refusing_member_says_why(self, signed, code, offset, error):
+        """The reason the web interface shows for a member that answers but
+        refuses, in words rather than codes and figures."""
+        if signed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        secret = signed["secret"]
+
+        def stand_in():
+            status = _poll(secret, OTHER_NODE)
+            return status, next(p for p in status["peers"] if p["url"] == _FakePeer.url)
+
+        status, entry = stand_in()
+        interval = status["node"]["interval"]
+        _FakePeer.refuse = code
+        _FakePeer.clock_offset = offset
+        try:
+            deadline = time.time() + 3 * interval + 10
+            while entry["error"] != error and time.time() < deadline:
+                time.sleep(1)
+                status, entry = stand_in()
+            assert entry["error"] == error, entry["error"]
+        finally:
+            _FakePeer.refuse = 0
+            _FakePeer.clock_offset = 0
+            # Back in the cluster for whatever comes next
+            deadline = time.time() + 3 * interval + 10
+            while not entry["reachable"] and time.time() < deadline:
+                time.sleep(1)
+                status, entry = stand_in()
 
 # ---------------------------------------------------------------------------
 # A two-factor code used on a peer

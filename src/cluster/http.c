@@ -627,7 +627,11 @@ static bool plain_request(const char *url, const char *method, const char *path,
 
 	if(rc != CURLE_OK)
 	{
-		snprintf(err, errlen, "%s", curl_easy_strerror(rc));
+		// A mistyped fingerprint is the likely cause, so it is named
+		if(rc == CURLE_SSL_PINNEDPUBKEYNOTMATCH)
+			strncpy(err, "The fingerprint does not match that Pi-hole", errlen - 1);
+		else
+			snprintf(err, errlen, "%s", curl_easy_strerror(rc));
 		curl_easy_cleanup(curl);
 		return false;
 	}
@@ -722,15 +726,14 @@ bool cluster_http_bootstrap(const char *url, const char *password, const char *t
 		if(strlen(err) == 0)
 		{
 			if(needs_totp)
-				strncpy(err, "That node asks for a two-factor token as well as the password",
-				        errlen - 1);
+				strncpy(err, "That Pi-hole also needs its two-factor code", errlen - 1);
 			else if(code == 401)
 				strncpy(err, "The password was refused", errlen - 1);
 			else if(cJSON_IsString(message))
-				snprintf(err, errlen, "That node refused the login: %s",
+				snprintf(err, errlen, "That Pi-hole refused the login: %s",
 				         message->valuestring);
 			else
-				strncpy(err, "That node did not answer with a session", errlen - 1);
+				strncpy(err, "That address does not answer like a Pi-hole", errlen - 1);
 		}
 
 		cJSON_Delete(answer);
@@ -779,7 +782,10 @@ bool cluster_http_bootstrap(const char *url, const char *password, const char *t
 	{
 		cJSON_Delete(handover);
 		if(strlen(err) == 0)
-			snprintf(err, errlen, "That node did not enroll this one (HTTP %ld)", code);
+		{
+			log_debug(DEBUG_CLUSTER, "cluster: enrolling at %s answered HTTP %ld", url, code);
+			strncpy(err, "That Pi-hole did not accept this one", errlen - 1);
+		}
 		return false;
 	}
 
@@ -816,16 +822,20 @@ static bool cluster_get(struct cluster_peer *peer, const char *path,
 		// clustering apart from a 404 out of anything else
 		if(code == 404 && buf->data != NULL &&
 		   strstr(buf->data, "\"not_found\"") != NULL)
-			snprintf(err, errlen, "FTL is too old for clustering");
+			strncpy(err, "Too old for clustering", errlen - 1);
 		// Nothing here is authenticated by a session: the peer refused
 		// the signature, so the two do not hold the same secret
 		else if(code == 401 || code == 403)
 		{
 			if(fabs(peer->header_skew) > CLUSTER_SIG_WINDOW)
-				snprintf(err, errlen,
-				         "not accepted - the clocks are %.0f s apart, they need to be within %d s",
-				         fabs(peer->header_skew), CLUSTER_SIG_WINDOW);
+			{
+				log_debug(DEBUG_CLUSTER,
+				          "cluster: %s: the clocks are %.0f s apart, they need to be within %d s",
+				          peer->url, fabs(peer->header_skew), CLUSTER_SIG_WINDOW);
+				strncpy(err, "Not accepted - the clocks differ too much", errlen - 1);
+			}
 			else
+			{
 				// A peer with clustering switched off refuses in
 				// exactly the same way, before it ever looks at
 				// the signature - and it cannot say so, because
@@ -833,12 +843,18 @@ static bool cluster_get(struct cluster_peer *peer, const char *path,
 				// an answer with. Naming one of the two causes
 				// sends the administrator to replace a secret
 				// that is perfectly fine
-				snprintf(err, errlen,
-				         "not accepted - clustering off there, or %s differs",
-				         CLUSTER_SECRET_FILE);
+				log_debug(DEBUG_CLUSTER,
+				          "cluster: %s: clustering is off there, or %s differs",
+				          peer->url, CLUSTER_SECRET_FILE);
+				strncpy(err, "Not accepted - clustering is off there, or it is in another cluster",
+				        errlen - 1);
+			}
 		}
 		else
-			snprintf(err, errlen, "HTTP %ld", code);
+		{
+			log_debug(DEBUG_CLUSTER, "cluster: %s answered HTTP %ld", peer->url, code);
+			strncpy(err, "Unexpected answer", errlen - 1);
+		}
 		free_buffer(buf);
 		return false;
 	}
