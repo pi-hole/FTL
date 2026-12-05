@@ -598,6 +598,21 @@ class TestClusterSignature:
         second = requests.get(f"{FTL_URL}{uri}", headers=headers, timeout=10)
         assert second.status_code == 401, second.text[:200]
 
+    def test_replay_is_refused_while_the_sender_is_quiet(self, signed):
+        """A sender whose clock runs ahead signs a sequence that stays inside
+        the window for longer than the window. Its last request stays spent for
+        all of that time, also when nothing newer follows - which is what a node
+        that just went down looks like."""
+        uri = "/api/cluster/status"
+        seq = int((time.time() + SIG_WINDOW - 5) * 1e6)
+        headers = _headers(signed["secret"], "GET", uri, ANY_NODE, seq=seq,
+                           sender=secrets.token_hex(8))
+        first = requests.get(f"{FTL_URL}{uri}", headers=headers, timeout=10)
+        assert first.status_code == 200, first.text[:200]
+        time.sleep(SIG_WINDOW + 2)
+        second = requests.get(f"{FTL_URL}{uri}", headers=headers, timeout=10)
+        assert second.status_code == 401, second.text[:200]
+
     @pytest.mark.parametrize("offset", [-(SIG_WINDOW + 60), SIG_WINDOW + 60])
     def test_outside_the_window_is_refused(self, signed, offset):
         """Signed correctly, but too old or too far ahead to be current."""

@@ -207,13 +207,26 @@ bool cluster_sign_request(const char *method, const char *uri, const char *to,
 	return sign_request(method, uri, cluster_node_id(), to, out->seq, body, out->sig);
 }
 
+// Once the last sequence accepted from a sender has left the window, the window
+// refuses everything up to it on its own, so the mark can go
+static bool mark_expired(const long long mark, const long long now_us)
+{
+	return now_us - mark > (long long)CLUSTER_SIG_WINDOW * 1000000;
+}
+
 // A sequence we have already seen from this sender, or one from before the last
 // we accepted, is a replay. The first request of a sender is judged by the time
 // window alone
 static bool sequence_fresh(const char *id, const long long seq)
 {
 	const time_t now = time(NULL);
+	const long long now_us = (long long)(double_time() * 1e6);
 	bool fresh = false;
+
+	// The window once more, as reading the body may have taken a while. The
+	// expiry below relies on it
+	if(llabs(now_us - seq) > (long long)CLUSTER_SIG_WINDOW * 1000000)
+		return false;
 
 	pthread_mutex_lock(&senders_lock);
 
@@ -249,12 +262,11 @@ static bool sequence_fresh(const char *id, const long long seq)
 		senders[slot].seq = 0;
 	}
 
-	// An entry older than the window is aged out: the window check has
-	// already bounded this request by time alone, which is all a sender's
-	// first request ever gets. Without this a clock that was fast records a
-	// mark no peer can beat until wall time reaches it - and the correction
-	// that fixes the clock is exactly what triggers it
-	if(llabs((long long)(now - senders[slot].last)) > CLUSTER_SIG_WINDOW)
+	// Judged by the mark itself, not by when it arrived: a sender whose clock
+	// runs ahead sends marks that stay inside the window for longer than that.
+	// A fast clock that is set right holds its sender back for at most the
+	// window plus how far ahead it was
+	if(mark_expired(senders[slot].seq, now_us))
 		senders[slot].seq = 0;
 
 	if(seq > senders[slot].seq)
@@ -342,7 +354,7 @@ static bool headers_acceptable(struct ftl_conn *api, long long *seq, char *why, 
 // identity is never in it. Records nothing
 static bool sender_known(const char *id, const long long seq)
 {
-	const time_t now = time(NULL);
+	const long long now_us = (long long)(double_time() * 1e6);
 	bool known = false;
 
 	pthread_mutex_lock(&senders_lock);
@@ -352,7 +364,7 @@ static bool sender_known(const char *id, const long long seq)
 			continue;
 
 		// Aged out the same way sequence_fresh() ages it
-		const bool aged = llabs((long long)(now - senders[i].last)) > CLUSTER_SIG_WINDOW;
+		const bool aged = mark_expired(senders[i].seq, now_us);
 		known = seq > (aged ? 0 : senders[i].seq);
 		break;
 	}
@@ -458,7 +470,7 @@ bool cluster_verify_request(struct ftl_conn *api)
 	// about it - otherwise anyone could push our peers out of the table
 	if(!sequence_fresh(from, seq))
 	{
-		log_web_debug(DEBUG_API, "Cluster request refused: seen before");
+		log_web_debug(DEBUG_API, "Cluster request refused: seen before, or no longer current");
 		return false;
 	}
 
