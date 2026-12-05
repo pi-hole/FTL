@@ -1403,6 +1403,7 @@ void cache_end_insert(void);
 void cache_start_insert(void);
 unsigned int cache_remove_uid(const unsigned int uid);
 int cache_recv_insert(time_t now, int fd);
+void pipe_hold_alarm(int hold);
 #ifdef HAVE_DNSSEC
 void cache_update_hwm(void);
 #endif

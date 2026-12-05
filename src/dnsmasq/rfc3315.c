@@ -2218,6 +2218,10 @@ int relay_upstream6(int iface_index, ssize_t sz,
   put_opt6(inbuff, sz);
   end_opt6(o);
   
+  /* Adding the options above may have moved the packet buffer,
+     so find the header again before writing to it below. */
+  header = daemon->outpacket.iov_base;
+  
   for (; relay; relay = relay->next)
     if (relay->iface_index != 0 && relay->iface_index == iface_index)
       {
