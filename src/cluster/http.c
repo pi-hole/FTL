@@ -664,7 +664,7 @@ bool cluster_http_bootstrap(const char *url, const char *password, const char *t
 	if((pin == NULL || strlen(pin) == 0) && !have_ca)
 	{
 		strncpy(err, "The certificate of that node cannot be checked: pass its fingerprint (pin), "
-		        "shown on its HA cluster page, or set cluster.tls.ca", errlen - 1);
+		        "shown under Settings > Cluster, or set cluster.tls.ca", errlen - 1);
 		return false;
 	}
 

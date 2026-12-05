@@ -478,7 +478,7 @@ int api_cluster_enroll(struct ftl_conn *api)
 	if(!clustered)
 		return send_json_error(api, 400, "bad_request",
 		                       "This Pi-hole is not part of a cluster",
-		                       "Create one on its HA cluster page first, or set cluster.members to its own URL and switch cluster.enabled on");
+		                       "Create one under Settings > Cluster first, or set cluster.members to its own URL and switch cluster.enabled on");
 
 	char secret[CLUSTER_SECRET_LEN] = "";
 	if(!cluster_secret_copy(secret, sizeof(secret)))

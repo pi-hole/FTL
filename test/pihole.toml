@@ -870,7 +870,7 @@
     #
     # Joining is the one exception: the joining node holds no secret yet, so without a
     # bundle here a join needs the fingerprint (pin) of the node being joined, which that
-    # node shows on its HA cluster page.
+    # node shows under Settings > Cluster.
     #
     # Allowed values are:
     #     A path to a PEM certificate bundle, or empty to identify the peers by their

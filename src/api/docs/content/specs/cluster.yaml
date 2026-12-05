@@ -343,7 +343,7 @@ components:
                     description: |
                       Required unless `cluster.tls.ca` is set. The certificate
                       pin of the node being joined, read off its own status (its
-                      HA cluster page shows it as the fingerprint). This is the
+                      Settings > Cluster page shows it as the fingerprint). This is the
                       one connection a cluster cannot authenticate for itself -
                       the joining node holds no shared secret yet - so without
                       it nothing would keep the password and the secret from
