@@ -229,8 +229,9 @@ int api_handler(struct mg_connection *conn, void *ignored)
 			// A peer of our cluster reads what we publish about
 			// ourselves and hands us its configuration. It has no
 			// business anywhere else, so a stolen cluster secret
-			// reaches neither the password hashes in /api/config nor
-			// the Teleporter archive that carries them
+			// reads neither the password hashes in /api/config nor
+			// the Teleporter archive that carries them. It can still
+			// replace them while cluster.sync.credentials is on
 			const bool cluster_read = api.method == HTTP_GET &&
 			    strncmp(api.request->local_uri_raw, "/api/cluster/", sizeof("/api/cluster/") - 1) == 0 &&
 			    strcmp(api.request->local_uri_raw, "/api/cluster/discover") != 0;
