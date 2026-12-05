@@ -30,9 +30,10 @@ bool remove_cli_password(void);
 // world-readable nor served by the API
 #define CLUSTER_SECRET_FILE "/etc/pihole/cluster_secret"
 
-// Shorter than this and the derived keys are not worth having. FTL generates
-// 256 bits; this only bounds what a hand-written file may be
-#define CLUSTER_SECRET_MINLEN 8
+// One signed request is enough to test guesses of the secret against offline,
+// so it has to be too long to guess. FTL generates 256 bits; this only bounds
+// what a hand-written file may be
+#define CLUSTER_SECRET_MINLEN 32
 // Long enough for the generated secret and for anything an administrator writes
 // into the file by hand - create_cluster_secret() reads at most this much
 #define CLUSTER_SECRET_LEN 256
