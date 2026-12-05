@@ -125,3 +125,37 @@ wait_for_blocking() {
   run set_blocking '{"blocking":true}'
   assert_output --partial '"blocking":"enabled","timer":null'
 }
+
+@test "A config change while FTL starts does not break the TLS certificate" {
+  # Each change restarts FTL, the next one arrives while the new process loads
+  # the certificate and installs the changed config at the same time
+  before=$(stat -c%s "$FTL_LOG")
+  for value in true false true false; do
+    logsize=$(stat -c%s "$FTL_LOG")
+    run ./pihole-FTL --config dns.expandHosts "$value"
+    assert_success
+    run ./pihole-FTL wait-for "Parsed config file /etc/pihole/pihole.toml successfully" "$FTL_LOG" 30 "$logsize"
+    assert_success
+  done
+  run ./pihole-FTL wait-for "dotdoh: DoQ server listening" "$FTL_LOG" 30 "$logsize"
+  assert_success
+  run ./pihole-FTL wait-for "dotdoh: DoT server listening" "$FTL_LOG" 30 "$logsize"
+  assert_success
+
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -cE 'dotdoh: could not load|Terminator: loading' || true"
+  assert_output "0"
+}
+
+@test "The webserver comes back after renewing its certificate while a TCP worker is alive" {
+  # dnsmasq forks a worker for every TCP DNS connection. If it keeps a copy of
+  # the webserver's listening sockets, the restart after the renewal cannot
+  # bind the ports again (#3368)
+  # Under QEMU on riscv64, dnsmasq only answers after the restart, so the
+  # worker cannot be forked in time
+  if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
+    skip "too timing-dependent on ${CI_ARCH}"
+  fi
+  run bash -c "python3 test/webserver_renew_fork.py"
+  printf "%s\n" "${lines[@]}"
+  assert_output "up"
+}
