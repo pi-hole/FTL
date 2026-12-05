@@ -79,8 +79,9 @@ void go_daemon(void)
 		exit(EXIT_SUCCESS);
 	}
 
-	// Unmask the file mode
-	umask(0);
+	// Use the same umask (022) as under systemd, so files created without
+	// an explicit mode are not world-writable
+	umask(S_IWGRP | S_IWOTH);
 
 	// Set new session to ensure we have no controlling terminal
 	// creates a session and sets the process group ID
