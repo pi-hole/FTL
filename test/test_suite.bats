@@ -2761,6 +2761,23 @@ EOF
   assert_output "308 https://pi.hole/admin/x%20y?a=1"
 }
 
+@test "An HTTP/2 client that leaves right after the handshake is no warning" {
+  # Gone before the first poll, as a client with a wrong certificate pin is
+  before=$(grep -c "terminator_h2_serve" /var/log/pihole/FTL.log || true)
+  run python3 -c 'import socket, ssl
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+c.check_hostname = False
+c.verify_mode = ssl.CERT_NONE
+c.set_alpn_protocols(["h2"])
+s = c.wrap_socket(socket.create_connection(("127.0.0.1", 443)))
+print(s.selected_alpn_protocol())
+s.close()'
+  assert_output "h2"
+  sleep 1
+  run bash -c 'grep -c "terminator_h2_serve" /var/log/pihole/FTL.log'
+  assert_output "${before}"
+}
+
 @test "Gravity: API write waits for a concurrent reader instead of failing" {
   # gravity_updated() reads gravity.db from its own connection once per second
   # and a write meeting such a reader has to wait for it. Hold a read

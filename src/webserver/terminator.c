@@ -2563,9 +2563,14 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 		conn.streams = s->next;
 		h2_stream_free(s);
 	}
-	free(conn.wbuf);
-	free(conn.pfds);
-	free(conn.pmap);
+	// Not all of them exist when the client left before the first poll, and
+	// FTL's free() warns on NULL
+	if(conn.wbuf != NULL)
+		free(conn.wbuf);
+	if(conn.pfds != NULL)
+		free(conn.pfds);
+	if(conn.pmap != NULL)
+		free(conn.pmap);
 }
 #endif /* HAVE_HTTP2 */
 
