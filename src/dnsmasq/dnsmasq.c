@@ -1388,7 +1388,7 @@ static void sig_handler(int sig)
 	  else
 	    {
 	      /* udp_to_tcp transfer.
-		 If daemon->header_to_tcp is NULL the waiting is over and
+		 If daemon->header_to_tcp is NULL we're in debug mode and
 		 we can let things take their course, otherwise, send a failure
 		 return down the pipe to unblock the UDP transaction and kill
 		 the process. */
@@ -1460,6 +1460,17 @@ void send_alarm(time_t event, time_t now)
       else 
 	alarm((unsigned)difftime(event, now)); 
     }
+}
+
+
+/* Don't let the alarm handler interleave messages on the parent pipe. */
+void pipe_hold_alarm(int hold)
+{
+  sigset_t set;
+
+  sigemptyset(&set);
+  sigaddset(&set, SIGALRM);
+  sigprocmask(hold ? SIG_BLOCK : SIG_UNBLOCK, &set, NULL);
 }
 
 void queue_event(int event)
@@ -2306,7 +2317,9 @@ static void do_tcp_connection(struct listener *listener, time_t now, int slot)
   if (!option_bool(OPT_DEBUG))
     {
 #ifdef HAVE_DNSSEC
+       pipe_hold_alarm(1);
        cache_update_hwm(); /* Sneak out possibly updated crypto HWM values. */
+       pipe_hold_alarm(0);
 #endif
 
       close(daemon->pipe_to_parent);
@@ -2444,6 +2457,8 @@ int swap_to_tcp(struct frec *forward, time_t now, int status, struct dns_header 
      {
        unsigned char op = PIPE_OP_RESULT;
 
+       pipe_hold_alarm(1); /* Released below, once the pipe is closed. */
+
        /* tell our parent we're done, and what the result was then exit. */
        read_write(daemon->pipe_to_parent, &op, sizeof(op), RW_WRITE);
        read_write(daemon->pipe_to_parent, (unsigned char *)&status, sizeof(status), RW_WRITE);
@@ -2459,7 +2474,11 @@ int swap_to_tcp(struct frec *forward, time_t now, int status, struct dns_header 
        cache_update_hwm(); /* Sneak out possibly updated crypto HWM values. */
               
        close(daemon->pipe_to_parent);
-       
+       /* Nothing more goes up the pipe. Let the alarm in again, so a log
+	  socket that never drains can't hold us in flush_log() for ever.
+	  With forward_to_tcp clear, the handler just exits. */
+       daemon->forward_to_tcp = NULL;
+       pipe_hold_alarm(0);
        flush_log();
        _exit(0);
      }
