@@ -4207,6 +4207,9 @@ void FTL_TCP_worker_created(const int confd)
 		return;
 	}
 
+	// Do not keep the webserver ports bound in this worker (#3368)
+	http_close_inherited_listeners();
+
 	// Reopen gravity database handle in this fork as the main process's
 	// handle isn't valid here
 	log_debug(DEBUG_ANY, "Reopening Gravity database for this fork");
