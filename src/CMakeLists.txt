@@ -710,8 +710,10 @@ if(LIBSSL AND LIBCRYPTO AND USE_TLS)
             endif()
             target_link_libraries(pihole-FTL -Wl,--start-group ${CURL_GROUP} -Wl,--end-group)
             # ...plus zlib for the content encodings and libidn2 for the
-            # internationalized hostnames it may have been built with
-            find_library(LIBZ NAMES libz${LIBRARY_SUFFIX} z)
+            # internationalized hostnames it may have been built with. zlib
+            # from its archive however FTL is linked, so a dynamic build gains
+            # no runtime dependency on it
+            find_library(LIBZ NAMES libz.a libz${LIBRARY_SUFFIX} z)
             if(LIBZ)
                 target_link_libraries(pihole-FTL ${LIBZ})
             endif()
