@@ -592,7 +592,8 @@ static bool loopback_udp_send(const int fd, const uint8_t *query, const size_t q
 // Send the query to dnsmasq over loopback UDP and wait for its answer. Unanswered
 // after LOOPBACK_UDP_RESEND_MS, it is sent once more, which dnsmasq forwards to all
 // servers. Returns the answer length, 0 if the query has to go over TCP (a
-// truncated answer or a socket error, as for DoT), or -1 if no answer came in time
+// truncated answer or a socket error, as for DoT), or -1 if no answer came in time.
+// A socket error also closes the socket, so the next query opens a new one
 static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
                                      uint8_t *answer, const size_t answer_sz)
 {
@@ -606,7 +607,10 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 	}
 
 	if(!loopback_udp_send(udp_fd, query, qlen))
+	{
+		udp_fd_close(NULL);
 		return 0;
+	}
 
 	// Wait as long as the TCP handoff does
 	const int64_t start = monotonic_msec();
@@ -631,6 +635,7 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 			if(errno == EINTR)
 				continue;
 			log_debug(DEBUG_RESOLVER, "dotdoh: poll on loopback DNS failed: %s", strerror(errno));
+			udp_fd_close(NULL);
 			return 0;
 		}
 
@@ -640,6 +645,7 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 			if(errno == EAGAIN || errno == EINTR)
 				continue;
 			log_debug(DEBUG_RESOLVER, "dotdoh: read from loopback DNS failed: %s", strerror(errno));
+			udp_fd_close(NULL);
 			return 0;
 		}
 		if(!answers_query(query, qlen, answer, (size_t)rlen))
