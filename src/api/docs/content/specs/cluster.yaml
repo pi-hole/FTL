@@ -668,7 +668,8 @@ components:
             RFC 6238 counter. Present only where the cluster synchronizes
             credentials, so the secret is the same on every node: a peer raises
             its own replay guard to this value, so a code used on one node is
-            refused on the others. Omitted when no code has been accepted or
+            refused on the others. A step more than one ahead of the peer's own
+            next step is ignored. Omitted when no code has been accepted or
             credentials do not travel.
           example: 56983211
         dhcp:

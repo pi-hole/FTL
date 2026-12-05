@@ -598,8 +598,11 @@ static void poll_peer(struct cluster_peer *peer)
 	// The last TOTP time step this peer accepted. Acted on after the poll
 	// loop, where this round's configuration facts are known - here it is only
 	// recorded
+	// Range-checked before the cast, which is undefined for a value that
+	// does not fit
 	const cJSON *totp_counter = cJSON_GetObjectItem(node, "totp_counter");
-	peer->totp_counter = cJSON_IsNumber(totp_counter) && totp_counter->valuedouble > 0.0 ?
+	peer->totp_counter = cJSON_IsNumber(totp_counter) && totp_counter->valuedouble > 0.0 &&
+	                     totp_counter->valuedouble < (double)UINT64_MAX ?
 	                     (uint64_t)totp_counter->valuedouble : 0;
 
 	const cJSON *dhcp_active = status_item(node, "dhcp", "active");

@@ -354,6 +354,13 @@ uint64_t totp_local_counter(void)
 // cannot be replayed from node to node while it is still numerically valid
 void totp_observe_counter(const uint64_t counter)
 {
+	// A peer accepts at most the next step, and its clock may run a little
+	// ahead of ours. A step beyond that was never accepted anywhere, and it
+	// would spend every code here up to it
+	const uint64_t limit = (uint64_t)(time(NULL) - RFC6238_T0) / RFC6238_X + 2;
+	if(counter > limit)
+		return;
+
 	pthread_mutex_lock(&totp_lock);
 	if(counter > last_counter)
 		last_counter = counter;

@@ -1306,12 +1306,15 @@ class TestClusterTotp:
                                   timeout=20)
             assert r.status_code == 200, r.text[:200]
 
+            # A step far ahead was never accepted anywhere and is ignored, or
+            # the login with the next step below would be refused as well
             step = int(time.time() // 30)
-            uri = f"/api/cluster/status?totp={step}"
-            r = requests.get(f"{FTL_URL}{uri}",
-                             headers=_headers(addressed["secret"], "GET", uri, addressed["id"]),
-                             timeout=10)
-            assert r.status_code == 200, r.text[:200]
+            for told in (step + 1000, step):
+                uri = f"/api/cluster/status?totp={told}"
+                r = requests.get(f"{FTL_URL}{uri}",
+                                 headers=_headers(addressed["secret"], "GET", uri, addressed["id"]),
+                                 timeout=10)
+                assert r.status_code == 200, r.text[:200]
 
             r = _totp_login(step)
             if r.status_code == 200:
