@@ -9,6 +9,8 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+// open() and O_* flags
+#include <fcntl.h>
 #include "dnsmasq_config.h"
 // logging routines
 #include "log.h"
@@ -215,11 +217,14 @@ int get_lineno_from_string(const char *string)
 
 char *get_dnsmasq_line(const unsigned int lineno)
 {
-	// Open temporary file
-	FILE *fp = fopen(DNSMASQ_TEMP_CONF, "r");
+	// Open temporary file, but not through a symlink planted after it was written
+	const int fd = open(DNSMASQ_TEMP_CONF, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	FILE *fp = fd >= 0 ? fdopen(fd, "r") : NULL;
 	if (fp == NULL)
 	{
 		log_warn("Cannot read "DNSMASQ_TEMP_CONF);
+		if(fd >= 0)
+			close(fd);
 		return NULL;
 	}
 
@@ -405,12 +410,15 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	}
 
 	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_TEMP_CONF" for writing");
-	FILE *pihole_conf = fopen(DNSMASQ_TEMP_CONF, "w");
+	const int conf_fd = create_new_file(DNSMASQ_TEMP_CONF, 0666);
+	FILE *pihole_conf = conf_fd >= 0 ? fdopen(conf_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!pihole_conf)
 	{
 		snprintf(errbuf, ERRBUF_SIZE, "Cannot open "DNSMASQ_TEMP_CONF" for writing: %s", strerror(errno));
 		log_err("%s, unable to update dnsmasq configuration", errbuf);
+		if(conf_fd >= 0)
+			close(conf_fd);
 		return false;
 	}
 
@@ -1288,11 +1296,14 @@ bool write_custom_list(void)
 	}
 
 	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing");
-	FILE *custom_list = fopen(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", "w");
+	const int list_fd = create_new_file(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", 0666);
+	FILE *custom_list = list_fd >= 0 ? fdopen(list_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!custom_list)
 	{
 		log_err("Cannot open "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing, unable to update custom.list: %s", strerror(errno));
+		if(list_fd >= 0)
+			close(list_fd);
 		return false;
 	}
 

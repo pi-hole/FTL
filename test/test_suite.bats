@@ -2153,6 +2153,42 @@ setup() {
   assert_failure 3
 }
 
+@test "A root config change does not write through a symlink in /etc/pihole" {
+  echo "untouched" > /tmp/link-target
+  rm -f /tmp/backup-target
+
+  # An invalid value writes dnsmasq.conf.temp and quotes its offending line
+  ln -sf /tmp/link-target /etc/pihole/dnsmasq.conf.temp
+  run bash -c './pihole-FTL --config dns.revServers "[\"true,1.1.1.1,def,ghi\"]"'
+  assert_line --regexp --index 0 'New dnsmasq configuration is not valid \(.+ at line [[:digit:]]+ of /etc/pihole/dnsmasq.conf.temp: "rev-server=1.1.1.1,def"\), config remains unchanged'
+  assert_failure 3
+  run cat /tmp/link-target
+  assert_output "untouched"
+
+  # A valid one writes custom.list.tmp and the first config backup
+  ln -sf /tmp/link-target /etc/pihole/custom.list.tmp
+  ln -sf /tmp/backup-target /etc/pihole/config_backups/pihole.toml.1
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de" ]'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run cat /tmp/link-target
+  assert_output "untouched"
+  run test -e /tmp/backup-target
+  assert_failure
+  run test -L /etc/pihole/config_backups/pihole.toml.1
+  assert_failure
+
+  # Restore the shipped value for the tests that follow
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de", "2.2.2.2 äste.com steä.com" ]'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  rm -f /tmp/link-target /tmp/backup-target
+}
+
 @test "files.tmp_db cannot name a file Pi-hole keeps" {
   # database.forceDisk empties files.tmp_db on every start
   run bash -c './pihole-FTL --config -t files.tmp_db /etc/pihole/pihole-FTL.db'
