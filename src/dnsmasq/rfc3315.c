@@ -113,7 +113,7 @@ static int dhcp6_maybe_relay(struct state *state, unsigned char *inbuff, size_t 
 {
   uint8_t *end = inbuff + sz;
   uint8_t *opts = inbuff + 34;
-  int msg_type;
+  int msg_type, i;
   unsigned char *outmsgtypep;
   uint8_t *opt;
   struct dhcp_vendor *vendor;
@@ -235,16 +235,23 @@ static int dhcp6_maybe_relay(struct state *state, unsigned char *inbuff, size_t 
   /* RFC-6939 */
   if ((opt = opt6_find(opts, end, OPTION6_CLIENT_MAC, 3)))
     {
-      if (opt6_len(opt) - 2 > DHCP_CHADDR_MAX) {
-        return 0;
-      }
+      if (opt6_len(opt) - 2 > DHCP_CHADDR_MAX)
+	return 0;
+      
       state->mac_type = opt6_uint(opt, 0, 2);
       state->mac_len = opt6_len(opt) - 2;
       memcpy(&state->mac[0], opt6_ptr(opt, 2), state->mac_len);
     }
+
+  /* A relay message can only encapsulate one message. Calling
+     dhcp6_maybe_relay more than once is unsafe, so we drop
+     a packet which violates this rule. */
+  for (i = 0, opt = opt6_first(opts, end); opt; opt = opt6_next(opt, end))
+    if (opt6_type(opt) == OPTION6_RELAY_MSG && ++i > 1)
+      return 0;
   
   for (opt = opt6_first(opts, end); opt; opt = opt6_next(opt, end))
-    {
+    {      
       /* Don't copy MAC address into reply. */
       if (opt6_type(opt) != OPTION6_CLIENT_MAC)
 	{
