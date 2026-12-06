@@ -575,7 +575,8 @@ static int find_soa(struct dns_header *header, size_t qlen, char *name, int *sub
 	      
 	      for (j = 0; j < 2; j++) /* MNAME, RNAME */
 		{
-		  if (!extract_name(header, qlen, &p, daemon->workspacename, EXTR_NAME_EXTRACT, 0))
+		  if (!extract_name(header, qlen, &p, daemon->workspacename, EXTR_NAME_EXTRACT, 0) ||
+		      (p - psave > rdlen))
 		    {
 		      if (cache)
 			blockdata_free(addr.rrblock.rrdata);
@@ -1031,7 +1032,11 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
 		      if (ipsets)
 			{
 			  if (daemon->pipe_to_parent != -1)
-			    cache_send_ipset(PIPE_OP_IPSET, ipsets, flags, &addr);
+			    {
+			      pipe_hold_alarm(1);
+			      cache_send_ipset(PIPE_OP_IPSET, ipsets, flags, &addr);
+			      pipe_hold_alarm(0);
+			    }
 			  else
 			    for (ipsets_cur = ipsets->sets; *ipsets_cur; ipsets_cur++)
 			      if (add_to_ipset(*ipsets_cur, &addr, flags, 0) == 0)
@@ -1042,7 +1047,11 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
 		      if (nftsets)
 			{
 			  if (daemon->pipe_to_parent != -1)
-			    cache_send_ipset(PIPE_OP_NFTSET, nftsets, flags, &addr);
+			    {
+			      pipe_hold_alarm(1);
+			      cache_send_ipset(PIPE_OP_NFTSET, nftsets, flags, &addr);
+			      pipe_hold_alarm(0);
+			    }
 			  else
 			    for (nftsets_cur = nftsets->sets; *nftsets_cur; nftsets_cur++)
 			      if (add_to_nftset(*nftsets_cur, &addr, flags, 0) == 0)
@@ -1751,6 +1760,18 @@ size_t answer_request(struct dns_header *header, char *limit, size_t qlen,
 	else
 	  return 0; /* give up if any cached CNAME in chain can't be used for DNSSEC reasons. */
 	
+	/******** Pi-hole modification ********/
+	// Check every target of a cached chain like one from upstream, a
+	// domain inside it may be blocked for this client but not for the
+	// one the chain was cached for. The reply ends with this CNAME
+	if (FTL_CNAME(cname_target, name, daemon->log_display_id))
+	  {
+	    log_query(F_UPSTREAM, cname_target, NULL, "blocked during CNAME inspection", 0);
+	    ans = 1;
+	    break;
+	  }
+	/**************************************/
+
 	if (qtype == T_CNAME)
 	  break;
 	

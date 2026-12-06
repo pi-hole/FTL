@@ -1510,6 +1510,8 @@ void return_reply(time_t now, struct frec *forward, struct dns_header *header, s
     {
       struct frec_src *src, *prev;
       int do_trunc;
+      /* Pi-hole modification */
+      int first_ID = -1;
             
       for (do_trunc = 0, prev = NULL, src = &forward->frec_src; src; prev = src, src = src->next)
 	{
@@ -1554,6 +1556,11 @@ void return_reply(time_t now, struct frec *forward, struct dns_header *header, s
 		  log_query(F_UPSTREAM, "query", NULL, "duplicate", 0);
 		}
 	    }
+
+	  /* Pi-hole modification: every duplicate gets the reply of the
+	     original, which comes first, whether it fits or not */
+	  if (forward->frec_src.next)
+	    FTL_multiple_replies(src->log_id, &first_ID);
 	}
 
       /* The packet is too big for one or more requestors, send them a truncated answer. */
@@ -1571,9 +1578,6 @@ void return_reply(time_t now, struct frec *forward, struct dns_header *header, s
 	  daemon->log_display_id = forward->frec_src.log_id;
 	  daemon->log_source_addr = &forward->frec_src.source;
 	  log_query(F_UPSTREAM, NULL, NULL, "truncated", 0);
-	  
-	  /* Pi-hole modification */
-	  int first_ID = -1;
 
 	  /* This gets the name back to the state it was in when we started. */
 	  flip_queryname(header, new, prev, &forward->frec_src);
@@ -1593,8 +1597,6 @@ void return_reply(time_t now, struct frec *forward, struct dns_header *header, s
 #ifdef HAVE_DUMPFILE
 		  dump_packet_udp(DUMP_REPLY, daemon->packet, (size_t)new, NULL, &src->source, src->fd);
 #endif
-		  /* Pi-hole modification */
-		  FTL_multiple_replies(src->log_id, &first_ID);
 		}
 	    }
 	}
@@ -2607,6 +2609,18 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
 	  expand_buf(bigbuff, 65536 + MAXDNAME + RRFIXEDSZ);
 	  out_header = bigbuff->iov_base;
 	  
+	  //********************** Pi-hole modification **********************//
+	  // add_edns0_config() may add options of dnsmasq's own, FTL reads the
+	  // client's pseudoheader as it arrived, like for UDP
+	  unsigned char *client_pheader = NULL;
+	  size_t client_phlen = 0;
+	  { unsigned char *ph = find_pseudoheader(header, (size_t)size, &client_phlen, NULL, NULL, NULL);
+	    if (ph && (client_pheader = whine_malloc(client_phlen)))
+	      memcpy(client_pheader, ph, client_phlen);
+	    else
+	      client_phlen = 0; }
+	  //******************************************************************//
+
 	  /* Add edns0 pheader to query */
 	  size = add_edns0_config(header, size, daemon->packet_buff_sz, &peer_addr, now, &cacheable);
 
@@ -2624,9 +2638,8 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
 	  daemon->log_source_addr = &peer_addr;
 
 	  //********************** Pi-hole modification **********************//
-	  { size_t phlen = 0;
-	    pheader = find_pseudoheader(header, (size_t)size, &phlen, NULL, NULL, NULL);
-	    FTL_parse_pseudoheaders(pheader, phlen); }
+	  FTL_parse_pseudoheaders(client_pheader, client_phlen);
+	  free(client_pheader);
 	  //******************************************************************//
 	  
 	  if (OPCODE(header) != QUERY)
@@ -2726,6 +2739,10 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
 		stale = 0;
 		// Generate DNS packet for reply
 		m = FTL_make_answer(out_header, ((char *) out_header) + 65536, size, ede_data, &ede_len);
+		// A query to be dropped gets no reply, like over UDP, the
+		// connection stays open for the next one
+		if (m == 0)
+		  continue;
 		// The pseudoheader may contain important information such as EDNS0 version important for
 		// some DNS resolvers (such as systemd-resolved) to work properly. We should not discard them.
 		if (have_pseudoheader && m > 0)
