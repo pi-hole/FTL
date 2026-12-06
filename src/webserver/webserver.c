@@ -971,6 +971,10 @@ static unsigned tls_primary = 0;
 // terminator_start() has returned.
 static bool terminator_bound = false;
 
+// Ports of CivetWeb's listening sockets, including the loopback backend, kept
+// from mg_start2() until the next start for http_close_inherited_listeners()
+static int civetweb_ports[MAXPORTS] = { 0 };
+
 // Read back the ephemeral loopback port CivetWeb bound for the terminator
 // backend. Returns false if CivetWeb reports no ports at all.
 static bool find_backend_port(void)
@@ -980,6 +984,8 @@ static bool find_backend_port(void)
 
 	struct mg_server_port mgports[MAXPORTS] = { 0 };
 	const int ports = mg_get_server_ports(ctx, MAXPORTS, mgports);
+	for(int i = 0; i < MAXPORTS; i++)
+		civetweb_ports[i] = i < ports ? mgports[i].port : 0;
 	if(ports < 1)
 	{
 		log_web(LOG_WARNING, "No web server ports configured!");
@@ -994,15 +1000,6 @@ static bool find_backend_port(void)
 	return true;
 }
 
-// CivetWeb's listening sockets, tracked so a dnsmasq TCP worker closes them.
-// A worker is forked for every TCP DNS connection and lives for up to
-// CHILD_LIFETIME seconds; if it keeps a copy of these sockets, restarting the
-// webserver (e.g. after renewing the TLS certificate) cannot bind the ports
-// again and fails with EADDRINUSE (#3368).
-#define MAX_WEB_LISTEN_FDS 32
-static int web_listen_fds[MAX_WEB_LISTEN_FDS];
-static unsigned n_web_listen_fds = 0;
-
 static int sockaddr_port(const struct sockaddr_storage *sa)
 {
 	if(sa->ss_family == AF_INET)
@@ -1012,24 +1009,16 @@ static int sockaddr_port(const struct sockaddr_storage *sa)
 	return -1;
 }
 
-static void track_webserver_listeners(void)
+// Close inherited listening TCP sockets on CivetWeb's ports in a forked
+// dnsmasq TCP worker. The worker is single-threaded, so no fd is closed or
+// reused meanwhile
+void http_close_inherited_listeners(void)
 {
-	n_web_listen_fds = 0;
-	struct mg_server_port mgports[MAXPORTS] = { 0 };
-	const int ports = mg_get_server_ports(ctx, MAXPORTS, mgports);
-	if(ports < 1)
-		return;
-
-	// CivetWeb does not expose its socket fds, so find the listening TCP
-	// sockets bound to one of its ports among our open fds
 	DIR *dir = opendir("/proc/self/fd");
 	if(dir == NULL)
-	{
-		log_warn("Cannot list open file descriptors: %s", strerror(errno));
 		return;
-	}
 	const struct dirent *de;
-	while((de = readdir(dir)) != NULL && n_web_listen_fds < MAX_WEB_LISTEN_FDS)
+	while((de = readdir(dir)) != NULL)
 	{
 		char *end = NULL;
 		const long fd = strtol(de->d_name, &end, 10);
@@ -1048,24 +1037,18 @@ static void track_webserver_listeners(void)
 		if(getsockname((int)fd, (struct sockaddr *)&sa, &len) != 0)
 			continue;
 		const int port = sockaddr_port(&sa);
-		for(int i = 0; i < ports; i++)
+		if(port <= 0)
+			continue;
+		for(unsigned int i = 0; i < MAXPORTS; i++)
 		{
-			if(mgports[i].port != port)
-				continue;
-			dotdoh_fd_track((int)fd);
-			web_listen_fds[n_web_listen_fds++] = (int)fd;
-			break;
+			if(civetweb_ports[i] == port)
+			{
+				close((int)fd);
+				break;
+			}
 		}
 	}
 	closedir(dir);
-}
-
-// Untrack before CivetWeb closes them, as their numbers will be reused
-static void untrack_webserver_listeners(void)
-{
-	for(unsigned i = 0; i < n_web_listen_fds; i++)
-		dotdoh_fd_untrack(web_listen_fds[i]);
-	n_web_listen_fds = 0;
 }
 
 // Fill a port table row for a terminator listener from its own bind address
@@ -2062,9 +2045,6 @@ void http_init(void)
 		return;
 	}
 
-	// Keep forked dnsmasq TCP workers from holding the webserver ports
-	track_webserver_listeners();
-
 	// Success: Print used options only if in debug mode
 	if(config.debug.webserver.v.b)
 		print_webserver_opts(true, idx, (const char **)conf_opts);
@@ -2265,7 +2245,6 @@ void http_terminate(void)
 #endif
 
 	/* Stop the server */
-	untrack_webserver_listeners();
 	// When none of the (all optional) ports could be bound, CivetWeb's master
 	// thread ends at once and mg_stop() would wait for it forever. Such a
 	// context serves nothing, so it is left behind instead
