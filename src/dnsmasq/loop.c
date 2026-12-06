@@ -41,7 +41,7 @@ void loop_send_probes(void)
 	 if ((fd = allocate_rfd(&rfds, serv)) == -1)
 	   continue;
 	 
-	 while (retry_send(send(fd, daemon->packet, len, 0)));
+	 while (retry_send(server_send(serv, fd, daemon->packet, len)));
        }
 
    free_rfds(&rfds);
