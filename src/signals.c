@@ -57,6 +57,10 @@ static atomic_bool crash_shutdown_progress = false;
 static volatile pid_t term_sender_pid = 0;
 static volatile uid_t term_sender_uid = 0;
 
+// Set when a SIGTERM comes from another process, i.e., an intentional stop.
+// restart_ftl() sends its SIGTERM from this process
+static volatile sig_atomic_t stop_requested = 0;
+
 // Store the SIGTERM source for re-logging during cleanup so the termination
 // reason is always visible near the final "FTL terminated" message, even if
 // earlier log lines have been lost (see #2818)
@@ -1279,6 +1283,8 @@ static void SIGTERM_handler(int signum, siginfo_t *si, void *context)
 	// called from the main loop after the signal handler returns.
 	term_sender_pid = si->si_pid;
 	term_sender_uid = si->si_uid;
+	if(si->si_pid != getpid())
+		stop_requested = true;
 
 	// Request deferred termination. The actual raise(SIGUSR6)/killed
 	// assignment happens in terminate(), called from check_if_want_terminate()
@@ -1525,6 +1531,13 @@ void handle_signals(void)
 		sigaction(SIGTERM, &SIGaction, NULL);
 	}
 
+	// A restart execs FTL with SIGTERM blocked, so that a stop arriving
+	// meanwhile is still pending here
+	sigset_t term;
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	sigprocmask(SIG_UNBLOCK, &term, NULL);
+
 	// Log start time of FTL
 	FTLstarttime = time(NULL);
 }
@@ -1745,6 +1758,25 @@ void check_pending_restart(void)
 
 	if(reason != NULL)
 		restart_ftl(reason);
+}
+
+// Whether to restart after shutting down. An intentional stop takes precedence
+// over a restart FTL asked for itself, whichever of them came first
+bool restart_wanted(void)
+{
+	if(exit_code == RESTART_FTL_CODE && stop_requested)
+		exit_code = EXIT_SUCCESS;
+
+	return exit_code == RESTART_FTL_CODE;
+}
+
+// Keep a SIGTERM arriving from now on pending, it survives execvp()
+void block_sigterm(void)
+{
+	sigset_t term;
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	sigprocmask(SIG_BLOCK, &term, NULL);
 }
 
 /**

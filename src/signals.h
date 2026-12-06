@@ -12,6 +12,8 @@
 
 // pid_t
 #include <sys/types.h>
+// bool
+#include <stdbool.h>
 
 #include "enums.h"
 
@@ -33,6 +35,8 @@ int sigrtmin(void);
 void restart_ftl(const char *reason);
 void request_restart(const char *reason);
 void check_pending_restart(void);
+bool restart_wanted(void);
+void block_sigterm(void);
 const char *get_term_source(void);
 pid_t debugger(void);
 

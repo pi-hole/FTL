@@ -60,6 +60,7 @@ load 'bats_helper.bash'
   # webserver_tls_ports.bats: 11x pihole.toml writes (nine port lists, two with another certificate, + two restores)
   # restart.bats: 6x pihole.toml writes (blocking disabled permanently + enabled again, three times)
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
+  # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
   # pytest: 6x pihole.toml writes (v5 Teleporter import: migration, restart and restoring the config, twice)
   run bash -c 'grep -c "INFO: Config file written to /etc/pihole/pihole.toml" /var/log/pihole/FTL.log'
   printf "pihole.toml write count: %s\n" "${lines[0]}"
@@ -70,9 +71,9 @@ load 'bats_helper.bash'
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "35"
+    assert_line --index 0 "37"
   else
-    [[ ${lines[0]} == "135" ]]
+    [[ ${lines[0]} == "137" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -88,12 +89,13 @@ load 'bats_helper.bash'
   # generated dnsmasq.conf identical, only the dns.upstreams change rewrites it.
   # pytest adds one more: the ZIP restore drops the reverse server of the v5
   # setupVars.conf import again
+  # restart.bats adds one on every architecture: dns.cache.size changed before a stop
   run bash -c 'grep -c "DEBUG_CONFIG: Config file written to /etc/pihole/dnsmasq.conf" /var/log/pihole/FTL.log'
   printf "dnsmasq.conf write count: %s\n" "${lines[0]}"
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "1"
+    assert_line --index 0 "2"
   else
-    assert_line --index 0 "5"
+    assert_line --index 0 "6"
   fi
   run bash -c 'grep -c "DEBUG_CONFIG: HOSTS file written to /etc/pihole/hosts/custom.list" /var/log/pihole/FTL.log'
   printf "custom.list write count: %s\n" "${lines[0]}"
