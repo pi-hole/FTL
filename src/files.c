@@ -414,12 +414,22 @@ static int copy_file(const char *source, const char *destination)
 			close(input);
 			return -1;
 	}
-	// Use sendfile (kernel-space copying)
+	// Use sendfile (kernel-space copying). It may copy less than asked for,
+	// e.g., when a signal interrupts it, so continue until the end
 	off_t bytesCopied = 0;
-	errno = 0;
-	const int result = sendfile(output, input, &bytesCopied, fileinfo.st_size);
-	if(result == -1)
-			log_warn("copy_file(): Failed to copy \"%s\" to \"%s\": %s", source, destination, strerror(errno));
+	int result = 0;
+	while(bytesCopied < fileinfo.st_size)
+	{
+		const ssize_t sent = sendfile(output, input, &bytesCopied, fileinfo.st_size - bytesCopied);
+		if(sent > 0 || (sent == -1 && errno == EINTR))
+			continue;
+
+		log_warn("copy_file(): Failed to copy \"%s\" to \"%s\" after %lld of %lld bytes: %s",
+		         source, destination, (long long)bytesCopied, (long long)fileinfo.st_size,
+		         sent == 0 ? "file got shorter" : strerror(errno));
+		result = -1;
+		break;
+	}
 	close(input);
 	close(output);
 
