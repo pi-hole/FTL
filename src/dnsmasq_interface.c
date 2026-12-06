@@ -137,7 +137,7 @@ static char *hostname_suffix = NULL;
 static size_t pihole_suffix_len = 0;
 static size_t hostname_suffix_len = 0;
 static size_t hostname_len = 0;
-static const char *cname_target = NULL;
+static char cname_target[MAXDNAMESTR + 1] = { 0 };
 static void refresh_dnsmasq_metrics(void);
 
 // FTL DNS cache hit/miss counters.
@@ -380,10 +380,23 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 static void unset_blocking_metadata(void)
 {
 	blockingreason = "<not set>";
-	cname_target = NULL;
+	cname_target[0] = '\0';
 	force_next_DNS_reply = REPLY_UNKNOWN;
 	last_regex_idx = -1;
 	cacheStatus = QUERY_UNKNOWN;
+}
+
+// Keep a copy of the CNAME target as the reply is built after the SHM lock of
+// the blocking check is released
+static void set_cname_target(const DNSCacheData *dns_cache)
+{
+	if(dns_cache->cname_strpos > 0)
+	{
+		strncpy(cname_target, getstr(dns_cache->cname_strpos), sizeof(cname_target) - 1);
+		cname_target[sizeof(cname_target) - 1] = '\0';
+	}
+	else
+		cname_target[0] = '\0';
 }
 
 // This is inspired by make_local_answer()
@@ -538,7 +551,7 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 		log_debug(DEBUG_QUERIES, "Regex match is %sredirected", redirecting ? "" : "NOT ");
 	}
 
-	if(force_next_DNS_reply == REPLY_CNAME && cname_target != NULL)
+	if(force_next_DNS_reply == REPLY_CNAME && cname_target[0] != '\0')
 	{
 		// Set flags to CNAME reply
 		flags = F_CONFIG | F_CNAME;
@@ -1937,7 +1950,7 @@ static bool check_domain_blocked(const char *domain,
 			force_next_DNS_reply = dns_cache->force_reply;
 		// Retrieve CNAME target from the shared string pool (O(1)).
 		// cname_strpos == 0 means no CNAME target is set.
-		cname_target = (dns_cache->cname_strpos > 0) ? getstr(dns_cache->cname_strpos) : NULL;
+		set_cname_target(dns_cache);
 
 		// Store ID of this regex (fork-private)
 		last_regex_idx = dns_cache->list_id;
@@ -2232,7 +2245,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 				force_next_DNS_reply = dns_cache->force_reply;
 				// The CNAME target lives in the cache entry too, and
 				// REPLY_CNAME above is worth nothing without it
-				cname_target = (dns_cache->cname_strpos > 0) ? getstr(dns_cache->cname_strpos) : NULL;
+				set_cname_target(dns_cache);
 				last_regex_idx = dns_cache->list_id;
 				query_blocked(query, domain, client, blocking_status);
 				if(blocking_status == QUERY_REGEX_CNAME)
