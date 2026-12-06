@@ -163,3 +163,38 @@ wait_for_blocking() {
   fi
   assert_output "up"
 }
+
+@test "A stop wins over a delayed restart that falls due at the same time" {
+  # FTL is frozen until the restart is due and the stop is pending, so the
+  # housekeeping thread meets both in the same round
+  local pid before
+  pid=$(cat /run/pihole-FTL.pid)
+  curl -s -o /dev/null -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config"
+  before=$(stat -c%s "$FTL_LOG")
+  curl -s -o /dev/null -X PATCH -d '{"config":{"dns":{"cache":{"size":10001}}}}' "${FTL_URL}/api/config"
+  run ./pihole-FTL wait-for "Restart requested" "$FTL_LOG" 10 "$before"
+  assert_success
+  kill -STOP "$pid"
+  sleep 3
+  kill -TERM "$pid"
+  kill -CONT "$pid"
+
+  run ./pihole-FTL wait-for "########## FTL terminated" "$FTL_LOG" 30 "$before"
+  assert_success
+  for _ in $(seq 1 100); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  run kill -0 "$pid"
+  assert_failure
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -c 'internal restart' || true"
+  assert_output "0"
+
+  # Start FTL again for the remaining suites, with the settings from before
+  ./pihole-FTL --config misc.restart_delay 0 >/dev/null
+  ./pihole-FTL --config dns.cache.size 10000 >/dev/null
+  before=$(stat -c%s "$FTL_LOG")
+  su pihole -s /bin/sh -c /home/pihole/pihole-FTL >/dev/null 2>&1 3>&-
+  run ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
+  assert_success
+}
