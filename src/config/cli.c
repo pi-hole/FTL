@@ -9,6 +9,9 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 #include "config/cli.h"
 // validate_config_paths()
 #include "config/validator.h"
@@ -109,9 +112,23 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_UINT16:
 		{
-			uint16_t val;
-			if(sscanf(value, "%hu", &val) == 1)
-				conf_item->v.u16 = val;
+			const char *start = value;
+			while(isspace((unsigned char)*start))
+				start++;
+
+			char *end = NULL;
+			errno = 0;
+			const unsigned long val = strtoul(start, &end, 10);
+
+			// Reject invalid conversions before narrowing to uint16_t
+			const bool valid = errno == 0 && end != start &&
+				             *start != '-' && val <= UINT16_MAX;
+
+			while(isspace((unsigned char)*end))
+				end++;
+
+			if(valid && *end == '\0')
+				conf_item->v.u16 = (uint16_t)val;
 			else
 			{
 				log_err("Config setting %s is invalid, allowed options are: unsigned integer (16 bit)", conf_item->k);

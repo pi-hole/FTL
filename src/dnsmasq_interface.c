@@ -527,7 +527,10 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 	union all_addr redirect_addr4 = {}, redirect_addr6 = {};
 	if(last_regex_idx > -1)
 	{
+		// A list reload frees and rebuilds the regex under the lock
+		lock_shm();
 		redirecting = regex_get_redirect(last_regex_idx, &redirect_addr4.addr4, &redirect_addr6.addr6);
+		unlock_shm();
 		// Reset regex redirection forcing
 		last_regex_idx = -1;
 
@@ -871,6 +874,41 @@ static bool is_pihole_domain(const char *domain)
 	       (hostname_suffix && dlen == hostname_suffix_len && strcasecmp(domain, hostname_suffix) == 0);
 }
 
+// Whether this repeats a query in flight from the same socket with the same DNS ID
+// and question. The first copy's query then takes the ID dnsmasq answers under
+static bool take_over_repeat(const union mysockaddr *addr, const char *domain,
+                             const unsigned short qtype, const int id)
+{
+	// receive_query() holds the UDP query in daemon->packet
+	uint16_t qid;
+	memcpy(&qid, daemon->packet, sizeof(qid));
+	qid = ntohs(qid);
+	for(const struct frec *f = daemon->frec_list; f != NULL; f = f->next)
+	{
+		if(f->sentto == NULL)
+			continue;
+		for(const struct frec_src *src = &f->frec_src; src != NULL; src = src->next)
+		{
+			if(src->orig_id != qid || !sockaddr_isequal(&src->source, addr))
+				continue;
+
+			const int queryID = findQueryID((int)src->log_id);
+			queriesData *query = queryID < 0 ? NULL : getQuery(queryID, true);
+			if(query == NULL || query->qtype != qtype)
+				return false;
+			const domainsData *qdomain = getDomain(query->domainID, true);
+			if(qdomain == NULL || strcmp(getstr(qdomain->domainpos), domain) != 0)
+				return false;
+
+			log_debug(DEBUG_QUERIES, "**** repeat of %s (ID %u) as ID %i", domain, src->log_id, id);
+			query->id = id;
+			queryIDMap_insert(id, queryID);
+			return true;
+		}
+	}
+	return false;
+}
+
 bool _FTL_new_query(const unsigned int flags, const char *name,
                     union mysockaddr *addr, char *arg,
                     const unsigned short qtype, int id,
@@ -1046,6 +1084,14 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	PERF_START(_pnq);
 	const int queryID = counters->queries;
 
+	// A repeat from our own DoH handoff is neither counted nor rate-limited again
+	if(proto == UDP && edns_client && !ecs_client &&
+	   take_over_repeat(addr, domainString, qtype, id))
+	{
+		unlock_shm();
+		return false;
+	}
+
 	// Find client IP
 	PERF_START(_pfc);
 	const int clientID = findClientID(clientIP, true, false, querytimestamp);
@@ -1135,7 +1181,7 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	}
 
 	// Update overTime
-	const unsigned int timeidx = getOverTimeID(querytimestamp);
+	const int timeidx = getOverTimeID(querytimestamp);
 
 	// Skip rest of the analysis if this query is not of type A or AAAA
 	// but user wants to see only A and AAAA queries (pre-v4.1 behavior)
@@ -4090,8 +4136,8 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 			if(config.files.log.webserver.v.s != NULL)
 				chown_pihole_own_dir(config.files.log.webserver.v.s, ent_pw);
 
-			// Configured dnsmasq log file (pihole.log)
-			if(config.files.log.dnsmasq.v.s != NULL)
+			// Configured dnsmasq log file (pihole.log), none if it is empty
+			if(config.files.log.dnsmasq.v.s != NULL && config.files.log.dnsmasq.v.s[0] != '\0')
 				chown_pihole_own_dir(config.files.log.dnsmasq.v.s, ent_pw);
 
 			// Configured FTL database file
@@ -4356,7 +4402,11 @@ void FTL_TCP_worker_created(const int confd)
 	// Close every inherited FTL-side socket, including the peer of confd, so
 	// this worker sees EOF when FTL closes its end (confd is dnsmasq's side)
 	if(main_pid() != getpid())
+	{
 		dotdoh_fd_close_inherited(confd);
+		// Do not keep the webserver ports bound in this worker
+		http_close_inherited_listeners();
+	}
 
 	// Print this if debugging is enabled
 	if(config.debug.queries.v.b)
@@ -4676,6 +4726,16 @@ static void _query_set_dnssec(queriesData *query, const enum dnssec_status dnsse
 	query->dnssec = dnssec;
 }
 
+size_t FTL_dnsmasq_query_max(void)
+{
+	return (size_t)daemon->packet_buff_sz;
+}
+
+size_t FTL_dnsmasq_udp_query_max(void)
+{
+	return (size_t)daemon->edns_pktsz;
+}
+
 // Add dnsmasq log line to internal FIFO buffer (can be queried via the API)
 void FTL_dnsmasq_log(const char *payload, const int priority, const char *func, const int length)
 {
@@ -4690,15 +4750,20 @@ void FTL_dnsmasq_log(const char *payload, const int priority, const char *func, 
 	// Unlock SHM
 	unlock_shm();
 
+	/* Pi-hole diagnosis system */
+	if(priority == LOG_WARNING)
+		dnsmasq_diagnosis_warning(payload);
+
+	// files.log.dnsmasq is empty: the line goes to syslog, there is no
+	// pihole.log to write
+	if(FTL_syslog_dnsmasq(priority, func, payload))
+		return;
+
 	// Write to pihole.log via shared writer (FTL owns this file now).
 	// If pihole.log is unavailable, fall back to syslog for warnings and
 	// errors so they are not silently lost for the lifetime of the process.
 	if(!FTL_write_dnsmasq_log(payload, func) && priority <= LOG_WARNING)
 		syslog(priority, "%s", payload);
-
-	/* Pi-hole diagnosis system */
-	if(priority == LOG_WARNING)
-		dnsmasq_diagnosis_warning(payload);
 }
 
 static const char *check_dnsmasq_name(const char *name)

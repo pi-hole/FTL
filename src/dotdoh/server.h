@@ -50,6 +50,11 @@ ssize_t dotdoh_prepare_query(const uint8_t *query, size_t qlen,
 // served, so an on-by-default server is not an open resolver. Fails closed.
 bool dotdoh_source_allowed(const char *client_ip);
 
+// Private copy of webserver.tls.cert (or NULL if unset), to be freed by the
+// caller. replace_config() frees the config strings under the SHM lock, so it
+// is copied under the same lock.
+char *dotdoh_cert_path(void) __attribute__((malloc));
+
 // Borrow a connected, non-blocking loopback socket to dnsmasq from the shared
 // pool. Returns the socket, -1 when the pool is empty, or -2 when we already
 // hold as many dnsmasq TCP children as we may - the caller then refuses the
@@ -105,6 +110,30 @@ ssize_t dotdoh_server_resolve(const char *client, const char *dest,
 // static TLS, which glibc takes from every thread's stack. NULL when out of memory.
 uint8_t *dotdoh_thread_buf(uint8_t **slot, size_t size);
 
+// Longest query dnsmasq accepts over TCP, and over UDP (dnsmasq_interface.c)
+size_t FTL_dnsmasq_query_max(void) __attribute__((pure));
+size_t FTL_dnsmasq_udp_query_max(void) __attribute__((pure));
+
+// UDP handoff of the DoT and DoQ reactors, answered from dnsmasq's main cache. A
+// socket whose answer arrived goes back with dotdoh_udp_give(), any other one is
+// closed with dotdoh_fd_close(), the idle ones with dotdoh_udp_release()
+int dotdoh_udp_take(void);
+void dotdoh_udp_give(int fd);
+void dotdoh_udp_release(void);
+// Send the message under a random ID, saving the client's in id, or send it once
+// more (id NULL). On failure the client's ID is back in the message
+bool dotdoh_udp_send(int fd, uint8_t *msg, size_t len, uint8_t id[2]);
+// Read the answer to msg. Returns its length with the client's ID id put back, 0
+// for a truncated answer, DOTDOH_UDP_PENDING while none has arrived, or -1
+#define DOTDOH_UDP_PENDING (-2)
+ssize_t dotdoh_udp_recv(int fd, const uint8_t *msg, size_t len, const uint8_t id[2],
+                        uint8_t *answer, size_t answer_sz);
+// When an unanswered UDP handoff is sent once more, which makes dnsmasq try all
+// servers. Ahead of dnsmasq's fast retry (1 s by default) to the same server
+#define LOOPBACK_UDP_RESEND_MS 900
+// Monotonic milliseconds, for the resend timers
+int64_t dotdoh_msec(void);
+
 // Sockets FTL threads hold on dnsmasq TCP connections (the DoT/DoH loopback
 // handoffs and the connections accepted by the encrypted-upstream proxy). A
 // forked dnsmasq TCP worker inherits them and must close them, or it never
@@ -113,6 +142,9 @@ uint8_t *dotdoh_thread_buf(uint8_t **slot, size_t size);
 // untracks it.
 void dotdoh_fd_track(int fd);
 void dotdoh_fd_close(int fd);
+// Stop tracking fd without closing it, for a socket its owner closes itself
+// (e.g. listening sockets that CivetWeb closes in mg_stop())
+void dotdoh_fd_untrack(int fd);
 // Close every tracked socket except keep_fd; only called in a forked TCP worker
 void dotdoh_fd_close_inherited(int keep_fd);
 
