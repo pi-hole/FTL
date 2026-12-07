@@ -2289,13 +2289,59 @@ void http_terminate(void)
 }
 
 #ifdef HAVE_TLS
-static void restart_http(void)
+static bool restart_terminator(void)
 {
-	// Stop the server
-	http_terminate();
+	if(backend_port <= 0 || n_tls_listeners == 0)
+		return false;
 
-	// Reinitialize the webserver
-	http_init();
+	terminator_stop();
+	terminator_bound = false;
+	for(unsigned i = 0; i < n_tls_listeners; i++)
+		tls_listeners[i].bound = false;
+
+	char *cert = tls_cert_path();
+	const bool started = cert != NULL && terminator_start(tls_listeners, n_tls_listeners, backend_port, cert);
+	free(cert);
+
+	if(!started)
+	{
+		bool mandatory = false;
+		for(unsigned i = 0; i < n_tls_listeners; i++)
+			mandatory |= !tls_listeners[i].optional;
+		if(mandatory)
+			log_err("Failed to restart the TLS terminator on port %d", terminator_port);
+		else
+			log_info("None of the optional TLS ports could be bound, TLS is not available");
+		// Total start failure: nothing is running, so retry on the next check.
+		get_server_ports();
+		return false;
+	}
+
+	// Advertise the first TLS port that actually came up
+	for(unsigned i = 0; i < n_tls_listeners; i++)
+	{
+		if(!tls_listeners[i].bound)
+			continue;
+		tls_primary = i;
+		terminator_port = tls_listeners[i].port;
+		strncpy(terminator_addr, tls_listeners[i].addr, sizeof(terminator_addr) - 1);
+		terminator_addr[sizeof(terminator_addr) - 1] = '\0';
+		terminator_bound = true;
+		break;
+	}
+
+	// Only now does the port table reflect what the terminator really serves
+	get_server_ports();
+
+	// A mandatory bind/load failure is retried on the next check.
+	if(terminator_bound)
+		return true;
+	if(n_tls_listeners == 0)
+		return false;
+	for(unsigned i = 0; i < n_tls_listeners; i++)
+		if(!tls_listeners[i].optional)
+			return false;
+	return true;
 }
 #endif /* HAVE_TLS */
 
@@ -2387,8 +2433,8 @@ void *webserver_thread(void *val)
 					// certificate, DoT and DoQ reload the file on their own
 					if(terminator_port > 0)
 					{
-						log_web(LOG_INFO, "Restarting HTTP server");
-						restart_http();
+						log_web(LOG_INFO, "Restarting TLS terminator");
+						restart_terminator();
 					}
 
 					log_web(LOG_INFO, "Done. The new certificate is valid for %u days",

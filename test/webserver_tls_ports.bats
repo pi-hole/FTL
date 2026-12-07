@@ -216,8 +216,8 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   assert_success
   run openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
   assert_success
-  # The TLS entry is configured, so the web server restarts to serve it
-  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting HTTP server'"
+  # The TLS entry is configured, so the TLS terminator restarts to serve it
+  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting TLS terminator'"
   assert_success
   kill "$(cat "${BATS_FILE_TMPDIR}/holder.pid")" 2>/dev/null || true
   rm -f "${BATS_FILE_TMPDIR}/holder.pid"
@@ -232,7 +232,7 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   run openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
   assert_success
   # DoT and DoQ reload the file themselves, the web server does not use it
-  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting HTTP server'"
+  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting TLS terminator'"
   refute_output
 
   set_ports_cert "$(cat "${BATS_FILE_TMPDIR}/ports")" "$(cat "${BATS_FILE_TMPDIR}/cert")" "$(cat "${BATS_FILE_TMPDIR}/dot")" "TLS terminator listening"
