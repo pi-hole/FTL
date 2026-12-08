@@ -105,6 +105,8 @@ static const char *get_message_type_str(const enum message_type type)
 			return "TELEPORTER_SKIPPED";
 		case QUERY_DATABASE_MESSAGE:
 			return "QUERY_DATABASE";
+		case CAPABILITY_MESSAGE:
+			return "CAPABILITY";
 		case MAX_MESSAGE:
 		default:
 			return "UNKNOWN";
@@ -149,6 +151,8 @@ static enum message_type get_message_type_from_string(const char *typestr)
 		return TELEPORTER_SKIPPED_MESSAGE;
 	else if (strcmp(typestr, "QUERY_DATABASE") == 0)
 		return QUERY_DATABASE_MESSAGE;
+	else if (strcmp(typestr, "CAPABILITY") == 0)
+		return CAPABILITY_MESSAGE;
 	else
 		return MAX_MESSAGE;
 }
@@ -284,6 +288,14 @@ static unsigned char message_blob_types[MAX_MESSAGE][5] =
 		{
 			// QUERY_DATABASE_MESSAGE: The message column contains the error
 			SQLITE_TEXT, // database path
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL // not used
+		},
+		{
+			// CAPABILITY_MESSAGE: The message column contains the capability name
+			SQLITE_TEXT, // what it is needed for
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
@@ -1141,6 +1153,39 @@ static void format_gravity_restored_message(char *plain, const int sizeof_plain,
 	}
 }
 
+static void format_capability_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
+                                      const char *name, const char *what)
+{
+	if(snprintf(plain, sizeof_plain, "Linux capability %s is not available, needed for %s", name, what) >= sizeof_plain)
+		log_warn("format_capability_message(): Buffer too small to hold plain message, warning truncated");
+
+	// Return early if HTML text is not required
+	if(sizeof_html < 1 || html == NULL)
+		return;
+
+	char *escaped_name = escape_html(name);
+	char *escaped_what = escape_html(what);
+
+	// Return early if memory allocation failed
+	if(escaped_name == NULL || escaped_what == NULL)
+	{
+		if(escaped_name != NULL)
+			free(escaped_name);
+		if(escaped_what != NULL)
+			free(escaped_what);
+		return;
+	}
+
+	if(snprintf(html, sizeof_html,
+	            "Linux capability <code>%s</code> is not available, needed for %s.<br><br>"
+	            "Grant it to <code>pihole-FTL</code> and restart FTL.",
+	            escaped_name, escaped_what) >= sizeof_html)
+		log_warn("format_capability_message(): Buffer too small to hold HTML message, warning truncated");
+
+	free(escaped_name);
+	free(escaped_what);
+}
+
 int count_messages(void)
 {
 	int count = 0;
@@ -1460,6 +1505,17 @@ bool format_messages(cJSON *array)
 
 				format_query_database_message(plain, sizeof(plain), html, sizeof(html),
 				                              error, path);
+
+				break;
+			}
+
+			case CAPABILITY_MESSAGE:
+			{
+				const char *name = (const char*)sqlite3_column_text(stmt, 3);
+				const char *what = (const char*)sqlite3_column_text(stmt, 4);
+
+				format_capability_message(plain, sizeof(plain), html, sizeof(html),
+				                          name, what);
 
 				break;
 			}
@@ -1812,4 +1868,20 @@ void log_query_database_error(const char *path, const char *error)
 
 	// Log to database so it is visible from the web interface
 	add_message(QUERY_DATABASE_MESSAGE, error, path);
+}
+
+// The message table is only written to once the database is initialized, an
+// earlier message would be removed by the flush at startup anyway
+void log_capability_warning(const char *name, const char *what, const bool store)
+{
+	// Create message
+	char buf[2048];
+	format_capability_message(buf, sizeof(buf), NULL, 0, name, what);
+
+	// Log to FTL.log
+	log_warn("%s", buf);
+
+	// Log to database so it is visible from the web interface
+	if(store)
+		add_message(CAPABILITY_MESSAGE, name, what);
 }

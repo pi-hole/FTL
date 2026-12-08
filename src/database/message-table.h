@@ -35,5 +35,6 @@ void log_verify_message(const char *expected, const char *actual);
 void log_gravity_restored(const char *status);
 void log_teleporter_skipped(const char *key);
 void log_query_database_error(const char *path, const char *error);
+void log_capability_warning(const char *name, const char *what, const bool store);
 
 #endif //MESSAGETABLE_H
