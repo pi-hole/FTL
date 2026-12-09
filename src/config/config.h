@@ -435,7 +435,9 @@ void set_blockingstatus(bool enabled);
 	for(unsigned int i = 0; i < ArraySize(opts); i++) \
 	{ \
 		cJSON *jopt = cJSON_CreateObject(); \
-		if(opts[i].item[0] >= '0' && opts[i].item[0] <= '9') \
+		/* A single digit is a numeric option (privacy levels), anything else */ \
+		/* is a string, even if it starts with a digit (TLS versions) */ \
+		if(opts[i].item[0] >= '0' && opts[i].item[0] <= '9' && opts[i].item[1] == '\0') \
 			cJSON_AddItemToObject(jopt, "item", cJSON_CreateNumber(opts[i].item[0] - '0')); \
 		else \
 			cJSON_AddItemToObject(jopt, "item", cJSON_CreateStringReference(opts[i].item)); \
