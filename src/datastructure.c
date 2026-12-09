@@ -1604,6 +1604,31 @@ int __attribute__ ((pure)) get_temp_unit_val(const char *temp_unit)
 	return -1;
 }
 
+const char * __attribute__ ((const)) get_tls_version_str(const enum tls_version tls_version)
+{
+	switch(tls_version)
+	{
+		case TLS_VERSION_1_2:
+			return "1.2";
+		case TLS_VERSION_1_3:
+			return "1.3";
+		case TLS_VERSION_MAX:
+		default:
+			return NULL;
+	}
+}
+
+int __attribute__ ((pure)) get_tls_version_val(const char *tls_version)
+{
+	if(strcmp(tls_version, "1.2") == 0)
+		return TLS_VERSION_1_2;
+	else if(strcmp(tls_version, "1.3") == 0)
+		return TLS_VERSION_1_3;
+
+	// Invalid value
+	return -1;
+}
+
 const char * __attribute__ ((const)) get_edns_mode_str(const enum edns_mode edns_mode)
 {
 	switch(edns_mode)

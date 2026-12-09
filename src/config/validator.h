@@ -37,6 +37,8 @@ bool validate_dns_revServers(union conf_value *val, const char *key, char err[VA
 bool validate_ui_min_1(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
 bool validate_dns_fastRetry(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
 bool validate_ui_min_7_or_0(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
+// Implemented in src/webserver/x509.c, which is built with OpenSSL
+bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
 bool validate_max_history(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
 void sanitize_dns_hosts(union conf_value *val);
 bool validate_dns_domain_or_ip(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);

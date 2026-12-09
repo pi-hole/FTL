@@ -32,6 +32,8 @@
 #include "edns_pad.h"
 // global config (webserver.tls.cert, dns.port)
 #include "config/config.h"
+// tls_apply_server_policy()
+#include "webserver/x509.h"
 // killed, thread_names
 #include "signals.h"
 
@@ -114,12 +116,10 @@ static SSL_CTX *dot_build_ctx(const char *cert)
 		return NULL;
 	}
 
-	// Harden TLS: minimum TLS 1.2 (no SSL 3.0 / TLS 1.0 / 1.1).
-	if(SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1)
-	{
-		log_err("dotdoh: could not set DoT minimum TLS version: %s", ossl_err());
+	// Minimum TLS version (1.2 unless webserver.tls.minVersion raises it) and
+	// key exchange groups, shared with the other servers using this certificate
+	if(!tls_apply_server_policy(ctx, false, "dotdoh: DoT"))
 		goto fail;
-	}
 	if(SSL_CTX_use_certificate_chain_file(ctx, cert) != 1)
 	{
 		log_err("dotdoh: could not load DoT certificate from %s: %s", cert, ossl_err());

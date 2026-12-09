@@ -69,6 +69,7 @@ union conf_value {
 	enum listening_mode listeningMode;          // enum listening_mode value
 	enum web_theme web_theme;                   // enum web_theme value
 	enum temp_unit temp_unit;                   // enum temp_unit value
+	enum tls_version tls_version;               // enum tls_version value
 	enum edns_mode edns_mode;                   // enum edns_mode value
 	struct in_addr in_addr;                     // struct in_addr value
 	struct in6_addr in6_addr;                   // struct in6_addr value
@@ -94,6 +95,7 @@ enum conf_type {
 	CONF_ENUM_WEB_THEME,
 	CONF_ENUM_BLOCKING_EDNS_MODE,
 	CONF_ENUM_TEMP_UNIT,
+	CONF_ENUM_TLS_VERSION,
 	CONF_STRUCT_IN_ADDR,
 	CONF_STRUCT_IN6_ADDR,
 	CONF_JSON_STRING_ARRAY,
@@ -282,6 +284,8 @@ struct config {
 		struct {
 			struct conf_item cert;
 			struct conf_item validity;
+			struct conf_item minVersion;
+			struct conf_item groups;
 		} tls;
 		struct {
 			struct conf_item webroot;

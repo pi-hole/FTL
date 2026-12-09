@@ -319,6 +319,7 @@ void duplicate_config(struct config *dst, struct config *src)
 			case CONF_ENUM_LISTENING_MODE:
 			case CONF_ENUM_WEB_THEME:
 			case CONF_ENUM_TEMP_UNIT:
+			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
@@ -357,6 +358,7 @@ bool compare_config_item(const enum conf_type t, const union conf_value *val1, c
 		case CONF_ENUM_LISTENING_MODE:
 		case CONF_ENUM_WEB_THEME:
 		case CONF_ENUM_TEMP_UNIT:
+		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 		case CONF_STRUCT_IN_ADDR:
 		case CONF_STRUCT_IN6_ADDR:
@@ -413,6 +415,7 @@ void free_config(struct config *conf, const bool terminating)
 			case CONF_ENUM_LISTENING_MODE:
 			case CONF_ENUM_WEB_THEME:
 			case CONF_ENUM_TEMP_UNIT:
+			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
@@ -1216,6 +1219,29 @@ void initConfig(struct config *conf)
 	conf->webserver.tls.cert.t = CONF_STRING;
 	conf->webserver.tls.cert.d.s = (char*)(PIHOLE_INSTALL_DIR "/tls.pem");
 	conf->webserver.tls.cert.c = validate_filepath_empty;
+
+	conf->webserver.tls.minVersion.k = "webserver.tls.minVersion";
+	conf->webserver.tls.minVersion.h = "Lowest TLS version Pi-hole accepts on its TLS-over-TCP servers.\n\n This applies to HTTPS (and DoH over it) and to DNS-over-TLS. HTTP/3 and DNS-over-QUIC always use TLS 1.3.";
+	{
+		struct enum_options tls_version[] =
+		{
+			{ "1.2", "Accept TLS 1.2 and TLS 1.3." },
+			{ "1.3", "Accept TLS 1.3 only. Clients that support only TLS 1.2 can no longer connect." },
+		};
+		CONFIG_ADD_ENUM_OPTIONS(conf->webserver.tls.minVersion.a, tls_version);
+	}
+	conf->webserver.tls.minVersion.f = FLAG_RESTART_FTL;
+	conf->webserver.tls.minVersion.t = CONF_ENUM_TLS_VERSION;
+	conf->webserver.tls.minVersion.d.tls_version = TLS_VERSION_1_2;
+	conf->webserver.tls.minVersion.c = validate_stub; // Only type-based checking
+
+	conf->webserver.tls.groups.k = "webserver.tls.groups";
+	conf->webserver.tls.groups.h = "Key exchange groups Pi-hole offers on its TLS servers, in order of preference.\n\n This applies to HTTPS (and DoH over it), HTTP/3, DNS-over-TLS and DNS-over-QUIC. The value is an OpenSSL group list: names separated by colons, such as \"X25519MLKEM768:X448:secp384r1:secp521r1\". A list that OpenSSL does not accept is rejected when it is set. Leave it empty to use the defaults of the OpenSSL library Pi-hole is built against.";
+	conf->webserver.tls.groups.a = cJSON_CreateStringReference("An OpenSSL group list, or empty for the OpenSSL defaults");
+	conf->webserver.tls.groups.f = FLAG_RESTART_FTL;
+	conf->webserver.tls.groups.t = CONF_STRING;
+	conf->webserver.tls.groups.d.s = (char*)"";
+	conf->webserver.tls.groups.c = validate_tls_groups;
 
 	// sub-struct paths
 	conf->webserver.paths.webroot.k = "webserver.paths.webroot";
@@ -2280,6 +2306,7 @@ const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type
 		case CONF_ENUM_LISTENING_MODE:
 		case CONF_ENUM_WEB_THEME:
 		case CONF_ENUM_TEMP_UNIT:
+		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 			return "enum (string)";
 		case CONF_ENUM_PRIVACY_LEVEL:

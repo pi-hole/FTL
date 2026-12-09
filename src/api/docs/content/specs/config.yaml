@@ -581,6 +581,10 @@ components:
                       type: string
                     validity:
                       type: integer
+                    minVersion:
+                      type: string
+                    groups:
+                      type: string
                 paths:
                   type: object
                   properties:
@@ -1066,6 +1070,8 @@ components:
             tls:
               cert: "@PIHOLE_INSTALL_DIR@/tls.pem"
               validity: 47
+              minVersion: "1.2"
+              groups: ""
             paths:
               webroot: "/var/www/html"
               webhome: "/admin/"

@@ -1842,6 +1842,14 @@ except socket.timeout:
   run bash -c './pihole-FTL --config dns.revServers "abc"'
   assert_line --index 0 'Config setting dns.revServers is invalid: not valid JSON, error at: abc'
   assert_failure 2
+
+  # Only the TLS versions listed are accepted, there is no TLS 1.1 to fall back to
+  run bash -c './pihole-FTL --config webserver.tls.minVersion 1.1'
+  assert_line --partial --index 0 'Config setting webserver.tls.minVersion is invalid, allowed options are:'
+  assert_failure 2
+
+  run bash -c './pihole-FTL --config -t webserver.tls.minVersion 1.3'
+  assert_success
 }
 
 @test "CLI UINT16 validation accepts valid decimal values" {
@@ -2219,6 +2227,18 @@ except socket.timeout:
   run bash -c './pihole-FTL --config -t webserver.tls.cert /var/www/html/tls.pem'
   assert_line --index 0 'Invalid value: webserver.tls.cert ("/var/www/html/tls.pem") must not be inside webserver.paths.webroot ("/var/www/html")'
   assert_failure 3
+
+  # The group list is checked by OpenSSL when it is set, not when a server starts
+  run bash -c './pihole-FTL --config -t webserver.tls.groups "X25519:no-such-group"'
+  assert_line --index 0 'Invalid value: webserver.tls.groups: not a list of key exchange groups this OpenSSL supports (separate names with colons, e.g. "X25519MLKEM768:secp384r1")'
+  assert_failure 3
+
+  run bash -c './pihole-FTL --config -t webserver.tls.groups "X25519MLKEM768:X448:secp384r1:secp521r1"'
+  assert_success
+
+  # Empty means the OpenSSL defaults
+  run bash -c './pihole-FTL --config -t webserver.tls.groups ""'
+  assert_success
 }
 
 @test "Config validation: --config -t does not require write permission" {
