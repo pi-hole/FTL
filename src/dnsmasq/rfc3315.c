@@ -517,7 +517,7 @@ static int dhcp6_no_relay(struct state *state, int msg_type, unsigned char *inbu
 	   char *pq = daemon->dhcp_buff;
 	   
 	   pp = op;
-	   while (*op != 0 && ((op + (*op)) - pp) < len)
+	   while ((op - pp) < len && *op != 0 && ((op + (*op)) - pp) < len)
 	     {
 	       memcpy(pq, op+1, *op);
 	       pq += *op;
