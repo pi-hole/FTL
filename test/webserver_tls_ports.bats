@@ -60,6 +60,42 @@ print(json.dumps({"config":{"webserver":{"port":sys.argv[1],"tls":{"cert":sys.ar
   ./pihole-FTL wait-for "$4" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
 }
 
+# PATCH webserver.tls.minVersion and webserver.tls.groups together and block until
+# the restart it triggers has brought the terminator back up
+set_tls() {  # $1 = webserver.tls.minVersion, $2 = webserver.tls.groups
+  LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
+  curl -s -o /dev/null --max-time 10 -X PATCH "http://127.0.0.1/api/config" \
+       -H "Content-Type: application/json" \
+       -d "{\"config\":{\"webserver\":{\"tls\":{\"minVersion\":\"$1\",\"groups\":\"$2\"}}}}" || true
+  ./pihole-FTL wait-for "TLS terminator listening" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  ./pihole-FTL wait-for "DoT server listening on port 853" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  ./pihole-FTL wait-for "DoQ server listening on UDP port 853" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  ./pihole-FTL wait-for "HTTP/3 (QUIC) listening on *#443" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+}
+
+# TLS handshake with 127.0.0.1:$1, extra openssl s_client arguments after it.
+# Prints the protocol and the group negotiated (s_client names a hybrid group on
+# "Negotiated TLS1.3 group:" and a classical one on "Peer Temp Key:"); fails if
+# the handshake fails.
+handshake() {  # $1 = port, $2.. = s_client arguments
+  local port=$1
+  shift
+  local out
+  out=$(openssl s_client -connect "127.0.0.1:${port}" -servername pi.hole "$@" < /dev/null 2>&1) || return 1
+  grep -E '^(Protocol *:|Negotiated TLS1.3 group:|Peer Temp Key:)' <<< "$out" | sed -E 's/ +/ /g'
+}
+
+# QUIC handshake with 127.0.0.1:$2 using ALPN $1 (h3 or doq) and only the group
+# $3 offered. s_client -quic does not exit at the end of its input, so success is
+# the QUIC protocol line in what it printed before the timeout, not its exit code.
+quic_handshake() {  # $1 = ALPN, $2 = port, $3 = group
+  local out
+  out=$(timeout 4 openssl s_client -quic -alpn "$1" -connect "127.0.0.1:$2" -servername pi.hole -groups "$3" < /dev/null 2>&1)
+  grep -q '^Protocol: QUICv1' <<< "$out" || return 1
+  grep -E '^Peer Temp Key:' <<< "$out" | sed -E 's/ +/ /g'
+  return 0
+}
+
 setup_file() {
   # The list, the certificate and DoT/DoQ as test/pihole.toml sets them,
   # restored at the end
@@ -74,6 +110,55 @@ teardown_file() {
   fi
   set_ports_cert "$(cat "${BATS_FILE_TMPDIR}/ports")" "$(cat "${BATS_FILE_TMPDIR}/cert")" "$(cat "${BATS_FILE_TMPDIR}/dot")" "TLS terminator listening"
   rm -f /etc/pihole/renew.pem /etc/pihole/renew.crt /etc/pihole/renew_ca.crt
+}
+
+@test "webserver.tls: minVersion and groups apply to HTTPS, DoT, HTTP/3 and DoQ" {
+  # The defaults keep what FTL did before both settings existed
+  for port in 443 853; do
+    run handshake "$port" -tls1_2
+    assert_success
+    assert_output --partial "Protocol: TLSv1.2"
+  done
+
+  set_tls "1.3" "X25519MLKEM768:secp384r1"
+  for port in 443 853; do
+    # TLS 1.2 is refused
+    run handshake "$port" -tls1_2
+    assert_failure
+    # TLS 1.3 with one of the listed groups is served
+    run handshake "$port" -tls1_3 -groups secp384r1
+    assert_success
+    assert_output --partial "Protocol: TLSv1.3"
+    assert_output --partial "Peer Temp Key: ECDH, secp384r1"
+    run handshake "$port" -tls1_3 -groups X25519MLKEM768
+    assert_success
+    assert_output --partial "Negotiated TLS1.3 group: X25519MLKEM768"
+    # A group left out of the list is not
+    run handshake "$port" -tls1_3 -groups X25519
+    assert_failure
+  done
+  # HTTP/3 and DoQ take the same groups (QUIC is always TLS 1.3)
+  for target in "h3 443" "doq 853"; do
+    read -r alpn port <<< "$target"
+    run quic_handshake "$alpn" "$port" secp384r1
+    assert_success
+    assert_output --partial "Peer Temp Key: ECDH, secp384r1"
+    run quic_handshake "$alpn" "$port" X25519
+    assert_failure
+  done
+
+  set_tls "1.2" ""
+  for port in 443 853; do
+    run handshake "$port" -tls1_2
+    assert_success
+    run handshake "$port" -tls1_3 -groups X25519
+    assert_success
+  done
+  for target in "h3 443" "doq 853"; do
+    read -r alpn port <<< "$target"
+    run quic_handshake "$alpn" "$port" X25519
+    assert_success
+  done
 }
 
 @test "webserver.port: every secure entry is served, not only the first" {

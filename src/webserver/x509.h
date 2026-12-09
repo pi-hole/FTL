@@ -22,4 +22,13 @@ enum cert_check read_certificate(const char *certfile, const char *domain, const
 enum cert_check cert_currently_valid(const char *certfile, const time_t valid_for_at_least_days);
 bool is_pihole_certificate(const char *certfile);
 
+// Apply webserver.tls.minVersion and webserver.tls.groups to a server-side
+// SSL_CTX. Every server sharing the webserver certificate (HTTPS, HTTP/3, DoT and
+// DoQ) calls this, so they all offer the same protocol versions and groups.
+// The minimum version is left alone on a QUIC context, which is always TLS 1.3.
+// Returns false (logged, prefixed with what) if OpenSSL refuses either setting,
+// so the caller fails closed instead of silently serving the defaults.
+struct ssl_ctx_st;
+bool tls_apply_server_policy(struct ssl_ctx_st *ctx, const bool quic, const char *what);
+
 #endif // X509_H
