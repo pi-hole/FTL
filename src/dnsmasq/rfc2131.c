@@ -3152,7 +3152,10 @@ void relay_upstream4(struct in_addr iface_addr, int iface_index, struct dhcp_pac
 		  
 		  if (!(endopt = option_find1((&mess->options[0] + sizeof(u32)), ((unsigned char *)mess) + sz, OPTION_END, 0)) ||
 		      (endopt + 24 > (unsigned char *)(mess + 1)))
-		    continue;
+		    {
+		      endopt = NULL;
+		      continue;
+		    }
 		  
 		  endopt[1] = 21; /* length */
 		  endopt[2] = SUBOPT_SUBNET_SELECT;
