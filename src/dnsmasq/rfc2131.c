@@ -784,9 +784,12 @@ size_t dhcp_reply(struct dhcp_context *context, char *iface_name, int int_index,
 	      save = client_hostname[ml];
 	      client_hostname[ml] = 0;
 	    }
-	  
+
+	  /* The name is registered in the DNS after strip_hostname(), which drops
+	     everything from the first '.'. A name which matches up to a label
+	     boundary ("wpad.", "wpad.lan", "wpad.x") must therefore match too. */
 	  if (hostname_isequal(client_hostname, m->name) &&
-	      (save == 0 || m->wildcard))
+	      (save == 0 || save == '.' || m->wildcard))
 	    {
 	      m->netid->next = netid;
 	      netid = m->netid;
