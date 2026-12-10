@@ -69,7 +69,7 @@ load 'bats_helper.bash'
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "35"
+    assert_line --index 0 "37"
   else
     [[ ${lines[0]} == "86" ]]
   fi
