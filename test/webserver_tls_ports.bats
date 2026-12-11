@@ -63,6 +63,13 @@ print(json.dumps({"config":{"webserver":{"port":sys.argv[1],"tls":{"cert":sys.ar
 # PATCH webserver.tls.minVersion and webserver.tls.groups together and block until
 # the restart it triggers has brought the terminator back up
 set_tls() {  # $1 = webserver.tls.minVersion, $2 = webserver.tls.groups
+  # Remember a non-default policy, so teardown() can restore the defaults if a
+  # test fails before it does so itself
+  if [[ "$1" == "1.2" && -z "$2" ]]; then
+    rm -f "${BATS_FILE_TMPDIR}/tls_policy_changed"
+  else
+    touch "${BATS_FILE_TMPDIR}/tls_policy_changed"
+  fi
   LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
   curl -s -o /dev/null --max-time 10 -X PATCH "http://127.0.0.1/api/config" \
        -H "Content-Type: application/json" \
@@ -102,6 +109,13 @@ setup_file() {
   ./pihole-FTL --config webserver.port | head -n 1 > "${BATS_FILE_TMPDIR}/ports"
   ./pihole-FTL --config webserver.tls.cert | head -n 1 > "${BATS_FILE_TMPDIR}/cert"
   ./pihole-FTL --config dns.dot | head -n 1 > "${BATS_FILE_TMPDIR}/dot"
+}
+
+teardown() {
+  # Only after a test that failed with webserver.tls.minVersion or groups changed
+  if [[ -f "${BATS_FILE_TMPDIR}/tls_policy_changed" ]]; then
+    set_tls "1.2" ""
+  fi
 }
 
 teardown_file() {

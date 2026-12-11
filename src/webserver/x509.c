@@ -759,6 +759,7 @@ bool tls_apply_server_policy(SSL_CTX *ctx, const bool quic, const char *what)
 		if(SSL_CTX_set_min_proto_version(ctx, min) != 1)
 		{
 			ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+			ERR_clear_error();
 			log_err("%s: could not set the minimum TLS version: %s", what, errbuf);
 			return false;
 		}
@@ -770,8 +771,12 @@ bool tls_apply_server_policy(SSL_CTX *ctx, const bool quic, const char *what)
 	const char *conf_groups = config.webserver.tls.groups.v.s;
 	char *groups = conf_groups != NULL && conf_groups[0] != '\0' ? strdup(conf_groups) : NULL;
 	unlock_shm();
+	const char *version = quic ? "1.3 (QUIC)" : get_tls_version_str(config.webserver.tls.minVersion.v.tls_version);
 	if(groups == NULL)
+	{
+		log_info("%s: TLS minimum %s, groups: OpenSSL defaults", what, version);
 		return true;
+	}
 
 	// validate_tls_groups() has already accepted this list, so this is not
 	// expected to fail; if it does, fail closed rather than serve the defaults
@@ -779,8 +784,11 @@ bool tls_apply_server_policy(SSL_CTX *ctx, const bool quic, const char *what)
 	if(!ok)
 	{
 		ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+		ERR_clear_error();
 		log_err("%s: OpenSSL rejected webserver.tls.groups \"%s\": %s", what, groups, errbuf);
 	}
+	else
+		log_info("%s: TLS minimum %s, groups: %s", what, version, groups);
 	free(groups);
 	return ok;
 }
@@ -815,6 +823,9 @@ bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDA
 bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
 	// Without TLS support there is no server the list could apply to
+	(void)val;
+	(void)key;
+	(void)err;
 	return true;
 }
 
