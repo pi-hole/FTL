@@ -1236,7 +1236,7 @@ void initConfig(struct config *conf)
 	conf->webserver.tls.minVersion.c = validate_stub; // Only type-based checking
 
 	conf->webserver.tls.groups.k = "webserver.tls.groups";
-	conf->webserver.tls.groups.h = "Key exchange groups Pi-hole offers on its TLS servers, in order of preference.\n\n This applies to HTTPS (and DoH over it), HTTP/3, DNS-over-TLS and DNS-over-QUIC. The value is an OpenSSL group list: names separated by colons, such as \"X25519MLKEM768:X448:secp384r1:secp521r1\". A list that OpenSSL does not accept is rejected when it is set. Leave it empty to use the defaults of the OpenSSL library Pi-hole is built against.";
+	conf->webserver.tls.groups.h = "Key exchange groups Pi-hole offers on its TLS servers.\n\n This applies to HTTPS (and DoH over it), HTTP/3, DNS-over-TLS and DNS-over-QUIC. The value is an OpenSSL group list: names separated by colons, such as \"X25519MLKEM768:X448:secp384r1:secp521r1\". Which group a connection uses also depends on the key shares the client sends, see SSL_CTX_set1_groups_list(3). Post-quantum hybrid groups such as X25519MLKEM768 exist only in TLS 1.3, so a list of only such groups shuts out TLS 1.2 clients even when webserver.tls.minVersion is \"1.2\". A list that OpenSSL does not accept is rejected when it is set. Leave it empty to use the defaults of the OpenSSL library Pi-hole is built against.";
 	conf->webserver.tls.groups.a = cJSON_CreateStringReference("An OpenSSL group list, or empty for the OpenSSL defaults");
 	conf->webserver.tls.groups.f = FLAG_RESTART_FTL;
 	conf->webserver.tls.groups.t = CONF_STRING;
