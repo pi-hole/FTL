@@ -61,6 +61,23 @@ struct DNS_HEADER
 {
 	uint16_t id; // identification number
 
+#if !defined(__BYTE_ORDER__)
+#error "Unknown byte order, cannot lay out the DNS header flags"
+#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	// On big-endian targets, bit-fields are allocated starting at the most
+	// significant bit, so the flags have to be listed in wire order
+	bool qr :1; // query/response flag
+	uint8_t opcode :4; // purpose of message
+	bool aa :1; // authoritative answer
+	bool tc :1; // truncated message
+	bool rd :1; // recursion desired
+
+	bool ra :1; // recursion available
+	bool z :1; // its z! reserved
+	bool ad :1; // authenticated data
+	bool cd :1; // checking disabled
+	uint8_t rcode :4; // response code
+#else
 	bool rd :1; // recursion desired
 	bool tc :1; // truncated message
 	bool aa :1; // authoritative answer
@@ -72,6 +89,7 @@ struct DNS_HEADER
 	bool ad :1; // authenticated data
 	bool z :1; // its z! reserved
 	bool ra :1; // recursion available
+#endif
 
 	uint16_t q_count; // number of question entries
 	uint16_t ans_count; // number of answer entries
