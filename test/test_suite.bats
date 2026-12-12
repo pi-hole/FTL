@@ -2227,6 +2227,20 @@ except socket.timeout:
   assert_failure 3
 }
 
+@test "Filter regexes refuse back-references and approximate matching" {
+  run bash -c './pihole-FTL --config -t webserver.api.excludeDomains "[\"(a|a)*\\\\1\"]"'
+  assert_line --index 0 --partial 'back-references are not supported'
+  assert_failure 3
+
+  run bash -c './pihole-FTL --config -t webserver.api.excludeClients "[\"ads{~1}\"]"'
+  assert_line --index 0 --partial 'approximate matching is not supported'
+  assert_failure 3
+
+  # Bracket expressions are literal and a plain repetition is no approximate matching
+  run bash -c './pihole-FTL --config -t webserver.api.excludeDomains "[\"^ads[~#]{1,3}\\\\.example\"]"'
+  assert_success
+}
+
 @test "Config validation: --config -t does not require write permission" {
   # Invalid values are rejected, even as nobody in read-only mode
   run su nobody -s /bin/sh -c \
