@@ -1304,3 +1304,66 @@ class TestRegexArrayValidation:
         r = api_session.get(f"{FTL_URL}/api/domains/deny/regex", timeout=5)
         assert r.status_code == 200, \
             f"FTL did not answer after a rejected regex array: {r.status_code}"
+
+
+# ---------------------------------------------------------------------------
+# Config array size limit (tomlc17 ARRAY_MAX)
+# ---------------------------------------------------------------------------
+
+class TestConfigArrayLimit:
+    """Oversized CONF_JSON_STRING_ARRAY values must be rejected before they are
+    written to pihole.toml, because tomlc17 refuses to read arrays larger than
+    its ARRAY_MAX back."""
+
+    # Keep elements tiny and the JSON compact so the body stays under the 64 kB
+    # API payload limit and the request actually reaches the config handler.
+    OVERSIZED = [""] * ((1 << 14) + 1)
+
+    def test_patch_rejects_oversized_array(self, api_session):
+        url = f"{FTL_URL}/api/config/webserver/api/excludeDomains?restart=false"
+        before = _j(api_session.get(url, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+
+        body = json.dumps({"config": {"webserver": {"api": {"excludeDomains": self.OVERSIZED}}}},
+                          separators=(',', ':'))
+        r = api_session.patch(url, data=body,
+                              headers={"Content-Type": "application/json"},
+                              timeout=20)
+        assert r.status_code == 400, f"Expected 400, got {r.status_code} {r.text}"
+        hint = _j(r)["error"].get("hint") or ""
+        assert "array too large" in hint, f"Unexpected hint: {hint}"
+
+        after = _j(api_session.get(url, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+        assert after == before
+
+    def test_put_rejects_oversized_array(self, api_session):
+        url = f"{FTL_URL}/api/config/webserver/api/excludeDomains?restart=false"
+        before = _j(api_session.get(url, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+
+        # Fill the array to exactly the limit via PATCH (accepted) so the
+        # subsequent PUT exercises the size guard in the PUT handler.
+        at_limit = [""] * (1 << 14)
+        body = json.dumps({"config": {"webserver": {"api": {"excludeDomains": at_limit}}}},
+                          separators=(',', ':'))
+        r = api_session.patch(url, data=body,
+                              headers={"Content-Type": "application/json"},
+                              timeout=20)
+        assert r.status_code == 200, f"Setup PATCH failed: {r.status_code} {r.text}"
+
+        try:
+            # Adding one more item via PUT must be rejected
+            r = api_session.put(
+                f"{FTL_URL}/api/config/webserver/api/excludeDomains/x?restart=false",
+                timeout=20)
+            assert r.status_code == 400, f"Expected 400, got {r.status_code} {r.text}"
+            hint = _j(r)["error"].get("hint") or ""
+            assert "array too large" in hint, f"Unexpected hint: {hint}"
+
+            after = _j(api_session.get(url, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+            assert len(after) == (1 << 14)
+        finally:
+            restore = json.dumps({"config": {"webserver": {"api": {"excludeDomains": before}}}},
+                                 separators=(',', ':'))
+            r = api_session.patch(url, data=restore,
+                                  headers={"Content-Type": "application/json"},
+                                  timeout=20)
+            assert r.status_code == 200, f"Restore failed: {r.status_code} {r.text}"
