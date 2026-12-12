@@ -1765,23 +1765,39 @@ void check_pending_restart(void)
 		restart_ftl(reason);
 }
 
-// Whether to restart after shutting down. An intentional stop takes precedence
-// over a restart FTL asked for itself, whichever of them came first
-bool restart_wanted(void)
-{
-	if(exit_code == RESTART_FTL_CODE && stop_requested)
-		exit_code = EXIT_SUCCESS;
+// Whether a stop had arrived when decide_exit_code() ran
+static bool stop_seen = false;
 
-	return exit_code == RESTART_FTL_CODE;
-}
-
-// Keep a SIGTERM arriving from now on pending, it survives execvp()
-void block_sigterm(void)
+// Decide once how FTL exits: an intentional stop takes precedence over a
+// restart FTL asked for itself. From here on, SIGTERM stays pending in this
+// thread, so a later stop reaches the restarted FTL instead of being lost
+int decide_exit_code(void)
 {
+	if(exit_code != RESTART_FTL_CODE)
+		return exit_code;
+
 	sigset_t term;
 	sigemptyset(&term);
 	sigaddset(&term, SIGTERM);
 	sigprocmask(SIG_BLOCK, &term, NULL);
+
+	stop_seen = stop_requested;
+	if(stop_seen)
+	{
+		log_info("Not restarting as FTL was asked to stop");
+		exit_code = EXIT_SUCCESS;
+	}
+
+	return exit_code;
+}
+
+// A stop that another thread handled after decide_exit_code() is raised again,
+// so it is pending across execvp() and ends the restarted FTL once
+// handle_signals() unblocks it
+void pass_on_late_stop(void)
+{
+	if(stop_requested && !stop_seen)
+		raise(SIGTERM);
 }
 
 /**

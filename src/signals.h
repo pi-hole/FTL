@@ -35,8 +35,8 @@ int sigrtmin(void);
 void restart_ftl(const char *reason);
 void request_restart(const char *reason);
 void check_pending_restart(void);
-bool restart_wanted(void);
-void block_sigterm(void);
+int decide_exit_code(void);
+void pass_on_late_stop(void);
 const char *get_term_source(void);
 pid_t debugger(void);
 
