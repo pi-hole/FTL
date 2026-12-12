@@ -90,7 +90,7 @@ unsigned short dhcp6_reply(struct dhcp_context *context, int multicast_dest, int
   /* Mark these so we only match each at most once, to avoid tangled linked lists */
   for (vendor = daemon->dhcp_vendors; vendor; vendor = vendor->next)
     vendor->netid.next = &vendor->netid;
-  
+
   reset_counter();
   state.context = context;
   state.interface = interface;
@@ -113,7 +113,7 @@ static int dhcp6_maybe_relay(struct state *state, unsigned char *inbuff, size_t 
 {
   uint8_t *end = inbuff + sz;
   uint8_t *opts = inbuff + 34;
-  int msg_type;
+  int msg_type, i;
   unsigned char *outmsgtypep;
   uint8_t *opt;
   struct dhcp_vendor *vendor;
@@ -224,7 +224,7 @@ static int dhcp6_maybe_relay(struct state *state, unsigned char *inbuff, size_t 
       if ((opt = opt6_find(opts, end, mopt, 1)) &&
 	  vendor->len == opt6_len(opt) &&
 	  memcmp(vendor->data, opt6_ptr(opt, 0), vendor->len) == 0 &&
-	  vendor->netid.next != &vendor->netid)
+	  vendor->netid.next == &vendor->netid)
 	{
 	  vendor->netid.next = state->tags;
 	  state->tags = &vendor->netid;
@@ -235,16 +235,23 @@ static int dhcp6_maybe_relay(struct state *state, unsigned char *inbuff, size_t 
   /* RFC-6939 */
   if ((opt = opt6_find(opts, end, OPTION6_CLIENT_MAC, 3)))
     {
-      if (opt6_len(opt) - 2 > DHCP_CHADDR_MAX) {
-        return 0;
-      }
+      if (opt6_len(opt) - 2 > DHCP_CHADDR_MAX)
+	return 0;
+      
       state->mac_type = opt6_uint(opt, 0, 2);
       state->mac_len = opt6_len(opt) - 2;
       memcpy(&state->mac[0], opt6_ptr(opt, 2), state->mac_len);
     }
+
+  /* A relay message can only encapsulate one message. Calling
+     dhcp6_maybe_relay more than once is unsafe, so we drop
+     a packet which violates this rule. */
+  for (i = 0, opt = opt6_first(opts, end); opt; opt = opt6_next(opt, end))
+    if (opt6_type(opt) == OPTION6_RELAY_MSG && ++i > 1)
+      return 0;
   
   for (opt = opt6_first(opts, end); opt; opt = opt6_next(opt, end))
-    {
+    {      
       /* Don't copy MAC address into reply. */
       if (opt6_type(opt) != OPTION6_CLIENT_MAC)
 	{
@@ -399,7 +406,8 @@ static int dhcp6_no_relay(struct state *state, int msg_type, unsigned char *inbu
 		continue;
 
 	      /* matching enterprise, no string match. */
-	      if (vendor->enterprise != 0 && vendor->len == 0)
+	      if (vendor->enterprise != 0 && vendor->len == 0 &&
+		  vendor->netid.next == &vendor->netid)
 		{
 		  vendor->netid.next = state->tags;
 		  state->tags = &vendor->netid;
@@ -418,7 +426,8 @@ static int dhcp6_no_relay(struct state *state, int msg_type, unsigned char *inbu
 	  for (enc_opt = opt6_user_vendor_first(opt6_ptr(opt, offset), enc_end);
 	       enc_opt; enc_opt = opt6_user_vendor_next(enc_opt, enc_end))
 	    for (i = 0; i <= (opt6_user_vendor_len(enc_opt) - vendor->len); i++)
-	      if (memcmp(vendor->data, opt6_user_vendor_ptr(enc_opt, i), vendor->len) == 0)
+	      if (memcmp(vendor->data, opt6_user_vendor_ptr(enc_opt, i), vendor->len) == 0 &&
+		  vendor->netid.next == &vendor->netid)
 		{
 		  vendor->netid.next = state->tags;
 		  state->tags = &vendor->netid;
