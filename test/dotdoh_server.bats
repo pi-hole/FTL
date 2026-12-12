@@ -1120,9 +1120,10 @@ print(q[0]["status"] if q else "-")' "$out"
 @test "dotdoh-server: DoQ binds UDP port 853 again after a certificate change while a TCP worker is alive" {
   # dnsmasq forks a worker for every TCP DNS connection. If the worker keeps a
   # copy of the DoQ sockets, rebinding them after a certificate change fails
-  local log_off holder i
+  local log_off web_off holder i
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   log_off=$(stat -c%s /var/log/pihole/FTL.log)
+  web_off=$(stat -c%s /var/log/pihole/webserver.log)
   python3 -c 'import socket, struct, time
 c = socket.create_connection(("127.0.0.1", 53), timeout=5)
 q = struct.pack("!HHHHHH", 1, 0x100, 1, 0, 0, 0) + b"\x02pi\x04hole\x00" + struct.pack("!HH", 1, 1)
@@ -1140,6 +1141,13 @@ c.sendall(struct.pack("!H", len(q)) + q); c.recv(4096); time.sleep(120)' &
   printf "%s\n" "${lines[@]}"
   assert_output --partial "reloaded DoQ certificate"
   refute_output --partial "could not rebind"
+  # The webserver watcher also restarts the TLS terminator on a cert mtime
+  # change (once a minute); wait for it here so the restart does not disrupt
+  # the next test.
+  run ./pihole-FTL wait-for "changed on disk, restarting TLS terminator to reload it" /var/log/pihole/webserver.log 90 "$web_off"
+  assert_success
+  run ./pihole-FTL wait-for "TLS terminator listening" /var/log/pihole/FTL.log 90 "$log_off"
+  assert_success
   run python3 test/dotdoh_query.py doq 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP"
   assert_output "OK"
 }
