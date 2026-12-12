@@ -464,6 +464,61 @@ class TestAuthWorkflow:
             for sid in sids.values():
                 requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": sid}, timeout=5)
 
+    # -- 07j: app passwords only for sessions that may change the settings --
+
+    def test_07j_app_session_cannot_create_app_password(self):
+        """An app session without app_sudo gets 403 from /api/auth/app, an admin session does not."""
+        sids = {}
+        try:
+            for name, password in (("admin", "ABC"), ("app", TestAuthWorkflow._app_password)):
+                r = requests.post(f"{FTL_URL}/api/auth", json={"password": password}, timeout=10)
+                assert r.status_code == 200, f"{name}: {r.status_code} {r.text}"
+                sids[name] = r.json()["session"]["sid"]
+
+            r = requests.get(f"{FTL_URL}/api/auth/app", headers={"X-FTL-SID": sids["app"]}, timeout=10)
+            assert r.status_code == 403, f"{r.status_code} {r.text}"
+            assert r.json()["error"]["key"] == "forbidden"
+
+            time.sleep(1.1)
+            r = requests.get(f"{FTL_URL}/api/auth/app", headers={"X-FTL-SID": sids["admin"]}, timeout=10)
+            assert r.status_code == 200, f"{r.status_code} {r.text}"
+        finally:
+            for sid in sids.values():
+                requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": sid}, timeout=5)
+
+    # -- 07k: app password requests count against the rate limit --
+
+    def test_07k_app_password_requests_are_limited(self):
+        """Each request runs two expensive hashes, so they share the limit of
+        login attempts per second. Machines too slow to fit more than the
+        three allowed requests into one second cannot show it, the test is
+        skipped there.
+        """
+        r = requests.post(f"{FTL_URL}/api/auth", json={"password": "ABC"}, timeout=10)
+        assert r.status_code == 200, f"{r.status_code} {r.text}"
+        headers = {"X-FTL-SID": r.json()["session"]["sid"]}
+        try:
+            time.sleep(1.1)
+            time.sleep(1.02 - time.time() % 1)
+            seconds = []
+            statuses = []
+            for _ in range(8):
+                start = time.time()
+                r = requests.get(f"{FTL_URL}/api/auth/app", headers=headers, timeout=10)
+                end = time.time()
+                if int(end) == int(start):
+                    seconds.append(int(start))
+                statuses.append(r.status_code)
+                if r.status_code == 429:
+                    assert r.json()["error"]["key"] == "rate_limiting"
+                    break
+            time.sleep(1.1)
+            if 429 not in statuses and max(seconds.count(x) for x in set(seconds) or [0]) <= 3:
+                pytest.skip("fewer than four requests fit into one second here")
+            assert 429 in statuses, f"no 429 among {statuses}"
+        finally:
+            requests.delete(f"{FTL_URL}/api/auth", headers=headers, timeout=5)
+
     # -- 08: rate limiting enforced --
 
     def test_08_rate_limiting_enforced(self):
