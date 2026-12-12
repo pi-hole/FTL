@@ -49,6 +49,11 @@ setup_file() {
     /var/log/pihole/FTL.log 5 "$before" >/dev/null 2>&1 || true
 }
 
+teardown() {
+  # Free the ports of the upstreams a test started, they would outlive it
+  pkill -f 'dotdoh_query.py slowserver' 2>/dev/null || true
+}
+
 @test "dotdoh-server: the inbound DoT listener came up on port 853" {
   run bash -c 'grep -F "dotdoh: DoT server listening on port 853" /var/log/pihole/FTL.log'
   assert_success
@@ -84,6 +89,228 @@ setup_file() {
   assert_success
   run python3 test/dotdoh_query.py check "$a" "$EXPECT_IP"
   assert_output "OK"
+}
+
+@test "dotdoh-server: a DoH answer larger than a UDP reply arrives complete" {
+  # big.ftl has six TXT records of 250 bytes, more than dnsmasq answers over
+  # UDP, so the handoff fetches the answer again over TCP
+  local ca q a
+  ca="$(pwd)/test/test_ca.crt"
+  q="${BATS_FILE_TMPDIR}/doh_big_q.bin"
+  a="${BATS_FILE_TMPDIR}/doh_big_a.bin"
+  python3 test/dotdoh_query.py emit big.ftl "$q" 16
+  run curl -s --cacert "$ca" --resolve "pi.hole:443:127.0.0.1" \
+           -H 'content-type: application/dns-message' \
+           --data-binary "@$q" \
+           "https://pi.hole/dns-query" --output "$a"
+  assert_success
+  run python3 test/dotdoh_query.py checkcount "$a" 6
+  assert_output "OK"
+}
+
+@test "dotdoh-server: a DoH query too long for a UDP query to dnsmasq resolves" {
+  # 1250 bytes plus the client attribution exceed the 1232 bytes dnsmasq reads
+  # from a UDP query, so the handoff has to use TCP
+  local ca q a
+  ca="$(pwd)/test/test_ca.crt"
+  q="${BATS_FILE_TMPDIR}/doh_long_q.bin"
+  a="${BATS_FILE_TMPDIR}/doh_long_a.bin"
+  python3 test/dotdoh_query.py emitpad "$DOMAIN" 1250 "$q"
+  run curl -s --max-time 5 --cacert "$ca" --resolve "pi.hole:443:127.0.0.1" \
+           --interface "$CLIENT" \
+           -H 'content-type: application/dns-message' \
+           --data-binary "@$q" \
+           "https://pi.hole/dns-query" --output "$a"
+  assert_success
+  run python3 test/dotdoh_query.py check "$a" "$EXPECT_IP"
+  assert_output "OK"
+}
+
+@test "dotdoh-server: a slow DoH query is counted once" {
+  # The upstream for slow.ftl answers after 1.5 s. A resend of the handoff in
+  # the meantime would be another query for FTL
+  local ca q a ready name i out
+  ca="$(pwd)/test/test_ca.crt"
+  q="${BATS_FILE_TMPDIR}/doh_slow_q.bin"
+  a="${BATS_FILE_TMPDIR}/doh_slow_a.bin"
+  ready="${BATS_FILE_TMPDIR}/slow_upstream.ready"
+  name="once.slow.ftl"
+  python3 test/dotdoh_query.py slowserver 5556 1500 "$ready" 20 >/dev/null 2>&1 3>&- &
+  for i in $(seq 1 20); do [[ -f "$ready" ]] && break; sleep 0.1; done
+  python3 test/dotdoh_query.py emit "$name" "$q"
+  run curl -s --max-time 10 --cacert "$ca" --resolve "pi.hole:443:127.0.0.1" \
+           --interface "$CLIENT" \
+           -H 'content-type: application/dns-message' \
+           --data-binary "@$q" \
+           "https://pi.hole/dns-query" --output "$a"
+  assert_success
+  run python3 test/dotdoh_query.py check "$a" "$EXPECT_IP"
+  assert_output "OK"
+  out=$(curl -s "${FTL_URL}/api/queries?domain=${name}")
+  run python3 -c 'import json, sys; print(len(json.loads(sys.argv[1])["queries"]))' "$out"
+  assert_output "1"
+}
+
+# Starts the slow.ftl upstream on 5556 answering at once, apart from the first
+# copy of a drop-* name
+start_dropping_upstream() {
+  local ready i
+  ready="${BATS_TEST_TMPDIR}/drop_upstream.ready"
+  python3 test/dotdoh_query.py slowserver 5556 0 "$ready" 10 >/dev/null 2>&1 3>&- &
+  for i in $(seq 1 20); do [[ -f "$ready" ]] && break; sleep 0.1; done
+}
+
+# Prints how often the query log holds the name $1 and the reply type of its first entry
+queries_and_reply() {
+  local out
+  # Queries reach the database the API reads from once a second
+  sleep 1.5
+  out=$(curl -s "${FTL_URL}/api/queries?domain=${1}")
+  python3 -c 'import json, sys; q = json.loads(sys.argv[1])["queries"]
+print(len(q), q[0]["reply"]["type"] if q else "-")' "$out"
+}
+
+@test "dotdoh-server: a DoH query whose upstream query is lost is answered once" {
+  # The handoff repeats a query unanswered after 0.9 s, which dnsmasq
+  # forwards again. The repeat is not another query
+  local ca q a name
+  ca="$(pwd)/test/test_ca.crt"
+  q="${BATS_FILE_TMPDIR}/doh_drop_q.bin"
+  a="${BATS_FILE_TMPDIR}/doh_drop_a.bin"
+  name="drop-doh.slow.ftl"
+  start_dropping_upstream
+  python3 test/dotdoh_query.py emit "$name" "$q"
+  run curl -s --max-time 8 --cacert "$ca" --resolve "pi.hole:443:127.0.0.1" \
+           --interface "$CLIENT" \
+           -H 'content-type: application/dns-message' \
+           --data-binary "@$q" \
+           "https://pi.hole/dns-query" --output "$a"
+  assert_success
+  run python3 test/dotdoh_query.py check "$a" "$EXPECT_IP"
+  assert_output "OK"
+  run queries_and_reply "$name"
+  assert_output "1 IP"
+}
+
+@test "dotdoh-server: a DoH3 query whose upstream query is lost is answered once" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local name="drop-doh3.slow.ftl"
+  start_dropping_upstream
+  run python3 test/dotdoh_query.py doh3 127.0.0.1 443 "$name" "$EXPECT_IP"
+  assert_output "OK"
+  run queries_and_reply "$name"
+  assert_output "1 IP"
+}
+
+@test "dotdoh-server: a DoH query fails over when the preferred upstream goes silent" {
+  # The first failover.ftl query goes to both upstreams, and the one answering
+  # at once becomes dnsmasq's choice. It stops after that query, so only the
+  # repeat of the next one has dnsmasq try the other upstream
+  local ca q a fast slow pid name i
+  ca="$(pwd)/test/test_ca.crt"
+  q="${BATS_FILE_TMPDIR}/doh_failover_q.bin"
+  a="${BATS_FILE_TMPDIR}/doh_failover_a.bin"
+  fast="${BATS_TEST_TMPDIR}/failover_fast.ready"
+  slow="${BATS_TEST_TMPDIR}/failover_slow.ready"
+  python3 test/dotdoh_query.py slowserver 5557 0 "$fast" 3 >/dev/null 2>&1 3>&- &
+  pid=$!
+  python3 test/dotdoh_query.py slowserver 5558 300 "$slow" 20 >/dev/null 2>&1 3>&- &
+  for i in $(seq 1 20); do [[ -f "$fast" && -f "$slow" ]] && break; sleep 0.1; done
+  python3 test/dotdoh_query.py emit "first.failover.ftl" "$q"
+  run curl -s --max-time 5 --cacert "$ca" --resolve "pi.hole:443:127.0.0.1" \
+           --interface "$CLIENT" \
+           -H 'content-type: application/dns-message' \
+           --data-binary "@$q" \
+           "https://pi.hole/dns-query" --output "$a"
+  assert_success
+  run python3 test/dotdoh_query.py check "$a" "$EXPECT_IP"
+  assert_output "OK"
+  wait "$pid"
+
+  name="second.failover.ftl"
+  python3 test/dotdoh_query.py emit "$name" "$q"
+  run curl -s --max-time 8 --cacert "$ca" --resolve "pi.hole:443:127.0.0.1" \
+           --interface "$CLIENT" \
+           -H 'content-type: application/dns-message' \
+           --data-binary "@$q" \
+           "https://pi.hole/dns-query" --output "$a"
+  assert_success
+  run python3 test/dotdoh_query.py check "$a" "$EXPECT_IP"
+  assert_output "OK"
+  run queries_and_reply "$name"
+  assert_output "1 IP"
+}
+
+@test "dotdoh-server: a DoT answer larger than a UDP reply arrives complete" {
+  local ca
+  ca="$(pwd)/test/test_ca.crt"
+  run python3 test/dotdoh_query.py dotcount 127.0.0.1 853 big.ftl "$CLIENT" "$ca" 16 6
+  assert_output "OK"
+}
+
+@test "dotdoh-server: a DoQ answer larger than a UDP reply arrives complete" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doqcount 127.0.0.1 853 big.ftl "$CLIENT" 16 6
+  assert_output "OK"
+}
+
+# Prints the status of the newest query for the name $1 from the client $2
+newest_status() {
+  local out
+  out=$(curl -s "${FTL_URL}/api/queries?domain=${1}&client_ip=${2}")
+  python3 -c 'import json, sys; q = json.loads(sys.argv[1])["queries"]
+print(q[0]["status"] if q else "-")' "$out"
+}
+
+@test "dotdoh-server: a DoT query is answered from the cache of dnsmasq's main process" {
+  # A forked dnsmasq child answers from the cache it inherited. The name is
+  # cached only after the handoff was used, and the slow.ftl upstream does not
+  # answer over TCP, so only a UDP handoff gets this answer
+  local ca name="fresh-dot.slow.ftl"
+  ca="$(pwd)/test/test_ca.crt"
+  start_dropping_upstream
+  run python3 test/dotdoh_query.py dot 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$ca" "$EXPECT_IP"
+  assert_output "OK"
+  run dig +short @127.0.0.1 "$name"
+  assert_output "$EXPECT_IP"
+  run python3 test/dotdoh_query.py dot 127.0.0.1 853 "$name" "$CLIENT" "$ca" "$EXPECT_IP"
+  assert_output "OK"
+  run newest_status "$name" "$CLIENT"
+  assert_output "CACHE"
+}
+
+@test "dotdoh-server: a DoQ query is answered from the cache of dnsmasq's main process" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local name="fresh-doq.slow.ftl"
+  start_dropping_upstream
+  run python3 test/dotdoh_query.py doq 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP"
+  assert_output "OK"
+  run dig +short @127.0.0.1 "$name"
+  assert_output "$EXPECT_IP"
+  run python3 test/dotdoh_query.py doq 127.0.0.1 853 "$name" "$CLIENT" "$EXPECT_IP"
+  assert_output "OK"
+  run newest_status "$name" "$CLIENT"
+  assert_output "CACHE"
+}
+
+@test "dotdoh-server: a DoT query whose upstream query is lost is answered once" {
+  local ca name="drop-dot.slow.ftl"
+  ca="$(pwd)/test/test_ca.crt"
+  start_dropping_upstream
+  run python3 test/dotdoh_query.py dot 127.0.0.1 853 "$name" "$CLIENT" "$ca" "$EXPECT_IP"
+  assert_output "OK"
+  run queries_and_reply "$name"
+  assert_output "1 IP"
+}
+
+@test "dotdoh-server: a DoQ query whose upstream query is lost is answered once" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local name="drop-doq.slow.ftl"
+  start_dropping_upstream
+  run python3 test/dotdoh_query.py doq 127.0.0.1 853 "$name" "$CLIENT" "$EXPECT_IP"
+  assert_output "OK"
+  run queries_and_reply "$name"
+  assert_output "1 IP"
 }
 
 @test "dotdoh-server: a DoH answer carries a Cache-Control max-age (RFC 8484)" {
@@ -191,6 +418,14 @@ setup_file() {
   assert_output "OK"
 }
 
+@test "dotdoh-server: a burst of 100 DoQ queries on one connection is answered in full" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # As many as OpenSSL lets a client open on one connection: 16 take a stream
+  # slot and the other 84 wait for one, none is reset
+  run python3 test/dotdoh_query.py doqmulti 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP" 100
+  assert_output "OK"
+}
+
 @test "dotdoh-server: a DoQ client holding many streams leaves slots for another one" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   # 127.0.0.7 opens 32 streams that never deliver their query, as many as the
@@ -200,6 +435,47 @@ setup_file() {
   # (DOQ_READ_TIMEOUT_S). Update the numbers here when these constants change.
   run python3 test/dotdoh_query.py doqhold 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP" 127.0.0.7
   assert_output "other client answered True, 16 held streams reset with codes [1]"
+}
+
+@test "dotdoh-server: DoQ resets the queries beyond those that may wait for a slot" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 127.0.0.10 holds its 16 stream slots (DOQ_MAX_STREAMS_PER_SOURCE) with
+  # streams that never deliver their query and then asks 120 queries, 60 on the
+  # same connection and 60 on a second one. 100 of them wait
+  # (DOQ_MAX_WAITING_PER_SOURCE, counted over both connections) and are
+  # answered once the held streams reach their read deadline, the other 20 are
+  # reset at once with DOQ_EXCESSIVE_LOAD (0x4). Update the numbers here when
+  # these constants change.
+  run python3 test/dotdoh_query.py doqwaiting 127.0.0.1 853 "$DOMAIN" 127.0.0.10 "$EXPECT_IP" 120
+  assert_output "answered 100, 20 reset at once with codes [4]"
+}
+
+@test "dotdoh-server: DoQ resets the queries beyond the waiting slots of the listener" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 127.0.0.13 and 127.0.0.14 hold all 32 stream slots (DOQ_MAX_STREAMS) with
+  # streams that never deliver their query. Then 127.0.0.15 to 127.0.0.19 ask
+  # 100 queries each, one address after the other: the first four fill the 400
+  # waiting slots (DOQ_MAX_WAITING), and the queries of the fifth are reset at
+  # once. Update the numbers here when these constants change.
+  run python3 test/dotdoh_query.py doqwaitingall 127.0.0.1 853 "$DOMAIN" \
+    127.0.0.13,127.0.0.14 127.0.0.15,127.0.0.16,127.0.0.17,127.0.0.18,127.0.0.19 100
+  assert_output "reset at once per address [0, 0, 0, 0, 100]"
+}
+
+@test "dotdoh-server: DoQ closes a connection that keeps replacing its reset streams" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 127.0.0.12 opens 100 one-byte streams on one connection, so 16 take its
+  # stream slots and 84 wait. It keeps 100 more open on a second connection: 16
+  # of those wait as well (DOQ_MAX_WAITING_PER_SOURCE) and the rest are reset,
+  # and every reset lets it open another. The resets count against
+  # DOQ_MAX_CONN_STREAMS (1000), and once the next round would exceed it the
+  # second connection is closed with DOQ_EXCESSIVE_LOAD (0x4), or with
+  # DOQ_NO_ERROR (0x0) if a round used up the budget exactly and the connection
+  # retired. On a slow runner held streams reach their read deadline first and
+  # their slots take more streams, which leaves fewer resets in the budget.
+  # Update the numbers here when these constants change.
+  run python3 test/dotdoh_query.py doqcycle 127.0.0.1 853 127.0.0.12
+  assert_output --regexp '^closed (0|4) after (8[5-9][0-9]|9[0-9][0-9]|1000) resets$'
 }
 
 @test "dotdoh-server: the DoQ listener rejects a client not offering the doq ALPN" {
@@ -247,11 +523,105 @@ setup_file() {
   assert_output "answered 70 reset 0 closed None"
 }
 
+@test "dotdoh-server: a DoQ connection past its stream budget is closed once it is quiet" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 1000 queries with up to 8 in flight on one connection, as many as its
+  # stream budget (DOQ_MAX_CONN_STREAMS): all are answered, and once nothing is
+  # in flight and no stream was taken for DOQ_QUIET_MS the connection is closed
+  # with DOQ_NO_ERROR (0x0), within 1 s of the last answer. Update the numbers
+  # here when the constant changes.
+  run python3 test/dotdoh_query.py doqpipeline 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP" 1000 8
+  assert_output "answered 1000 reset 0 closed 0"
+}
+
+@test "dotdoh-server: a burst across the stream budget of a DoQ connection is answered in full" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 980 queries and then 100 at once on one connection, and 990 and then 27:
+  # the connection is not closed before it is quiet, so every query of the
+  # bursts across the 1000th stream (DOQ_MAX_CONN_STREAMS) is answered
+  run python3 test/dotdoh_query.py doqbudgetburst 127.0.0.1 853 "$DOMAIN" 127.0.0.38 "$EXPECT_IP" 980 100
+  assert_output "answered 100 of 100, reset 0"
+  run python3 test/dotdoh_query.py doqbudgetburst 127.0.0.1 853 "$DOMAIN" 127.0.0.38 "$EXPECT_IP" 990 27
+  assert_output "answered 27 of 27, reset 0"
+}
+
+@test "dotdoh-server: a DoQ connection that is never quiet retires after 1100 streams" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 1200 queries with up to 8 in flight on one connection, never quiet: the
+  # first 1100 (DOQ_MAX_CONN_STREAMS + DOQ_PEER_MAX_STREAMS) are answered, then
+  # the up to 8 queued when those are done, and then the connection is closed
+  # with DOQ_NO_ERROR (0x0). Update the numbers here when the constants change.
+  run python3 test/dotdoh_query.py doqpipeline 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP" 1200 8
+  assert_output --regexp '^answered 110[0-8] reset 0 closed 0$'
+}
+
+@test "dotdoh-server: a retiring DoQ connection answers the queries queued meanwhile" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 127.0.0.36 asks 1084 queries on one connection, opens 15 streams that never
+  # deliver their query and asks one more query, the 1100th stream taken
+  # (DOQ_MAX_CONN_STREAMS + DOQ_PEER_MAX_STREAMS), so the connection retires.
+  # 8 more queries wait while the 15 streams hold their slots until their read
+  # deadline (DOQ_READ_TIMEOUT_S) and are answered after that, before the
+  # connection is closed with DOQ_NO_ERROR (0x0). None is answered at once,
+  # which a connection that retired one stream too late would do. Update the
+  # numbers here when these constants change.
+  run python3 test/dotdoh_query.py doqdrain 127.0.0.1 853 "$DOMAIN" 127.0.0.36 "$EXPECT_IP" 1100
+  assert_output "last answered True, 8 queued: 0 answered at once, 8 before the close, closed 0"
+}
+
+@test "dotdoh-server: a retiring DoQ connection answers the queries queued when it retired" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 127.0.0.39 asks 1084 queries on one connection and opens 15 streams that
+  # never deliver their query, which leaves one stream slot of its address
+  # free. Then it asks 30 queries in one datagram: the first is the 1100th
+  # stream taken, so the connection retires, and the other 29 were queued
+  # before that. They wait for the held streams to reach their read deadline
+  # and are answered before the connection is closed with DOQ_NO_ERROR (0x0).
+  # Update the numbers here when these constants change.
+  run python3 test/dotdoh_query.py doqretirequeued 127.0.0.1 853 "$DOMAIN" 127.0.0.39 "$EXPECT_IP" 1100 30
+  assert_output "answered 30 of 30, closed 0"
+}
+
+@test "dotdoh-server: a retiring DoQ connection is closed once more queries queue than it takes" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 127.0.0.37 asks 1084 queries on one connection and opens 16 streams that
+  # never deliver their query, the 1100th stream taken, so the connection
+  # retires while the 16 hold every slot of its address until their read
+  # deadline (DOQ_READ_TIMEOUT_S). Then it asks 17 queries at once, one more
+  # than may queue after a retirement (DOQ_MAX_STREAMS_PER_SOURCE), and the
+  # connection is closed with DOQ_NO_ERROR (0x0) right away, long before that
+  # deadline. Update the numbers here when these constants change.
+  run python3 test/dotdoh_query.py doqretireflood 127.0.0.1 853 "$DOMAIN" 127.0.0.37 1100 17
+  assert_output "closed 0"
+}
+
 @test "dotdoh-server: DoQ resets the stream of a query it cannot attribute" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   # RFC 9250 Sec. 4.3.2: DOQ_INTERNAL_ERROR (0x1), not DOQ_NO_ERROR
   run python3 test/dotdoh_query.py doqerror 127.0.0.1 853 unattributable "$CLIENT" reset:1
   assert_output "OK"
+}
+
+@test "dotdoh-server: DoQ closes a connection beyond the per-source connection cap" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 127.0.0.11 opens 16 connections (DOQ_MAX_CONNS_PER_IP), which all stay
+  # open, and a 17th, which is refused with DOQ_EXCESSIVE_LOAD (0x4). The
+  # refused connection is kept until its handshake is complete, so the close
+  # goes out in a 1-RTT packet that carries the DoQ code; an Initial-level close
+  # would arrive as APPLICATION_ERROR (0xc) or not be readable at all.
+  run python3 test/dotdoh_query.py doqrefused 127.0.0.1 853 127.0.0.11 16
+  assert_output "kept 16 open, closed 4"
+}
+
+@test "dotdoh-server: DoQ closes a connection beyond the listener's connection cap" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 127.0.0.25 to 127.0.0.28 open 16 connections each, all 64 of the listener
+  # (DOQ_MAX_CONNS), which all stay open, and 127.0.0.29 opens one more, which
+  # is refused with DOQ_EXCESSIVE_LOAD (0x4). Update the numbers here when
+  # these constants change.
+  run python3 test/dotdoh_query.py doqrefused 127.0.0.1 853 \
+    127.0.0.25,127.0.0.26,127.0.0.27,127.0.0.28 16 127.0.0.29
+  assert_output "kept 64 open, closed 4"
 }
 
 @test "dotdoh-server: a DoQ query over IPv6 resolves" {
@@ -745,4 +1115,87 @@ setup_file() {
   done
   echo "dnsmasq TCP workers: before=${before} after=${after}"
   [[ "$after" -le "$((before + 2))" ]]
+}
+
+@test "dotdoh-server: DoQ binds UDP port 853 again after a certificate change while a TCP worker is alive" {
+  # dnsmasq forks a worker for every TCP DNS connection. If the worker keeps a
+  # copy of the DoQ sockets, rebinding them after a certificate change fails
+  local log_off holder i
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  log_off=$(stat -c%s /var/log/pihole/FTL.log)
+  python3 -c 'import socket, struct, time
+c = socket.create_connection(("127.0.0.1", 53), timeout=5)
+q = struct.pack("!HHHHHH", 1, 0x100, 1, 0, 0, 0) + b"\x02pi\x04hole\x00" + struct.pack("!HH", 1, 1)
+c.sendall(struct.pack("!H", len(q)) + q); c.recv(4096); time.sleep(120)' &
+  holder=$!
+  sleep 1
+  touch /etc/pihole/test.pem
+  # The DoQ server checks the certificate once a minute
+  for i in $(seq 1 75); do
+    tail -c +"$((log_off + 1))" /var/log/pihole/FTL.log | grep -q -E "reloaded DoQ certificate|DoQ could not rebind" && break
+    sleep 1
+  done
+  kill "$holder"
+  run bash -c "tail -c +$((log_off + 1)) /var/log/pihole/FTL.log | grep -E 'DoQ'"
+  printf "%s\n" "${lines[@]}"
+  assert_output --partial "reloaded DoQ certificate"
+  refute_output --partial "could not rebind"
+  run python3 test/dotdoh_query.py doq 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP"
+  assert_output "OK"
+}
+
+# Serve slow.ftl on port 5556, answering after 1.5 s and logging each name to $1.
+# Waits for an earlier server on the port to go away, exits after 40 s at most
+slow_upstream() {
+  local ready i
+  ready="${BATS_FILE_TMPDIR}/slow_upstream.$$.$RANDOM"
+  python3 test/dotdoh_query.py slowdns 5556 1500 "$ready" 40 "$1" >/dev/null 2>&1 3>&- &
+  for i in $(seq 1 300); do [[ -f "$ready" ]] && break; sleep 0.1; done
+}
+
+@test "dotdoh-server: DoH3 backlogs from several clients do not hold up another" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local slow elapsed
+  # Five clients with six slow names each keep all four resolvers busy for 11 s.
+  # Taking turns, the client after them waits two rounds of 1.5 s at most
+  slow_upstream "${BATS_FILE_TMPDIR}/fair.log"
+  slow=$!
+  run python3 test/dotdoh_query.py doh3fair 127.0.0.1 443 fair.slow.ftl 5 6 "$DOMAIN"
+  kill "$slow"
+  echo "$output"
+  [[ "$output" =~ ^last\ client\ 200\ after\ ([0-9]+)\.[0-9]+\ s,\ the\ others\ 30/30 ]]
+  elapsed="${BASH_REMATCH[1]}"
+  [[ "$elapsed" -lt 5 ]]
+}
+
+@test "dotdoh-server: DoH3 requests are not resolved once their connection is closed" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local slow log count
+  # Twelve slow names take three rounds of the four resolvers, only the first
+  # starts before the client goes away
+  log="${BATS_FILE_TMPDIR}/closed.log"
+  slow_upstream "$log"
+  slow=$!
+  run python3 test/dotdoh_query.py doh3abandon 127.0.0.1 443 closed.slow.ftl 12 close 3.5
+  kill "$slow"
+  assert_output "OK"
+  # Count names, dnsmasq may send a query upstream more than once
+  count=$(sort -u "$log" | grep -c "closed.slow.ftl")
+  echo "upstream got ${count} of 12"
+  [[ "$count" -le 4 ]]
+}
+
+@test "dotdoh-server: cancelled DoH3 requests are not resolved" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local slow log count
+  log="${BATS_FILE_TMPDIR}/cancelled.log"
+  slow_upstream "$log"
+  slow=$!
+  run python3 test/dotdoh_query.py doh3abandon 127.0.0.1 443 cancelled.slow.ftl 12 reset 3.5
+  kill "$slow"
+  assert_output "OK"
+  # Count names, dnsmasq may send a query upstream more than once
+  count=$(sort -u "$log" | grep -c "cancelled.slow.ftl")
+  echo "upstream got ${count} of 12"
+  [[ "$count" -le 4 ]]
 }
