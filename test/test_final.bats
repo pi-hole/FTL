@@ -1896,3 +1896,27 @@ three.rename.ftl|new-rename.ftl"
   printf "cursor, recordsTotal, rows: %s\n" "${reply}"
   assert_equal "${reply}" "[null,0,0]"
 }
+
+@test "A regex with ;reply=CNAME answers with its target" {
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "INSERT INTO domainlist (type, domain, enabled) VALUES (3, '\.cname-reply\.ftl\$;reply=CNAME,cname-target.invalid', 1);"
+  logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 30 $logsize_restart"
+  assert_success
+  for i in $(seq 1 30); do
+    if dig A cname-ready.ftl @127.0.0.1 +tries=1 +time=1 > /dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  reply=$(dig +noall +answer +tries=1 +time=5 A one.cname-reply.ftl @127.0.0.1 | awk '{print $4, $5}')
+
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill "$(cat /run/pihole-FTL.pid)" 2> /dev/null || true
+  ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_before}" > /dev/null || true
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "DELETE FROM domainlist WHERE domain = '\.cname-reply\.ftl\$;reply=CNAME,cname-target.invalid';"
+
+  printf "reply: %s\n" "${reply}"
+  assert_equal "${reply}" "CNAME cname-target.invalid."
+}
