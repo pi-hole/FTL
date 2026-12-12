@@ -268,6 +268,17 @@ static bool build_ptr_response(const uint8_t *query, const size_t query_len,
 	if(!dns_question_end(query, query_len, &question_end) || question_end + 12 >= response_size)
 		return false;
 
+	// FTL's queries carry RD as their only flag. Anything else means that
+	// struct DNS_HEADER does not match the wire format on this host (e.g.
+	// QR set instead of RD when the bit-field order is wrong), or that
+	// ngethostbyname() now sets other flags and this check needs updating
+	if(query[2] != 0x01 || query[3] != 0x00)
+	{
+		fprintf(stderr, "Unexpected query flags 0x%02x 0x%02x, expected 0x01 0x00\n",
+		        query[2], query[3]);
+		return false;
+	}
+
 	memset(response, 0, response_size);
 	memcpy(response, query, question_end);
 	response[2] = 0x81;
