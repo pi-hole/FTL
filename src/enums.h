@@ -316,6 +316,12 @@ enum temp_unit {
 	TEMP_UNIT_MAX
 } __attribute__ ((packed));
 
+enum tls_version {
+	TLS_VERSION_1_2 = 0,
+	TLS_VERSION_1_3,
+	TLS_VERSION_MAX
+} __attribute__ ((packed));
+
 enum edns_mode {
 	EDNS_MODE_NONE = 0,
 	EDNS_MODE_CODE,

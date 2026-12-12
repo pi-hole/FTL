@@ -245,6 +245,8 @@ const char * get_listeningMode_str(const enum listening_mode listeningMode) __at
 int get_listeningMode_val(const char *listeningMode) __attribute__ ((pure));
 const char * __attribute__ ((const)) get_temp_unit_str(const enum temp_unit temp_unit);
 int __attribute__ ((pure)) get_temp_unit_val(const char *temp_unit);
+const char * __attribute__ ((const)) get_tls_version_str(const enum tls_version tls_version);
+int __attribute__ ((pure)) get_tls_version_val(const char *tls_version);
 const char * __attribute__ ((const)) get_edns_mode_str(const enum edns_mode edns_mode);
 int __attribute__ ((pure)) get_edns_mode_val(const char *edns_mode);
 
