@@ -16,6 +16,6 @@ set(CMAKE_C_STANDARD 17)
 
 project(PIHOLE_FTL C)
 
-set(DNSMASQ_VERSION pi-hole-v2.93+42)
+set(DNSMASQ_VERSION pi-hole-v2.93+62)
 
 add_subdirectory(src)
