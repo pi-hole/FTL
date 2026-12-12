@@ -1500,11 +1500,12 @@ static int base32_decode(char *in, unsigned char *out)
 
 /* return non-zero if we can prove record _doesn't_ exist, 1 for matching NSEC, 2 for falls in a gap. */
 static int check_nsec3_coverage(struct dns_header *header, size_t plen, int digest_len, unsigned char *digest, int type,
-				char *workspace1, char *workspace2, unsigned char **nsecs, int nsec_count, int *nons, int name_labels)
+				char *workspace1, char *workspace2, unsigned char **nsecs, int nsec_count, int *nons,
+				int name_labels, int *has_optout)
 {
   int i, hash_len, salt_len, base32_len, rdlen, flags;
   unsigned char *p, *psave;
-
+ 
   for (i = 0; i < nsec_count; i++)
     if ((p = nsecs[i]))
       {
@@ -1529,6 +1530,9 @@ static int check_nsec3_coverage(struct dns_header *header, size_t plen, int dige
 	  {
 	    int rc = memcmp(workspace2, digest, digest_len);
 
+	    if (has_optout)
+	      *has_optout = flags & 0x01;
+	    
 	    if (rc == 0)
 	      {
 		/* We found an NSEC3 whose hashed name exactly matches the query, so
@@ -1609,7 +1613,8 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
   struct nettle_hash const *hash = NULL;
   char *closest_encloser, *next_closest, *wildcard;
   int local_nons, *nons;
-
+  int next_closest_has_optout = 0;
+  
   /* If our caller doesn't provide a return, we still need this variable. */
   if (!(nons = nonsp))
     nons = &local_nons;
@@ -1691,7 +1696,7 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
   if ((digest_len = hash_name(name, &digest, hash, salt, salt_len, iterations)) == 0)
     return DNSSEC_FAIL_NONSEC;
   
-  if (check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, nons, count_labels(name)) == 1)
+  if (check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, nons, count_labels(name), NULL) == 1)
     return 0;
 
   *nons = 1;
@@ -1754,7 +1759,7 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
   if ((digest_len = hash_name(next_closest, &digest, hash, salt, salt_len, iterations)) == 0)
     return DNSSEC_FAIL_NONSEC;
 
-  if (check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, nons, 1) != 2)
+  if (check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, nons, 1, &next_closest_has_optout) != 2)
     return DNSSEC_FAIL_NONSEC;
   
   /* Finally, check that there's no seat of wildcard synthesis */
@@ -1780,11 +1785,11 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
       if ((digest_len = hash_name(name, &digest, hash, salt, salt_len, iterations)) == 0)
 	return DNSSEC_FAIL_NONSEC;
       
-      if (!check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, NULL, 1))
+      if (!check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, NULL, 1, NULL))
 	return DNSSEC_FAIL_NONSEC;
     }
   
-  return 0;
+  return next_closest_has_optout ? DNSSEC_NSEC3_CEOPTOUT : 0;
 }
 
 /* returns 0 on success, or DNSSEC_FAIL_* value on failure. */
@@ -2427,7 +2432,7 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
 		     That's not a problem since if the RRsets later fail
 		     we'll return BOGUS then. */
 		  if (wild_offset != 0 &&
-		      ((rc_nsec = prove_non_existence(header, plen, keyname, name, type1, class1, wild_offset, NULL, NULL, validate_counter))) != 0)
+		      ((rc_nsec = (~DNSSEC_NSEC3_CEOPTOUT & prove_non_existence(header, plen, keyname, name, type1, class1, wild_offset, NULL, NULL, validate_counter)))) != 0)
 		    return  (rc_nsec & DNSSEC_FAIL_WORK) ? STAT_ABANDONED : (STAT_BOGUS | rc_nsec);
 
 		  rc = STAT_SECURE;
@@ -2456,7 +2461,9 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
      something down the CNAME list doesn't validate or doesn't exist.
      Note that prim_ok is only valid when neganswer is true, ie either
      the answer is the requested record or it's a CNAME that ends
-     in a missing answer or an unsigned zone.
+     in a missing answer or an unsigned zone. We also use this to tell
+     our caller that the DS record validated as non-existent when the
+     proof is such that the AD bit should not be set in the reply.
   */
   if (prim_ok)
     *prim_ok = !targets[0];
@@ -2484,9 +2491,19 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
 		if (class)
 		  *class = qclass; /* Class for NEED_DS or NEED_KEY */
 		return rc;
-	      } 
-	    
-	    return STAT_BOGUS | rc_nsec; /* signed zone, no NSECs */
+	      }
+
+	    /* RFC 5155 para 9.2 */
+	     if (rc_nsec == DNSSEC_NSEC3_CEOPTOUT)
+	       {
+		 secure = STAT_INSECURE;
+		 /* Return an answer with AD=0, but still use this
+		    to prove that DS doesn't exist during validation. */
+		 if (prim_ok)
+		   *prim_ok = 1;
+	       }
+ 	     else 
+	      return STAT_BOGUS | rc_nsec; /* signed zone, no NSECs */
 	  }
       }
   
