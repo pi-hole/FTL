@@ -810,9 +810,58 @@ bool validate_webroot(union conf_value *val, const char *key, char err[VALIDATOR
 	return webroot_confined(key, val->s, norm, &nlen, real, &rlen, err);
 }
 
+// Back-references and TRE's approximate matching let a crafted pattern make the
+// matcher work exponentially long, and filters are matched under the SHM lock.
+// Filters need neither, so name the first one found, or return NULL
+const char *filter_regex_unsupported(const char *regex)
+{
+	for(const char *p = regex; *p != '\0'; p++)
+	{
+		if(*p == '\\')
+		{
+			if(p[1] >= '1' && p[1] <= '9')
+				return "back-references are not supported";
+			if(p[1] != '\0')
+				p++;
+			continue;
+		}
+		if(*p == '[')
+		{
+			// Skip a bracket expression, its contents are literal
+			p++;
+			if(*p == '^')
+				p++;
+			if(*p == ']')
+				p++;
+			while(*p != '\0' && *p != ']')
+				p++;
+			if(*p == '\0')
+				break;
+			continue;
+		}
+		if(*p == '{')
+		{
+			// A repetition only holds numbers and a comma, TRE's
+			// approximate matching adds ~, +, -, # and <
+			for(const char *q = p + 1; *q != '\0' && *q != '}'; q++)
+				if(*q == '~' || *q == '+' || *q == '-' || *q == '#' || *q == '<')
+					return "approximate matching is not supported";
+		}
+	}
+
+	return NULL;
+}
+
 // Validate a single regular expression
 static bool validate_regex(const char *regex, char err[VALIDATOR_ERRBUF_LEN])
 {
+	const char *unsupported = filter_regex_unsupported(regex);
+	if(unsupported != NULL)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", unsupported);
+		return false;
+	}
+
 	// Compile regex
 	regex_t preg = { 0 };
 	const int ret = regcomp(&preg, regex, REG_EXTENDED);

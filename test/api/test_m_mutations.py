@@ -361,6 +361,23 @@ class TestConfigStringEscaping:
 # other tests)
 # ---------------------------------------------------------------------------
 
+class TestFilterRegexValidation:
+
+    @pytest.mark.parametrize("key", ["excludeDomains", "excludeClients"])
+    @pytest.mark.parametrize("regex,reason", [
+        ("(a|a)*\\1", "back-references are not supported"),
+        ("ads{~1}", "approximate matching is not supported"),
+        ("ads{1,2#1}", "approximate matching is not supported"),
+    ])
+    def test_unsupported_filter_regex_is_rejected(self, api_session, key, regex, reason):
+        """Filters are matched under the SHM lock, a pattern that can make the
+        matcher work exponentially long is refused when it is set."""
+        payload = {"config": {"webserver": {"api": {key: [regex]}}}}
+        r = api_session.patch(f"{FTL_URL}/api/config?restart=false", json=payload, timeout=10)
+        assert r.status_code == 400, f"{regex!r}: {r.status_code} {r.text}"
+        assert reason in r.text, r.text
+
+
 class TestDeleteNetworkDevice:
 
     def test_delete_nonexistent_device_returns_404(self, api_session):
