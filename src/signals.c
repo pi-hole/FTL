@@ -1712,7 +1712,12 @@ void request_restart(const char *reason)
 	if(config.misc.restart_delay.v.ui == 0 || now < 0)
 	{
 		// Collecting is either disabled or impossible without a clock we
-		// can trust, so fall back to restarting right away
+		// can trust, so fall back to restarting right away. That covers a
+		// change still waiting from before, too
+		pthread_mutex_lock(&restart_lock);
+		restart_first_request = restart_last_request = 0;
+		restart_reason = NULL;
+		pthread_mutex_unlock(&restart_lock);
 		restart_ftl(reason);
 		return;
 	}
