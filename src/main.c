@@ -159,8 +159,9 @@ int main (int argc, char *argv[])
 	// prints is behind DEBUG_CAPS, but the warnings about the ones FTL needs
 	// and does not have are not, and they are the reason to run this at all:
 	// hiding them behind a debug flag means nobody sees them until they
-	// already suspect the problem
-	check_capabilities();
+	// already suspect the problem. The database is not ready yet, the first
+	// reload repeats the check for the web interface
+	check_capabilities(false);
 
 	// Initialize pseudo-random number generator
 	srand(time(NULL) + getpid());

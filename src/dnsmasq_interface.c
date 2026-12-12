@@ -2840,7 +2840,7 @@ void FTL_dnsmasq_reload(void)
 
 	// Re-check capabilities: what FTL needs depends on the configuration,
 	// so this has to see the config the reload just installed
-	check_capabilities();
+	check_capabilities(true);
 
 	// Report blocking mode
 	log_info("Blocking status is %s", get_blocking_status_str(get_blockingstatus()));
