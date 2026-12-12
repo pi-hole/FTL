@@ -50,11 +50,23 @@ bool get_secure_randomness(uint8_t *buffer, const size_t length)
 }
 
 
+// Collect the errors and warnings of one lookup so the wire-format tests
+// below can check what the resolver reported
+static char last_log[1024] = { 0 };
+
 void _FTL_log(const int priority, const enum debug_flag flag, const char *format, ...)
 {
-	(void)priority;
 	(void)flag;
-	(void)format;
+	if(priority != LOG_ERR && priority != LOG_WARNING)
+		return;
+	const size_t used = strlen(last_log);
+	if(used > 0 && used + 3 < sizeof(last_log))
+		strcat(last_log, " | ");
+	const size_t start = strlen(last_log);
+	va_list args;
+	va_start(args, format);
+	vsnprintf(last_log + start, sizeof(last_log) - start, format, args);
+	va_end(args);
 }
 
 char *escape_string(const char *input)
@@ -408,6 +420,163 @@ static bool check_invalid_answer(const int client_sock, const int server_sock,
 	       last_warning_pos == (unsigned int)expect_pos;
 }
 
+struct raw_answer_context {
+	int sock;
+	const uint8_t *answers; // Answer section, appended to the echoed question
+	size_t answers_len;
+	uint16_t ancount;
+};
+
+// Reply with a hand-built answer section, so the tests can send any wire
+// format a server might, including compression pointers and label bytes a
+// well-behaved encoder would never produce
+static void *serve_raw_answer(void *arg)
+{
+	const struct raw_answer_context *ctx = arg;
+	uint8_t query[512] = { 0 };
+	uint8_t response[1024] = { 0 };
+	struct sockaddr_in client = { 0 };
+	socklen_t client_len = sizeof(client);
+
+	const ssize_t len = recvfrom(ctx->sock, query, sizeof(query), 0,
+	                             (struct sockaddr *)&client, &client_len);
+	size_t question_end = 0;
+	if(len <= 0 || !dns_question_end(query, (size_t)len, &question_end) ||
+	   question_end + ctx->answers_len > sizeof(response))
+		return NULL;
+
+	memcpy(response, query, question_end);
+	response[2] = 0x81;
+	response[3] = 0x80;
+	response[6] = (uint8_t)(ctx->ancount >> 8);
+	response[7] = (uint8_t)(ctx->ancount & 0xffu);
+	memcpy(response + question_end, ctx->answers, ctx->answers_len);
+	sendto(ctx->sock, response, question_end + ctx->answers_len, 0,
+	       (const struct sockaddr *)&client, client_len);
+
+	return NULL;
+}
+
+// Append a resource record to an answer section. The owner name is a
+// pointer to the question name, which always starts at offset 12
+static size_t add_rr(uint8_t *out, size_t pos, const uint16_t type,
+                     const uint8_t *rdata, const uint16_t rdlen)
+{
+	const uint8_t rr[12] = { 0xc0, 0x0c, (uint8_t)(type >> 8), (uint8_t)type,
+	                         0x00, DNS_CLASS_IN, 0x00, 0x00, 0x00, 0x00,
+	                         (uint8_t)(rdlen >> 8), (uint8_t)rdlen };
+	memcpy(out + pos, rr, sizeof(rr));
+	memcpy(out + pos + sizeof(rr), rdata, rdlen);
+	return pos + sizeof(rr) + rdlen;
+}
+
+// Resolve addr against a hand-built answer section and compare the outcome:
+// expect_host is the name the resolver must return ("" for none) and
+// expect_log, if not NULL, a substring the last error or warning must contain
+static bool check_raw_answer(const int client_sock, const int server_sock,
+                             const char *label, const char *addr,
+                             const uint8_t *answers, const size_t answers_len,
+                             const uint16_t ancount, const char *expect_host,
+                             const char *expect_log)
+{
+	struct raw_answer_context ctx = { .sock = server_sock, .answers = answers,
+	                                  .answers_len = answers_len, .ancount = ancount };
+	pthread_t thread;
+	if(pthread_create(&thread, NULL, serve_raw_answer, &ctx) != 0)
+		return false;
+
+	last_log[0] = '\0';
+	char host[TEST_MAXDOMAINLEN] = { 0 };
+	bool truncated = false;
+	resolveHostname(client_sock, false, host, addr, true, &truncated);
+	pthread_join(thread, NULL);
+
+	const bool host_ok = strcmp(host, expect_host) == 0;
+	const bool log_ok = expect_log == NULL || strstr(last_log, expect_log) != NULL;
+	printf("WIRE_FORMAT %s: host=\"%s\" log=\"%s\" %s\n", label, host, last_log,
+	       host_ok && log_ok ? "PASS" : "FAIL");
+	return host_ok && log_ok;
+}
+
+// Wire-format cases for nameFromDNS(). Each one is a reply a server may
+// legitimately send, or a malformed one that must be rejected rather than
+// turned into a host name
+static bool check_wire_format(const int client_sock, const int server_sock)
+{
+	bool ok = true;
+	uint8_t an[1024] = { 0 };
+	size_t len = 0;
+
+	// A label byte of 0xC0 or more is data, not a compression pointer.
+	// "j\xC3\xB6rg.example" (UTF-8 from a router's DHCP name) must be
+	// decoded in full and then rejected by the host name check, not end
+	// in "DNS compression pointer out of bounds: 950"
+	static const uint8_t utf8[] = { 5, 'j', 0xc3, 0xb6, 'r', 'g', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0 };
+	len = add_rr(an, 0, DNS_TYPE_PTR, utf8, sizeof(utf8));
+	ok &= check_raw_answer(client_sock, server_sock, "label byte >= 0xC0", "192.0.2.20",
+	                       an, len, 1, "", "j\xC3\xB6rg.example\") is invalid");
+
+	// A compression pointer may refer to any earlier offset of the message,
+	// including those past byte 255. The first answer is not a valid host
+	// name, so the resolver moves on to the second, whose name continues
+	// at a suffix of the first one at offset 300 or so
+	static const uint8_t pad[] = { 'x', '!', 'x' };
+	uint8_t first[256] = { 0 };
+	size_t f = 0;
+	for(unsigned int l = 0; l < 4; l++)
+	{
+		first[f++] = 60;
+		for(unsigned int c = 0; c < 60; c++)
+			first[f++] = pad[c % sizeof(pad)];
+	}
+	const size_t suffix_in_rdata = f;
+	static const uint8_t example[] = { 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0 };
+	memcpy(first + f, example, sizeof(example));
+	f += sizeof(example);
+	len = add_rr(an, 0, DNS_TYPE_PTR, first, (uint16_t)f);
+	// 12-byte header plus the question "21.2.0.192.in-addr.arpa" (25 bytes
+	// plus 4 for type and class) plus the 12-byte record header
+	const size_t suffix_offset = 12 + 25 + 4 + 12 + suffix_in_rdata;
+	const uint8_t second[] = { 6, 'h', 'o', 's', 't', '-', 'b',
+	                           (uint8_t)(0xc0 | (suffix_offset >> 8)), (uint8_t)(suffix_offset & 0xffu) };
+	len = add_rr(an, len, DNS_TYPE_PTR, second, sizeof(second));
+	ok &= check_raw_answer(client_sock, server_sock, "pointer past byte 255", "192.0.2.21",
+	                       an, len, 2, "host-b.example", NULL);
+
+	// RDLENGTH, not the decoded name, says where a record ends. A TXT
+	// record ahead of the PTR must be skipped as a whole
+	static const uint8_t txt[] = { 3, 'a', 'b', 'c', 3, 'd', 'e', 'f' };
+	static const uint8_t ptr[] = { 6, 'h', 'o', 's', 't', '-', 'c', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0 };
+	len = add_rr(an, 0, 16, txt, sizeof(txt));
+	len = add_rr(an, len, DNS_TYPE_PTR, ptr, sizeof(ptr));
+	ok &= check_raw_answer(client_sock, server_sock, "RDLENGTH skips non-PTR", "192.0.2.22",
+	                       an, len, 2, "host-c.example", NULL);
+
+	// RDATA holding eight raw bytes of a 64-bit pointer instead of a name.
+	// The first byte reads as a label length of 32 that runs past RDLENGTH,
+	// so this must be rejected instead of logged as "\xB6]\x16\xA6U"
+	static const uint8_t raw_ptr[] = { 0x20, 0xb6, 0x5d, 0x16, 0xa6, 0x55, 0x00, 0x00 };
+	len = add_rr(an, 0, DNS_TYPE_PTR, raw_ptr, sizeof(raw_ptr));
+	ok &= check_raw_answer(client_sock, server_sock, "label past RDLENGTH", "192.0.2.23",
+	                       an, len, 1, "", "malformed");
+
+	// The same with a first byte of 0xC6: a pointer to offset 1588, past
+	// the end of this short message
+	static const uint8_t raw_ptr2[] = { 0xc6, 0x34, 0x16, 0x16, 0xa6, 0x55, 0x00, 0x00 };
+	len = add_rr(an, 0, DNS_TYPE_PTR, raw_ptr2, sizeof(raw_ptr2));
+	ok &= check_raw_answer(client_sock, server_sock, "pointer past message end", "192.0.2.24",
+	                       an, len, 1, "", "out of bounds: 1588");
+
+	// A pointer to itself must not loop
+	const size_t self_offset = 12 + 25 + 4 + 12;
+	const uint8_t self[] = { (uint8_t)(0xc0 | (self_offset >> 8)), (uint8_t)(self_offset & 0xffu) };
+	len = add_rr(an, 0, DNS_TYPE_PTR, self, sizeof(self));
+	ok &= check_raw_answer(client_sock, server_sock, "self pointer", "192.0.2.25",
+	                       an, len, 1, "", "out of bounds");
+
+	return ok;
+}
+
 int main(void)
 {
 	int server_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -516,6 +685,9 @@ int main(void)
 		invalid_ok = false;
 	printf("HOSTNAME_WARNING_POSITION=%s\n", invalid_ok ? "PASS" : "FAIL");
 
+	const bool wire_ok = check_wire_format(client_sock, server_sock);
+	printf("WIRE_FORMAT=%s\n", wire_ok ? "PASS" : "FAIL");
+
 	close(client_sock);
 	close(server_sock);
 
@@ -523,7 +695,7 @@ int main(void)
 	printf("SECOND_LOOKUP_RESULT=%s\n", second_ok ? host_b : "<failed>");
 	printf("SERVER_SEQUENCE=%s\n", ctx.success ? "PASS" : "FAIL");
 
-	if(first_ok || !second_ok || !ctx.success || strcmp(host_b, "answer-b.example") != 0 || !invalid_ok)
+	if(first_ok || !second_ok || !ctx.success || strcmp(host_b, "answer-b.example") != 0 || !invalid_ok || !wire_ok)
 	{
 		printf("PTR_RESPONSE_REGRESSION=FAIL\n");
 		return EXIT_FAILURE;
