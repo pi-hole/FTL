@@ -71,6 +71,13 @@ setup() {
   assert_line --index 1 ""
 }
 
+@test "libcurl options as expected" {
+  run bash -c './pihole-FTL -vv | grep -A3 " libcurl "'
+  assert_line --index 1 --regexp '^Version:         [0-9]+\.[0-9]+\.[0-9]+$'
+  assert_line --index 2 --regexp '^TLS backend:     OpenSSL/'
+  assert_line --index 3 "Features:        libz: Yes, HTTP/2: Yes, HTTP/3: No, IPv6: Yes, Async DNS: Yes"
+}
+
 @test "Initial blocking status is enabled" {
   run bash -c 'grep -c "Blocking status is enabled" /var/log/pihole/FTL.log'
   refute_line --index 0 "0"
@@ -2801,6 +2808,23 @@ EOF
 @test "Redirect port answers 308 to the TLS port" {
   run bash -c 'curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "http://127.0.0.1:8081/admin/x%20y?a=1"'
   assert_output "308 https://pi.hole/admin/x%20y?a=1"
+}
+
+@test "An HTTP/2 client that leaves right after the handshake is no warning" {
+  # Gone before the first poll, as a client with a wrong certificate pin is
+  before=$(grep -c "terminator_h2_serve" /var/log/pihole/FTL.log || true)
+  run python3 -c 'import socket, ssl
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+c.check_hostname = False
+c.verify_mode = ssl.CERT_NONE
+c.set_alpn_protocols(["h2"])
+s = c.wrap_socket(socket.create_connection(("127.0.0.1", 443)))
+print(s.selected_alpn_protocol())
+s.close()'
+  assert_output "h2"
+  sleep 1
+  run bash -c 'grep -c "terminator_h2_serve" /var/log/pihole/FTL.log'
+  assert_output "${before}"
 }
 
 @test "Gravity: API write waits for a concurrent reader instead of failing" {
