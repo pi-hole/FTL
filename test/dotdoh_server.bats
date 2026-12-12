@@ -362,6 +362,15 @@ print(q[0]["status"] if q else "-")' "$out"
   assert_output "OK"
 }
 
+@test "dotdoh-server: HTTP/3 completes a handshake whose ClientHello spans two Initial packets" {
+  # An X25519MLKEM768 key share does not fit into one Initial packet, so the
+  # connection is accepted before the client's transport parameters arrive
+  openssl s_client -help 2>&1 | grep -q -- '-quic' || skip "openssl CLI without QUIC"
+  run bash -c 'timeout 10 openssl s_client -quic -alpn h3 -connect 127.0.0.1:443 -servername pi.hole -groups X25519MLKEM768 </dev/null 2>&1'
+  assert_output --partial "Protocol: QUICv1"
+  assert_output --partial "ALPN protocol: h3"
+}
+
 @test "dotdoh-server: the DoT listener presents the expected certificate" {
   # The DoH curl cases validate the full chain against the test CA; over DoT the
   # keyUsage-less test CA is rejected by OpenSSL >= 4.0, so we assert the listener
