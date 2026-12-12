@@ -168,6 +168,11 @@ wait_for_blocking() {
   # FTL is frozen until the restart is due and the stop is pending, so the
   # housekeeping thread meets both in the same round
   local pid before
+  # The test before restarts FTL, which takes a while on slow runners
+  for _ in $(seq 1 150); do
+    curl -s -o /dev/null --max-time 2 "${FTL_URL}/api/auth" && break
+    sleep 0.2
+  done
   pid=$(cat /run/pihole-FTL.pid)
   curl -s -o /dev/null -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config"
   before=$(stat -c%s "$FTL_LOG")
