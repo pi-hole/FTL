@@ -2390,11 +2390,9 @@ char *querystr(char *desc, unsigned short type)
 	break;
       }
 
+  len += 2; /* braces or angle brackets */
   if (desc)
-    {
-       len += 2; /* braces */
-       len += strlen(desc);
-    }
+    len += strlen(desc);
   len++; /* terminator */
 
   if (!expand_buf(&buff, len))
