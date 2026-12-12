@@ -1760,13 +1760,19 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
   /* Finally, check that there's no seat of wildcard synthesis */
   if (wild_offset == 0 && *nons)
     {
-      if (!(wildcard = strchr(next_closest, '.')) || wildcard == next_closest)
-	return DNSSEC_FAIL_NONSEC;
-      
-      wildcard--;
-      *wildcard = '*';
-      /* move our name to the start of the buffer to avoid pathalogical cases over-running the end in to_wire(). */
-      memmove(name, wildcard, strlen(wildcard) + 1);
+      if ((wildcard = strchr(next_closest, '.')))
+	{
+	  if (wildcard == next_closest)
+	    return DNSSEC_FAIL_NONSEC;
+
+	  wildcard--;
+	  *wildcard = '*';
+	  /* move our name to the start of the buffer to avoid pathalogical cases over-running the end in to_wire(). */
+	  memmove(name, wildcard, strlen(wildcard) + 1);
+	}
+      else
+	/* closest encloser is the root, so the wildcard is "*" */
+	strcpy(name, "*");
       
       if (dec_counter(validate_counter, NULL))
 	return DNSSEC_FAIL_WORK;
@@ -1925,7 +1931,11 @@ static int prove_non_existence(struct dns_header *header, size_t plen, char *key
 		{
 		  if (labels > signer_labels)
 		    {
+		      /* Deeper zone: discard the NSEC/NSEC3s collected so far.
+			 The labels pointer for this record was stored at the old
+			 index, so move it down with the record. */
 		      signer_labels = labels;
+		      rrsig_labels[0] = rrsig_labels[nsecs_found];
 		      nsecs_found = 0;
 		    }
 		  nsecset[nsecs_found++] = pstart;
