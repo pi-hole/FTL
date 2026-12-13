@@ -1618,6 +1618,12 @@ except socket.timeout:
   assert_output "free"
 }
 
+@test "A config backup gets the mode of the original file" {
+  # Both PATCHes above went through the running FTL, the restore copied the
+  # file written for the first one into config_backups/
+  assert_equal "$(stat -c '%a' /etc/pihole/config_backups/pihole.toml.1)" "$(stat -c '%a' /etc/pihole/pihole.toml)"
+}
+
 @test "Pi-hole uses dns.reply.host.IPv4/6 replies inside CNAME chains" {
   run bash -c "dig A pihole.mydomain.net +short @127.0.0.1"
   assert_line --index 0 "pi.hole."
@@ -1849,6 +1855,49 @@ except socket.timeout:
   run bash -c './pihole-FTL --config dns.revServers "abc"'
   assert_line --index 0 'Config setting dns.revServers is invalid: not valid JSON, error at: abc'
   assert_failure 2
+}
+
+@test "CLI UINT16 validation accepts valid decimal values" {
+  for key in dns.port webserver.api.max_sessions webserver.api.maxClients; do
+    run ./pihole-FTL --config "$key"
+    assert_success
+    before="$output"
+
+    for value in 0 1 53 65534 65535 00053 +53 ' 53 '; do
+      echo "Testing $key with valid value '$value'"
+      case "$value" in
+        00053|+53|' 53 ') expected=53 ;;
+        *) expected="$value" ;;
+      esac
+
+      run ./pihole-FTL --config -t "$key" "$value"
+      assert_success
+      assert_equal "${lines[-1]}" "$expected"
+    done
+
+    run ./pihole-FTL --config "$key"
+    assert_success
+    assert_output "$before"
+  done
+}
+
+@test "CLI UINT16 setters reject invalid values without changing configuration" {
+  for key in webserver.api.maxClients webserver.api.max_sessions dns.port; do
+    run ./pihole-FTL --config "$key"
+    assert_success
+    before="$output"
+
+    for value in 65536 65537 65589 4294967296 18446744073709551616 -1 -0 53abc '53 54' 53.5 0x35 '' true; do
+      echo "Testing $key setter with invalid value '$value'"
+      run ./pihole-FTL --config "$key" "$value"
+      assert_failure 2
+      assert_line --index 0 "Config setting $key is invalid, allowed options are: unsigned integer (16 bit)"
+
+      run ./pihole-FTL --config "$key"
+      assert_success
+      assert_output "$before"
+    done
+  done
 }
 
 @test "An empty files.database is rejected" {

@@ -211,7 +211,10 @@ int main (int argc, char *argv[])
 			sleepms(100);
 	}
 
-	log_info("Shutting down (exit code %d, jmpret %d)", exit_code, jmpret);
+	// Decided once, so the messages, cleanup() and the restart below agree
+	const int code = decide_exit_code();
+
+	log_info("Shutting down (exit code %d, jmpret %d)", code, jmpret);
 	// Extra grace time is needed as dnsmasq script-helpers and the API may not
 	// be terminating immediately
 	sleepms(250);
@@ -239,11 +242,13 @@ int main (int argc, char *argv[])
 		crash_watchdog_progress();
 	}
 
-	cleanup(exit_code);
+	cleanup(code);
 
 #ifndef FTL_EXIT_ON_RESTART
-	if(exit_code == RESTART_FTL_CODE)
+	if(code == RESTART_FTL_CODE)
 	{
+		pass_on_late_stop();
+
 		// A binary without file capabilities only keeps the ambient set
 		// across execvp(). All threads are gone and nothing else is
 		// executed from here, the restarted FTL withholds it again
@@ -256,5 +261,5 @@ int main (int argc, char *argv[])
 	}
 #endif
 
-	return exit_code;
+	return code;
 }
