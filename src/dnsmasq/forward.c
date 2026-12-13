@@ -99,8 +99,10 @@ int send_from(int fd, int nowild, char *packet, size_t len,
   if (errno != 0)
     {
 #ifdef HAVE_LINUX_NETWORK
-      /* If interface is still in DAD, EINVAL results - ignore that. */
-      if (errno != EINVAL)
+      /* If interface is still in DAD, EINVAL results - ignore that.
+	 Sending an IPv6 packet via an interface with only deprecated address(es)
+	 results in EACCESS, ignore that too. */
+      if (errno != EINVAL && errno != EACCES)
 	{
 	  /********** Pi-hole modification **********/
 	  FTL_connection_error("failed to send UDP reply", to, -1);
@@ -142,12 +144,16 @@ static void _log_query_mysockaddr(unsigned int flags, char *name, union mysockad
     }
 }
 
-static void server_send(struct server *server, int fd,
-			const void *header, size_t plen)
+/* Random sockets are connect()ed by random_sock(), the
+   shared sockets for a fixed source address or port are not. */
+ssize_t server_send(struct server *server, int fd,
+		    const void *header, size_t plen)
 {
-  while (retry_send(sendto(fd, header, plen, 0,
-			   &server->addr.sa,
-			   sa_len(&server->addr))));
+  if (server->sfd)
+    return sendto(fd, header, plen, 0,
+		  &server->addr.sa, sa_len(&server->addr));
+
+  return send(fd, header, plen, 0);
 }
 
 static int domain_no_rebind(char *domain)
@@ -548,9 +554,7 @@ static void forward_query(int udpfd, union mysockaddr *udpaddr,
 	  if (option_bool(OPT_CONNTRACK))
 	    set_outgoing_mark(forward, fd);
 #endif
-	  if (retry_send(sendto(fd, (char *)header, plen, 0,
-				&srv->addr.sa,
-				sa_len(&srv->addr))))
+	  if (retry_send(server_send(srv, fd, header, plen)))
 	    continue;
 	  
 	  if (errno == 0)
@@ -1136,7 +1140,7 @@ static void dnssec_validate(struct frec *forward, struct dns_header *header,
 		    set_outgoing_mark(orig, fd);
 #endif
 
-		  server_send(server, fd, header, nn);
+		  while(retry_send(server_send(server, fd, header, nn)));
 		  server->queries++;
 #ifdef HAVE_DUMPFILE
 		  dump_packet_udp(DUMP_SEC_QUERY, (void *)header, (size_t)nn, NULL, &server->addr, fd);
@@ -2998,6 +3002,8 @@ static int random_sock(struct server *s)
 
   if ((fd = socket(s->source_addr.sa.sa_family, SOCK_DGRAM, 0)) != -1)
     {
+      int connecterr = 0;
+     
       /* We need to set IPV6ONLY so we can use the same ports
 	 for IPv4 and IPV6, otherwise, in restriced port situations,
 	 we can end up with all our available ports in use for 
@@ -3005,27 +3011,40 @@ static int random_sock(struct server *s)
       if (s->source_addr.sa.sa_family == AF_INET6)
 	{
 	  int opt = 1;
-
+	  
 	  if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) == -1)
 	    {
 	      close(fd);
 	      return -1;
 	    }
 	}
-      
+
       if (local_bind(fd, &s->source_addr, s->interface, s->ifindex, 0))
-	return fd;
+	{
+	  if (connect(fd, &s->addr.sa, sa_len(&s->addr)) == -1)
+	    connecterr = 1;
+	  else
+	    return fd;
+	}
 
       /* don't log errors due to running out of available ports, we handle those. */
-      if (!sockaddr_isnull(&s->source_addr) || errno != EADDRINUSE)
+      if (connecterr || !sockaddr_isnull(&s->source_addr) || errno != EADDRINUSE)
 	{
-	  if (s->interface[0] == 0)
+	  char *mess;
+
+	  if (connecterr)
+	    mess = _("failed to connect server socket to %s: %s");
+	  else
+	    mess = _("failed to bind server socket to %s: %s");
+
+	  if (connecterr)
+	    (void)prettyprint_addr(&s->addr, daemon->addrbuff);
+	  else if (s->interface[0] == 0)
 	    (void)prettyprint_addr(&s->source_addr, daemon->addrbuff);
 	  else
 	    safe_strncpy(daemon->addrbuff, s->interface, ADDRSTRLEN);
 	  
-	  my_syslog(LOG_ERR, _("failed to bind server socket to %s: %s"),
-		    daemon->addrbuff, strerror(errno));
+	  my_syslog(LOG_ERR, mess, daemon->addrbuff, strerror(errno));
 	}
 	  
       close(fd);
@@ -3034,14 +3053,15 @@ static int random_sock(struct server *s)
   return -1;
 }
 
-/* compare source addresses and interface, serv2 can be null. */
+/* compare source/dest addresses and interface, serv2 can be null. */
 static int server_isequal(const struct server *serv1,
 			 const struct server *serv2)
 {
   return (serv2 &&
-    serv2->ifindex == serv1->ifindex &&
-    sockaddr_isequal(&serv2->source_addr, &serv1->source_addr) &&
-    strncmp(serv2->interface, serv1->interface, IF_NAMESIZE) == 0);
+	  serv2->ifindex == serv1->ifindex &&
+	  sockaddr_isequal(&serv2->source_addr, &serv1->source_addr) &&
+	  sockaddr_isequal(&serv2->addr, &serv1->addr) &&
+	  strncmp(serv2->interface, serv1->interface, IF_NAMESIZE) == 0);
 }
 
 /* fdlp points to chain of randomfds already in use by transaction.
@@ -3487,8 +3507,8 @@ static struct frec *lookup_frec(time_t now, char *target, int class, int rrtype,
 void resend_query(void)
 {
   if (daemon->srv_save)
-    server_send(daemon->srv_save, daemon->fd_save,
-		daemon->packet, daemon->packet_len);
+    while(retry_send(server_send(daemon->srv_save, daemon->fd_save,
+				 daemon->packet, daemon->packet_len)));
 }
 
 /* A server record is going away, remove references to it */
