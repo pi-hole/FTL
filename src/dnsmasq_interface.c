@@ -4010,6 +4010,14 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 	// Open the query database and prepare the import of the history
 	init_query_database();
 
+	// A dnsmasq that failed at startup never reaches its first reload, which
+	// stores the capability warnings, and its error came before the database
+	if(!dnsmasq_start)
+	{
+		log_startup_dnsmasq_fatal();
+		check_capabilities(true);
+	}
+
 	// Verify checksum of this binary early on to ensure that the binary is
 	// not corrupted and that the binary is not tampered with. We can only
 	// do this here as we need the database to be properly initialized

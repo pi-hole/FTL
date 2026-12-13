@@ -29,6 +29,8 @@
 #include "webserver/http-common.h"
 // GIT_HASH, FTL_ARCH
 #include "version.h"
+// forked
+#include "main.h"
 
 // Number of arguments in a variadic macro
 // Credit: https://stackoverflow.com/a/35693080/2087442
@@ -1635,6 +1637,10 @@ void log_hostname_warning(const char *ip, const char *name, const unsigned int p
 
 }
 
+// A dnsmasq that fails at startup does so before the database is initialized,
+// its error is kept for log_startup_dnsmasq_fatal()
+static char startup_dnsmasq_fatal[256] = "";
+
 void logg_fatal_dnsmasq_message(const char *message)
 {
 	// Create message
@@ -1644,9 +1650,18 @@ void logg_fatal_dnsmasq_message(const char *message)
 	// Log to FTL.log
 	log_crit("%s", buf);
 
-	// Log to database
-	add_message_no_args(DNSMASQ_CONFIG_MESSAGE, message);
+	// Log to database, or keep it until startup has initialized the database
+	if(forked)
+		add_message_no_args(DNSMASQ_CONFIG_MESSAGE, message);
+	else
+		snprintf(startup_dnsmasq_fatal, sizeof(startup_dnsmasq_fatal), "%s", message);
+}
 
+// Called once startup has initialized the database
+void log_startup_dnsmasq_fatal(void)
+{
+	if(startup_dnsmasq_fatal[0] != '\0')
+		add_message_no_args(DNSMASQ_CONFIG_MESSAGE, startup_dnsmasq_fatal);
 }
 
 void logg_rate_limit_message(const char *clientIP, const unsigned int rate_limit_count)

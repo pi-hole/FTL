@@ -723,6 +723,22 @@ first_start_stop() {
   assert_output "0"
 }
 
+@test "A dnsmasq failing at startup lists its error and the missing capability in the web interface" {
+  # Without CAP_NET_ADMIN, dnsmasq refuses to start the DHCP server
+  first_start_ftl "FTLCONF_dhcp_active=true FTLCONF_dhcp_start=10.99.0.10 FTLCONF_dhcp_end=10.99.0.20 FTLCONF_dhcp_router=10.99.0.1"
+  messages="$(curl -s -m 5 http://127.0.0.1:8097/api/info/messages | jq -r '.messages[] | "\(.type): \(.plain)"' || true)"
+  first_start_stop
+
+  printf "%s\n" "${messages}"
+  run grep -c -x "DNSMASQ_CONFIG: Error in dnsmasq configuration: process is missing required capability NET_ADMIN" <<< "${messages}"
+  assert_output "1"
+  run grep -c -x "CAPABILITY: Linux capability CAP_NET_ADMIN is not available, needed for ARP injection while acting as the DHCP server" <<< "${messages}"
+  assert_output "1"
+  # The error is not written before the database is initialized
+  run grep -c "SQLite3: cannot open file" "${first_start}/FTL.log"
+  assert_output "0"
+}
+
 @test "An empty files.log.dnsmasq is kept and no pihole.log is written" {
   # The log flush below deletes the queries of the last 24 hours
   for f in /etc/pihole/pihole-FTL.db /etc/pihole/pihole-FTL.db-wal /etc/pihole/pihole-FTL.db-shm; do
