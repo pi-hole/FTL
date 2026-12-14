@@ -1420,6 +1420,15 @@ except socket.timeout:
   assert_output "${expected}"
 }
 
+@test "Missing capabilities are listed in the web interface" {
+  # FTL runs with CAP_NET_BIND_SERVICE only, see test/run.sh
+  run bash -c "curl -s 127.0.0.1/api/info/messages | jq -r '.messages[] | select(.type == \"CAPABILITY\") | .plain'"
+  assert_success
+  assert_line "Linux capability CAP_CHOWN is not available, needed for taking ownership of the files FTL creates"
+  assert_line "Linux capability CAP_SYS_NICE is not available, needed for raising the process priority set in misc.nice"
+  refute_line --partial "CAP_NET_BIND_SERVICE"
+}
+
 @test "Message truncation is detected at exactly the buffer size" {
   # "dnsmasq: " + message renders to 1024 (truncated) and 1023 bytes (fits) in plain[1024]
   pad="$(head -c 999 /dev/zero | tr '\0' a)"
