@@ -2057,7 +2057,7 @@ static void check_dns_listeners(time_t now)
   
   for (i = 0; i < daemon->numrrand; i++)
     if (daemon->randomsocks[i].refcount != 0 && 
-	poll_check(daemon->randomsocks[i].fd, POLLIN))
+	poll_check(daemon->randomsocks[i].fd, POLLIN | POLLERR))
       {
 	reply_query(daemon->randomsocks[i].fd, now);
 	return;
@@ -2065,7 +2065,7 @@ static void check_dns_listeners(time_t now)
   
   /* Check overflow random sockets too. */
   for (rfl = daemon->rfl_poll; rfl; rfl = rfl->next)
-    if (poll_check(rfl->rfd->fd, POLLIN))
+    if (poll_check(rfl->rfd->fd, POLLIN | POLLERR))
       {
 	reply_query(rfl->rfd->fd, now);
 	return;
