@@ -1276,6 +1276,45 @@ static int check_type_bitmap(unsigned char *p, int type)
   return 0;
 }
   
+static int nsec_bitmap_has(unsigned char *p, int rdlen, int type)
+{
+  while (rdlen >= 2 && rdlen >= p[1] + 2)
+    {
+      if (check_type_bitmap(p, type))
+	return 1;
+      rdlen -= p[1] + 2;
+      p += p[1] + 2;
+    }
+
+  return 0;
+}
+
+static int nsec_is_cut(unsigned char *p, int rdlen)
+{
+  return nsec_bitmap_has(p, rdlen, T_DNAME) ||
+    (nsec_bitmap_has(p, rdlen, T_NS) && !nsec_bitmap_has(p, rdlen, T_SOA));
+}
+
+static int nsec_is_ancestor_cut(unsigned char *p, int rdlen, char *owner, char *name)
+{
+  return hostname_issubdomain(owner, name) == 1 && nsec_is_cut(p, rdlen);
+}
+
+static int nsec3_is_cut(unsigned char *p)
+{
+  unsigned char *psave;
+  int rdlen;
+
+  p += 8;
+  GETSHORT(rdlen, p);
+  psave = p;
+  p += 4;
+  p += *p + 1;
+  p += *p + 1;
+
+  return nsec_is_cut(p, rdlen - (p - psave));
+}
+
 /* returns 0 on success, or DNSSEC_FAIL_* value on failure. */
 static int prove_non_existence_nsec(struct dns_header *header, size_t plen, unsigned char **nsecs, unsigned char **labels, int nsec_count,
 				    char *workspace1_in, char *workspace2, char *name, int type, int *nons)
@@ -1344,6 +1383,9 @@ static int prove_non_existence_nsec(struct dns_header *header, size_t plen, unsi
 	      /* If we can prove that there's no NS record, return that information. */
 	      if (nons && check_type_bitmap(p, T_NS))
 		*nons = 0;
+
+	      if (type != T_DS && check_type_bitmap(p, T_NS) && !check_type_bitmap(p, T_SOA))
+		return DNSSEC_FAIL_NONSEC;
 	      
 	      /* NSEC with the same name as the RR we're testing, check
 		 that the type in question doesn't appear in the type map */
@@ -1375,13 +1417,15 @@ static int prove_non_existence_nsec(struct dns_header *header, size_t plen, unsi
 	{
 	  /* Normal case, name falls between NSEC name and next domain name,
 	     wrap around case, name falls between NSEC name (rc == -1) and end */
-	  if (hostname_cmp(workspace2, name) >= 0 || hostname_cmp(workspace1, workspace2) >= 0)
+	  if ((hostname_cmp(workspace2, name) >= 0 || hostname_cmp(workspace1, workspace2) >= 0) &&
+	      !nsec_is_ancestor_cut(p, rdlen, workspace1, name))
 	    return 0;
 	}
       else 
 	{
 	  /* wrap around case, name falls between start and next domain name */
-	  if (hostname_cmp(workspace1, workspace2) >= 0 && hostname_cmp(workspace2, name) >=0 )
+	  if (hostname_cmp(workspace1, workspace2) >= 0 && hostname_cmp(workspace2, name) >=0 &&
+	      !nsec_is_ancestor_cut(p, rdlen, workspace1, name))
 	    return 0;
 	}
     }
@@ -1454,13 +1498,14 @@ static int base32_decode(char *in, unsigned char *out)
   return p - out;
 }
 
-/* return 1 if we can prove record _doesn't_ exist */
+/* return non-zero if we can prove record _doesn't_ exist, 1 for matching NSEC, 2 for falls in a gap. */
 static int check_nsec3_coverage(struct dns_header *header, size_t plen, int digest_len, unsigned char *digest, int type,
-				char *workspace1, char *workspace2, unsigned char **nsecs, int nsec_count, int *nons, int name_labels)
+				char *workspace1, char *workspace2, unsigned char **nsecs, int nsec_count, int *nons,
+				int name_labels, int *has_optout)
 {
   int i, hash_len, salt_len, base32_len, rdlen, flags;
   unsigned char *p, *psave;
-
+ 
   for (i = 0; i < nsec_count; i++)
     if ((p = nsecs[i]))
       {
@@ -1485,6 +1530,9 @@ static int check_nsec3_coverage(struct dns_header *header, size_t plen, int dige
 	  {
 	    int rc = memcmp(workspace2, digest, digest_len);
 
+	    if (has_optout)
+	      *has_optout = flags & 0x01;
+	    
 	    if (rc == 0)
 	      {
 		/* We found an NSEC3 whose hashed name exactly matches the query, so
@@ -1502,6 +1550,9 @@ static int check_nsec3_coverage(struct dns_header *header, size_t plen, int dige
 		    /* If we can prove that there's no NS record, return that information. */
 		    if (nons && check_type_bitmap(p, T_NS))
 		      *nons = 0;
+
+		    if (type != T_DS && check_type_bitmap(p, T_NS) && !check_type_bitmap(p, T_SOA))
+		      return 0;
 
 		    /* Does the NSEC3 say our type exists? */
 		    if (check_type_bitmap(p, type))
@@ -1533,7 +1584,7 @@ static int check_nsec3_coverage(struct dns_header *header, size_t plen, int dige
 		    if ((flags & 0x01) && nons) /* opt out */
 		      *nons = 0;
 
-		    return 1;
+		    return 2;
 		  }
 	      }
 	    else 
@@ -1544,7 +1595,7 @@ static int check_nsec3_coverage(struct dns_header *header, size_t plen, int dige
 		    if ((flags & 0x01) && nons) /* opt out */
 		      *nons = 0;
 
-		    return 1;
+		    return 2;
 		  }
 	      }
 	  }
@@ -1555,15 +1606,20 @@ static int check_nsec3_coverage(struct dns_header *header, size_t plen, int dige
 
 /* returns 0 on success, or DNSSEC_FAIL_* value on failure. */
 static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, unsigned char **nsecs, int nsec_count, char *workspace1,
-				     char *workspace2, char *name, int type, int wild_offset, int *nons, int *validate_counter)
+				     char *workspace2, char *name, int type, int wild_offset, int *nonsp, int *validate_counter)
 {
   unsigned char *salt, *p, *digest;
   int digest_len, i, iterations, salt_len, base32_len, algo = 0;
   struct nettle_hash const *hash = NULL;
   char *closest_encloser, *next_closest, *wildcard;
+  int local_nons, *nons;
+  int next_closest_has_optout = 0;
   
-  if (nons)
-    *nons = 1;
+  /* If our caller doesn't provide a return, we still need this variable. */
+  if (!(nons = nonsp))
+    nons = &local_nons;
+  
+  *nons = 1;
   
   /* Look though the NSEC3 records to find the first one with 
      an algorithm we support.
@@ -1640,8 +1696,10 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
   if ((digest_len = hash_name(name, &digest, hash, salt, salt_len, iterations)) == 0)
     return DNSSEC_FAIL_NONSEC;
   
-  if (check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, nons, count_labels(name)))
+  if (check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, nons, count_labels(name), NULL) == 1)
     return 0;
+
+  *nons = 1;
 
   /* Can't find an NSEC3 which covers the name directly, we need the "closest encloser NSEC3" 
      or an answer inferred from a wildcard record. */
@@ -1677,11 +1735,19 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
 	  }
       
       if (i != nsec_count)
-	break;
+	{
+	  if (nsec3_is_cut(p))
+	    return DNSSEC_FAIL_NONSEC;
+	  break;
+	}
       
       next_closest = closest_encloser;
+
+      /* Only exit after trying the root, point to /000 at end of name, so that wildcard check above works. */
+      if (!(closest_encloser = strchr(closest_encloser, '.')) && *next_closest != 0)
+	for (closest_encloser = next_closest; *closest_encloser; closest_encloser++);
     }
-  while ((closest_encloser = strchr(closest_encloser, '.')));
+  while (closest_encloser);
   
   if (!closest_encloser || !next_closest)
     return DNSSEC_FAIL_NONSEC;
@@ -1693,19 +1759,25 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
   if ((digest_len = hash_name(next_closest, &digest, hash, salt, salt_len, iterations)) == 0)
     return DNSSEC_FAIL_NONSEC;
 
-  if (!check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, NULL, 1))
+  if (check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, nons, 1, &next_closest_has_optout) != 2)
     return DNSSEC_FAIL_NONSEC;
   
   /* Finally, check that there's no seat of wildcard synthesis */
-  if (wild_offset == 0)
+  if (wild_offset == 0 && *nons)
     {
-      if (!(wildcard = strchr(next_closest, '.')) || wildcard == next_closest)
-	return DNSSEC_FAIL_NONSEC;
-      
-      wildcard--;
-      *wildcard = '*';
-      /* move our name to the start of the buffer to avoid pathalogical cases over-running the end in to_wire(). */
-      memmove(name, wildcard, strlen(wildcard) + 1);
+      if ((wildcard = strchr(next_closest, '.')))
+	{
+	  if (wildcard == next_closest)
+	    return DNSSEC_FAIL_NONSEC;
+
+	  wildcard--;
+	  *wildcard = '*';
+	  /* move our name to the start of the buffer to avoid pathalogical cases over-running the end in to_wire(). */
+	  memmove(name, wildcard, strlen(wildcard) + 1);
+	}
+      else
+	/* closest encloser is the root, so the wildcard is "*" */
+	strcpy(name, "*");
       
       if (dec_counter(validate_counter, NULL))
 	return DNSSEC_FAIL_WORK;
@@ -1713,14 +1785,18 @@ static int prove_non_existence_nsec3(struct dns_header *header, size_t plen, uns
       if ((digest_len = hash_name(name, &digest, hash, salt, salt_len, iterations)) == 0)
 	return DNSSEC_FAIL_NONSEC;
       
-      if (!check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, NULL, 1))
+      if (!check_nsec3_coverage(header, plen, digest_len, digest, type, workspace1, workspace2, nsecs, nsec_count, NULL, 1, NULL))
 	return DNSSEC_FAIL_NONSEC;
     }
   
-  return 0;
+  return next_closest_has_optout ? DNSSEC_NSEC3_CEOPTOUT : 0;
 }
 
 /* returns 0 on success, or DNSSEC_FAIL_* value on failure. */
+/* Inputs are header,plen,name,qtype,qclass,wild_offset.
+   keyname is workspace
+   outputs via nons, nsec_ttl, validate_counter
+*/
 static int prove_non_existence(struct dns_header *header, size_t plen, char *keyname, char *name, int qtype, int qclass,
 			      int wild_offset, int *nons, int *nsec_ttl, int *validate_counter)
 {
@@ -1728,17 +1804,17 @@ static int prove_non_existence(struct dns_header *header, size_t plen, char *key
   static int nsecset_sz = 0, rrsig_labels_sz = 0;
   
   int type_found = 0;
-  unsigned char *auth_start, *p = skip_questions(header, plen);
-  int type, class, rdlen, i, nsecs_found;
+  unsigned char *ans_start, *p = skip_questions(header, plen);
+  int type, class, rdlen, i, nsecs_found, signer_labels;
   unsigned long ttl;
   
+  ans_start = p;
+
   /* Move to NS section */
   if (!p || !(p = skip_section(p, ntohs(header->ancount), header, plen)))
     return DNSSEC_FAIL_BADPACKET;
 
-  auth_start = p;
-  
-  for (nsecs_found = 0, i = 0; i < ntohs(header->nscount); i++)
+  for (signer_labels = 0, nsecs_found = 0, i = 0; i < ntohs(header->nscount); i++)
     {
       unsigned char *pstart = p;
       
@@ -1755,6 +1831,9 @@ static int prove_non_existence(struct dns_header *header, size_t plen, char *key
       
       if (class == qclass && (type == T_NSEC || type == T_NSEC3))
 	{
+	  unsigned char *p1;
+	  int res, j, rdlen1, type1, class1;
+
 	  if (nsec_ttl)
 	    {
 	      /* Limit TTL with sig TTL */
@@ -1772,74 +1851,108 @@ static int prove_non_existence(struct dns_header *header, size_t plen, char *key
 	  if (!expand_workspace(&nsecset, &nsecset_sz, nsecs_found))
 	    return DNSSEC_FAIL_BADPACKET; 
 	  
-	  if (type == T_NSEC)
-	    {
-	      /* If we're looking for NSECs, find the corresponding SIGs, to 
-		 extract the labels value, which we need in case the NSECs
-		 are the result of wildcard expansion.
-		 Note that the NSEC may not have been validated yet
-		 so if there are multiple SIGs, make sure the label value
-		 is the same in all, to avoid be duped by a rogue one.
-		 If there are no SIGs, that's an error */
-	      unsigned char *p1 = auth_start;
-	      int res, j, rdlen1, type1, class1;
+	  /* Find the corresponding SIGs, to extract the labels value,
+	     which we need in case of NSECs are the result of wildcard expansion,
+	     and also check the signer name.
+	     If there are no SIGs, that's an error
+	  */
+	  if (!expand_workspace(&rrsig_labels, &rrsig_labels_sz, nsecs_found))
+	    return DNSSEC_FAIL_BADPACKET;
+	  
+	  rrsig_labels[nsecs_found] = NULL;
 	      
-	      if (!expand_workspace(&rrsig_labels, &rrsig_labels_sz, nsecs_found))
+	  /* Important to check ans and auth sections, to avoid an attacker
+	     sneaking a sig into the wrong section. */
+	  for (p1 = ans_start, j = ntohs(header->ancount) + ntohs(header->nscount); j != 0; j--)
+	    {
+	      unsigned char *psav;
+	      
+	      /* Need RRSIG with same name as NSEC/NSEC3 */
+	      if (!(res = extract_name(header, plen, &p1, daemon->workspacename, EXTR_NAME_COMPARE, 10)))
 		return DNSSEC_FAIL_BADPACKET;
 	      
-	      rrsig_labels[nsecs_found] = NULL;
+	      GETSHORT(type1, p1); 
+	      GETSHORT(class1, p1);
+	      p1 += 4; /* TTL */
+	      GETSHORT(rdlen1, p1);
 	      
-	      for (j = ntohs(header->nscount); j != 0; j--)
+	      psav = p1;
+		   
+	      if (!CHECK_LEN(header, p1, plen, rdlen1))
+		return DNSSEC_FAIL_BADPACKET;
+	      
+	      if (res == 1 && class1 == qclass && type1 == T_RRSIG)
 		{
-		  unsigned char *psav;
-
-		  if (!(res = extract_name(header, plen, &p1, daemon->workspacename, EXTR_NAME_COMPARE, 10)))
-		    return DNSSEC_FAIL_BADPACKET;
+		  int type_covered;
+		  unsigned char *label_ptr = p1+3; /* pointer to number of labels field */
 		  
-		   GETSHORT(type1, p1); 
-		   GETSHORT(class1, p1);
-		   p1 += 4; /* TTL */
-		   GETSHORT(rdlen1, p1);
+		  if (rdlen1 < 18)
+		    return DNSSEC_FAIL_BADPACKET; /* bad packet */
+		  
+		  GETSHORT(type_covered, p1);
+		  
+		  if (type_covered == type_found)
+		    {
+		      /* Note that NSEC/NSEC3 may not have been validated yet
+			 so if there are multiple SIGs, make sure the label value
+			 and the signer name are the same in all, to avoid be duped by a rogue one. */
+		      
+		      p1 += 16; /* bump to signer name */
 
-		   psav = p1;
-		   
-		   if (!CHECK_LEN(header, p1, plen, rdlen1))
-		     return DNSSEC_FAIL_BADPACKET;
-		   
-		   if (res == 1 && class1 == qclass && type1 == T_RRSIG)
-		     {
-		       int type_covered;
-		   		       
-		       if (rdlen1 < 18)
-			 return DNSSEC_FAIL_BADPACKET; /* bad packet */
-
-		       GETSHORT(type_covered, p1);
-
-		       if (type_covered == T_NSEC)
-			 {
-			   p1++; /* algo */
-			   
-			   /* labels field must be the same in every SIG we find. */
-			   if (!rrsig_labels[nsecs_found])
-			     rrsig_labels[nsecs_found] = p1;
-			   else if (*rrsig_labels[nsecs_found] != *p1) /* algo */
-			     return DNSSEC_FAIL_NONSEC;
-			 }
-		     }
-		   
-		   p1 = psav + rdlen1;
+		      /* First RRSIG:  get signer in keyname */
+		      if (!rrsig_labels[nsecs_found])
+			{
+			  if (!extract_name(header, plen, &p1, keyname, EXTR_NAME_EXTRACT, 0))
+			    return DNSSEC_FAIL_BADPACKET;
+			}
+		      /* signer must be the same in every SIG we find. */
+		      else if (!(res = extract_name(header, plen, &p1, keyname, EXTR_NAME_COMPARE, 0)))
+			return DNSSEC_FAIL_BADPACKET;
+		      else if (res != 1)
+			return DNSSEC_FAIL_NONSEC;
+	     		      
+		      /* no-of-labels value must be the same in every sig */
+		      if (!rrsig_labels[nsecs_found])
+			rrsig_labels[nsecs_found] = label_ptr;
+		      else if (*rrsig_labels[nsecs_found] != *label_ptr) 
+			return DNSSEC_FAIL_NONSEC;
+		    }
 		}
-
-	      /* Must have found at least one sig. */
-	      if (!rrsig_labels[nsecs_found])
-		return DNSSEC_FAIL_NONSEC;
+	      
+	      p1 = psav + rdlen1;
 	    }
-	  else if (type == T_NSEC3)
+
+	  /* Must have found at least one sig. */
+	  if (!rrsig_labels[nsecs_found])
+	    return DNSSEC_FAIL_NONSEC;
+
+	  /* signer must  enclose the query name and be a proper ancestor of a DS's name */
+	  if ((res = hostname_issubdomain(keyname, name)) != 0 && (res == 1 || qtype != T_DS))
+	    {
+	      int labels = count_labels(keyname);
+
+	      /* Keep only NSEC/NSEC3 from the deepest zone. */
+	      if (labels >= signer_labels)
+		{
+		  if (labels > signer_labels)
+		    {
+		      /* Deeper zone: discard the NSEC/NSEC3s collected so far.
+			 The labels pointer for this record was stored at the old
+			 index, so move it down with the record. */
+		      signer_labels = labels;
+		      rrsig_labels[0] = rrsig_labels[nsecs_found];
+		      nsecs_found = 0;
+		    }
+		  nsecset[nsecs_found++] = pstart;
+		}
+	    }
+	  
+	  if (type == T_NSEC3)
 	    {
 	      /* Decode the packet structure enough to check that rdlen is big enough
 		 to contain everything other than the type bitmap.
 		 (packet checked to be long enough to contain rdlen above)
-		 We don't need to do any further length checks in check_nes3_coverage()
+		 We don't need to do any further length checks in check_nsec3_coverage()
 		 or prove_non_existence_nsec3() */
 	      
 	      int salt_len, hash_len;
@@ -1860,8 +1973,6 @@ static int prove_non_existence(struct dns_header *header, size_t plen, char *key
 
 	      p = psav;
 	    }
-
-	  nsecset[nsecs_found++] = pstart;   
 	}
       
       p += rdlen;
@@ -1976,18 +2087,142 @@ static int zone_status(char *name, int class, char *keyname, time_t now)
    Other RRs in that section missing sigs will not cause am INSECURE reply. We determine this mode
    if the nons argument is non-NULL.
 */
+/* Pre-qualify CNAMEs which could have been synthesised from a DNAME,
+   so they don't need their own signature (RFC 4035 3.2.3, RFC 6672 5.3.1).
+   Only a DNAME RRset which has already validated as SECURE (non-zero
+   rr_status) may do this, otherwise an attacker can supply an unsigned
+   DNAME and CNAME and have the CNAME treated as validated.
+   name, keyname, daemon->cname and daemon->workspacename are used as workspace.
+   Returns 1 on success, 0 for a bad packet or a CNAME RRset with more than one RR. */
+static int dname_prequalify(struct dns_header *header, size_t plen, unsigned char *ans_start,
+			    unsigned char **targets, int targetidx, int qclass, char *name, char *keyname)
+{
+  unsigned char *p1, *p2, *p3;
+  int i, j, k, type1, class1, rdlen1, type2, class2, rdlen2;
+  unsigned long ttl;
+
+  for (p1 = ans_start, i = 0; i < ntohs(header->ancount); i++)
+    {
+      if (!extract_name(header, plen, &p1, name, EXTR_NAME_EXTRACT, 10))
+	return 0; /* bad packet */
+
+      GETSHORT(type1, p1);
+      GETSHORT(class1, p1);
+      p1 += 4; /* TTL */
+      GETSHORT(rdlen1, p1);
+
+      /* Only DNAMEs which have been validated. */
+      if (type1 != T_DNAME || daemon->rr_status[i] == 0)
+	{
+	  if (!ADD_RDLEN(header, p1, plen, rdlen1))
+	    return 0;
+	  continue;
+	}
+
+      if (!extract_name(header, plen, &p1, keyname, EXTR_NAME_EXTRACT, 0))
+	return 0; /* bad packet */
+
+      /* We now have the name of the DNAME in name, and the target in keyname.
+	 Look for any CNAMEs which could have been synthesised from this DNAME
+	 and pre-qualify them. */
+      for (p2 = ans_start, j = 0; j < ntohs(header->ancount); j++)
+	{
+	  if (!extract_name(header, plen, &p2, daemon->cname, EXTR_NAME_EXTRACT, 10))
+	    return 0; /* bad packet */
+
+	  GETSHORT(type2, p2);
+	  GETSHORT(class2, p2);
+	  GETLONG(ttl, p2);
+	  GETSHORT(rdlen2, p2);
+
+	  if (type2 != T_CNAME || class2 != class1)
+	    {
+	      if (!ADD_RDLEN(header, p2, plen, rdlen2))
+		return 0;
+	    }
+	  else
+	    {
+	      size_t name_prefix_len = strlen(daemon->cname) - strlen(name);
+
+	      if (!extract_name(header, plen, &p2, daemon->workspacename, EXTR_NAME_EXTRACT, 0))
+		return 0; /* bad packet */
+
+	      /* We have the name of the CNAME in daemon->cname, and the target in daemon->workspacename.
+		 See if the CNAME was sythesised from the DNAME.
+		 CNAME must be <subdomain>.<dname>
+		 CNAME target must be <subdomain>.<dname_target>
+		 <subdomain>s must match for name and target. */
+	      if (hostname_issubdomain(name, daemon->cname) == 1 &&
+		  hostname_issubdomain(keyname, daemon->workspacename) == 1 &&
+		  name_prefix_len == strlen(daemon->workspacename) - strlen(keyname))
+		{
+		  char save = daemon->cname[name_prefix_len];
+		  daemon->cname[name_prefix_len] = 0;
+		  daemon->workspacename[name_prefix_len] = 0;
+
+		  if (hostname_isequal(daemon->cname, daemon->workspacename))
+		    {
+		      daemon->cname[name_prefix_len] = save;
+
+		      /* A CNAME RRset has exactly one RR (RFC 2181 10.1). Reject a second
+			 one with the same owner, otherwise it would inherit this status
+			 through the "done already" check in dnssec_validate_reply(). */
+		      for (p3 = ans_start, k = 0; k < ntohs(header->ancount); k++)
+			{
+			  int rc1, type3, class3, rdlen3;
+
+			  if (!(rc1 = extract_name(header, plen, &p3, daemon->cname, EXTR_NAME_COMPARE, 10)))
+			    return 0; /* bad packet */
+
+			  GETSHORT(type3, p3);
+			  GETSHORT(class3, p3);
+			  p3 += 4; /* TTL */
+			  GETSHORT(rdlen3, p3);
+
+			  if (k != j && rc1 == 1 && type3 == T_CNAME && class3 == class2)
+			    return 0;
+
+			  if (!ADD_RDLEN(header, p3, plen, rdlen3))
+			    return 0;
+			}
+
+		      /* pre-qualify this as validated, no longer than the DNAME's validation. */
+		      daemon->rr_status[j] = ttl > 0 ? ttl : 1;
+		      if (daemon->rr_status[j] > daemon->rr_status[i])
+			daemon->rr_status[j] = daemon->rr_status[i];
+
+		      /* and remove it from the targets we need to have validated answers to. */
+		      if (class2 == qclass)
+			for (k = 0; k < targetidx; k++)
+			  if ((p3 = targets[k]))
+			    {
+			      int rc1;
+			      if (!(rc1 = extract_name(header, plen, &p3, daemon->cname, EXTR_NAME_COMPARE, 0)))
+				return 0; /* bad packet */
+
+			      if (rc1 == 1)
+				targets[k] = NULL;
+			    }
+		    }
+		}
+	    }
+	}
+    }
+
+  return 1;
+}
+
 int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, char *name, char *keyname, 
 			  int *class, int check_unsigned, int *neganswer, int *prim_ok, int *nons, int *nsec_ttl, int *validate_counter)
 {
   static unsigned char **targets = NULL;
   static int target_sz = 0;
 
-  unsigned char *ans_start, *p1, *p2, *p3;
+  unsigned char *ans_start, *p1, *p2;
   int type1, class1, rdlen1 = 0, type2, class2, rdlen2, qclass, qtype, targetidx, gotdname;
-  int i, j, k, rc = STAT_INSECURE;
+  int i, j, rc = STAT_INSECURE, pass;
   int secure = STAT_SECURE;
   int rc_nsec;
-  unsigned long ttl;
   
   /* extend rr_status if necessary */
   if (daemon->rr_status_sz < ntohs(header->ancount) + ntohs(header->nscount))
@@ -2066,93 +2301,12 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
     }
   
   /* A DNAME capable of sythesising a CNAME means we don't need to validate the CNAME,
-     we can just assume that it's valid. RFC 4035 3.2.3 */
-  if (gotdname)
-    for (p1 = ans_start, i = 0; i < ntohs(header->ancount); i++) 
-      {
-	if (!extract_name(header, plen, &p1, name, EXTR_NAME_EXTRACT, 10))
-	  return STAT_BOGUS; /* bad packet */
-	
-	GETSHORT(type1, p1); 
-	GETSHORT(class1, p1);
-	p1 += 4; /* TTL */
-	GETSHORT(rdlen1, p1);  
-	
-	if (type1 != T_DNAME)
-	  {
-	    if (!ADD_RDLEN(header, p1, plen, rdlen1))
-	      return STAT_BOGUS;
-	  }
-	else
-	  {
-	    if (!extract_name(header, plen, &p1, keyname, EXTR_NAME_EXTRACT, 0))
-	      return STAT_BOGUS; /* bad packet */
-	    
-	    /* We now have the name of the DNAME in name, and the target in keyname.
-	       Look for any CNAMEs which could have been synthesised from this DNAME
-	       and pre-qualify them. */
-	    for (p2 = ans_start, j = 0; j < ntohs(header->ancount); j++)
-	      {
-		if (!extract_name(header, plen, &p2, daemon->cname, EXTR_NAME_EXTRACT, 10))
-		  return STAT_BOGUS; /* bad packet */
-		
-		GETSHORT(type2, p2); 
-		GETSHORT(class2, p2);
-		GETLONG(ttl, p2);
-		GETSHORT(rdlen2, p2);  
-		
-		if (type2 != T_CNAME || class2 != class1)
-		  {
-		    if (!ADD_RDLEN(header, p2, plen, rdlen2))
-		      return STAT_BOGUS;
-		  }
-		else
-		  {
-		    size_t name_prefix_len = strlen(daemon->cname) - strlen(name);
-		    
-		    if (!extract_name(header, plen, &p2, daemon->workspacename, EXTR_NAME_EXTRACT, 0))
-		      return STAT_BOGUS; /* bad packet */
-		    
-		    /* We have the name of the CNAME in daemon->cname, and the target in daemon->workspacename.
-		       See if the CNAME was sythesised from the DNAME.
-		       CNAME must be <subdomain>.<dname>
-		       CNAME target must be <subdomain>.<dname_target>
-		       <subdomain>s must match for name and target. */ 
-		    if (hostname_issubdomain(name, daemon->cname) == 1 &&
-			hostname_issubdomain(keyname, daemon->workspacename) == 1 &&
-			name_prefix_len == strlen(daemon->workspacename) - strlen(keyname))
-		      {
-			char save = daemon->cname[name_prefix_len];
-			daemon->cname[name_prefix_len] = 0;
-			daemon->workspacename[name_prefix_len] = 0;
-			
-			if (hostname_isequal(daemon->cname, daemon->workspacename))
-			  {
-			    /* pre-qualify this as validated */
-			    daemon->rr_status[j] = ttl > 0 ? ttl : 1;
-			    
-			    /* and remove it from the targets we need to have validated answers to. */
-			    if (class2 == qclass)
-			      {
-				daemon->cname[name_prefix_len] = save;
-				for (k = 0; k <targetidx; k++)
-				  if ((p3 = targets[k]))
-				    {
-				      int rc1;
-				      if (!(rc1 = extract_name(header, plen, &p3, daemon->cname, EXTR_NAME_COMPARE, 0)))
-					return STAT_BOGUS; /* bad packet */
-				      
-				      if (rc1 == 1)
-					targets[k] = NULL;
-				    }
-			      }
-			  }
-		      }
-		  }
-	      }
-	  }
-      }
-  
+     we can just assume that it's valid. RFC 4035 3.2.3. But only once the DNAME itself
+     has validated, so pass 0 validates the DNAMEs in the answer section, then
+     dname_prequalify() marks the CNAMEs synthesised from them and pass 1 does the rest. */
+  pass = gotdname ? 0 : 1;
+
+ next_pass:
   for (p1 = ans_start, i = 0; i < ntohs(header->ancount) + ntohs(header->nscount); i++)
     {
       if (i != 0 && !ADD_RDLEN(header, p1, plen, rdlen1))
@@ -2168,6 +2322,10 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
       
       /* Don't try and validate RRSIGs! */
       if (type1 == T_RRSIG)
+	continue;
+
+      /* Pass 0 does only DNAMEs in the answer section, pass 1 doesn't do them again. */
+      if (gotdname && i < ntohs(header->ancount) && ((pass == 0) != (type1 == T_DNAME)))
 	continue;
 
       /* Pre-validated by DNAME above don't validate. */
@@ -2274,7 +2432,7 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
 		     That's not a problem since if the RRsets later fail
 		     we'll return BOGUS then. */
 		  if (wild_offset != 0 &&
-		      ((rc_nsec = prove_non_existence(header, plen, keyname, name, type1, class1, wild_offset, NULL, NULL, validate_counter))) != 0)
+		      ((rc_nsec = (~DNSSEC_NSEC3_CEOPTOUT & prove_non_existence(header, plen, keyname, name, type1, class1, wild_offset, NULL, NULL, validate_counter)))) != 0)
 		    return  (rc_nsec & DNSSEC_FAIL_WORK) ? STAT_ABANDONED : (STAT_BOGUS | rc_nsec);
 
 		  rc = STAT_SECURE;
@@ -2286,6 +2444,14 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
 	secure = STAT_INSECURE;
     }
 
+  if (pass == 0)
+    {
+      if (!dname_prequalify(header, plen, ans_start, targets, targetidx, qclass, name, keyname))
+	return STAT_BOGUS;
+      pass = 1;
+      goto next_pass;
+    }
+
 
   /* For a DS record, we are interested also in if the answer to the DS query was
      a CNAME RRset which validated. That's proof that the DS doesn't exist,
@@ -2295,7 +2461,9 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
      something down the CNAME list doesn't validate or doesn't exist.
      Note that prim_ok is only valid when neganswer is true, ie either
      the answer is the requested record or it's a CNAME that ends
-     in a missing answer or an unsigned zone.
+     in a missing answer or an unsigned zone. We also use this to tell
+     our caller that the DS record validated as non-existent when the
+     proof is such that the AD bit should not be set in the reply.
   */
   if (prim_ok)
     *prim_ok = !targets[0];
@@ -2323,9 +2491,19 @@ int dnssec_validate_reply(time_t now, struct dns_header *header, size_t plen, ch
 		if (class)
 		  *class = qclass; /* Class for NEED_DS or NEED_KEY */
 		return rc;
-	      } 
-	    
-	    return STAT_BOGUS | rc_nsec; /* signed zone, no NSECs */
+	      }
+
+	    /* RFC 5155 para 9.2 */
+	     if (rc_nsec == DNSSEC_NSEC3_CEOPTOUT)
+	       {
+		 secure = STAT_INSECURE;
+		 /* Return an answer with AD=0, but still use this
+		    to prove that DS doesn't exist during validation. */
+		 if (prim_ok)
+		   *prim_ok = 1;
+	       }
+ 	     else 
+	      return STAT_BOGUS | rc_nsec; /* signed zone, no NSECs */
 	  }
       }
   

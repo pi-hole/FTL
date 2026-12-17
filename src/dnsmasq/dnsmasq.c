@@ -259,6 +259,11 @@ int main_dnsmasq (int argc, char **argv)
   if (option_bool(OPT_UBUS))
     die(_("Ubus not available: set HAVE_UBUS in src/config.h"), NULL, EC_BADCONF);
 #endif
+
+#ifndef HAVE_LANDLOCK
+  if (option_bool(OPT_SANDBOX))
+    die(_("sandbox not available: set HAVE_LANDLOCK in src/config.h"), NULL, EC_BADCONF);
+#endif
   
   /* Handle only one of min_port/max_port being set. */
   if (daemon->min_port != 0 && daemon->max_port == 0)
@@ -1101,6 +1106,16 @@ int main_dnsmasq (int argc, char **argv)
     }
 #endif
 
+#ifdef HAVE_LANDLOCK
+  /* Last thing before releasing the original process: everything which
+     needs to be opened at start-up has been, and the helper has forked. */
+  if (option_bool(OPT_SANDBOX) && landlock_sandbox() == -1)
+    {
+      send_event(err_pipe[1], EVENT_SANDBOX_ERR, errno, NULL);
+      _exit(0);
+    }
+#endif
+
   /* finished start-up - release original process */
   if (err_pipe[1] != -1)
     close(err_pipe[1]);
@@ -1601,6 +1616,9 @@ static void fatal_event(struct event_desc *ev, char *msg)
       /* fall through */
     case EVENT_IFILE_ERR:
       die(_("failed to create inotify for %s: %s"), msg, EC_MISC);
+
+    case EVENT_SANDBOX_ERR:
+      die(_("failed to enable sandbox: %s"), NULL, EC_MISC);
     }
 }	
       
@@ -2039,7 +2057,7 @@ static void check_dns_listeners(time_t now)
   
   for (i = 0; i < daemon->numrrand; i++)
     if (daemon->randomsocks[i].refcount != 0 && 
-	poll_check(daemon->randomsocks[i].fd, POLLIN))
+	poll_check(daemon->randomsocks[i].fd, POLLIN | POLLERR))
       {
 	reply_query(daemon->randomsocks[i].fd, now);
 	return;
@@ -2047,7 +2065,7 @@ static void check_dns_listeners(time_t now)
   
   /* Check overflow random sockets too. */
   for (rfl = daemon->rfl_poll; rfl; rfl = rfl->next)
-    if (poll_check(rfl->rfd->fd, POLLIN))
+    if (poll_check(rfl->rfd->fd, POLLIN | POLLERR))
       {
 	reply_query(rfl->rfd->fd, now);
 	return;

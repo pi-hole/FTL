@@ -205,6 +205,7 @@ struct myoption {
 #define LOPT_LEASEQUERY    389
 #define LOPT_SPLIT_RELAY   390
 #define LOPT_LOG_MALLOC    391
+#define LOPT_SANDBOX       392
 
 #ifdef HAVE_GETOPT_LONG
 static const struct option opts[] =  
@@ -407,6 +408,7 @@ static const struct myoption opts[] =
     { "max-tcp-connections", 1, 0, LOPT_MAX_PROCS },
     { "leasequery", 2, 0, LOPT_LEASEQUERY },
     { "log-malloc", 0, 0, LOPT_LOG_MALLOC },
+    { "sandbox", 0, 0, LOPT_SANDBOX },
     { NULL, 0, 0, 0 }
   };
 
@@ -616,6 +618,7 @@ static struct {
   { LOPT_CACHE_RR, ARG_DUP, "<RR-type>", gettext_noop("Cache this DNS resource record type."), NULL },
   { LOPT_MAX_PROCS, ARG_ONE, "<integer>", gettext_noop("Maximum number of concurrent tcp connections."), NULL },
   { LOPT_LOG_MALLOC, OPT_LOG_MALLOC, NULL, gettext_noop("Log memory allocation for debugging."), NULL },
+  { LOPT_SANDBOX, OPT_SANDBOX, NULL, gettext_noop("Restrict file access of the running daemon with Landlock."), NULL },
   { 0, 0, NULL, NULL, NULL }
 }; 
 
