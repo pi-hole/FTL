@@ -37,7 +37,6 @@ class TestAuthWorkflow:
     07g: correct app-password logins do not use up the rate limit
     07h: wrong passwords one after the other still hit the rate limit
     07i: app and CLI sessions cannot list or delete sessions
-    07j: the password hashes and their salts are never logged
     08: rate limiting is enforced after many wrong attempts
     09: removing the password via API
     10: no password set => session valid again
@@ -289,6 +288,66 @@ class TestAuthWorkflow:
         finally:
             requests.delete(f"{FTL_URL}/api/auth", headers=headers, timeout=5)
 
+    # -- 07j: the password hashes stay out of the log --
+
+    def test_07j_password_hashes_not_logged(self):
+        """Neither FTL.log nor /api/logs/ftl contain the stored hashes or their salts.
+
+        test_05 set the password, and an app-password login checks it against
+        both hashes. The test configuration enables debug.api and
+        debug.config, the lines around the hidden values must still be there.
+        """
+        marker = "-> Algorithm: 'BALLOON-SHA256'"
+        sids = []
+        try:
+            r = requests.post(f"{FTL_URL}/api/auth", json={"password": "ABC"}, timeout=10)
+            assert r.status_code == 200
+            sids.append(r.json()["session"]["sid"])
+            admin = {"X-FTL-SID": sids[-1]}
+
+            r = requests.get(f"{FTL_URL}/api/config/debug", headers=admin, timeout=10)
+            assert r.status_code == 200
+            debug = r.json()["config"]["debug"]
+            assert debug["api"] is True and debug["config"] is True
+
+            r = requests.get(f"{FTL_URL}/api/config/webserver/api", headers=admin, timeout=10)
+            assert r.status_code == 200
+            api = r.json()["config"]["webserver"]["api"]
+            secrets = []
+            for phc in (api["pwhash"], api["app_pwhash"]):
+                # $BALLOON-SHA256$v=1$s=1024,t=32$<salt>$<hash>
+                fields = phc.split("$")
+                assert len(fields) == 6 and fields[1] == "BALLOON-SHA256", phc
+                secrets += [phc, fields[4], fields[5]]
+
+            # The API returns the last 512 messages, try again should other
+            # threads have pushed the login's lines out already
+            for _ in range(3):
+                r = requests.post(f"{FTL_URL}/api/auth",
+                                  json={"password": TestAuthWorkflow._app_password}, timeout=10)
+                assert r.status_code == 200
+                sids.append(r.json()["session"]["sid"])
+                r = requests.get(f"{FTL_URL}/api/logs/ftl",
+                                 headers={"X-FTL-SID": sids[-1]}, timeout=10)
+                assert r.status_code == 200
+                messages = [entry["message"] for entry in r.json()["log"]]
+                if any(marker in m for m in messages):
+                    break
+            assert any(marker in m for m in messages)
+            assert [m for m in messages if any(s in m for s in secrets)] == []
+
+            markers = 0
+            set_lines = 0
+            with open("/var/log/pihole/FTL.log", "r", errors="replace") as f:
+                for line in f:
+                    markers += marker in line
+                    set_lines += "Set webserver.api.pwhash to" in line
+                    assert not any(s in line for s in secrets), line
+            assert markers > 0 and set_lines > 0
+        finally:
+            for sid in sids:
+                requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": sid}, timeout=5)
+
     # -- 07g: correct app-password logins do not use up the rate limit --
 
     def test_07g_app_password_logins_in_a_row(self):
@@ -377,66 +436,6 @@ class TestAuthWorkflow:
             assert r.json()["session"]["valid"] is True
         finally:
             for sid in sids.values():
-                requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": sid}, timeout=5)
-
-    # -- 07j: the password hashes stay out of the log --
-
-    def test_07j_password_hashes_not_logged(self):
-        """Neither FTL.log nor /api/logs/ftl contain the stored hashes or their salts.
-
-        test_05 set the password, and an app-password login checks it against
-        both hashes. The test configuration enables debug.api and
-        debug.config, the lines around the hidden values must still be there.
-        """
-        marker = "-> Algorithm: 'BALLOON-SHA256'"
-        sids = []
-        try:
-            r = requests.post(f"{FTL_URL}/api/auth", json={"password": "ABC"}, timeout=10)
-            assert r.status_code == 200
-            sids.append(r.json()["session"]["sid"])
-            admin = {"X-FTL-SID": sids[-1]}
-
-            r = requests.get(f"{FTL_URL}/api/config/debug", headers=admin, timeout=10)
-            assert r.status_code == 200
-            debug = r.json()["config"]["debug"]
-            assert debug["api"] is True and debug["config"] is True
-
-            r = requests.get(f"{FTL_URL}/api/config/webserver/api", headers=admin, timeout=10)
-            assert r.status_code == 200
-            api = r.json()["config"]["webserver"]["api"]
-            secrets = []
-            for phc in (api["pwhash"], api["app_pwhash"]):
-                # $BALLOON-SHA256$v=1$s=1024,t=32$<salt>$<hash>
-                fields = phc.split("$")
-                assert len(fields) == 6 and fields[1] == "BALLOON-SHA256", phc
-                secrets += [phc, fields[4], fields[5]]
-
-            # The API returns the last 512 messages, try again should other
-            # threads have pushed the login's lines out already
-            for _ in range(3):
-                r = requests.post(f"{FTL_URL}/api/auth",
-                                  json={"password": TestAuthWorkflow._app_password}, timeout=10)
-                assert r.status_code == 200
-                sids.append(r.json()["session"]["sid"])
-                r = requests.get(f"{FTL_URL}/api/logs/ftl",
-                                 headers={"X-FTL-SID": sids[-1]}, timeout=10)
-                assert r.status_code == 200
-                messages = [entry["message"] for entry in r.json()["log"]]
-                if any(marker in m for m in messages):
-                    break
-            assert any(marker in m for m in messages)
-            assert [m for m in messages if any(s in m for s in secrets)] == []
-
-            markers = 0
-            set_lines = 0
-            with open("/var/log/pihole/FTL.log", "r", errors="replace") as f:
-                for line in f:
-                    markers += marker in line
-                    set_lines += "Set webserver.api.pwhash to" in line
-                    assert not any(s in line for s in secrets), line
-            assert markers > 0 and set_lines > 0
-        finally:
-            for sid in sids:
                 requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": sid}, timeout=5)
 
     # -- 08: rate limiting enforced --
