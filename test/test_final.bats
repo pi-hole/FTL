@@ -48,6 +48,9 @@ load 'bats_helper.bash'
   # pytest: 2x pihole.toml writes (auth security test password set + remove)
   # pytest: 2x pihole.toml writes (auth security test TOTP secret set + remove)
   # pytest: 2x pihole.toml writes (TOTP lockout test secret set + remove)
+  # pytest: 5x pihole.toml writes (password changed during login: hash set, three rounds, restore)
+  # pytest: 4x pihole.toml writes (Teleporter import of another password and app password, restore each)
+  # pytest: 4x pihole.toml writes (v5 Teleporter import of another password: migration, restart, hash upgrade on login, restore)
   # pytest: 2x pihole.toml writes (top_domains exclude filter set + reset)
   # pytest: 3x pihole.toml writes (v5 Teleporter import migration, restart + ZIP restore)
   # pytest: 4x pihole.toml writes (v5 setupVars.conf import twice, migration + restart each)
@@ -60,7 +63,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
       assert_line --index 0 "14"
   else
-    [[ ${lines[0]} == "56" ]]
+    [[ ${lines[0]} == "71" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -1041,6 +1044,70 @@ first_start_stop() {
   refute_output
   run bash -c 'grep "CRIT:" /tmp/FTL.type0.log | grep -v "CRIT: pihole-FTL is already running"'
   refute_output
+}
+
+# Start FTL and wait until its API answers
+sessions_start_ftl() {
+  su pihole -s /bin/sh -c /home/pihole/pihole-FTL || true
+  for i in $(seq 1 60); do
+    [[ "$(curl -s -m 1 -o /dev/null -w '%{http_code}' http://127.0.0.1/api/auth)" != "000" ]] && break
+    sleep 0.5
+  done
+}
+
+sessions_stop_ftl() {
+  local logsize
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  kill "$(cat /run/pihole-FTL.pid)" || true
+  ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}" > /dev/null || true
+}
+
+@test "Sessions stored at shutdown are not restored once the password changed while FTL was stopped" {
+  ./pihole-FTL --config webserver.api.password SESSIONS_PW1 > /dev/null
+  sessions_start_ftl
+  sid="$(curl -s -X POST 127.0.0.1/api/auth -d '{"password":"SESSIONS_PW1"}' | jq -r '.session.sid')"
+  sessions_stop_ftl
+
+  # A restart alone keeps the session
+  sessions_start_ftl
+  kept="$(curl -s -o /dev/null -w '%{http_code}' -H "X-FTL-SID: ${sid}" 127.0.0.1/api/auth)"
+  sessions_stop_ftl
+
+  logsize_change=$(stat -c%s /var/log/pihole/FTL.log)
+  ./pihole-FTL --config webserver.api.password SESSIONS_PW2 > /dev/null
+  sessions_start_ftl
+  dropped="$(curl -s -o /dev/null -w '%{http_code}' -H "X-FTL-SID: ${sid}" 127.0.0.1/api/auth)"
+  sessions_stop_ftl
+  tail -c +$((logsize_change + 1)) /var/log/pihole/FTL.log > /tmp/FTL.sessions.log
+  ./pihole-FTL --config webserver.api.password "" > /dev/null
+
+  printf "after a restart: %s, after a password change while stopped: %s\n" "${kept}" "${dropped}"
+  [[ -n "${sid}" && "${sid}" != "null" ]]
+  assert_equal "${kept}" "200"
+  assert_equal "${dropped}" "401"
+  run grep -c "INFO: Not restoring 1 API session, they were stored for a different password" /tmp/FTL.sessions.log
+  assert_output "1"
+}
+
+@test "Sessions stored without a credentials fingerprint are not restored" {
+  ./pihole-FTL --config webserver.api.password SESSIONS_PW1 > /dev/null
+  sessions_start_ftl
+  sid="$(curl -s -X POST 127.0.0.1/api/auth -d '{"password":"SESSIONS_PW1"}' | jq -r '.session.sid')"
+  sessions_stop_ftl
+
+  # As stored by a version before the fingerprint
+  ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" "DELETE FROM ftl WHERE id = 3;"
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  sessions_start_ftl
+  dropped="$(curl -s -o /dev/null -w '%{http_code}' -H "X-FTL-SID: ${sid}" 127.0.0.1/api/auth)"
+  sessions_stop_ftl
+  tail -c +$((logsize + 1)) /var/log/pihole/FTL.log > /tmp/FTL.sessions-old.log
+  ./pihole-FTL --config webserver.api.password "" > /dev/null
+
+  [[ -n "${sid}" && "${sid}" != "null" ]]
+  assert_equal "${dropped}" "401"
+  run grep -c "INFO: Not restoring 1 API session, they were stored by an older version of FTL" /tmp/FTL.sessions-old.log
+  assert_output "1"
 }
 
 @test "A TCP query keeps its client when dnsmasq adds an ECS option of its own" {
