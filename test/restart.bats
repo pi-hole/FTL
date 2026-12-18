@@ -1,7 +1,8 @@
 #!/usr/bin/env bats
 # A temporary blocking status (set with a timer) is kept in memory only, a
-# permanent one in pihole.toml. Run after pytest, as the restarts perturb the
-# query statistics the API tests assert on.
+# permanent one in pihole.toml. FTL also restarts while its web server could not
+# bind any port. Run after pytest, as the restarts perturb the query statistics
+# the API tests assert on.
 
 bats_load_library 'bats-support'
 bats_load_library 'bats-assert'
@@ -103,6 +104,33 @@ wait_for_blocking() {
   assert_output "0"
 }
 
+@test "FTL restarts while none of the web server ports could be bound" {
+  # Another process holds 8085, the only port of the list
+  python3 -c 'import socket, time
+s = socket.socket(socket.AF_INET)
+s.bind(("0.0.0.0", 8085))
+s.listen()
+time.sleep(120)' > /dev/null 2>&1 3>&- &
+  holder=$!
+  run bash -c 'for _ in $(seq 1 300); do netstat -ltn | grep -q ":8085 " && exit 0; sleep 0.1; done; exit 1'
+  assert_success
+  ports="$(./pihole-FTL --config webserver.port | head -n 1)"
+  before=$(stat -c%s "$FTL_LOG")
+  run ./pihole-FTL --config webserver.port "8085o"
+  assert_success
+  run ./pihole-FTL wait-for "Start of webserver failed!" "$FTL_LOG" 60 "$before"
+  assert_success
+
+  # Without the API, restore the list through the CLI. The restart stops a web
+  # server that has no listening port
+  before=$(stat -c%s "$FTL_LOG")
+  run ./pihole-FTL --config webserver.port "$ports"
+  assert_success
+  run ./pihole-FTL wait-for "Web server ports:" "$FTL_LOG" 60 "$before"
+  kill "$holder"
+  assert_success
+}
+
 @test "A temporary blocking status ends when FTL restarts" {
   run set_blocking '{"blocking":false,"timer":300}'
   assert_output --partial '"blocking":"disabled"'
@@ -124,4 +152,18 @@ wait_for_blocking() {
 
   run set_blocking '{"blocking":true}'
   assert_output --partial '"blocking":"enabled","timer":null'
+}
+
+@test "The webserver comes back after renewing its certificate while a TCP worker is alive" {
+  # dnsmasq forks a worker for every TCP DNS connection. If it keeps a copy of
+  # the webserver's listening sockets, the restart after the renewal cannot
+  # bind the ports again (#3368)
+  # Under QEMU on riscv64, dnsmasq only answers after the restart, so the
+  # worker cannot be forked in time
+  if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
+    skip "too timing-dependent on ${CI_ARCH}"
+  fi
+  run bash -c "python3 test/webserver_renew_fork.py"
+  printf "%s\n" "${lines[@]}"
+  assert_output "up"
 }

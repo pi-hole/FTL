@@ -32,6 +32,8 @@
 #include "config/password.h"
 // thread_names
 #include "signals.h"
+// opendir(), readdir(), dirfd()
+#include <dirent.h>
 
 #ifdef HAVE_MBEDTLS
 #include <mbedtls/ssl_ciphersuites.h>
@@ -520,6 +522,52 @@ static bool get_server_ports(void)
 in_port_t __attribute__((pure)) get_https_port(void)
 {
 	return https_port;
+}
+
+// Close the webserver's listening sockets in a forked dnsmasq TCP worker, so
+// they cannot keep the ports bound when the webserver restarts
+void http_close_inherited_listeners(void)
+{
+	// CivetWeb does not expose its fds, so look for listening TCP sockets on
+	// its ports; the worker is single-threaded, so no fd is reused meanwhile
+	DIR *dir = opendir("/proc/self/fd");
+	if(dir == NULL)
+		return;
+	const struct dirent *de;
+	while((de = readdir(dir)) != NULL)
+	{
+		char *end = NULL;
+		const long fd = strtol(de->d_name, &end, 10);
+		if(end == de->d_name || *end != '\0' || fd == dirfd(dir))
+			continue;
+
+		int val = 0;
+		socklen_t len = sizeof(val);
+		if(getsockopt((int)fd, SOL_SOCKET, SO_ACCEPTCONN, &val, &len) != 0 || val == 0)
+			continue;
+		len = sizeof(val);
+		if(getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &val, &len) != 0 || val != SOCK_STREAM)
+			continue;
+		struct sockaddr_storage sa = { 0 };
+		len = sizeof(sa);
+		if(getsockname((int)fd, (struct sockaddr *)&sa, &len) != 0)
+			continue;
+		int port = -1;
+		if(sa.ss_family == AF_INET)
+			port = ntohs(((const struct sockaddr_in *)&sa)->sin_port);
+		else if(sa.ss_family == AF_INET6)
+			port = ntohs(((const struct sockaddr_in6 *)&sa)->sin6_port);
+
+		for(unsigned int i = 0; i < MAXPORTS; i++)
+		{
+			if(server_ports[i].port == port)
+			{
+				close((int)fd);
+				break;
+			}
+		}
+	}
+	closedir(dir);
 }
 
 #define MAX_URL_LEN 255
@@ -1099,7 +1147,14 @@ void http_terminate(void)
 		return;
 
 	/* Stop the server */
-	mg_stop(ctx);
+	// When none of the (all optional) ports could be bound, CivetWeb's master
+	// thread ends at once and mg_stop() would wait for it forever. Such a
+	// context serves nothing, so it is left behind instead
+	struct mg_server_port mgports[MAXPORTS] = { 0 };
+	if(mg_get_server_ports(ctx, MAXPORTS, mgports) > 0)
+		mg_stop(ctx);
+	else
+		log_info("Not stopping the web server, it has no listening port");
 
 	/* Un-initialize the library */
 	mg_exit_library();
