@@ -304,6 +304,28 @@ components:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '403':
+            description: Forbidden (app session without `webserver.api.app_sudo`)
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'common.yaml#/components/errors/forbidden'
+                    - $ref: 'common.yaml#/components/schemas/took'
+                examples:
+                  app_forbidden:
+                    $ref: 'auth.yaml#/components/examples/errors/app_forbidden'
+          '429':
+            description: Too Many Requests
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'common.yaml#/components/errors/too_many_requests'
+                    - $ref: 'common.yaml#/components/schemas/took'
+                examples:
+                  app_rate_limit:
+                    $ref: 'auth.yaml#/components/examples/errors/app_rate_limit'
 
   schemas:
     session:
@@ -625,6 +647,22 @@ components:
             key: "forbidden"
             message: "Unable to delete session"
             hint: "App sessions without webserver.api.app_sudo and CLI sessions cannot delete sessions"
+          took: 0.003
+      app_forbidden:
+        summary: Forbidden (app session without app_sudo)
+        value:
+          error:
+            key: "forbidden"
+            message: "Unable to create an app password"
+            hint: "App sessions without webserver.api.app_sudo cannot create app passwords"
+          took: 0.003
+      app_rate_limit:
+        summary: Too many app password requests
+        value:
+          error:
+            key: "rate_limiting"
+            message: "Rate-limiting app password requests"
+            hint: null
           took: 0.003
       totp_invalid:
         summary: 2FA token invalid

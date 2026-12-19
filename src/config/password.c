@@ -425,6 +425,31 @@ static pthread_mutex_t rate_limit_lock = PTHREAD_MUTEX_INITIALIZER;
 static time_t last_password_attempt = 0;
 static unsigned int num_password_attempts = 0;
 
+// Count an expensive password hash against the attempts allowed within the
+// current second. Returns false, after a short delay, once they are used up
+bool count_password_attempt(void)
+{
+	pthread_mutex_lock(&rate_limit_lock);
+	if(last_password_attempt > 0 &&
+	   last_password_attempt == time(NULL))
+	{
+		if(++num_password_attempts > MAX_PASSWORD_ATTEMPTS_PER_SECOND)
+		{
+			pthread_mutex_unlock(&rate_limit_lock);
+			sleepms(250);
+			return false;
+		}
+	}
+	else
+	{
+		num_password_attempts = 1;
+		last_password_attempt = time(NULL);
+	}
+	pthread_mutex_unlock(&rate_limit_lock);
+
+	return true;
+}
+
 // Hand back the attempt a correct password used up, successful logins do not
 // count against the rate limit
 static void refund_password_attempt(void)
@@ -473,31 +498,9 @@ enum password_result verify_password(const char *password, const char *pwhash, c
 	if(password == NULL || password[0] == '\0')
 		return PASSWORD_INCORRECT;
 
-	// Check if there have already been login attempts within this second. A
-	// check without rate limiting leaves the counters alone
-	if(rate_limiting)
-	{
-		pthread_mutex_lock(&rate_limit_lock);
-		if(last_password_attempt > 0 &&
-		   last_password_attempt == time(NULL))
-		{
-			// Check if we have reached the maximum number of attempts
-			if(++num_password_attempts > MAX_PASSWORD_ATTEMPTS_PER_SECOND)
-			{
-				// Rate limit reached
-				pthread_mutex_unlock(&rate_limit_lock);
-				sleepms(250);
-				return PASSWORD_RATE_LIMITED;
-			}
-		}
-		else
-		{
-			// Reset counter
-			num_password_attempts = 1;
-			last_password_attempt = time(NULL);
-		}
-		pthread_mutex_unlock(&rate_limit_lock);
-	}
+	// A check without rate limiting leaves the counters alone
+	if(rate_limiting && !count_password_attempt())
+		return PASSWORD_RATE_LIMITED;
 
 	// Check password hash format
 	if(pwhash[0] == '$')

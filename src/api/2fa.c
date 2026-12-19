@@ -13,7 +13,7 @@
 #include "webserver/json_macros.h"
 #include "log.h"
 #include "config/config.h"
-// generate_password()
+// generate_password(), count_password_attempt()
 #include "config/password.h"
 // lock_shm(), unlock_shm()
 #include "shmem.h"
@@ -406,6 +406,25 @@ int generateTOTP(struct ftl_conn *api)
 
 int generateAppPw(struct ftl_conn *api)
 {
+	// An app session that may not change the settings could not use it
+	if(api->session.used && api->session.app && !config.webserver.api.app_sudo.v.b)
+	{
+		return send_json_error(api, 403,
+		                       "forbidden",
+		                       "Unable to create an app password",
+		                       "App sessions without webserver.api.app_sudo cannot create app passwords");
+	}
+
+	// Generating takes two expensive hashes, so it counts against the
+	// limit of login attempts per second
+	if(!count_password_attempt())
+	{
+		return send_json_error(api, 429,
+		                       "rate_limiting",
+		                       "Rate-limiting app password requests",
+		                       NULL);
+	}
+
 	// Generate and set app password
 	char *password = NULL, *pwhash = NULL;
 	if(!generate_password(&password, &pwhash))
