@@ -601,7 +601,7 @@ void initConfig(struct config *conf)
 	conf->dns.listeningMode.c = validate_stub; // Only type-based checking
 
 	conf->dns.queryLogging.k = "dns.queryLogging";
-	conf->dns.queryLogging.h = "Log DNS queries and replies to pihole.log";
+	conf->dns.queryLogging.h = "Log DNS queries and replies to pihole.log, or to syslog if files.log.dnsmasq is empty";
 	conf->dns.queryLogging.t = CONF_BOOL;
 	conf->dns.queryLogging.f = FLAG_RESTART_FTL;
 	conf->dns.queryLogging.d.b = true;
@@ -919,7 +919,7 @@ void initConfig(struct config *conf)
 	conf->dhcp.rapidCommit.c = validate_stub; // Only type-based checking
 
 	conf->dhcp.logging.k = "dhcp.logging";
-	conf->dhcp.logging.h = "Enable logging for DHCP. This will log all relevant DHCP-related activity, including, e.g., all the options sent to DHCP clients and the tags used to determine them (if any). This can be useful for debugging DHCP issues. The generated output is saved to the file specified by files.log.dnsmasq below.";
+	conf->dhcp.logging.h = "Enable logging for DHCP. This will log all relevant DHCP-related activity, including, e.g., all the options sent to DHCP clients and the tags used to determine them (if any). This can be useful for debugging DHCP issues. The generated output is saved to the file specified by files.log.dnsmasq below, or sent to syslog if it is empty.";
 	conf->dhcp.logging.t = CONF_BOOL;
 	conf->dhcp.logging.f = FLAG_RESTART_FTL;
 	conf->dhcp.logging.d.b = false;
@@ -1433,12 +1433,12 @@ void initConfig(struct config *conf)
 	// conf->files.log.ftl is set in a separate function (getLogFilePath)
 
 	conf->files.log.dnsmasq.k = "files.log.dnsmasq";
-	conf->files.log.dnsmasq.h = "The log file used by the embedded dnsmasq DNS server";
+	conf->files.log.dnsmasq.h = "The log file used by the embedded dnsmasq DNS server\n\n Setting this to an empty string disables pihole.log. Everything dnsmasq logs, including queries and DHCP activity, then goes to syslog.";
 	conf->files.log.dnsmasq.a = cJSON_CreateStringReference("Any writable file");
 	conf->files.log.dnsmasq.t = CONF_STRING;
 	conf->files.log.dnsmasq.f = FLAG_RESTART_FTL;
 	conf->files.log.dnsmasq.d.s = (char*)"/var/log/pihole/pihole.log";
-	conf->files.log.dnsmasq.c = validate_filepath;
+	conf->files.log.dnsmasq.c = validate_filepath_empty;
 
 	conf->files.log.webserver.k = "files.log.webserver";
 	conf->files.log.webserver.h = "The log file used by the webserver";
@@ -1471,6 +1471,13 @@ void initConfig(struct config *conf)
 	conf->misc.delay_startup.t = CONF_UINT;
 	conf->misc.delay_startup.d.ui = 0;
 	conf->misc.delay_startup.c = validate_stub; // Only type-based checking
+
+	conf->misc.restart_delay.k = "misc.restart_delay";
+	conf->misc.restart_delay.h = "Some configuration changes can only be applied by restarting the DNS resolver. When a client changes many settings one after another, restarting on each of them takes the resolver down repeatedly. With this setting, FTL waits the given number of seconds and applies everything arriving in the meantime in a single restart.\n\n This setting takes any integer value between 0 and 60 seconds, where 0 restarts immediately. Each further change extends the wait, but a restart is postponed by no more than five times this value (hard-coded). The wait is checked once a second, so the actual delay is rounded up accordingly. Deliberate one-off actions such as a Teleporter import or an explicit restart request are never delayed. The web interface does not wait for a delayed restart and may show a change as applied before FTL has restarted.";
+	conf->misc.restart_delay.a = cJSON_CreateStringReference("A positive integer value between 0 and 60");
+	conf->misc.restart_delay.t = CONF_UINT;
+	conf->misc.restart_delay.d.ui = 0;
+	conf->misc.restart_delay.c = validate_restart_delay;
 
 	conf->misc.nice.k = "misc.nice";
 	conf->misc.nice.h = "Set niceness of pihole-FTL. Defaults to -10 and can be disabled altogether by setting a value of -999. The nice value is an attribute that can be used to influence the CPU scheduler to favor or disfavor a process in scheduling decisions.\n\n The range of the nice value varies across UNIX systems. On modern Linux, the range is -20 (high priority = not very nice to other processes) to +19 (low priority).";
