@@ -1323,6 +1323,14 @@ setup() {
   assert_line --index 0 "4"
 }
 
+@test "pihole.log lines carry the PID of the process that logged them" {
+  # gravity.ftl was queried over UDP and over TCP above; the TCP query is
+  # logged by a forked child
+  run bash -c "grep -E '^[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} dnsmasq\[[0-9]+\]: .*query\[A\] gravity\.ftl from ' /var/log/pihole/pihole.log | sed -E 's/^.{15} dnsmasq\[([0-9]+)\]: .*/\1/' | sort -u"
+  assert_line "$(cat /run/pihole-FTL.pid)"
+  assert [ "${#lines[@]}" -ge 2 ]
+}
+
 # NOTE: HTTP 404 tests moved to pytest (test/api/test_api.py)
 
 @test "LUA: Interpreter returns FTL version" {
@@ -1435,6 +1443,15 @@ except socket.timeout:
 
   run ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db "${query}"
   assert_output "${expected}"
+}
+
+@test "Missing capabilities are listed in the web interface" {
+  # FTL runs with CAP_NET_BIND_SERVICE only, see test/run.sh
+  run bash -c "curl -s 127.0.0.1/api/info/messages | jq -r '.messages[] | select(.type == \"CAPABILITY\") | .plain'"
+  assert_success
+  assert_line "Linux capability CAP_CHOWN is not available, needed for taking ownership of the files FTL creates"
+  assert_line "Linux capability CAP_SYS_NICE is not available, needed for raising the process priority set in misc.nice"
+  refute_line --partial "CAP_NET_BIND_SERVICE"
 }
 
 @test "Message truncation is detected at exactly the buffer size" {
@@ -1626,6 +1643,12 @@ except socket.timeout:
   run bash -c "python3 test/toml_lock_fork.py"
   printf "%s\n" "${lines[@]}"
   assert_output "free"
+}
+
+@test "A config backup gets the mode of the original file" {
+  # Both PATCHes above went through the running FTL, the restore copied the
+  # file written for the first one into config_backups/
+  assert_equal "$(stat -c '%a' /etc/pihole/config_backups/pihole.toml.1)" "$(stat -c '%a' /etc/pihole/pihole.toml)"
 }
 
 @test "Pi-hole uses dns.reply.host.IPv4/6 replies inside CNAME chains" {
@@ -1859,6 +1882,49 @@ except socket.timeout:
   run bash -c './pihole-FTL --config dns.revServers "abc"'
   assert_line --index 0 'Config setting dns.revServers is invalid: not valid JSON, error at: abc'
   assert_failure 2
+}
+
+@test "CLI UINT16 validation accepts valid decimal values" {
+  for key in dns.port webserver.api.max_sessions webserver.api.maxClients; do
+    run ./pihole-FTL --config "$key"
+    assert_success
+    before="$output"
+
+    for value in 0 1 53 65534 65535 00053 +53 ' 53 '; do
+      echo "Testing $key with valid value '$value'"
+      case "$value" in
+        00053|+53|' 53 ') expected=53 ;;
+        *) expected="$value" ;;
+      esac
+
+      run ./pihole-FTL --config -t "$key" "$value"
+      assert_success
+      assert_equal "${lines[-1]}" "$expected"
+    done
+
+    run ./pihole-FTL --config "$key"
+    assert_success
+    assert_output "$before"
+  done
+}
+
+@test "CLI UINT16 setters reject invalid values without changing configuration" {
+  for key in webserver.api.maxClients webserver.api.max_sessions dns.port; do
+    run ./pihole-FTL --config "$key"
+    assert_success
+    before="$output"
+
+    for value in 65536 65537 65589 4294967296 18446744073709551616 -1 -0 53abc '53 54' 53.5 0x35 '' true; do
+      echo "Testing $key setter with invalid value '$value'"
+      run ./pihole-FTL --config "$key" "$value"
+      assert_failure 2
+      assert_line --index 0 "Config setting $key is invalid, allowed options are: unsigned integer (16 bit)"
+
+      run ./pihole-FTL --config "$key"
+      assert_success
+      assert_output "$before"
+    done
+  done
 }
 
 @test "An empty files.database is rejected" {
