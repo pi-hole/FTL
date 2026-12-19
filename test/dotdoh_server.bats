@@ -684,6 +684,11 @@ print(q[0]["status"] if q else "-")' "$out"
   # test/pihole.toml adds 9443s next to the default 443
   run curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:9443/api/info/login"
   assert_output "200"
+  # A bare entry is IPv4 only
+  if ipv6_loopback_available; then
+    run curl -sk -o /dev/null -w '%{http_code}' "https://[::1]:9443/api/info/login"
+    assert_output "000"
+  fi
 }
 
 @test "dotdoh-server: HTTP/3 is served on every configured TLS port" {
@@ -696,6 +701,11 @@ print(q[0]["status"] if q else "-")' "$out"
   # 192.0.2.1:9444s could not bind, so it has no QUIC listener to advertise
   run bash -c 'curl -sk --http2 -D - -o /dev/null "https://127.0.0.1:9443/api/info/login" | grep -i "^alt-svc:" | tr -d "\r"'
   assert_output 'alt-svc: h3=":443"; ma=86400, h3=":9443"; ma=86400'
+  # 9443s is IPv4 only, so an IPv6 client is not pointed there
+  if ipv6_loopback_available; then
+    run bash -c 'curl -sk --http2 -D - -o /dev/null "https://[::1]:443/api/info/login" | grep -i "^alt-svc:" | tr -d "\r"'
+    assert_output 'alt-svc: h3=":443"; ma=86400'
+  fi
 }
 
 @test "dotdoh-server: a TLS port that cannot be bound is reported as such" {
@@ -712,7 +722,7 @@ print(q[0]["status"] if q else "-")' "$out"
   assert_success
   run grep -F "Ignoring malformed TLS entry '443xs' in webserver.port" /var/log/pihole/FTL.log
   assert_success
-  run grep -F "TLS terminator listening on *#44," /var/log/pihole/FTL.log
+  run grep -E "TLS terminator listening on [^ ]+#44," /var/log/pihole/FTL.log
   assert_failure
 }
 
