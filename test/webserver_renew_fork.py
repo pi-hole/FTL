@@ -134,6 +134,7 @@ shutil.chown(CERT, "pihole", "pihole")
 os.chmod(CERT, 0o600)
 
 web_off = restart_with(CERT)
+ftl_off = os.path.getsize(FTL_LOG)
 conn = None
 more = []
 try:
@@ -145,18 +146,18 @@ try:
     query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + name + struct.pack("!HH", 1, 1)
     conn.sendall(struct.pack("!H", len(query)) + query)
     conn.recv(4096)
-    if "Restarting HTTP server" in log_since(WEB_LOG, web_off):
+    if "Restarting TLS terminator" in log_since(WEB_LOG, web_off):
         print("SKIP: the worker was forked only after the renewal")
         raise SystemExit(0)
 
-    # Keep forking workers while the webserver restarts, until the new one
-    # initializes. With the first worker alive, mg_stop() takes up to CivetWeb's
-    # poll interval, and a worker forked meanwhile must not keep the ports bound
-    wait_for(lambda: "Restarting HTTP server" in log_since(WEB_LOG, web_off),
-             "the webserver restart", timeout=30)
+    # Keep forking workers while the TLS terminator restarts, until it comes
+    # back up. A worker forked meanwhile must not keep the ports bound.
+    wait_for(lambda: "Restarting TLS terminator" in log_since(WEB_LOG, web_off),
+             "the TLS terminator restart", timeout=30)
+    listening_before = log_since(FTL_LOG, ftl_off).count("TLS terminator listening")
     end = time.time() + 5
     while time.time() < end and len(more) < 8 and \
-          "Initializing HTTP server" not in log_since(WEB_LOG, web_off).split("Restarting HTTP server", 1)[1]:
+          log_since(FTL_LOG, ftl_off).count("TLS terminator listening") <= listening_before:
         c = socket.create_connection(("127.0.0.1", 53), timeout=10)
         more.append(c)
         c.sendall(struct.pack("!H", len(query)) + query)
