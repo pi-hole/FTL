@@ -20,6 +20,7 @@
 
 void http_init(void);
 void http_terminate(void);
+void http_close_inherited_listeners(void);
 void *webserver_thread(void *val);
 void get_all_supported_ciphersuites(void);
 

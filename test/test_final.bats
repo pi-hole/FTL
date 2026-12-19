@@ -51,13 +51,16 @@ load 'bats_helper.bash'
   # pytest: 2x pihole.toml writes (excludeClients cleared + restored around the sorted query log tests)
   # pytest: 3x pihole.toml writes (v5 Teleporter import migration, restart + ZIP restore)
   # pytest: 4x pihole.toml writes (v5 setupVars.conf import twice, migration + restart each)
-  # dotdoh.bats: 2x pihole.toml writes (encrypted setup + plaintext teardown)
+  # pytest: 48x pihole.toml writes (concurrent config mutations, 4 workers x 6 PUT+DELETE pairs)
+  # dotdoh.bats: 5x pihole.toml writes (encrypted setup, then misc.restart_delay
+  #              arm + reset around the two-request plaintext teardown)
   # dotdoh.bats: 2x pihole.toml writes (debug.dotdoh enable + disable)
   # dotdoh_server.bats: 1x pihole.toml write (reset dns.reply.host force to default)
   # webserver_acl.bats: 10x pihole.toml writes (five ACLs + restore, two proxy ACLs + restore each)
   # webserver_tls_ports.bats: 11x pihole.toml writes (nine port lists, two with another certificate, + two restores)
   # restart.bats: 6x pihole.toml writes (blocking disabled permanently + enabled again, three times)
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
+  # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
   # pytest: 6x pihole.toml writes (v5 Teleporter import: migration, restart and restoring the config, twice)
   # pytest: 5x pihole.toml writes (Prometheus token generate + reset, per-entity test token, enable + restore)
   run bash -c 'grep -c "INFO: Config file written to /etc/pihole/pihole.toml" /var/log/pihole/FTL.log'
@@ -69,9 +72,9 @@ load 'bats_helper.bash'
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "35"
+    assert_line --index 0 "37"
   else
-    [[ ${lines[0]} == "89" ]]
+    [[ ${lines[0]} == "142" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -83,14 +86,17 @@ load 'bats_helper.bash'
   # tuples change the encrypted-upstream config on every (re)start. Those tuples
   # need dns.upstreams to hold encrypted entries, which only the dotdoh suites
   # arrange - on riscv64 they are skipped, leaving a single write.
+  # Unchanged by the split dotdoh teardown: clearing dns.upstreamCA leaves the
+  # generated dnsmasq.conf identical, only the dns.upstreams change rewrites it.
   # pytest adds one more: the ZIP restore drops the reverse server of the v5
   # setupVars.conf import again
+  # restart.bats adds one on every architecture: dns.cache.size changed before a stop
   run bash -c 'grep -c "DEBUG_CONFIG: Config file written to /etc/pihole/dnsmasq.conf" /var/log/pihole/FTL.log'
   printf "dnsmasq.conf write count: %s\n" "${lines[0]}"
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "1"
+    assert_line --index 0 "2"
   else
-    assert_line --index 0 "5"
+    assert_line --index 0 "6"
   fi
   run bash -c 'grep -c "DEBUG_CONFIG: HOSTS file written to /etc/pihole/hosts/custom.list" /var/log/pihole/FTL.log'
   printf "custom.list write count: %s\n" "${lines[0]}"
@@ -721,6 +727,22 @@ first_start_stop() {
   run grep -c -x -E '#   - (misc\.privacylevel|misc\.readOnly)' "${first_start}/pihole.toml"
   assert_output "2"
   run grep -c "checksum of /etc/pihole/pihole.toml" "${first_start}/FTL.log"
+  assert_output "0"
+}
+
+@test "A dnsmasq failing at startup lists its error and the missing capability in the web interface" {
+  # Without CAP_NET_ADMIN, dnsmasq refuses to start the DHCP server
+  first_start_ftl "FTLCONF_dhcp_active=true FTLCONF_dhcp_start=10.99.0.10 FTLCONF_dhcp_end=10.99.0.20 FTLCONF_dhcp_router=10.99.0.1"
+  messages="$(curl -s -m 5 http://127.0.0.1:8097/api/info/messages | jq -r '.messages[] | "\(.type): \(.plain)"' || true)"
+  first_start_stop
+
+  printf "%s\n" "${messages}"
+  run grep -c -x "DNSMASQ_CONFIG: Error in dnsmasq configuration: process is missing required capability NET_ADMIN" <<< "${messages}"
+  assert_output "1"
+  run grep -c -x "CAPABILITY: Linux capability CAP_NET_ADMIN is not available, needed for ARP injection while acting as the DHCP server" <<< "${messages}"
+  assert_output "1"
+  # The error is not written before the database is initialized
+  run grep -c "SQLite3: cannot open file" "${first_start}/FTL.log"
   assert_output "0"
 }
 
@@ -1896,4 +1918,28 @@ three.rename.ftl|new-rename.ftl"
 
   printf "cursor, recordsTotal, rows: %s\n" "${reply}"
   assert_equal "${reply}" "[null,0,0]"
+}
+
+@test "A regex with ;reply=CNAME answers with its target" {
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "INSERT INTO domainlist (type, domain, enabled) VALUES (3, '\.cname-reply\.ftl\$;reply=CNAME,cname-target.invalid', 1);"
+  logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 30 $logsize_restart"
+  assert_success
+  for i in $(seq 1 30); do
+    if dig A cname-ready.ftl @127.0.0.1 +tries=1 +time=1 > /dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  reply=$(dig +noall +answer +tries=1 +time=5 A one.cname-reply.ftl @127.0.0.1 | awk '{print $4, $5}')
+
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill "$(cat /run/pihole-FTL.pid)" 2> /dev/null || true
+  ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_before}" > /dev/null || true
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "DELETE FROM domainlist WHERE domain = '\.cname-reply\.ftl\$;reply=CNAME,cname-target.invalid';"
+
+  printf "reply: %s\n" "${reply}"
+  assert_equal "${reply}" "CNAME cname-target.invalid."
 }
