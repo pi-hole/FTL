@@ -793,12 +793,12 @@ setup() {
   # We have an A address for this name but no AAAA, which is answered
   # locally with NODATA instead of being forwarded
   run bash -c "dig AAAA abc-custom.com @127.0.0.1"
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
   assert_output --partial "ANSWER: 0"
 
   # Subdomains of a configured name are local as well
   run bash -c "dig A sub.abc-custom.com @127.0.0.1"
-  assert_line --partial --index 3 "status: NXDOMAIN"
+  assert_output --partial "status: NXDOMAIN"
 
   # Neither of the two left the box
   run bash -c 'grep -c "forwarded abc-custom.com" /var/log/pihole/pihole.log'
