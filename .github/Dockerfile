@@ -1,4 +1,4 @@
-FROM ghcr.io/pi-hole/ftl-build:v2.26.1
+FROM ghcr.io/pi-hole/ftl-build:v2.27
 
 WORKDIR /app
 

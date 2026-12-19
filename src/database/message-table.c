@@ -29,6 +29,8 @@
 #include "webserver/http-common.h"
 // GIT_HASH, FTL_ARCH
 #include "version.h"
+// forked
+#include "main.h"
 
 // Number of arguments in a variadic macro
 // Credit: https://stackoverflow.com/a/35693080/2087442
@@ -107,6 +109,8 @@ static const char *get_message_type_str(const enum message_type type)
 			return "CLUSTER";
 		case QUERY_DATABASE_MESSAGE:
 			return "QUERY_DATABASE";
+		case CAPABILITY_MESSAGE:
+			return "CAPABILITY";
 		case MAX_MESSAGE:
 		default:
 			return "UNKNOWN";
@@ -153,6 +157,8 @@ static enum message_type get_message_type_from_string(const char *typestr)
 		return CLUSTER_MESSAGE;
 	else if (strcmp(typestr, "QUERY_DATABASE") == 0)
 		return QUERY_DATABASE_MESSAGE;
+	else if (strcmp(typestr, "CAPABILITY") == 0)
+		return CAPABILITY_MESSAGE;
 	else
 		return MAX_MESSAGE;
 }
@@ -296,6 +302,14 @@ static unsigned char message_blob_types[MAX_MESSAGE][5] =
 		{
 			// QUERY_DATABASE_MESSAGE: The message column contains the error
 			SQLITE_TEXT, // database path
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL // not used
+		},
+		{
+			// CAPABILITY_MESSAGE: The message column contains the capability name
+			SQLITE_TEXT, // what it is needed for
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
@@ -1175,6 +1189,39 @@ static void format_gravity_restored_message(char *plain, const int sizeof_plain,
 	}
 }
 
+static void format_capability_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
+                                      const char *name, const char *what)
+{
+	if(snprintf(plain, sizeof_plain, "Linux capability %s is not available, needed for %s", name, what) >= sizeof_plain)
+		log_warn("format_capability_message(): Buffer too small to hold plain message, warning truncated");
+
+	// Return early if HTML text is not required
+	if(sizeof_html < 1 || html == NULL)
+		return;
+
+	char *escaped_name = escape_html(name);
+	char *escaped_what = escape_html(what);
+
+	// Return early if memory allocation failed
+	if(escaped_name == NULL || escaped_what == NULL)
+	{
+		if(escaped_name != NULL)
+			free(escaped_name);
+		if(escaped_what != NULL)
+			free(escaped_what);
+		return;
+	}
+
+	if(snprintf(html, sizeof_html,
+	            "Linux capability <code>%s</code> is not available, needed for %s.<br><br>"
+	            "Grant it to <code>pihole-FTL</code> and restart FTL.",
+	            escaped_name, escaped_what) >= sizeof_html)
+		log_warn("format_capability_message(): Buffer too small to hold HTML message, warning truncated");
+
+	free(escaped_name);
+	free(escaped_what);
+}
+
 int count_messages(void)
 {
 	int count = 0;
@@ -1507,6 +1554,17 @@ bool format_messages(cJSON *array)
 				break;
 			}
 
+			case CAPABILITY_MESSAGE:
+			{
+				const char *name = (const char*)sqlite3_column_text(stmt, 3);
+				const char *what = (const char*)sqlite3_column_text(stmt, 4);
+
+				format_capability_message(plain, sizeof(plain), html, sizeof(html),
+				                          name, what);
+
+				break;
+			}
+
 			case MAX_MESSAGE: // Fall through
 			default:
 				log_warn("format_messages() - Unknown message type: %s", mtypestr);
@@ -1622,6 +1680,10 @@ void log_hostname_warning(const char *ip, const char *name, const unsigned int p
 
 }
 
+// A dnsmasq that fails at startup does so before the database is initialized,
+// its error is kept for log_startup_dnsmasq_fatal()
+static char startup_dnsmasq_fatal[256] = "";
+
 void logg_fatal_dnsmasq_message(const char *message)
 {
 	// Create message
@@ -1631,9 +1693,18 @@ void logg_fatal_dnsmasq_message(const char *message)
 	// Log to FTL.log
 	log_crit("%s", buf);
 
-	// Log to database
-	add_message_no_args(DNSMASQ_CONFIG_MESSAGE, message);
+	// Log to database, or keep it until startup has initialized the database
+	if(forked)
+		add_message_no_args(DNSMASQ_CONFIG_MESSAGE, message);
+	else
+		snprintf(startup_dnsmasq_fatal, sizeof(startup_dnsmasq_fatal), "%s", message);
+}
 
+// Called once startup has initialized the database
+void log_startup_dnsmasq_fatal(void)
+{
+	if(startup_dnsmasq_fatal[0] != '\0')
+		add_message_no_args(DNSMASQ_CONFIG_MESSAGE, startup_dnsmasq_fatal);
 }
 
 void logg_rate_limit_message(const char *clientIP, const unsigned int rate_limit_count)
@@ -1861,4 +1932,20 @@ void log_query_database_error(const char *path, const char *error)
 
 	// Log to database so it is visible from the web interface
 	add_message(QUERY_DATABASE_MESSAGE, error, path);
+}
+
+// The message table is only written to once the database is initialized, an
+// earlier message would be removed by the flush at startup anyway
+void log_capability_warning(const char *name, const char *what, const bool store)
+{
+	// Create message
+	char buf[2048];
+	format_capability_message(buf, sizeof(buf), NULL, 0, name, what);
+
+	// Log to FTL.log
+	log_warn("%s", buf);
+
+	// Log to database so it is visible from the web interface
+	if(store)
+		add_message(CAPABILITY_MESSAGE, name, what);
 }
