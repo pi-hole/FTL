@@ -2662,6 +2662,7 @@ struct h3_conn {
 	nghttp3_conn *h3;
 	struct h3_stream *streams;
 	bool dead;             // scheduled for teardown
+	bool ready;            // control and QPACK streams are open
 	// Real QUIC client (source) and local UDP (destination) addresses, captured
 	// at accept time so each backend request can carry a PROXY v2 header.
 	struct sockaddr_storage client_addr;
@@ -3608,8 +3609,9 @@ static const nghttp3_callbacks h3_callbacks = {
 	.end_stream   = h3_cb_end_stream,
 };
 
-// Set up nghttp3 and the mandatory outgoing control / QPACK streams for a freshly
-// accepted QUIC connection. Returns the connection state or NULL on failure.
+// Set up nghttp3 for a freshly accepted QUIC connection; h3_conn_open_streams()
+// adds the control and QPACK streams. Returns the connection state or NULL on
+// failure.
 static struct h3_conn *h3_conn_new(SSL *cssl, unsigned listener)
 {
 	struct h3_conn *c = calloc(1, sizeof(*c));
@@ -3673,10 +3675,32 @@ static struct h3_conn *h3_conn_new(SSL *cssl, unsigned listener)
 		free(c);
 		return NULL;
 	}
+	return c;
+}
 
-	SSL *ctrl = SSL_new_stream(cssl, SSL_STREAM_FLAG_UNI);
-	SSL *qenc = SSL_new_stream(cssl, SSL_STREAM_FLAG_UNI);
-	SSL *qdec = SSL_new_stream(cssl, SSL_STREAM_FLAG_UNI);
+// Whether the client's transport parameters allow the control and QPACK streams
+// (RFC 9114 Sec. 6.2 requires three): 1 if so, -1 if the handshake completed
+// without them, 0 while they may still be missing. They come at the end of the
+// ClientHello, while OpenSSL hands out the connection after its first packet.
+static int h3_streams_allowed(SSL *ssl)
+{
+	uint64_t avail = 0;
+	if(SSL_get_quic_stream_uni_local_avail(ssl, &avail) == 1 && avail >= 3)
+		return 1;
+	return SSL_is_init_finished(ssl) ? -1 : 0;
+}
+
+// Open and bind the control and QPACK streams. Returns 1 when done, 0 to retry
+// later and -1 on failure.
+static int h3_conn_open_streams(struct h3_conn *c)
+{
+	const int allowed = h3_streams_allowed(c->ssl);
+	if(allowed <= 0)
+		return allowed;
+
+	SSL *ctrl = SSL_new_stream(c->ssl, SSL_STREAM_FLAG_UNI);
+	SSL *qenc = SSL_new_stream(c->ssl, SSL_STREAM_FLAG_UNI);
+	SSL *qdec = SSL_new_stream(c->ssl, SSL_STREAM_FLAG_UNI);
 	struct h3_stream *sc = ctrl ? h3_stream_new(c, ctrl, true) : NULL;
 	struct h3_stream *se = qenc ? h3_stream_new(c, qenc, true) : NULL;
 	struct h3_stream *sd = qdec ? h3_stream_new(c, qdec, true) : NULL;
@@ -3689,18 +3713,10 @@ static struct h3_conn *h3_conn_new(SSL *cssl, unsigned listener)
 		if(ctrl && sc == NULL) SSL_free(ctrl);
 		if(qenc && se == NULL) SSL_free(qenc);
 		if(qdec && sd == NULL) SSL_free(qdec);
-		nghttp3_conn_del(c->h3);
-		for(struct h3_stream *s = c->streams; s != NULL; )
-		{
-			struct h3_stream *nx = s->next;
-			SSL_free(s->ssl);
-			free(s);
-			s = nx;
-		}
-		free(c);
-		return NULL;
+		return -1;
 	}
-	return c;
+	c->ready = true;
+	return 1;
 }
 
 static void h3_conn_free(struct h3_conn *c)
@@ -3811,6 +3827,13 @@ static bool h3_input_pending(SSL *const *listeners, unsigned n, struct h3_conn *
 	{
 		if(c->dead)
 			continue;
+		// Serviced only once h3_conn_open_streams() can settle it
+		if(!c->ready)
+		{
+			if(h3_streams_allowed(c->ssl) != 0)
+				return true;
+			continue;
+		}
 		if(SSL_get_accept_stream_queue_len(c->ssl) > 0)
 			return true;
 		for(struct h3_stream *s = c->streams; s != NULL; s = s->next)
@@ -4236,6 +4259,14 @@ static void *quic_accept_loop(void *arg)
 		{
 			if(c->dead)
 				continue;
+			if(!c->ready)
+			{
+				const int r = h3_conn_open_streams(c);
+				if(r < 0)
+					c->dead = true;
+				if(r <= 0)
+					continue;
+			}
 			h3_accept_streams(c);
 			for(struct h3_stream *s = c->streams; s != NULL; s = s->next)
 			{
