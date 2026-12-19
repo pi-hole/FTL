@@ -143,13 +143,14 @@ jobs:
         # through its COPY. Keyed per matrix entry: the platforms compile for
         # different architectures and the clang entry uses a different compiler,
         # so none of them can share entries. The restore-keys prefix falls back
-        # to whatever the most recent run of this entry saved.
+        # to whatever the most recent run of this entry saved. The slash ends
+        # the entry's name, so amd64 does not also match the amd64-clang keys.
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 #v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ matrix.bin_name }}-${{ github.sha }}
+          key: ccache-${{ matrix.bin_name }}/${{ github.sha }}
           restore-keys: |
-            ccache-${{ matrix.bin_name }}-
+            ccache-${{ matrix.bin_name }}/
       -
         name: Build FTL in ftl-build container (QEMU)
         # Creates an image to build FTL and load it into the local Docker daemon
@@ -191,7 +192,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 #v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ matrix.bin_name }}-${{ github.sha }}
+          key: ccache-${{ matrix.bin_name }}/${{ github.sha }}
       -
         name: Test FTL in ftl-build container (QEMU)
         # Uses the ftl-builder image to run tests
