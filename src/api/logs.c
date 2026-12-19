@@ -56,7 +56,9 @@ int api_logs(struct ftl_conn *api)
 	JSON_ADD_NUMBER_TO_OBJECT(json, "nextID", next_id);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "pid", main_pid());
 
-	// Add file name
+	// Add file name. A concurrent config change frees the strings of the
+	// config it replaces, so the reply gets a copy made under the lock
+	lock_config();
 	const char *logfile = NULL;
 	switch(api->opts.which)
 	{
@@ -73,7 +75,16 @@ int api_logs(struct ftl_conn *api)
 			// This should never happen
 			break;
 	}
-	JSON_REF_STR_IN_OBJECT(json, "file", logfile);
+	cJSON *file = logfile != NULL ? cJSON_CreateString(logfile) : cJSON_CreateNull();
+	unlock_config();
+	if(file == NULL)
+	{
+		cJSON_Delete(json);
+		send_http_internal_error(api);
+		log_err("Failed to add the log file name to the reply");
+		return 500;
+	}
+	JSON_ADD_ITEM_TO_OBJECT(json, "file", file);
 
 	// Send data
 	JSON_SEND_OBJECT(json);

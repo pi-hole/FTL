@@ -42,8 +42,12 @@
 #include "signals.h"
 // inet_pton()
 #include <arpa/inet.h>
+// opendir(), readdir(), dirfd()
+#include <dirent.h>
 // isxdigit()
 #include <ctype.h>
+// lock_shm(), unlock_shm()
+#include "shmem.h"
 
 #ifdef HAVE_TLS
 #include <openssl/ssl.h>
@@ -464,9 +468,24 @@ static int acl_match_net(const char *ptr, const size_t len, const struct sockadd
 			struct in6_addr net6;
 			if(*p == '\0' && colons >= 2)
 			{
+				const bool valid = inet_pton(AF_INET6, ad, &net6) == 1;
+
+				// ::ffff:a.b.c.d/96 and longer prefixes are IPv4 entries
+				if(valid && IN6_IS_ADDR_V4MAPPED(&net6) && slash >= 96)
+				{
+					if(sa->ss_family != AF_INET)
+						return 0;
+					const uint32_t ip = ntohl(((const struct sockaddr_in *)sa)->sin_addr.s_addr);
+					const uint8_t *v4net = net6.s6_addr + 12;
+					const uint32_t net = ((uint32_t)v4net[0] << 24) | ((uint32_t)v4net[1] << 16) |
+					                     ((uint32_t)v4net[2] << 8) | (uint32_t)v4net[3];
+					const uint32_t mask = slash > 96 ? (0xFFFFFFFFu << (128 - slash)) : 0;
+					return (ip & mask) == net;
+				}
+
 				if(sa->ss_family != AF_INET6)
 					return 0;
-				if(inet_pton(AF_INET6, ad, &net6) == 1)
+				if(valid)
 				{
 					const uint8_t *ip6 = ((const struct sockaddr_in6 *)sa)->sin6_addr.s6_addr;
 					for(unsigned int i = 0; i < 16; i++)
@@ -497,6 +516,20 @@ bool webserver_acl_allows(const struct sockaddr_storage *sa)
 		return true;
 	if(web_acl == NULL)
 		return false;
+
+	// A dual-stack socket or a PROXY header reports IPv4 clients as
+	// ::ffff:a.b.c.d, match them as the IPv4 clients they are
+	struct sockaddr_storage v4;
+	const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+	if(sa->ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr))
+	{
+		struct sockaddr_in *s4 = (struct sockaddr_in *)&v4;
+		memset(&v4, 0, sizeof(v4));
+		s4->sin_family = AF_INET;
+		s4->sin_port = s6->sin6_port;
+		memcpy(&s4->sin_addr, s6->sin6_addr.s6_addr + 12, 4);
+		sa = &v4;
+	}
 
 	int allowed = '-';
 	const char *list = web_acl;
@@ -938,6 +971,10 @@ static unsigned tls_primary = 0;
 // terminator_start() has returned.
 static bool terminator_bound = false;
 
+// Ports of CivetWeb's listening sockets, including the loopback backend, kept
+// from mg_start2() until the next start for http_close_inherited_listeners()
+static int civetweb_ports[MAXPORTS] = { 0 };
+
 // Read back the ephemeral loopback port CivetWeb bound for the terminator
 // backend. Returns false if CivetWeb reports no ports at all.
 static bool find_backend_port(void)
@@ -947,6 +984,8 @@ static bool find_backend_port(void)
 
 	struct mg_server_port mgports[MAXPORTS] = { 0 };
 	const int ports = mg_get_server_ports(ctx, MAXPORTS, mgports);
+	for(int i = 0; i < MAXPORTS; i++)
+		civetweb_ports[i] = i < ports ? mgports[i].port : 0;
 	if(ports < 1)
 	{
 		log_web(LOG_WARNING, "No web server ports configured!");
@@ -959,6 +998,57 @@ static bool find_backend_port(void)
 			backend_port = mgports[i].port;
 
 	return true;
+}
+
+static int sockaddr_port(const struct sockaddr_storage *sa)
+{
+	if(sa->ss_family == AF_INET)
+		return ntohs(((const struct sockaddr_in *)sa)->sin_port);
+	if(sa->ss_family == AF_INET6)
+		return ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+	return -1;
+}
+
+// Close inherited listening TCP sockets on CivetWeb's ports in a forked
+// dnsmasq TCP worker. The worker is single-threaded, so no fd is closed or
+// reused meanwhile
+void http_close_inherited_listeners(void)
+{
+	DIR *dir = opendir("/proc/self/fd");
+	if(dir == NULL)
+		return;
+	const struct dirent *de;
+	while((de = readdir(dir)) != NULL)
+	{
+		char *end = NULL;
+		const long fd = strtol(de->d_name, &end, 10);
+		if(end == de->d_name || *end != '\0' || fd == dirfd(dir))
+			continue;
+
+		int val = 0;
+		socklen_t len = sizeof(val);
+		if(getsockopt((int)fd, SOL_SOCKET, SO_ACCEPTCONN, &val, &len) != 0 || val == 0)
+			continue;
+		len = sizeof(val);
+		if(getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &val, &len) != 0 || val != SOCK_STREAM)
+			continue;
+		struct sockaddr_storage sa = { 0 };
+		len = sizeof(sa);
+		if(getsockname((int)fd, (struct sockaddr *)&sa, &len) != 0)
+			continue;
+		const int port = sockaddr_port(&sa);
+		if(port <= 0)
+			continue;
+		for(unsigned int i = 0; i < MAXPORTS; i++)
+		{
+			if(civetweb_ports[i] == port)
+			{
+				close((int)fd);
+				break;
+			}
+		}
+	}
+	closedir(dir);
 }
 
 // Fill a port table row for a terminator listener from its own bind address
@@ -1140,8 +1230,7 @@ static bool get_server_ports(void)
 	// no plaintext port to mirror - a TLS-only "443s" config, or only a redirect
 	// plaintext port ("80r,443s") - register it explicitly here. Otherwise
 	// get_server_ports() would report failure (aborting the whole web interface)
-	// or leave https_port at 0, which mis-reports the port in /info and skips
-	// certificate auto-renewal (letting an FTL-generated cert silently expire).
+	// or leave https_port at 0, which mis-reports the port in /info.
 	if(terminator_port > 0 && !mirrored && n < MAXPORTS)
 	{
 		tls_port_row(&server_ports[n], terminator_addr, terminator_port, terminator_bound,
@@ -1559,6 +1648,17 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 
 	return n_tls;
 }
+
+// Private copy of webserver.tls.cert (or NULL if unset), to be freed by the
+// caller. replace_config() frees the config strings under the SHM lock
+static char *tls_cert_path(void)
+{
+	lock_shm();
+	const char *path = config.webserver.tls.cert.v.s;
+	char *cert = path != NULL && path[0] != '\0' ? strdup(path) : NULL;
+	unlock_shm();
+	return cert;
+}
 #endif /* HAVE_TLS */
 
 // webserver.trustedProxies in the syntax of CivetWeb's access_control_list, or
@@ -1761,38 +1861,36 @@ void http_init(void)
 #ifdef HAVE_TLS
 	// Ensure the TLS certificate exists and matches the configured domain. The
 	// terminator (not CivetWeb) uses it; no ssl_certificate option is passed.
-	if(tls_used &&
-	   config.webserver.tls.cert.v.s != NULL &&
-	   strlen(config.webserver.tls.cert.v.s) > 0)
+	char *cert = tls_used ? tls_cert_path() : NULL;
+	if(cert != NULL)
 	{
 		// Try to generate certificate if not present
-		if(!file_readable(config.webserver.tls.cert.v.s))
+		if(!file_readable(cert))
 		{
-			if(generate_certificate(config.webserver.tls.cert.v.s, false, config.webserver.domain.v.s, config.webserver.tls.validity.v.ui))
+			if(generate_certificate(cert, false, config.webserver.domain.v.s, config.webserver.tls.validity.v.ui))
 			{
 				log_web(LOG_INFO, "Created SSL/TLS certificate for %s at %s",
-				         config.webserver.domain.v.s, config.webserver.tls.cert.v.s);
+				         config.webserver.domain.v.s, cert);
 			}
 			else
 			{
-				log_err("Generation of SSL/TLS certificate %s failed!",
-				        config.webserver.tls.cert.v.s);
+				log_err("Generation of SSL/TLS certificate %s failed!", cert);
 			}
 		}
 
 		// Check if the certificate is readable (we may have just created it)
-		if(file_readable(config.webserver.tls.cert.v.s))
+		if(file_readable(cert))
 		{
-			if(read_certificate(config.webserver.tls.cert.v.s, config.webserver.domain.v.s, false) != CERT_DOMAIN_MATCH)
+			if(read_certificate(cert, config.webserver.domain.v.s, false) != CERT_DOMAIN_MATCH)
 			{
-				log_certificate_domain_mismatch(config.webserver.tls.cert.v.s, config.webserver.domain.v.s);
+				log_certificate_domain_mismatch(cert, config.webserver.domain.v.s);
 			}
 		}
 		else
 		{
-			log_err("Webserver SSL/TLS certificate %s not found or not readable!",
-			        config.webserver.tls.cert.v.s);
+			log_err("Webserver SSL/TLS certificate %s not found or not readable!", cert);
 		}
+		free(cert);
 	}
 
 	// When the front terminator is active it reaches this loopback backend behind
@@ -2022,15 +2120,20 @@ void http_init(void)
 	{
 		if(backend_port <= 0)
 			log_err("Could not determine the CivetWeb loopback backend port; TLS will not be available");
-		else if(!terminator_start(tls_listeners, n_tls_listeners, backend_port, config.webserver.tls.cert.v.s))
+		else
 		{
-			bool mandatory = false;
-			for(unsigned i = 0; i < n_tls_listeners; i++)
-				mandatory |= !tls_listeners[i].optional;
-			if(mandatory)
-				log_err("Failed to start the TLS terminator on port %d", terminator_port);
-			else
-				log_info("None of the optional TLS ports could be bound, TLS is not available");
+			cert = tls_cert_path();
+			if(cert == NULL || !terminator_start(tls_listeners, n_tls_listeners, backend_port, cert))
+			{
+				bool mandatory = false;
+				for(unsigned i = 0; i < n_tls_listeners; i++)
+					mandatory |= !tls_listeners[i].optional;
+				if(mandatory)
+					log_err("Failed to start the TLS terminator on port %d", terminator_port);
+				else
+					log_info("None of the optional TLS ports could be bound, TLS is not available");
+			}
+			free(cert);
 		}
 
 		// Advertise the first TLS port that actually came up
@@ -2142,7 +2245,14 @@ void http_terminate(void)
 #endif
 
 	/* Stop the server */
-	mg_stop(ctx);
+	// When none of the (all optional) ports could be bound, CivetWeb's master
+	// thread ends at once and mg_stop() would wait for it forever. Such a
+	// context serves nothing, so it is left behind instead
+	struct mg_server_port mgports[MAXPORTS] = { 0 };
+	if(mg_get_server_ports(ctx, MAXPORTS, mgports) > 0)
+		mg_stop(ctx);
+	else
+		log_web(LOG_INFO, "Not stopping the web server, it has no listening port");
 
 	/* Un-initialize the library */
 	mg_exit_library();
@@ -2228,6 +2338,20 @@ void get_all_supported_ciphersuites(void)
 }
 
 #ifdef HAVE_TLS
+// Whether FTL serves the certificate at cert (webserver.tls.cert): on the TLS
+// ports of webserver.port, also while none of them could be bound, or for DoT
+// and DoQ, which load it independently of the web server
+static bool tls_cert_in_use(const char *cert)
+{
+	if(cert == NULL || cert[0] == '\0')
+		return false;
+
+	// http_init() creates a missing certificate for the TLS ports only, DoT
+	// and DoQ use the file if it is there
+	return terminator_port > 0 ||
+	       ((config.dns.dot.v.b || config.dns.doq.v.b) && file_readable(cert));
+}
+
 void *webserver_thread(void *val)
 {
 	(void)val;
@@ -2243,24 +2367,29 @@ void *webserver_thread(void *val)
 	while(!killed)
 	{
 		// Check if the certificate is about to expire soon
-		// We check only if HTTPS is enabled (https_port > 0)
-		const enum cert_check status = https_port == 0 ?
+		char *cert = tls_cert_path();
+		const enum cert_check status = !tls_cert_in_use(cert) ?
 			CERT_NOT_IN_USE :
-			cert_currently_valid(config.webserver.tls.cert.v.s, 2);
+			cert_currently_valid(cert, 2);
 
 		if(status == CERT_EXPIRES_SOON &&
 		   config.webserver.tls.validity.v.ui > 0)
 		{
-			if(is_pihole_certificate(config.webserver.tls.cert.v.s))
+			if(is_pihole_certificate(cert))
 			{
 				log_web(LOG_INFO, "TLS certificate at %s is about to expire soon, generating new one",
-				         config.webserver.tls.cert.v.s);
-				if(generate_certificate(config.webserver.tls.cert.v.s, false,
+				         cert);
+				if(generate_certificate(cert, false,
 				             config.webserver.domain.v.s,
 				             config.webserver.tls.validity.v.ui))
 				{
-					log_web(LOG_INFO, "Restarting HTTP server");
-					restart_http();
+					// Only the terminator needs a restart to serve the new
+					// certificate, DoT and DoQ reload the file on their own
+					if(terminator_port > 0)
+					{
+						log_web(LOG_INFO, "Restarting HTTP server");
+						restart_http();
+					}
 
 					log_web(LOG_INFO, "Done. The new certificate is valid for %u days",
 					         config.webserver.tls.validity.v.ui);
@@ -2272,15 +2401,17 @@ void *webserver_thread(void *val)
 					// is untouched, so keep serving with it instead of
 					// restarting into a broken/missing certificate.
 					log_err("Failed to renew TLS certificate at %s, keeping the existing one",
-					        config.webserver.tls.cert.v.s);
+					        cert);
 				}
 			}
 			else
 			{
 				log_err("TLS certificate at %s is about to expire soon, but it is not a Pi-hole certificate. Please renew it manually!",
-				        config.webserver.tls.cert.v.s);
+				        cert);
 			}
 		}
+		if(cert != NULL)
+			free(cert);
 
 		// Idle for 1 day (24 hours), sleeping in 1-hour intervals
 		// so the thread is not permanently marked as idle (#2818)
