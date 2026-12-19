@@ -143,7 +143,7 @@ static char *hostname_suffix = NULL;
 static size_t pihole_suffix_len = 0;
 static size_t hostname_suffix_len = 0;
 static size_t hostname_len = 0;
-static const char *cname_target = NULL;
+static char cname_target[MAXDNAMESTR + 1] = { 0 };
 static void refresh_dnsmasq_metrics(void);
 
 // FTL DNS cache hit/miss counters.
@@ -386,10 +386,23 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 static void unset_blocking_metadata(void)
 {
 	blockingreason = "<not set>";
-	cname_target = NULL;
+	cname_target[0] = '\0';
 	force_next_DNS_reply = REPLY_UNKNOWN;
 	last_regex_idx = -1;
 	cacheStatus = QUERY_UNKNOWN;
+}
+
+// Keep a copy of the CNAME target as the reply is built after the SHM lock of
+// the blocking check is released
+static void set_cname_target(const DNSCacheData *dns_cache)
+{
+	if(dns_cache->cname_strpos > 0)
+	{
+		strncpy(cname_target, getstr(dns_cache->cname_strpos), sizeof(cname_target) - 1);
+		cname_target[sizeof(cname_target) - 1] = '\0';
+	}
+	else
+		cname_target[0] = '\0';
 }
 
 static inline bool is_resolver_arpa_zone(const char *domain)
@@ -555,7 +568,7 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 		log_debug(DEBUG_QUERIES, "Regex match is %sredirected", redirecting ? "" : "NOT ");
 	}
 
-	if(force_next_DNS_reply == REPLY_CNAME && cname_target != NULL)
+	if(force_next_DNS_reply == REPLY_CNAME && cname_target[0] != '\0')
 	{
 		// Set flags to CNAME reply
 		flags = F_CONFIG | F_CNAME;
@@ -1143,6 +1156,41 @@ static bool is_pihole_domain(const char *domain)
 	       (hostname_suffix && dlen == hostname_suffix_len && strcasecmp(domain, hostname_suffix) == 0);
 }
 
+// Whether this repeats a query in flight from the same socket with the same DNS ID
+// and question. The first copy's query then takes the ID dnsmasq answers under
+static bool take_over_repeat(const union mysockaddr *addr, const char *domain,
+                             const unsigned short qtype, const int id)
+{
+	// receive_query() holds the UDP query in daemon->packet
+	uint16_t qid;
+	memcpy(&qid, daemon->packet, sizeof(qid));
+	qid = ntohs(qid);
+	for(const struct frec *f = daemon->frec_list; f != NULL; f = f->next)
+	{
+		if(f->sentto == NULL)
+			continue;
+		for(const struct frec_src *src = &f->frec_src; src != NULL; src = src->next)
+		{
+			if(src->orig_id != qid || !sockaddr_isequal(&src->source, addr))
+				continue;
+
+			const int queryID = findQueryID((int)src->log_id);
+			queriesData *query = queryID < 0 ? NULL : getQuery(queryID, true);
+			if(query == NULL || query->qtype != qtype)
+				return false;
+			const domainsData *qdomain = getDomain(query->domainID, true);
+			if(qdomain == NULL || strcmp(getstr(qdomain->domainpos), domain) != 0)
+				return false;
+
+			log_debug(DEBUG_QUERIES, "**** repeat of %s (ID %u) as ID %i", domain, src->log_id, id);
+			query->id = id;
+			queryIDMap_insert(id, queryID);
+			return true;
+		}
+	}
+	return false;
+}
+
 bool _FTL_new_query(const unsigned int flags, const char *name,
                     union mysockaddr *addr, char *arg,
                     const unsigned short qtype, int id,
@@ -1318,6 +1366,14 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	lock_shm();
 	PERF_START(_pnq);
 	const int queryID = counters->queries;
+
+	// A repeat from our own DoH handoff is neither counted nor rate-limited again
+	if(proto == UDP && edns_client && !ecs_client &&
+	   take_over_repeat(addr, domainString, qtype, id))
+	{
+		unlock_shm();
+		return false;
+	}
 
 	// Find client IP
 	PERF_START(_pfc);
@@ -2164,7 +2220,7 @@ static bool check_domain_blocked(const char *domain,
 			force_next_DNS_reply = dns_cache->force_reply;
 		// Retrieve CNAME target from the shared string pool (O(1)).
 		// cname_strpos == 0 means no CNAME target is set.
-		cname_target = (dns_cache->cname_strpos > 0) ? getstr(dns_cache->cname_strpos) : NULL;
+		set_cname_target(dns_cache);
 
 		// Store ID of this regex (fork-private)
 		last_regex_idx = dns_cache->list_id;
@@ -2450,7 +2506,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 				force_next_DNS_reply = dns_cache->force_reply;
 				// The CNAME target lives in the cache entry too, and
 				// REPLY_CNAME above is worth nothing without it
-				cname_target = (dns_cache->cname_strpos > 0) ? getstr(dns_cache->cname_strpos) : NULL;
+				set_cname_target(dns_cache);
 				last_regex_idx = dns_cache->list_id;
 				query_blocked(query, domain, client, blocking_status);
 				if(blocking_status == QUERY_REGEX_CNAME)
@@ -3185,7 +3241,7 @@ void FTL_dnsmasq_reload(void)
 
 	// Re-check capabilities: what FTL needs depends on the configuration,
 	// so this has to see the config the reload just installed
-	check_capabilities();
+	check_capabilities(true);
 
 	// Report blocking mode
 	log_info("Blocking status is %s", get_blocking_status_str(get_blockingstatus()));
@@ -4355,6 +4411,14 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 	// Open the query database and prepare the import of the history
 	init_query_database();
 
+	// A dnsmasq that failed at startup never reaches its first reload, which
+	// stores the capability warnings, and its error came before the database
+	if(!dnsmasq_start)
+	{
+		log_startup_dnsmasq_fatal();
+		check_capabilities(true);
+	}
+
 	// Verify checksum of this binary early on to ensure that the binary is
 	// not corrupted and that the binary is not tampered with. We can only
 	// do this here as we need the database to be properly initialized
@@ -4747,7 +4811,11 @@ void FTL_TCP_worker_created(const int confd)
 	// Close every inherited FTL-side socket, including the peer of confd, so
 	// this worker sees EOF when FTL closes its end (confd is dnsmasq's side)
 	if(main_pid() != getpid())
+	{
 		dotdoh_fd_close_inherited(confd);
+		// Do not keep the webserver ports bound in this worker
+		http_close_inherited_listeners();
+	}
 
 	// Print this if debugging is enabled
 	if(config.debug.queries.v.b)
@@ -5065,6 +5133,16 @@ static void _query_set_dnssec(queriesData *query, const enum dnssec_status dnsse
 
 	// Set DNSSEC status
 	query->dnssec = dnssec;
+}
+
+size_t FTL_dnsmasq_query_max(void)
+{
+	return (size_t)daemon->packet_buff_sz;
+}
+
+size_t FTL_dnsmasq_udp_query_max(void)
+{
+	return (size_t)daemon->edns_pktsz;
 }
 
 // Add dnsmasq log line to internal FIFO buffer (can be queried via the API)

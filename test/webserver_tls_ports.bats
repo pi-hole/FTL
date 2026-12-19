@@ -2,7 +2,8 @@
 # webserver.port combinations for the TLS terminator: several secure entries,
 # address-scoped and IPv4/IPv6 entries on one port, an optional entry that
 # cannot be bound, the renewal of the certificate DoT and DoQ use while no
-# secure entry is bound, and secure entries that are all malformed.
+# secure entry is bound, a restart while none of the optional ports could be
+# bound, and secure entries that are all malformed.
 #
 # Changing webserver.port restarts FTL, so this file runs after the pytest API
 # tests.
@@ -215,6 +216,9 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   assert_success
   run openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
   assert_success
+  # The TLS entry is configured, so the web server restarts to serve it
+  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting HTTP server'"
+  assert_success
   kill "$(cat "${BATS_FILE_TMPDIR}/holder.pid")" 2>/dev/null || true
   rm -f "${BATS_FILE_TMPDIR}/holder.pid"
 
@@ -227,8 +231,34 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   assert_success
   run openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
   assert_success
+  # DoT and DoQ reload the file themselves, the web server does not use it
+  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting HTTP server'"
+  refute_output
 
   set_ports_cert "$(cat "${BATS_FILE_TMPDIR}/ports")" "$(cat "${BATS_FILE_TMPDIR}/cert")" "$(cat "${BATS_FILE_TMPDIR}/dot")" "TLS terminator listening"
+}
+
+@test "webserver.port: FTL restarts while none of its optional ports could be bound" {
+  # Another process holds 8085, the only port of the list
+  python3 -c 'import socket, time
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", 8085))
+s.listen()
+time.sleep(120)' > /dev/null 2>&1 3>&- &
+  echo $! > "${BATS_FILE_TMPDIR}/holder.pid"
+  run bash -c 'for _ in $(seq 1 300); do netstat -ltn | grep -q ":8085 " && exit 0; sleep 0.1; done; exit 1'
+  assert_success
+  set_ports "8085o,[::]:8085o" "Start of webserver failed!"
+  # Without the API, restore the list through the CLI. The restart stops a
+  # web server that has no listening port
+  LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config webserver.port "$(cat "${BATS_FILE_TMPDIR}/ports")"
+  assert_success
+  run ./pihole-FTL wait-for "TLS terminator listening" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  assert_success
+  kill "$(cat "${BATS_FILE_TMPDIR}/holder.pid")" 2>/dev/null || true
+  rm -f "${BATS_FILE_TMPDIR}/holder.pid"
 }
 
 @test "webserver.port: TLS entries that are all malformed leave the plaintext ports up" {
