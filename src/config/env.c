@@ -524,6 +524,21 @@ bool __attribute__((nonnull(1,2,3))) readEnvValue(struct conf_item *conf_item, s
 			}
 			break;
 		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			const int tls_version = get_tls_version_val(envvar);
+			if(tls_version != -1)
+			{
+				conf_item->v.tls_version = tls_version;
+				item->valid = true;
+			}
+			else
+			{
+
+				invalid_enum_item(envvar, conf_item, item);
+			}
+			break;
+		}
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 		{
 			const int edns_mode = get_edns_mode_val(envvar);
