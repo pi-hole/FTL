@@ -3371,10 +3371,7 @@ static enum query_status detect_blocked_IP(const unsigned short flags, const uni
 		return QUERY_EXTERNAL_BLOCKED_IP;
 	}
 	// Check for IP block ::ffff:146.112.61.104 - ::ffff:146.112.61.110
-	else if(flags & F_IPV6 &&
-	        addr->addr6.s6_addr32[0] == 0 &&
-	        addr->addr6.s6_addr32[1] == 0 &&
-	        addr->addr6.s6_addr32[2] == 0xffff0000 &&
+	else if(flags & F_IPV6 && IN6_IS_ADDR_V4MAPPED(&addr->addr6) &&
 	        ipv6Addr >= 0x92703d68 && ipv6Addr <= 0x92703d6e)
 	{
 		blockingreason = "blocked upstream with known address (IPv6)";
