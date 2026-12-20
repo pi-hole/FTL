@@ -32,6 +32,8 @@
 #include <nettle/base64.h>
 #include <nettle/version.h>
 #include <nettle/balloon.h>
+// memeql_sec()
+#include <nettle/memops.h>
 
 // Salt length for balloon hashing
 // The purpose of including salts is to modify the function used to hash each
@@ -442,7 +444,10 @@ enum password_result verify_login(const char *password)
 	// Check if this is the CLI password
 	if(config.webserver.api.cli_pw.v.b && cli_password != NULL)
 	{
-		if(strcmp(cli_password, password) == 0)
+		// Compare in constant time, the length check keeps memeql_sec()
+		// within both strings
+		const size_t len = strlen(cli_password);
+		if(strlen(password) == len && memeql_sec(cli_password, password, len))
 			return CLIPASSWORD_CORRECT;
 	}
 

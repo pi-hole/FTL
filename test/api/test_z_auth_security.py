@@ -19,6 +19,8 @@ the order-dependent workflow in test_z_auth.py:
 
 4. A Teleporter archive (ZIP or v5 TAR.GZ) carrying another password or app
    password logs everybody out, as the same change through the API does.
+3. Ten invalid TOTP codes in a row lock 2FA logins for a few minutes, even
+   for a valid code, and each invalid code is logged with the client address.
 
 Usage:
     pytest test/api/test_z_auth_security.py -v
@@ -31,6 +33,7 @@ import io
 import re
 import tarfile
 import threading
+import os
 import time
 import warnings
 import zipfile
@@ -54,6 +57,7 @@ FTL_LOG = "/var/log/pihole/FTL.log"
 PASSWORD = "sec-regress-pw"
 # Valid base32 TOTP secret (same shape as the stress-test suite)
 TOTP_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+FTL_LOG = "/var/log/pihole/FTL.log"
 
 
 # -- helpers ----------------------------------------------------------------
@@ -205,6 +209,13 @@ def _totp_code(secret, now=None):
         (digest[offset + 2] & 0xFF) << 8) | (
         digest[offset + 3] & 0xFF)
     return binary % 1_000_000
+
+
+def _invalid_totp_code(secret):
+    """A code that no time step around now accepts."""
+    now = time.time()
+    valid = {_totp_code(secret, now + 30 * i) for i in range(-2, 3)}
+    return next(c for c in range(1_000_000) if c not in valid)
 
 
 def _admin_sid():
@@ -425,3 +436,62 @@ class TestTeleporterImportCredentials:
             if r.status_code != 200:
                 r = _login_rate_limited(PASSWORD)
             _import_toml(r.json()["session"]["sid"], saved)
+class TestTOTPLockout:
+    """Invalid TOTP codes in a row lock 2FA logins for a few minutes.
+
+    Runs last in this module: the lockout outlasts the test, which does not
+    matter once the TOTP secret is removed again.
+    """
+
+    def test_invalid_totp_codes_lock_2fa_logins(self):
+        sid = _admin_sid()
+        assert sid, "could not obtain an admin session to configure TOTP"
+        assert _set_totp_secret(TOTP_SECRET, sid).status_code == 200
+
+        cleanup_sid = None
+        try:
+            # No earlier login used the next time step. This login resets the
+            # count of invalid codes, and its session removes the secret again
+            # while 2FA logins are locked
+            login_step = int(time.time() // 30) + 1
+            first = _login_rate_limited(PASSWORD, totp=_totp_code(TOTP_SECRET, login_step * 30))
+            assert first.status_code == 200, \
+                f"valid TOTP code was not accepted: {first.status_code} {first.text}"
+            cleanup_sid = first.json()["session"]["sid"]
+
+            with open(FTL_LOG, "rb") as f:
+                log_start = f.seek(0, os.SEEK_END)
+
+            # One code per second stays clear of the per-second 2FA limit
+            invalid = (401, "Invalid 2FA token")
+            locked = (429, "Too many invalid 2FA tokens, try again later")
+            answers = []
+            for _ in range(20):
+                time.sleep(1.02 - time.time() % 1)
+                r = _login(PASSWORD, totp=_invalid_totp_code(TOTP_SECRET))
+                answer = (r.status_code, r.json()["error"]["message"])
+                if answer[1].startswith("Rate-limiting 2FA token requests"):
+                    continue
+                answers.append(answer)
+                if len(answers) == 11:
+                    break
+            assert answers == [invalid] * 10 + [locked]
+
+            # Once the time step used above has passed, the next code is valid
+            # and unused, and still refused
+            time.sleep(max(0.0, login_step * 30 - time.time()) + 0.5)
+            r = _login(PASSWORD, totp=_totp_code(TOTP_SECRET, time.time() + 30))
+            assert r.status_code == 429, f"valid TOTP code during lockout: {r.status_code} {r.text}"
+            assert r.json()["error"]["key"] == "rate_limiting"
+            assert r.json()["error"]["message"] == locked[1]
+
+            with open(FTL_LOG, "rb") as f:
+                f.seek(log_start)
+                log = f.read().decode(errors="replace")
+            lines = [line for line in log.splitlines()
+                     if "WARNING: Invalid 2FA code from 127.0.0.1" in line]
+            assert len(lines) == 10, log
+            assert "locking 2FA logins" in lines[-1], lines[-1]
+        finally:
+            if cleanup_sid:
+                _set_totp_secret("", cleanup_sid)
