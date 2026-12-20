@@ -1073,3 +1073,56 @@ first_start_stop() {
   [[ "${udp}" == '["127.0.0.1"]' ]]
   [[ "${tcp}" == '["127.0.0.1"]' ]]
 }
+
+@test "A regex CNAME reply keeps its target while the string pool grows" {
+  # Each query adds a long name to the string pool, which moves when it grows.
+  # The target has no address, so its reply is logged before the CNAME is
+  # added. The second round blocks the names during CNAME inspection
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "INSERT INTO domainlist (type, domain, enabled) VALUES (3, '\.cname-reply\.ftl\$;reply=CNAME,cname-target.invalid', 1);"
+  logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 30 $logsize_restart"
+  assert_success
+  pid=$(cat /run/pihole-FTL.pid)
+  for i in $(seq 1 30); do
+    if dig A cname-ready.ftl @127.0.0.1 +tries=1 +time=1 > /dev/null; then
+      break
+    fi
+    sleep 1
+  done
+
+  long=$(printf 'x%.0s' $(seq 56))
+  results=""
+  for round in direct inspect; do
+    logsize_round=$(stat -c%s /var/log/pihole/FTL.log)
+    replies=0
+    # 300 queries in batches of 25, FTL has to be alive after each batch
+    for first in $(seq 1 25 300); do
+      for i in $(seq "${first}" $((first + 24))); do
+        if [[ ${round} == direct ]]; then
+          echo "${i}.${long}.${long}.${long}.${long}.cname-reply.ftl"
+        else
+          echo "${i}.cname-inspect.ftl"
+        fi
+      done > /tmp/cname-reply.names
+      n=$(dig +noall +answer +tries=1 +time=1 -f /tmp/cname-reply.names @127.0.0.1 | awk '$4 == "CNAME" && $5 == "cname-target.invalid."' | wc -l)
+      replies=$((replies + n))
+      kill -0 "${pid}" 2> /dev/null || break
+    done
+    resized=$(tail -c +$((logsize_round + 1)) /var/log/pihole/FTL.log | grep -c 'Resizing "[^"]*-strings"' || true)
+    results="${results} ${round}:${replies}:${resized}"
+  done
+
+  kill -0 "${pid}" 2> /dev/null && alive=0 || alive=1
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill "${pid}" 2> /dev/null || true
+  ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_before}" > /dev/null || true
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "DELETE FROM domainlist WHERE domain = '\.cname-reply\.ftl\$;reply=CNAME,cname-target.invalid';"
+  rm -f /tmp/cname-reply.names
+
+  # Replies with the target and string pool resizes per round
+  printf "FTL alive: %s, results:%s\n" "${alive}" "${results}"
+  [[ ${alive} == 0 ]]
+  [[ ${results} =~ ^\ direct:300:[1-9][0-9]*\ inspect:300:[1-9][0-9]*$ ]]
+}

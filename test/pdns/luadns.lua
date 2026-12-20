@@ -2,6 +2,7 @@ refused_ede15 = newDN("refused.ede15.ftl")
 nxdomain_ede15 = newDN("nxdomain.ede15.ftl")
 null_ede15 = newDN("null.ede15.ftl")
 slow_blocked = newDN("slow-blocked.ftl")
+cname_inspect = newDN("cname-inspect.ftl")
 ede_answer = newDN("ede-answer.ftl")
 ede_nxdomain = newDN("ede-nxdomain.ftl")
 
@@ -65,6 +66,14 @@ function preresolve(dq)
                 end
                 -- Do not answer the next query from the packet cache
                 dq.variable = true
+                return true
+        end
+
+        if dq.qname:isPartOf(cname_inspect) then
+                -- A CNAME to a long name of its own under cname-reply.ftl
+                local label = dq.qname:toString():match("^[^.]+")
+                local long = string.rep("x", 60)
+                dq:addAnswer(pdns.CNAME, label.."."..long.."."..long.."."..long..".inspected.cname-reply.ftl.")
                 return true
         end
 
