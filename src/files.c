@@ -386,6 +386,15 @@ static char *trim(char *str)
 	return start;
 }
 
+// Create path as a new file, replacing whatever is there. The directories under
+// /etc/pihole belong to the pihole user, so a root CLI call must not follow a
+// symlink it finds there
+int create_new_file(const char *path, const mode_t mode)
+{
+	unlink(path);
+	return open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+}
+
 // Credits: https://stackoverflow.com/a/2180157 (modified) for the fallback solution
 static int copy_file(const char *source, const char *destination)
 {
@@ -410,7 +419,7 @@ static int copy_file(const char *source, const char *destination)
 
 	len = stat.st_size;
 
-	fd_out = open(destination, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	fd_out = create_new_file(destination, 0644);
 	if (fd_out == -1)
 	{
 		log_warn("copy_file(): Failed to open \"%s\" for writing: %s", destination, strerror(errno));
@@ -441,7 +450,7 @@ static int copy_file(const char *source, const char *destination)
 			log_warn("copy_file(): Failed to open \"%s\" read-only: %s", source, strerror(errno));
 			return -1;
 	}
-	if ((output = creat(destination, 0660)) == -1)
+	if ((output = create_new_file(destination, 0660)) == -1)
 	{
 			log_warn("copy_file(): Failed to open \"%s\" for writing: %s", destination, strerror(errno));
 			close(input);
