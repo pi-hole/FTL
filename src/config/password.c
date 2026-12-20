@@ -335,14 +335,13 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 	salt_base64[sizeof(salt_base64) - 1] = '\0';
 	hash_base64[sizeof(hash_base64) - 1] = '\0';
 
-	// Debug output
-	log_debug(DEBUG_API, "Parsed PHC string: '%s'", phc);
+	// Debug output, never the salt or the hash: together they allow guessing
+	// the password offline
+	log_debug(DEBUG_API, "Parsed PHC string:");
 	log_debug(DEBUG_API, "   -> Algorithm: '%s'", algorithm);
 	log_debug(DEBUG_API, "   -> Version: %d", version);
 	log_debug(DEBUG_API, "   -> s_cost: %zu", *s_cost);
 	log_debug(DEBUG_API, "   -> t_cost: %zu", *t_cost);
-	log_debug(DEBUG_API, "   -> Salt: '%s'", salt_base64);
-	log_debug(DEBUG_API, "   -> Hash: '%s'", hash_base64);
 
 	// Check parsing result
 	if(size != 6)
@@ -816,7 +815,7 @@ bool set_and_check_password(struct conf_item *conf_item, const char *password)
 	// Set item
 	conf_item->v.s = pwhash;
 	conf_item->t = CONF_STRING_ALLOCATED;
-	log_debug(DEBUG_CONFIG, "Set %s to \"%s\"", conf_item->k, conf_item->v.s);
+	log_debug(DEBUG_CONFIG, "Set %s to (hidden)", conf_item->k);
 
 	return true;
 }
