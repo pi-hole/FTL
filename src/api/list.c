@@ -978,19 +978,19 @@ int api_list(struct ftl_conn *api)
 			else
 			{
 				// Invalid type parameter
-				return send_json_error(api, 400,
-				                       "bad_request",
-				                       "Invalid request: Invalid type parameter (should be either \"allow\" or \"block\")",
-				                       api->request->query_string);
+				return send_json_error_free(api, 400,
+				                            "bad_request",
+				                            "Invalid request: Invalid type parameter (should be either \"allow\" or \"block\")",
+				                            mask_sid(api->request->query_string), true, true);
 			}
 		}
 		else if(!listtype_optional)
 		{
 			// If this is not a GET request, we require the type parameter
-			return send_json_error(api, 400,
-			                       "bad_request",
-			                       "Invalid request: Specify type parameter (should be either \"allow\" or \"block\")",
-			                       api->request->query_string);
+			return send_json_error_free(api, 400,
+			                            "bad_request",
+			                            "Invalid request: Specify type parameter (should be either \"allow\" or \"block\")",
+			                            mask_sid(api->request->query_string), true, true);
 		}
 	}
 

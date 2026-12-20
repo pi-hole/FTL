@@ -69,6 +69,7 @@ static void _query_set_reply(const unsigned int flags, const enum reply_type rep
                              const double now, const char *file, const int line);
 static bool FTL_check_blocking(const char *domainstr, queriesData *query, clientsData *client, domainsData *domain, DNSCacheData *dns_cache);
 static void query_blocked(queriesData *query, domainsData *domain, clientsData *client, const enum query_status new_status);
+static enum query_status detect_blocked_IP(const unsigned short flags, const union all_addr *addr);
 static void FTL_forwarded(const unsigned int flags, const char *name, const union all_addr *addr, unsigned short port, const int id, const char *file, const int line);
 static void FTL_reply(const unsigned int flags, const char *name, const union all_addr *addr, const char *arg, const int id, const char *file, const int line);
 static void FTL_upstream_error(const union all_addr *addr, const unsigned int flags, const int id, const char *file, const int line);
@@ -93,7 +94,7 @@ static char *hostname_suffix = NULL;
 static size_t pihole_suffix_len = 0;
 static size_t hostname_suffix_len = 0;
 static size_t hostname_len = 0;
-static const char *cname_target = NULL;
+static char cname_target[MAXDNAMESTR + 1] = { 0 };
 static void refresh_dnsmasq_metrics(void);
 
 // FTL DNS cache hit/miss counters.
@@ -336,10 +337,23 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 static void unset_blocking_metadata(void)
 {
 	blockingreason = "<not set>";
-	cname_target = NULL;
+	cname_target[0] = '\0';
 	force_next_DNS_reply = REPLY_UNKNOWN;
 	last_regex_idx = -1;
 	cacheStatus = QUERY_UNKNOWN;
+}
+
+// Copy the CNAME target while the SHM lock is held as the string pool may move
+// before _FTL_make_answer() uses it
+static void set_cname_target(const DNSCacheData *dns_cache)
+{
+	if(dns_cache->cname_strpos > 0)
+	{
+		strncpy(cname_target, getstr(dns_cache->cname_strpos), sizeof(cname_target) - 1);
+		cname_target[sizeof(cname_target) - 1] = '\0';
+	}
+	else
+		cname_target[0] = '\0';
 }
 
 // This is inspired by make_local_answer()
@@ -463,7 +477,10 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 	union all_addr redirect_addr4 = {}, redirect_addr6 = {};
 	if(last_regex_idx > -1)
 	{
+		// A list reload frees and rebuilds the regex under the lock
+		lock_shm();
 		redirecting = regex_get_redirect(last_regex_idx, &redirect_addr4.addr4, &redirect_addr6.addr6);
+		unlock_shm();
 		// Reset regex redirection forcing
 		last_regex_idx = -1;
 
@@ -471,7 +488,7 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 		log_debug(DEBUG_QUERIES, "Regex match is %sredirected", redirecting ? "" : "NOT ");
 	}
 
-	if(force_next_DNS_reply == REPLY_CNAME && cname_target != NULL)
+	if(force_next_DNS_reply == REPLY_CNAME && cname_target[0] != '\0')
 	{
 		// Set flags to CNAME reply
 		flags = F_CONFIG | F_CNAME;
@@ -583,8 +600,9 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 	// Debug logging
 	print_flags(flags);
 
-	// Setup reply header
-	setup_reply(header, flags, ede_code);
+	// Setup reply header. A CNAME without addresses is a NOERROR reply, too,
+	// setup_reply() would take its flags as nowhere to forward to otherwise
+	setup_reply(header, (flags & F_CNAME) && !(flags & (F_IPV4 | F_IPV6)) ? F_NOERR : (unsigned int)flags, ede_code);
 
 	// Add NEG flag when replying with NXDOMAIN or NODATA. This is necessary
 	// to get proper logging in pihole.log At the same time, we cannot add
@@ -612,6 +630,8 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 	const bool hostn = strcmp(blockingreason, HOSTNAME) == 0;
 
 	int trunc = 0;
+	// Owner of the address records, the CNAME target once there is one
+	int nameoffset = sizeof(struct dns_header);
 	// Add CNAME answer record if requested
 	if(flags & F_CNAME)
 	{
@@ -619,12 +639,14 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 		if(config.debug.queries.v.b)
 			log_debug(DEBUG_QUERIES, "  Adding RR: \"%s CNAME %s\"", name, cname_target);
 
-		// Add CNAME resource record
-		header->ancount = htons(ntohs(header->ancount) + 1);
+		// Add CNAME resource record, count only what fits
 		if(add_resource_record(header, limit, &trunc, sizeof(struct dns_header),
-		                       &p, daemon->local_ttl, NULL,
+		                       &p, daemon->local_ttl, &nameoffset,
 		                       T_CNAME, C_IN, (char*)"d", cname_target))
+		{
+			header->ancount = htons(ntohs(header->ancount) + 1);
 			log_query(flags, name, NULL, (char*)blockingreason, 0);
+		}
 	}
 
 	// Add A answer record if requested
@@ -667,12 +689,14 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 			log_debug(DEBUG_QUERIES, "  Adding RR: \"%s A %s\"", name, ip);
 		}
 
-		// Add A resource record
-		header->ancount = htons(ntohs(header->ancount) + 1);
-		if(add_resource_record(header, limit, &trunc, sizeof(struct dns_header),
+		// Add A resource record, count only what fits
+		if(add_resource_record(header, limit, &trunc, nameoffset,
 		                       &p, hostn ? daemon->local_ttl : config.dns.blockTTL.v.ui,
 		                       NULL, T_A, C_IN, (char*)"4", &addr.addr4))
+		{
+			header->ancount = htons(ntohs(header->ancount) + 1);
 			log_query(flags & ~F_IPV6, name, &addr, (char*)blockingreason, 0);
+		}
 	}
 
 	// Add AAAA answer record if requested
@@ -714,16 +738,18 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 			log_debug(DEBUG_QUERIES, "  Adding RR: \"%s AAAA %s\"", name, ip);
 		}
 
-		// Add AAAA resource record
-		header->ancount = htons(ntohs(header->ancount) + 1);
-		if(add_resource_record(header, limit, &trunc, sizeof(struct dns_header),
+		// Add AAAA resource record, count only what fits
+		if(add_resource_record(header, limit, &trunc, nameoffset,
 		                       &p, hostn ? daemon->local_ttl : config.dns.blockTTL.v.ui,
 		                       NULL, T_AAAA, C_IN, (char*)"6", &addr.addr6))
+		{
+			header->ancount = htons(ntohs(header->ancount) + 1);
 			log_query(flags & ~F_IPV4, name, &addr, (char*)blockingreason, 0);
+		}
 	}
 
-	// Log empty replies
-	if(!(flags & (F_IPV4 | F_IPV6)))
+	// Log empty replies, a CNAME was logged above
+	if(!(flags & (F_IPV4 | F_IPV6 | F_CNAME)))
 	{
 		if(flags == 0)
 		{
@@ -1769,7 +1795,7 @@ static bool check_domain_blocked(const char *domain,
 			force_next_DNS_reply = dns_cache->force_reply;
 		// Retrieve CNAME target from the shared string pool (O(1)).
 		// cname_strpos == 0 means no CNAME target is set.
-		cname_target = (dns_cache->cname_strpos > 0) ? getstr(dns_cache->cname_strpos) : NULL;
+		set_cname_target(dns_cache);
 
 		// Store ID of this regex (fork-private)
 		last_regex_idx = dns_cache->list_id;
@@ -1999,7 +2025,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 				force_next_DNS_reply = dns_cache->force_reply;
 				// The CNAME target lives in the cache entry too, and
 				// REPLY_CNAME above is worth nothing without it
-				cname_target = (dns_cache->cname_strpos > 0) ? getstr(dns_cache->cname_strpos) : NULL;
+				set_cname_target(dns_cache);
 				last_regex_idx = dns_cache->list_id;
 				query_blocked(query, domain, client, blocking_status);
 				if(blocking_status == QUERY_REGEX_CNAME)
@@ -2309,15 +2335,17 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 	// This is the domain which was queried later in this chain
 	char child_domain[MAXDOMAINLEN];
 	strcpy_tolower(child_domain, dst, sizeof(child_domain));
-	const int child_domainID = findDomainID(child_domain, false);
+
+	// A child domain gets a record only once it blocks the chain, as only
+	// then a query refers to it. Until then, an unknown one is checked with
+	// a temporary record whose ID matches no query
+	int child_domainID = lookupDomainID(child_domain);
+	domainsData unknown_domain = { .id = (unsigned int)-1 };
+	domainsData *child_domain_data = child_domainID < 0 ? &unknown_domain : getDomain(child_domainID, true);
 
 	// Set child domains's last query time
-	if(child_domainID >= 0)
-	{
-		domainsData *cdomain = getDomain(child_domainID, true);
-		if(cdomain != NULL)
-			cdomain->lastQuery = now;
-	}
+	if(child_domainID >= 0 && child_domain_data != NULL)
+		child_domain_data->lastQuery = now;
 
 	// Get client ID from the original query (the entire chain always
 	// belongs to the same client)
@@ -2325,7 +2353,6 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 
 	clientsData *client = getClient(clientID, true);
 	DNSCacheData *dns_cache = getDNSCache(query->cacheID, true);
-	domainsData *child_domain_data = getDomain(child_domainID, true);
 	if(client == NULL || dns_cache == NULL)
 	{
 		unlock_shm();
@@ -2347,6 +2374,14 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 	// correct this when we are going to short-circuit the entire query
 	if(block)
 	{
+		if(child_domainID < 0)
+		{
+			child_domainID = findDomainID(child_domain, false);
+			child_domain_data = getDomain(child_domainID, true);
+			if(child_domain_data != NULL)
+				child_domain_data->lastQuery = now;
+		}
+
 		// Increase blocked count of parent domain
 		domainsData *parent_domain = getDomain(parent_domainID, true);
 		if(parent_domain == NULL)
@@ -2612,7 +2647,7 @@ void FTL_dnsmasq_reload(void)
 	check_capabilities();
 
 	// Report blocking mode
-	log_info("Blocking status is %s", config.dns.blocking.active.v.b ? "enabled" : "disabled");
+	log_info("Blocking status is %s", get_blocking_status_str(get_blockingstatus()));
 
 	// Set resolver as ready
 	resolver_ready = true;
@@ -2765,6 +2800,26 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 		}
 		else
 			log_debug(DEBUG_FLAGS, "***** Unknown cache query");
+	}
+
+	// An answer from the cache may carry an upstream's blocking page address
+	// (e.g. Cisco Umbrella), and FTL_check_reply() only sees answers coming
+	// from upstream. Check every cached address of the queried name, not only
+	// the first one. F_FORWARD without F_CONFIG, F_HOSTS and F_DHCP marks data
+	// that came from upstream: address=/.../ lines, local records and DHCP
+	// names carry one of those. Addresses of a CNAME target are left to
+	// FTL_CNAME(), which checks the target against the lists of this client
+	if(cached && addr != NULL && name != NULL && (flags & (F_IPV4 | F_IPV6)) &&
+	   (flags & F_FORWARD) && !(flags & (F_CONFIG | F_HOSTS | F_DHCP)) &&
+	   !is_blocked(query->status))
+	{
+		domainsData *qdomain = getDomain(query->domainID, true);
+		if(qdomain != NULL && strcasecmp(name, getstr(qdomain->domainpos)) == 0)
+		{
+			const enum query_status new_status = detect_blocked_IP(flags, addr);
+			if(new_status != QUERY_UNKNOWN)
+				query_blocked(query, qdomain, getClient(query->clientID, true), new_status);
+		}
 	}
 
 	// Is this a stale reply?
@@ -3539,8 +3594,9 @@ int _FTL_check_reply(const unsigned int rcode, const unsigned short flags,
                      const union all_addr *addr,
                      const int raw_id, const char *file, const int line)
 {
-	// Get EDE data (if available)
-	const ednsData *edns = getEDNS(raw_id);
+	// Get EDE data (if available). Only look at it, FTL_reply() records the
+	// EDE of the same reply afterwards
+	const ednsData *edns = peekEDNS(raw_id);
 
 	// The query ID is negative if this is a TCP query
 	const int id = raw_id < 0 ? -raw_id : raw_id;
@@ -4186,6 +4242,9 @@ void FTL_TCP_worker_created(const int confd)
 		return;
 	}
 
+	// Do not keep the webserver ports bound in this worker (#3368)
+	http_close_inherited_listeners();
+
 	// Reopen gravity database handle in this fork as the main process's
 	// handle isn't valid here
 	log_debug(DEBUG_ANY, "Reopening Gravity database for this fork");
@@ -4387,18 +4446,19 @@ void FTL_multiple_replies(const int id, int *firstID)
 
 	if(*firstID == -1)
 	{
-		// This is not yet a duplicate, we just store the ID
-		// of the successful reply here so we can get it quicker
-		// during the next loop iterations
+		// This is not yet a duplicate, we just store the dnsmasq ID of the
+		// successful reply here. It is looked up again for every duplicate
+		// as the GC may move the queries while the lock is released
 		unlock_shm();
-		*firstID = queryID;
+		*firstID = id;
 		return;
 	}
 
 	// Get (read-only) pointer of the query that contains all relevant
 	// information (all others are mere duplicates and were only added to the
 	// list of duplicates rather than havong been forwarded on their own)
-	const queriesData *source_query = getQuery(*firstID, true);
+	const int sourceID = findQueryID(*firstID);
+	const queriesData *source_query = sourceID < 0 ? NULL : getQuery(sourceID, true);
 	// Get query pointer of duplicated reply
 	queriesData *duplicated_query = getQuery(queryID, true);
 
@@ -4410,7 +4470,7 @@ void FTL_multiple_replies(const int id, int *firstID)
 	}
 
 	// Debug logging
-	log_debug(DEBUG_QUERIES, "**** sending reply %d also to %d", *firstID, queryID);
+	log_debug(DEBUG_QUERIES, "**** sending reply %d also to %d", sourceID, queryID);
 
 	// Copy relevant information over
 	counters->reply[duplicated_query->reply]--;
@@ -4429,9 +4489,14 @@ void FTL_multiple_replies(const int id, int *firstID)
 			cname_domain->cname_refcount++;
 	}
 
-	// The original query may have been blocked during CNAME inspection,
-	// correct status in this case
-	if(source_query->status != QUERY_FORWARDED)
+	// The original query may have been blocked by its upstream or during
+	// CNAME inspection, correct status in this case. A blocked status goes
+	// through query_blocked() so the duplicate is counted as blocked for its
+	// domain and client like every other blocked query
+	if(is_blocked(source_query->status))
+		query_blocked(duplicated_query, getDomain(duplicated_query->domainID, true),
+		              getClient(duplicated_query->clientID, true), source_query->status);
+	else if(source_query->status != QUERY_FORWARDED)
 		query_set_status(duplicated_query, source_query->status);
 
 	// Mark query for updating in the database

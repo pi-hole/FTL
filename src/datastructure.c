@@ -273,6 +273,17 @@ static bool cmp_domain(const struct lookup_table *entry, const struct lookup_dat
 	return strcmp(getstr(domain->domainpos), lookup_data->domain) == 0;
 }
 
+// Get the ID of a known domain without creating a record, -1 if unknown
+int lookupDomainID(const char *domainString)
+{
+	const struct lookup_data lookup_data = { .domain = domainString };
+	unsigned int domainID = 0;
+	if(lookup_find_id(DOMAINS_LOOKUP, hashStr(domainString), &lookup_data, &domainID, cmp_domain))
+		return domainID;
+
+	return -1;
+}
+
 int _findDomainID(const char *domainString, const bool count, int line, const char *func, const char *file)
 {
 	// Get domain hash
@@ -328,8 +339,10 @@ int _findDomainID(const char *domainString, const bool count, int line, const ch
 	// Store pre-computed hash for faster lookups later on
 	domain->hash = hash;
 	domain->lastQuery = 0.0;
-	// Increase counter by one
-	counters->domains++;
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)domainID == counters->domains)
+		counters->domains++;
 
 	return domainID;
 }
@@ -444,8 +457,10 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	// Store client ID
 	client->id = clientID;
 
-	// Increase counter by one
-	counters->clients++;
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)clientID == counters->clients)
+		counters->clients++;
 
 	// Give the client a cleared regex row now, sized by the counter above, so
 	// no regex applies before its first query resolves its groups
@@ -590,8 +605,10 @@ int _findCacheID(const unsigned int domainID, const unsigned int clientID, const
 	dns_cache->CNAME_domainID = (unsigned int)-1; // not set
 	dns_cache->list_id = -1; // -1 = not set
 
-	// Increase counter by one
-	counters->dns_cache_size++;
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)cacheID == counters->dns_cache_size)
+		counters->dns_cache_size++;
 
 	return cacheID;
 }

@@ -11,6 +11,8 @@
 #include "FTL.h"
 #include "webserver/lua_web.h"
 #include "api/api.h"
+// password_is_set()
+#include "config/password.h"
 
 // luaL_dostring()
 #include "lua/lauxlib.h"
@@ -133,7 +135,7 @@ int request_handler(struct mg_connection *conn, void *cbdata)
 	const int authorized = check_client_auth(&api, false) != API_AUTH_UNAUTHORIZED;
 
 	// Without a password there is nothing to log in with, say why instead
-	if(!authorized && config.webserver.api.pwhash.v.s[0] == '\0')
+	if(!authorized && !password_is_set())
 	{
 		mg_send_http_error(conn, 403, "%s", no_password_hint);
 		return 403;
