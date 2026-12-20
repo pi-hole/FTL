@@ -552,9 +552,8 @@ static bool check_wire_format(const int client_sock, const int server_sock)
 	ok &= check_raw_answer(client_sock, server_sock, "RDLENGTH skips non-PTR", "192.0.2.22",
 	                       an, len, 2, "host-c.example", NULL);
 
-	// RDATA holding eight raw bytes of a 64-bit pointer instead of a name.
-	// The first byte reads as a label length of 32 that runs past RDLENGTH,
-	// so this must be rejected instead of logged as "\xB6]\x16\xA6U"
+	// A label length that runs past RDLENGTH (32 here, for 8 bytes of
+	// RDATA) must be rejected, not decoded from the bytes behind it
 	static const uint8_t raw_ptr[] = { 0x20, 0xb6, 0x5d, 0x16, 0xa6, 0x55, 0x00, 0x00 };
 	len = add_rr(an, 0, DNS_TYPE_PTR, raw_ptr, sizeof(raw_ptr));
 	ok &= check_raw_answer(client_sock, server_sock, "label past RDLENGTH", "192.0.2.23",
@@ -573,6 +572,18 @@ static bool check_wire_format(const int client_sock, const int server_sock)
 	len = add_rr(an, 0, DNS_TYPE_PTR, self, sizeof(self));
 	ok &= check_raw_answer(client_sock, server_sock, "self pointer", "192.0.2.25",
 	                       an, len, 1, "", "out of bounds");
+
+	// Labels that lead back to a pointer before them end at 255 bytes
+	const uint8_t loop[] = { 1, 'a', (uint8_t)(0xc0 | (self_offset >> 8)), (uint8_t)(self_offset & 0xffu) };
+	len = add_rr(an, 0, DNS_TYPE_PTR, loop, sizeof(loop));
+	ok &= check_raw_answer(client_sock, server_sock, "label loop", "192.0.2.26",
+	                       an, len, 1, "", "malformed");
+
+	// A NUL byte inside a label must not cut the name short
+	static const uint8_t nul[] = { 5, 'h', 0, 'x', 'y', 'z', 0 };
+	len = add_rr(an, 0, DNS_TYPE_PTR, nul, sizeof(nul));
+	ok &= check_raw_answer(client_sock, server_sock, "NUL in label", "192.0.2.27",
+	                       an, len, 1, "", "malformed");
 
 	return ok;
 }

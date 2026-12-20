@@ -871,8 +871,9 @@ static u_char * __attribute__((malloc)) __attribute__((nonnull(1,2,3,4))) nameFr
 			//
 			// The offset is into the whole message. As the suffix
 			// "previously occurred", a pointer has to point before
-			// itself. This keeps it inside the message and makes
-			// every jump go backwards, so pointer loops are impossible
+			// itself, which keeps it inside the message. A loop
+			// through labels and back to this pointer is ended by
+			// the 255-byte limit below
 			const unsigned int offset = ((len & 0x3Fu) << 8) | *(pos + 1);
 			if(offset >= (size_t)(pos - buffer))
 			{
@@ -894,6 +895,9 @@ static u_char * __attribute__((malloc)) __attribute__((nonnull(1,2,3,4))) nameFr
 		// The label must fit both into the message and, with its
 		// length byte and the final zero byte, into 255 bytes
 		if((size_t)(end - pos) <= len || wirelen + len + 2 > MAXNAMELEN - 1)
+			goto malformed;
+		// Reject a NUL byte, the text form of the name would end there
+		if(memchr(pos + 1, '\0', len) != NULL)
 			goto malformed;
 		wirelen += len + 1;
 
