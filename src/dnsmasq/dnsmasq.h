@@ -206,6 +206,7 @@ struct event_desc {
 #define EVENT_TMSL_ERR   29
 #define EVENT_RESOLV_ERR 30
 #define EVENT_IFILE_ERR  31
+#define EVENT_SANDBOX_ERR 32
 
 // Pi-hole
 #define EVENT_SIGNAL     255
@@ -299,7 +300,8 @@ struct event_desc {
 #define OPT_LEASEQUERY     77
 #define OPT_LOG_ONLY_FAILED  78
 #define OPT_LOG_MALLOC     79
-#define OPT_LAST           80
+#define OPT_SANDBOX        80
+#define OPT_LAST           81
 
 #define OPTION_BITS (sizeof(unsigned int)*8)
 #define OPTION_SIZE ( (OPT_LAST/OPTION_BITS)+((OPT_LAST%OPTION_BITS)!=0) )
@@ -800,6 +802,7 @@ struct dyndir {
 #define DNSSEC_FAIL_BADPACKET   0x0400 /* bad packet */
 #define DNSSEC_FAIL_WORK        0x0800 /* too much crypto */
 #define DNSSEC_FAIL_UPSTREAM    0x1000 /* SERVFAIL from UPSTREAM */
+#define DNSSEC_NSEC3_CEOPTOUT   0x2000 /* Not actually an error, closest encloser has opt-out set RFC 5155 para 9.2 */ 
 
 #define STAT_ISEQUAL(a, b)  (((a) & 0xffff0000) == (b))
 
@@ -1942,6 +1945,11 @@ int detect_loop(char *query, int type);
 void inotify_dnsmasq_init(int errfd);
 int inotify_check(time_t now);
 void set_dynamic_inotify(int flag, int total_size, struct crec **rhash, int revhashsz);
+#endif
+
+/* landlock.c */
+#ifdef HAVE_LANDLOCK
+int landlock_sandbox(void);
 #endif
 
 /* poll.c */

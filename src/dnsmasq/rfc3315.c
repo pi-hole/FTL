@@ -517,7 +517,7 @@ static int dhcp6_no_relay(struct state *state, int msg_type, unsigned char *inbu
 	   char *pq = daemon->dhcp_buff;
 	   
 	   pp = op;
-	   while (*op != 0 && ((op + (*op)) - pp) < len)
+	   while ((op - pp) < len && *op != 0 && ((op + (*op)) - pp) < len)
 	     {
 	       memcpy(pq, op+1, *op);
 	       pq += *op;
@@ -551,9 +551,10 @@ static int dhcp6_no_relay(struct state *state, int msg_type, unsigned char *inbu
 		       save = state->client_hostname[ml];
 		       state->client_hostname[ml] = 0;
 		     }
-		   
+
+		   /* Match up to a label boundary too: see rfc2131.c */
 		   if (hostname_isequal(state->client_hostname, m->name) &&
-		       (save == 0 || m->wildcard))
+		       (save == 0 || save == '.' || m->wildcard))
 		     {
 		       m->netid->next = state->tags;
 		       state->tags = m->netid;
