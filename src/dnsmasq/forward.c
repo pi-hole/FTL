@@ -745,8 +745,9 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
   /******** Pi-hole modification ********/
   unsigned char ede_data[MAX_EDE_DATA] = { 0 };
   size_t ede_len = 0;
+  int new_pheader = 0;
   /**************************************/
-    
+
   (void)ad_reqd;
   (void)do_bit;
  
@@ -898,9 +899,11 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
 	if(rc == 99)
 	    {
 	      cache_secure = 0;
-	      // Generate DNS packet for reply, a possibly existing pseudo header
-	      // will be restored later inside resize_packet()
-	      n = FTL_make_answer(header, ((char *) header) + 65536, n, ede_data, &ede_len);
+	      // Generate DNS packet for reply. It is written over the old
+	      // pseudoheader, so a new one is added at the end instead
+	      n = FTL_make_answer(header, ((char *) header) + outlen, n, ede_data, &ede_len);
+	      new_pheader = pheader != NULL;
+	      pheader = NULL;
 	    }
 	}
       
@@ -935,7 +938,7 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
      and put back pseudoheader if it was removed. */
   n = resize_packet(header, n, pheader, plen);
   /******** Pi-hole modification ********/
-  if (pheader && (ede != EDE_UNSET || ede_len > 0))
+  if ((pheader || new_pheader) && (ede != EDE_UNSET || ede_len > 0))
     {
       if (ede_len > 0)
 	n = add_pseudoheader(header, n, outlen, EDNS0_OPTION_EDE, ede_data, ede_len, do_bit, 1);
@@ -945,6 +948,8 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
 	  n = add_pseudoheader(header, n, outlen, EDNS0_OPTION_EDE, (unsigned char *)&swap, 2, do_bit, 1);
 	}
     }
+  else if (new_pheader)
+    n = add_pseudoheader(header, n, outlen, 0, NULL, 0, do_bit, 0);
   /**************************************/
 
   if (RCODE(header) == NXDOMAIN)
