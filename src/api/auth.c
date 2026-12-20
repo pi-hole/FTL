@@ -306,7 +306,7 @@ int check_client_auth(struct ftl_conn *api, const bool is_api)
 	// else: Analyze SID
 	int user_id = API_AUTH_UNAUTHORIZED;
 	const time_t now = time(NULL);
-	log_debug(DEBUG_API, "Read sid=\"%s\" from %s", sid, sid_source);
+	log_debug(DEBUG_API, "Read sid from %s", sid_source);
 
 	// If the SID has been sent through a cookie, we require a CSRF token in
 	// the header to be sent along with the request for any API requests
@@ -358,8 +358,7 @@ int check_client_auth(struct ftl_conn *api, const bool is_api)
 			     memeql_sec(auth_data[i].csrf, csrf, csrflen)))
 			{
 				api->message = "CSRF token mismatch";
-				log_debug(DEBUG_API, "API Authentication: FAIL (%s, received \"%s\", expected \"%s\")",
-				          api->message, csrf, auth_data[i].csrf);
+				log_debug(DEBUG_API, "API Authentication: FAIL (%s)", api->message);
 				return API_AUTH_UNAUTHORIZED;
 			}
 			user_id = i;

@@ -18,6 +18,7 @@ import base64
 import os
 import stat
 import time
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -37,6 +38,7 @@ class TestAuthWorkflow:
     07g: correct app-password logins do not use up the rate limit
     07h: wrong passwords one after the other still hit the rate limit
     07i: app and CLI sessions cannot list or delete sessions
+    07k: no log shows a SID or CSRF token
     08: rate limiting is enforced after many wrong attempts
     09: removing the password via API
     10: no password set => session valid again
@@ -377,6 +379,80 @@ class TestAuthWorkflow:
         finally:
             for sid in sids.values():
                 requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": sid}, timeout=5)
+
+    # -- 07k: session IDs and CSRF tokens stay out of the logs --
+
+    def test_07k_logs_without_session_ids(self):
+        """With debug.api, neither the log files nor what an app session reads from /api/logs show a SID or CSRF token."""
+        logs = {"ftl": "/var/log/pihole/FTL.log", "webserver": "/var/log/pihole/webserver.log"}
+        offsets = {name: os.path.getsize(path) for name, path in logs.items()}
+        sessions = {}
+        try:
+            for name, password in (("admin", "ABC"), ("app", TestAuthWorkflow._app_password)):
+                r = requests.post(f"{FTL_URL}/api/auth", json={"password": password}, timeout=10)
+                assert r.status_code == 200, f"{name}: {r.status_code} {r.text}"
+                sessions[name] = r.json()["session"]
+            sid = sessions["admin"]["sid"]
+            csrf = sessions["admin"]["csrf"]
+            masked = "*" * len(sid)
+
+            # SID in a header, in a cookie with a matching and a wrong CSRF
+            # token, and in the query string (sent unencoded)
+            r = requests.get(f"{FTL_URL}/api/stats/summary", headers={"X-FTL-SID": sid}, timeout=5)
+            assert r.status_code == 200
+            cookie = {"Cookie": f"sid={sid}"}
+            r = requests.get(f"{FTL_URL}/api/stats/summary", headers={**cookie, "X-CSRF-TOKEN": csrf}, timeout=5)
+            assert r.status_code == 200
+            r = requests.get(f"{FTL_URL}/api/stats/summary", headers={**cookie, "X-CSRF-TOKEN": "x" * len(csrf)}, timeout=5)
+            assert r.status_code == 401
+            r = requests.get(f"{FTL_URL}/api/stats/summary?sid={sid}", timeout=5)
+            assert r.status_code == 200
+            r = requests.get(f"{FTL_URL}/api/lists?type=neither&sid={sid}", timeout=5)
+            assert r.status_code == 400
+            hint = r.json()["error"]["hint"]
+            r = requests.get(f"{FTL_URL}/admin/index.lp?sid={sid}", allow_redirects=False, timeout=5)
+            assert r.status_code == 301
+
+            # The access log line is written after the reply went out
+            expected = {
+                "ftl": ["Read sid from header", "Read sid from cookie", "Read sid from URI",
+                        "API Authentication: FAIL (CSRF token mismatch)",
+                        f"GET /api/stats/summary ? sid={masked} ",
+                        "Redirecting /admin/index.lp ==301==> /admin/index"],
+                "webserver": [f"GET /api/stats/summary?sid={masked} HTTP/1.1"],
+            }
+            text = {}
+            for _ in range(50):
+                for name, path in logs.items():
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        f.seek(offsets[name])
+                        text[name] = f.read()
+                if all(line in text[name] for name, lines in expected.items() for line in lines):
+                    break
+                time.sleep(0.1)
+
+            # What an app session without app_sudo reads, its own request
+            # logs a "Read sid from header" line
+            app = {"X-FTL-SID": sessions["app"]["sid"]}
+            for name in logs:
+                r = requests.get(f"{FTL_URL}/api/logs/{name}", headers=app, timeout=10)
+                assert r.status_code == 200
+                text[f"api/logs/{name}"] = "\n".join(entry["message"] for entry in r.json()["log"])
+
+            secrets = {"admin SID": sid, "admin CSRF token": csrf, "app SID": sessions["app"]["sid"]}
+            for source, content in text.items():
+                for what, value in secrets.items():
+                    for form in (value, quote(value, safe="")):
+                        assert form not in content, f"{what} found in {source}"
+
+            for name, lines in expected.items():
+                for line in lines:
+                    assert line in text[name], f"\"{line}\" not found in {logs[name]}"
+            assert "Read sid from header" in text["api/logs/ftl"]
+            assert hint == f"type=neither&sid={masked}"
+        finally:
+            for session in sessions.values():
+                requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": session["sid"]}, timeout=5)
 
     # -- 08: rate limiting enforced --
 
