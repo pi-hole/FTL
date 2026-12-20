@@ -106,6 +106,12 @@ typedef struct {
 
 extern countersStruct *counters;
 
+// Number of elements in the recycle arrays
+// Default: 65535 (which is 2^16 - 1)
+// Total RAM estimate of struct recycler_tables is ~ RECYCLE_ARRAY_LEN * 12 bytes
+// (roughly 786 KB for the default value)
+#define RECYCLE_ARRAY_LEN 65535u
+
 #ifdef SHMEM_PRIVATE
 /// Create shared memory
 ///
@@ -128,12 +134,6 @@ static bool realloc_shm(SharedMemory *sharedMemory, const size_t size1, const si
 ///
 /// \param sharedMemory the shared memory struct
 static void delete_shm(SharedMemory *sharedMemory);
-
-// Number of elements in the recycle arrays
-// Default: 65535 (which is 2^16 - 1)
-// Total RAM estimate of struct recycler_tables is ~ RECYCLE_ARRAY_LEN * 12 bytes
-// (roughly 786 KB for the default value)
-#define RECYCLE_ARRAY_LEN 65535u
 
 /**
  * struct recycle_table - Structure to hold recycling information.
@@ -188,6 +188,8 @@ void init_queries_shm_sz(void);
 size_t _addstr(const char *str, const char *func, const int line, const char *file);
 #define getstr(pos) _getstr(pos, __FUNCTION__, __LINE__, __FILE__)
 const char *_getstr(const size_t pos, const char *func, const int line, const char *file);
+void compact_strings(void);
+unsigned int get_strings_generation(void) __attribute__((pure));
 // Integer array SHM storage — packed as [count:int32, data[0]:int32, ...]
 // Position 0 is reserved for "empty array" (count=0).
 #define addintarray(ids, count) _addintarray(ids, count, __FUNCTION__, __LINE__, __FILE__)

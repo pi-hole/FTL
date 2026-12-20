@@ -381,6 +381,16 @@ setup() {
   assert_line --index 1 ""
 }
 
+@test "CNAME inspection: Only the domain blocking the chain gets a record" {
+  # cname-7.ftl leads through cname-6.ftl ... cname-2.ftl, which are only
+  # checked, the chain is blocked further down
+  run bash -c "grep -c 'New domain: cname-[2-6]\.ftl ' /var/log/pihole/FTL.log"
+  assert_output "0"
+  # gravity-aaaa.ftl is never queried itself, but blocks aaaa-cname.ftl
+  run bash -c "grep -c 'New domain: gravity-aaaa\.ftl ' /var/log/pihole/FTL.log"
+  assert_output "1"
+}
+
 @test "CNAME inspection: CNAME is blocked (TCP)" {
   run bash -c "dig A cname-tcp.ftl @127.0.0.1 +tcp +short"
   assert_line --index 0 "0.0.0.0"

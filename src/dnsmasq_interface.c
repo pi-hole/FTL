@@ -2335,15 +2335,17 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 	// This is the domain which was queried later in this chain
 	char child_domain[MAXDOMAINLEN];
 	strcpy_tolower(child_domain, dst, sizeof(child_domain));
-	const int child_domainID = findDomainID(child_domain, false);
+
+	// A child domain gets a record only once it blocks the chain, as only
+	// then a query refers to it. Until then, an unknown one is checked with
+	// a temporary record whose ID matches no query
+	int child_domainID = lookupDomainID(child_domain);
+	domainsData unknown_domain = { .id = (unsigned int)-1 };
+	domainsData *child_domain_data = child_domainID < 0 ? &unknown_domain : getDomain(child_domainID, true);
 
 	// Set child domains's last query time
-	if(child_domainID >= 0)
-	{
-		domainsData *cdomain = getDomain(child_domainID, true);
-		if(cdomain != NULL)
-			cdomain->lastQuery = now;
-	}
+	if(child_domainID >= 0 && child_domain_data != NULL)
+		child_domain_data->lastQuery = now;
 
 	// Get client ID from the original query (the entire chain always
 	// belongs to the same client)
@@ -2351,7 +2353,6 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 
 	clientsData *client = getClient(clientID, true);
 	DNSCacheData *dns_cache = getDNSCache(query->cacheID, true);
-	domainsData *child_domain_data = getDomain(child_domainID, true);
 	if(client == NULL || dns_cache == NULL)
 	{
 		unlock_shm();
@@ -2373,6 +2374,14 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 	// correct this when we are going to short-circuit the entire query
 	if(block)
 	{
+		if(child_domainID < 0)
+		{
+			child_domainID = findDomainID(child_domain, false);
+			child_domain_data = getDomain(child_domainID, true);
+			if(child_domain_data != NULL)
+				child_domain_data->lastQuery = now;
+		}
+
 		// Increase blocked count of parent domain
 		domainsData *parent_domain = getDomain(parent_domainID, true);
 		if(parent_domain == NULL)
