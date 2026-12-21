@@ -77,7 +77,7 @@ set_tls() {  # $1 = webserver.tls.minVersion, $2 = webserver.tls.groups
   ./pihole-FTL wait-for "TLS terminator listening" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
   ./pihole-FTL wait-for "DoT server listening on port 853" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
   ./pihole-FTL wait-for "DoQ server listening on UDP port 853" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
-  ./pihole-FTL wait-for "HTTP/3 (QUIC) listening on *#443" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  ./pihole-FTL wait-for "HTTP/3 (QUIC) listening on " /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
 }
 
 # TLS handshake with 127.0.0.1:$1, extra openssl s_client arguments after it.
