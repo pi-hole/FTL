@@ -67,7 +67,7 @@ setup() {
 
 @test "dnsmasq options as expected" {
   run bash -c './pihole-FTL -vv | grep "dumpfile"'
-  assert_line --index 0 "Features:        IPv6 GNU-getopt no-DBus no-UBus no-i18n IDN2 DHCP DHCPv6 Lua TFTP no-conntrack ipset no-nftset auth DNSSEC loop-detect inotify dumpfile"
+  assert_line --index 0 "Features:        IPv6 GNU-getopt no-DBus no-UBus no-i18n IDN2 DHCP DHCPv6 Lua TFTP no-conntrack ipset no-nftset auth DNSSEC loop-detect inotify no-Landlock dumpfile"
   assert_line --index 1 ""
 }
 
@@ -387,6 +387,16 @@ setup() {
   run bash -c "dig AAAA aaaa-cname.ftl @127.0.0.1 +short"
   assert_line --index 0 "::"
   assert_line --index 1 ""
+}
+
+@test "CNAME inspection: Only the domain blocking the chain gets a record" {
+  # cname-7.ftl leads through cname-6.ftl ... cname-2.ftl, which are only
+  # checked, the chain is blocked further down
+  run bash -c "grep -c 'New domain: cname-[2-6]\.ftl ' /var/log/pihole/FTL.log"
+  assert_output "0"
+  # gravity-aaaa.ftl is never queried itself, but blocks aaaa-cname.ftl
+  run bash -c "grep -c 'New domain: gravity-aaaa\.ftl ' /var/log/pihole/FTL.log"
+  assert_output "1"
 }
 
 @test "CNAME inspection: CNAME is blocked (TCP)" {
@@ -1811,6 +1821,13 @@ except socket.timeout:
   assert_line --partial --index 1 "WARNING:     - FTLCONF_dns_upstreams"
 }
 
+@test "Secret environmental variable is used without a warning" {
+  # Its own log file and an unused port, as in the PTR resolver test above
+  run bash -c 'FTLCONF_files_log_ftl=/tmp/secret_env.log FTLCONF_dns_port=5399 FTLCONF_webserver_api_password=secret ./pihole-FTL ptr 127.0.0.1'
+  assert_output --partial "FTLCONF_webserver_api_password is used"
+  refute_output --partial "Trying to free NULL pointer"
+}
+
 @test "cJSON_GetErrorPtr and cJSON_InitHooks are never used (for thread-safety reasons)" {
   # cJSON_GetErrorPtr() is not thread-safe but can be replaces by cJSON_ParseWithOpts()
   # cJSON_InitHooks() is only thread-safe if used before any other cJSON function in a thread
@@ -1966,6 +1983,14 @@ except socket.timeout:
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
+}
+
+@test "Files written by the running FTL are not world-writable" {
+  run bash -c 'grep Umask /proc/$(cat /run/pihole-FTL.pid)/status'
+  assert_output --regexp '^Umask:[[:space:]]+0022$'
+  # custom.list was last written by the running FTL, reloading the restore above
+  run stat -c '%a' /etc/pihole/hosts/custom.list
+  assert_output "644"
 }
 
 @test "Gravity stores internationalized domains as punycode" {
@@ -2236,6 +2261,55 @@ except socket.timeout:
   assert_failure 3
 }
 
+@test "A root config change does not write through a symlink in /etc/pihole" {
+  echo "untouched" > /tmp/link-target
+  rm -f /tmp/backup-target
+
+  # An invalid value writes dnsmasq.conf.temp and quotes its offending line
+  ln -sf /tmp/link-target /etc/pihole/dnsmasq.conf.temp
+  run bash -c './pihole-FTL --config dns.revServers "[\"true,1.1.1.1,def,ghi\"]"'
+  assert_line --regexp --index 0 'New dnsmasq configuration is not valid \(.+ at line [[:digit:]]+ of /etc/pihole/dnsmasq.conf.temp: "rev-server=1.1.1.1,def"\), config remains unchanged'
+  assert_failure 3
+  run cat /tmp/link-target
+  assert_output "untouched"
+
+  # A valid one writes custom.list.tmp and the first config backup
+  ln -sf /tmp/link-target /etc/pihole/custom.list.tmp
+  ln -sf /tmp/backup-target /etc/pihole/config_backups/pihole.toml.1
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de" ]'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run cat /tmp/link-target
+  assert_output "untouched"
+  run test -e /tmp/backup-target
+  assert_failure
+  run test -L /etc/pihole/config_backups/pihole.toml.1
+  assert_failure
+
+  # Restore the shipped value for the tests that follow
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de", "2.2.2.2 äste.com steä.com" ]'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  rm -f /tmp/link-target /tmp/backup-target
+}
+
+@test "files.tmp_db cannot name a file Pi-hole keeps" {
+  # database.forceDisk empties files.tmp_db on every start
+  run bash -c './pihole-FTL --config -t files.tmp_db /etc/pihole/pihole-FTL.db'
+  assert_line --index 0 'Invalid value: files.tmp_db ("/etc/pihole/pihole-FTL.db") must not be the same file as files.database'
+  assert_failure 3
+  run bash -c './pihole-FTL --config -t files.tmp_db /etc/pihole//./gravity.db'
+  assert_line --index 0 'Invalid value: files.tmp_db ("/etc/pihole//./gravity.db") must not be the same file as files.gravity'
+  assert_failure 3
+  run bash -c './pihole-FTL --config -t files.tmp_db /etc/pihole/pihole.toml'
+  assert_line --index 0 'Invalid value: files.tmp_db ("/etc/pihole/pihole.toml") must not be Pi-hole'"'"'s configuration file'
+  assert_failure 3
+}
+
 @test "Config validation: --config -t does not require write permission" {
   # Invalid values are rejected, even as nobody in read-only mode
   run su nobody -s /bin/sh -c \
@@ -2287,6 +2361,27 @@ except socket.timeout:
 
   run bash -c './pihole-FTL --config webserver.paths.webroot'
   assert_line --index 0 '/var/www/html'
+}
+
+@test "Config validation: a path not created yet is judged by where its parent leads" {
+  # /proc/self/root leads to /, so the file would be created in the webroot
+  run bash -c './pihole-FTL --config -t files.log.ftl /proc/self/root/var/www/html/FTL.lp'
+  assert_line --index 0 'Invalid value: files.log.ftl ("/proc/self/root/var/www/html/FTL.lp") must not be inside webserver.paths.webroot ("/var/www/html")'
+  assert_failure 3
+
+  # The same with a directory that does not exist yet either
+  run bash -c './pihole-FTL --config -t files.pcap /proc/self/root/var/www/html/new/dump.pcap'
+  assert_line --index 0 'Invalid value: files.pcap ("/proc/self/root/var/www/html/new/dump.pcap") must not be inside webserver.paths.webroot ("/var/www/html")'
+  assert_failure 3
+
+  # Outside the webroot, the same spelling stays configurable
+  run bash -c './pihole-FTL --config -t files.log.ftl /proc/self/root/var/log/pihole/FTL-new.log'
+  assert_success
+
+  # A new document root is checked against the configuration directory alike
+  run bash -c './pihole-FTL --config -t webserver.paths.webroot /proc/self/root/etc/pihole/web'
+  assert_line --index 0 'Invalid value: webserver.paths.webroot: "/proc/self/root/etc/pihole/web" resolves to "/etc/pihole/web", which must not be "/" or overlap Pi-hole'"'"'s configuration directory ("/etc/pihole")'
+  assert_failure 3
 }
 
 @test "Fast retry is off by default and accepted by dnsmasq when enabled" {
@@ -2729,6 +2824,39 @@ EOF
   assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
   assert_success
   run bash -c "rm ${filename}"
+}
+
+@test "Teleporter export and import work with a quote in files.gravity" {
+  cp /etc/pihole/gravity.db "/tmp/grav'ity.db"
+  run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter"
+  assert_success
+  filename="${lines[-1]}"
+  # Import only the database, pihole.toml would be written with the override
+  python3 - "${filename}" <<'EOF'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zin, zipfile.ZipFile(sys.argv[1] + ".db.zip", "w") as zout:
+    for item in zin.infolist():
+        if item.filename != "etc/pihole/pihole.toml":
+            zout.writestr(item, zin.read(item))
+EOF
+  run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter ${filename}.db.zip"
+  assert_line --index -7 "Imported tmp/grav'ity.db->group"
+  assert_line --index -1 "Imported tmp/grav'ity.db->client_by_group"
+  refute_output --partial "Imported etc/pihole/pihole.toml"
+  assert_success
+  run bash -c "rm ${filename} ${filename}.db.zip \"/tmp/grav'ity.db\""
+}
+
+@test "Teleporter import via CLI is refused in read-only mode" {
+  # Exporting changes nothing and keeps working
+  run env FTLCONF_misc_readOnly=true ./pihole-FTL --teleporter
+  assert_success
+  filename="${lines[-1]}"
+  run env FTLCONF_misc_readOnly=true ./pihole-FTL --teleporter "${filename}"
+  assert_line --partial 'Config is in read-only mode, changes are not allowed (misc.readOnly = true)'
+  refute_output --partial "Imported etc/pihole/pihole.toml"
+  assert_failure
+  run rm "${filename}"
 }
 
 # NOTE: Config file rotation count test moved to test_final.bats

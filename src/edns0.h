@@ -41,6 +41,7 @@ typedef struct {
 } ednsData;
 
 ednsData *getEDNS(const int id);
+const ednsData *peekEDNS(const int id) __attribute__((pure));
 void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
                              unsigned char *pheader, const size_t plen);
 

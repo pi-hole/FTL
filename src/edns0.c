@@ -70,6 +70,12 @@ ednsData *getEDNS(const int id)
 	return NULL;
 }
 
+// Like getEDNS(), but leaves the data to the next consumer of the same packet
+const ednsData * __attribute__((pure)) peekEDNS(const int id)
+{
+	return edns.valid && edns.id == abs(id) ? &edns : NULL;
+}
+
 // Per-run secret shared between our inbound DoT/DoH server (which injects the
 // private-client option) and the parser below. Both run in this same FTL process,
 // so the key never leaves our memory. The option carries an HMAC-SHA256 MAC over
