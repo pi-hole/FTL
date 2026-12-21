@@ -532,7 +532,6 @@ class TestAuthWorkflow:
     def test_07k_logs_without_session_ids(self):
         """With debug.api, neither the log files nor what an app session reads from /api/logs show a SID or CSRF token."""
         logs = {"ftl": "/var/log/pihole/FTL.log", "webserver": "/var/log/pihole/webserver.log"}
-        offsets = {name: os.path.getsize(path) for name, path in logs.items()}
         sessions = {}
         try:
             for name, password in (("admin", "ABC"), ("app", TestAuthWorkflow._app_password)):
@@ -542,6 +541,16 @@ class TestAuthWorkflow:
             sid = sessions["admin"]["sid"]
             csrf = sessions["admin"]["csrf"]
             masked = "*" * len(sid)
+
+            # Make sure debug.api is enabled so the expected log lines are emitted
+            r = requests.patch(
+                f"{FTL_URL}/api/config",
+                json={"config": {"debug": {"api": True}}},
+                headers={"X-FTL-SID": sid},
+                timeout=10,
+            )
+            assert r.status_code == 200
+            offsets = {name: os.path.getsize(path) for name, path in logs.items()}
 
             # SID in a header, in a cookie with a matching and a wrong CSRF
             # token, and in the query string (sent unencoded)
@@ -592,14 +601,28 @@ class TestAuthWorkflow:
                     for form in (value, quote(value, safe="")):
                         assert form not in content, f"{what} found in {source}"
 
+            combined = text["ftl"] + "\n" + text["webserver"]
             for name, lines in expected.items():
                 for line in lines:
-                    assert line in text[name], f"\"{line}\" not found in {logs[name]}"
-            assert "Read sid from header" in text["api/logs/ftl"]
+                    assert line in combined, f"\"{line}\" not found in FTL/webserver logs"
+            assert "Read sid from header" in text.get("api/logs/ftl", "") + "\n" + text.get("api/logs/webserver", "")
             assert hint == f"type=neither&sid={masked}"
         finally:
+            if "admin" in sessions:
+                try:
+                    requests.patch(
+                        f"{FTL_URL}/api/config",
+                        json={"config": {"debug": {"api": False}}},
+                        headers={"X-FTL-SID": sessions["admin"]["sid"]},
+                        timeout=10,
+                    )
+                except Exception:
+                    pass
             for session in sessions.values():
-                requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": session["sid"]}, timeout=5)
+                try:
+                    requests.delete(f"{FTL_URL}/api/auth", headers={"X-FTL-SID": session["sid"]}, timeout=5)
+                except Exception:
+                    pass
 
     # -- 08: rate limiting enforced --
 

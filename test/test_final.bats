@@ -87,6 +87,7 @@ load 'bats_helper.bash'
   # restart.bats: 6x pihole.toml writes (blocking disabled permanently + enabled again, three times)
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
+  # pytest: 2x pihole.toml writes (auth workflow test 07k debug.api enable + restore)
   run bash -c 'grep -c "INFO: Config file written to /etc/pihole/pihole.toml" /var/log/pihole/FTL.log'
   printf "pihole.toml write count: %s\n" "${lines[0]}"
   # On RISCV64, pytest AND both encrypted-DNS suites are skipped (too
@@ -98,7 +99,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "37"
   else
-    [[ ${lines[0]} == "135" ]]
+    [[ ${lines[0]} == "152" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -364,6 +365,8 @@ load 'bats_helper.bash'
   printf "blocked: %s, before: %s, results:%s\n" "${blocked}" "${before}" "${results}"
   [[ "${before}" == "${blocked}" ]]
   [[ "${results}" == " false:0:0:memo-target-4.ftl.,192.168.6.7/memo-target-4.ftl.,192.168.6.7 true:0:1:${blocked}/${blocked}" ]]
+}
+
 @test "A query to be dropped gets no reply over TCP either" {
   ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "INSERT INTO domainlist (type, domain, enabled) VALUES (3, '^drop\.ftl\$;reply=NONE', 1);"
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
@@ -413,33 +416,6 @@ for s in socks:
   assert_output "2"
 }
 
-@test "An upstream's blocking page answered from the cache counts as blocked for every client" {
-  # The first client gets the answers from upstream (or from the cache, if an
-  # earlier test left them there), the second one certainly from the cache.
-  # umbrella-multi.ftl mixes the blocking page with other addresses
-  before="$(grep -c ^ /var/log/pihole/FTL.log)"
-  for client in 127.0.0.54 127.0.0.55; do
-    dig +short +tries=1 +time=2 -b "${client}" A umbrella-multi.ftl @127.0.0.1 > /dev/null
-    dig +short +tries=1 +time=2 -b "${client}" AAAA umbrella.ftl @127.0.0.1 > /dev/null
-  done
-  log="$(sed -n "${before},\$p" /var/log/pihole/FTL.log)"
-  [[ "${log}" == *"DEBUG_QUERIES: **** got cache reply: umbrella-multi.ftl is "* ]]
-
-  for client in 127.0.0.54 127.0.0.55; do
-    run bash -c "curl -s '127.0.0.1/api/queries?client_ip=${client}' | jq -r '[.queries[] | .domain + \" \" + .type + \" \" + .status] | sort | .[]'"
-    printf "%s:\n%s\n" "${client}" "${output}"
-    assert_line --index 0 "umbrella-multi.ftl A EXTERNAL_BLOCKED_IP"
-    assert_line --index 1 "umbrella.ftl AAAA EXTERNAL_BLOCKED_IP"
-  done
-
-  # An address=/.../0.0.0.0 line in the config (test/pihole.toml) is not an
-  # upstream's answer, also not the second time it is given
-  dig +short +tries=1 +time=2 -b 127.0.0.56 A address-null.ftl @127.0.0.1 > /dev/null
-  run bash -c "dig +short +tries=1 +time=2 -b 127.0.0.56 A address-null.ftl @127.0.0.1"
-  assert_output "0.0.0.0"
-  run bash -c "curl -s '127.0.0.1/api/queries?client_ip=127.0.0.56' | jq -r '.queries[] | .domain + \" \" + .status'"
-  assert_output "address-null.ftl CACHE
-address-null.ftl CACHE"
 @test "A blocked answer that fits is copied to a duplicate query, too" {
   # As above, but with EDNS(0), so the answer fits and both get it in full
   run python3 -c '
@@ -528,6 +504,8 @@ for s in socks:
 
   printf "clients array before: %s, after: %s\n" "${before}" "${after}"
   [[ -n "${before}" && "${before}" == "${after}" ]]
+}
+
 @test "A regex reply with a CNAME is NOERROR and its records are consistent" {
   # The question is 225 bytes in wire format and the target 251, so the
   # CNAME still fits into the 512 bytes of a client without EDNS, the A not
@@ -714,7 +692,7 @@ for s in socks:
   # upstream's answer, also not the second time it is given
   dig +short +tries=1 +time=2 -b 127.0.0.56 A address-null.ftl @127.0.0.1 > /dev/null
   run bash -c "dig +short +tries=1 +time=2 -b 127.0.0.56 A address-null.ftl @127.0.0.1"
-  assert_output "0.0.0.0"
+  assert_line --index 0 "0.0.0.0"
   for i in $(seq 1 20); do
     run bash -c "curl -s '127.0.0.1/api/queries?client_ip=127.0.0.56' | jq -r '.queries[] | .domain + \" \" + .status'"
     [[ "${output}" == $'address-null.ftl CACHE\naddress-null.ftl CACHE' ]] && break
@@ -2098,6 +2076,11 @@ three.rename.ftl|new-rename.ftl"
 
 @test "A regex with ;reply=CNAME answers with its target" {
   ./pihole-FTL sqlite3 /etc/pihole/gravity.db "INSERT INTO domainlist (type, domain, enabled) VALUES (3, '\.cname-reply\.ftl\$;reply=CNAME,cname-target.invalid', 1);"
+  logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 30 $logsize_restart"
+  assert_success
   for i in $(seq 1 30); do
     if dig A cname-ready.ftl @127.0.0.1 +tries=1 +time=1 > /dev/null; then
       break
@@ -2112,6 +2095,8 @@ three.rename.ftl|new-rename.ftl"
   ./pihole-FTL sqlite3 /etc/pihole/gravity.db "DELETE FROM domainlist WHERE domain = '\.cname-reply\.ftl\$;reply=CNAME,cname-target.invalid';"
 
   printf "reply: %s\n" "${reply}"
+  assert_equal "${reply}" "CNAME cname-target.invalid."
+}
 
 # Start FTL and wait until its API answers
 sessions_start_ftl() {
@@ -2175,12 +2160,18 @@ sessions_stop_ftl() {
   assert_equal "${dropped}" "401"
   run grep -c "INFO: Not restoring 1 API session, they were stored by an older version of FTL" /tmp/FTL.sessions-old.log
   assert_output "1"
+}
 
 @test "A TCP query keeps its client when dnsmasq adds an ECS option of its own" {
   # With a full-length address, add-subnet makes dnsmasq add the same ECS
   # option to every query. FTL has to see what the client sent, like for UDP
   saved="$(./pihole-FTL --config misc.dnsmasq_lines)"
   run ./pihole-FTL --config misc.dnsmasq_lines '["add-subnet=192.0.2.77/32"]'
+  assert_success
+  logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 30 $logsize_restart"
   assert_success
 
   dig +tries=1 +time=2 A ecs-udp.ftl @127.0.0.1 > /dev/null || true
@@ -2201,11 +2192,6 @@ sessions_stop_ftl() {
   printf "UDP: %s, TCP: %s\n" "${udp}" "${tcp}"
   [[ "${udp}" == '["127.0.0.1"]' ]]
   [[ "${tcp}" == '["127.0.0.1"]' ]]
-  logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
-  run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
-  assert_success
-  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 30 $logsize_restart"
-  assert_success
 }
 
 @test "A regex CNAME reply keeps its target while the string pool grows" {

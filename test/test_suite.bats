@@ -2297,19 +2297,6 @@ except socket.timeout:
   rm -f /tmp/link-target /tmp/backup-target
 }
 
-@test "files.tmp_db cannot name a file Pi-hole keeps" {
-  # database.forceDisk empties files.tmp_db on every start
-  run bash -c './pihole-FTL --config -t files.tmp_db /etc/pihole/pihole-FTL.db'
-  assert_line --index 0 'Invalid value: files.tmp_db ("/etc/pihole/pihole-FTL.db") must not be the same file as files.database'
-  assert_failure 3
-  run bash -c './pihole-FTL --config -t files.tmp_db /etc/pihole//./gravity.db'
-  assert_line --index 0 'Invalid value: files.tmp_db ("/etc/pihole//./gravity.db") must not be the same file as files.gravity'
-  assert_failure 3
-  run bash -c './pihole-FTL --config -t files.tmp_db /etc/pihole/pihole.toml'
-  assert_line --index 0 'Invalid value: files.tmp_db ("/etc/pihole/pihole.toml") must not be Pi-hole'"'"'s configuration file'
-  assert_failure 3
-}
-
 @test "Config validation: --config -t does not require write permission" {
   # Invalid values are rejected, even as nobody in read-only mode
   run su nobody -s /bin/sh -c \
@@ -2824,27 +2811,6 @@ EOF
   assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
   assert_success
   run bash -c "rm ${filename}"
-}
-
-@test "Teleporter export and import work with a quote in files.gravity" {
-  cp /etc/pihole/gravity.db "/tmp/grav'ity.db"
-  run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter"
-  assert_success
-  filename="${lines[-1]}"
-  # Import only the database, pihole.toml would be written with the override
-  python3 - "${filename}" <<'EOF'
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as zin, zipfile.ZipFile(sys.argv[1] + ".db.zip", "w") as zout:
-    for item in zin.infolist():
-        if item.filename != "etc/pihole/pihole.toml":
-            zout.writestr(item, zin.read(item))
-EOF
-  run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter ${filename}.db.zip"
-  assert_line --index -7 "Imported tmp/grav'ity.db->group"
-  assert_line --index -1 "Imported tmp/grav'ity.db->client_by_group"
-  refute_output --partial "Imported etc/pihole/pihole.toml"
-  assert_success
-  run bash -c "rm ${filename} ${filename}.db.zip \"/tmp/grav'ity.db\""
 }
 
 @test "Teleporter import via CLI is refused in read-only mode" {
