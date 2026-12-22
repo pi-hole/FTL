@@ -796,7 +796,6 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config)
 	// Read all known config items
 	bool config_changed = false;
 	bool privacy_level_decreased = false;
-	bool invalidate_sessions = false;
 	bool dnsmasq_changed = false;
 	bool rewrite_hosts = false;
 	struct config newconf;
@@ -931,15 +930,6 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config)
 		if(new_item == &newconf.misc.privacylevel &&
 		   new_item->v.privacy_level < conf_item->v.privacy_level)
 			privacy_level_decreased = true;
-
-		// Check if this item changed the password, if so, we need to
-		// invalidate all currently active sessions. Only note it here:
-		// a later item in this same request can still be rejected, and
-		// so can the dnsmasq test below, and this candidate config is
-		// then thrown away - logging everyone out for a change that
-		// never happened
-		if(conf_item->f & FLAG_INVALIDATE_SESSIONS)
-			invalidate_sessions = true;
 	}
 
 	// Process new config only when at least one value changed
@@ -984,20 +974,12 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config)
 		// Install new configuration
 		replace_config(&newconf);
 
-		// The candidate is the live config now, so the side effects noted
-		// while walking the items can be applied. Doing either earlier
-		// meant a request rejected further down - by a later item, or by
-		// the dnsmasq test above - still logged every session out, or
-		// still left api->ftl.restart set for api.c to act on although
-		// free_config() had thrown the candidate away
+		// Only now that the candidate is live, the restart it needs is requested
 		if(privacy_level_decreased)
 		{
 			api->ftl.restart_reason = "Privacy level decreased";
 			api->ftl.restart = true;
 		}
-
-		if(invalidate_sessions)
-			delete_all_sessions();
 
 		// Reload debug levels
 		set_debug_flags(&config);

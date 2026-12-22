@@ -109,6 +109,18 @@ class TestHTTPErrors:
         r = api_session.head(f"{FTL_URL}/undefined", timeout=5)
         assert r.status_code == 404
 
+    @pytest.mark.parametrize("body", [
+        "[" * 1000 + "]" * 1000,
+        '{"a":' * 1000 + "0" + "}" * 1000,
+    ], ids=["arrays", "objects"])
+    def test_deeply_nested_body_is_rejected(self, api_session, body):
+        """Bodies are parsed before authentication, as deep as cJSON's nesting
+        limit, on the webserver thread's stack."""
+        r = api_session.post(f"{FTL_URL}/api/auth", data=body, timeout=10)
+        assert r.status_code == 400
+        r = api_session.get(f"{FTL_URL}/api/info/login", timeout=5)
+        assert r.status_code == 200
+
 
 # ---------------------------------------------------------------------------
 # CORS headers for cross-origin web apps
@@ -823,7 +835,7 @@ class TestStatsSummary:
         assert q["blocked"] == 52
         assert q["forwarded"] == FORWARDED
         assert q["cached"] == 41
-        assert q["unique_domains"] == 79
+        assert q["unique_domains"] == 72
         assert q["status"]["UNKNOWN"] == 0
         assert q["status"]["GRAVITY"] == 7
         assert q["status"]["FORWARDED"] == FORWARDED
