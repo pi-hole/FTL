@@ -3267,86 +3267,76 @@ bool gravityDB_edit_groups(sqlite3 *db, const enum gravity_list_type listtype, c
 	return ret;
 }
 
-void check_inaccessible_adlists(void)
-{
-	// Check if any adlist was inaccessible in the last gravity run
-	// If so, gravity stored `status` in the adlist table with
-	// "3": List unavailable, Pi-hole used a local copy
-	// "4": List unavailable, there is no local copy available
+struct gravity_warning {
+	struct gravity_warning *next;
+	int id;
+	bool restored;
+	char value[];
+};
 
-	// Do not proceed when database is not available
+// Read under the SHM lock that protects the gravity connection, and copy the
+// rows so nothing from SQLite has to outlive it
+struct gravity_warning *gravityDB_collect_warnings(void)
+{
 	if(!gravityDB_opened && !gravityDB_open())
 	{
-		log_err("check_inaccessible_adlists(): Gravity database not available");
-		return;
+		log_err("gravityDB_collect_warnings(): Gravity database not available");
+		return NULL;
 	}
 
-	const char *querystr = "SELECT id, address FROM adlist WHERE status IN (3,4) AND enabled=1";
-
-	// Prepare query
-	sqlite3_stmt *query_stmt;
-	int rc = sqlite3_prepare_v2(gravity_db, querystr, -1, &query_stmt, NULL);
-	if(rc != SQLITE_OK){
-		log_err("check_inaccessible_adlists(): %s - SQL error prepare: %s", querystr, sqlite3_errstr(rc));
-		gravityDB_close();
-		return;
-	}
-
-	// Perform query
-	while((rc = sqlite3_step(query_stmt)) == SQLITE_ROW)
+	// Status 3 means unavailable with a local copy, 4 without one.
+	// A NULL ID distinguishes the restore status from an adlist address.
+	const char *sql = "SELECT id,address FROM adlist WHERE status IN (3,4) AND enabled=1 "
+	                  "UNION ALL SELECT NULL,value FROM info WHERE property='gravity_restored' AND value!='false'";
+	sqlite3_stmt *stmt = NULL;
+	int rc = sqlite3_prepare_v2(gravity_db, sql, -1, &stmt, NULL);
+	if(rc != SQLITE_OK)
 	{
-		int id = sqlite3_column_int(query_stmt, 0);
-		const char *address = (const char*)sqlite3_column_text(query_stmt, 1);
-
-		// log to the message table
-		logg_inaccessible_adlist(id, address);
+		log_err("gravityDB_collect_warnings(): Failed to prepare query: %s", sqlite3_errstr(rc));
+		return NULL;
 	}
 
-	// Finalize statement
-	sqlite3_finalize(query_stmt);
+	struct gravity_warning *warnings = NULL, **tail = &warnings;
+	while((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+	{
+		const char *value = (const char *)sqlite3_column_text(stmt, 1);
+		if(value == NULL)
+			continue;
+
+		const size_t len = strlen(value) + 1;
+		struct gravity_warning *warning = malloc(sizeof(*warning) + len);
+		if(warning == NULL)
+		{
+			log_err("gravityDB_collect_warnings(): Failed to allocate warning");
+			break;
+		}
+
+		warning->next = NULL;
+		warning->restored = sqlite3_column_type(stmt, 0) == SQLITE_NULL;
+		warning->id = sqlite3_column_int(stmt, 0);
+		memcpy(warning->value, value, len);
+		*tail = warning;
+		tail = &warning->next;
+	}
+
+	if(rc != SQLITE_DONE && rc != SQLITE_ROW)
+		log_err("gravityDB_collect_warnings(): Failed to read warnings: %s", sqlite3_errstr(rc));
+	sqlite3_finalize(stmt);
+	return warnings;
 }
 
-/**
- * @brief Check if gravity was restored from a local backup.
- *
- * This function checks the "gravity_restored" property in the "info" table of the gravity database.
- * If the property value is "false", it means gravity was not restored and the function returns.
- * Any other value indicates that gravity was restored, and a log entry is created.
- *
- * @note If the gravity database is not available or an SQL error occurs during query preparation,
- *       an error message is logged and the function returns.
- */
-void check_restored_gravity(void)
+void gravityDB_log_warnings(struct gravity_warning *warnings)
 {
-	// Do not proceed when database is not available
-	if(!gravityDB_opened && !gravityDB_open())
+	while(warnings != NULL)
 	{
-		log_err("check_restored_gravity(): Gravity database not available");
-		return;
+		struct gravity_warning *warning = warnings;
+		warnings = warning->next;
+		if(warning->restored)
+			log_gravity_restored(warning->value);
+		else
+			logg_inaccessible_adlist(warning->id, warning->value);
+		free(warning);
 	}
-
-	const char *querystr = "SELECT value FROM info WHERE property = 'gravity_restored'";
-	sqlite3_stmt *query_stmt = NULL;
-	int rc = sqlite3_prepare_v2(gravity_db, querystr, -1, &query_stmt, NULL);
-	if(rc != SQLITE_OK){
-		log_err("check_restored_gravity(): %s - SQL error prepare: %s", querystr, sqlite3_errstr(rc));
-		gravityDB_close();
-		return;
-	}
-
-	// Perform query
-	if((rc = sqlite3_step(query_stmt)) == SQLITE_ROW)
-	{
-		const char *restored = (const char*)sqlite3_column_text(query_stmt, 0);
-		if(strcmp(restored, "false") != 0)
-		{
-			// log to the message table
-			log_gravity_restored(restored);
-		}
-	}
-
-	// Finalize statement
-	sqlite3_finalize(query_stmt);
 }
 
 // The gravity database last loaded, or last reacted to. Shared between the DB
