@@ -22,6 +22,7 @@ bool valid_sha256_hex(const char *hash) __attribute__((pure));
 char *create_password(const char *password) __attribute__((malloc));
 bool get_secure_randomness(uint8_t *buffer, const size_t length);
 enum password_result verify_login(const char *password);
+bool password_is_set(void);
 enum password_result verify_password(const char *password, const char *pwhash, const bool rate_limiting);
 int run_performance_test(void);
 bool set_and_check_password(struct conf_item *conf_item, const char *password);

@@ -92,6 +92,7 @@ bool get_int_var(const char *source, const char *var, int *num);
 bool get_double_var_msg(const char *source, const char *var, double *num, const char **msg);
 bool get_double_var(const char *source, const char *var, double *num);
 int get_string_var(const char *source, const char *var, char *dest, size_t dest_len);
+char *mask_sid(const char *str) __attribute__((malloc));
 
 // HTTP macros
 #define GET_VAR(variable, destination, source) mg_get_var(source, strlen(source), variable, destination, sizeof(destination))

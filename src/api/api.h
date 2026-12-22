@@ -113,9 +113,10 @@ enum totp_status {
 	TOTP_INVALID,
 	TOTP_CORRECT,
 	TOTP_REUSED,
-	TOTP_RATE_LIMIT
+	TOTP_RATE_LIMIT,
+	TOTP_LOCKED
 } __attribute__ ((packed));
-enum totp_status verifyTOTP(const uint32_t code);
+enum totp_status verifyTOTP(const uint32_t code, const char *remote_addr);
 int generateTOTP(struct ftl_conn *api);
 int printTOTP(void);
 int generateAppPw(struct ftl_conn *api);
