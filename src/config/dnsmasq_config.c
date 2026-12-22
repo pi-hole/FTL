@@ -398,7 +398,9 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	}
 
 	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_TEMP_CONF" for writing");
-	const int conf_fd = create_new_file(DNSMASQ_TEMP_CONF, 0666);
+	// 0600, it carries the randomized loopback tuples. The rename below keeps
+	// the mode, chown_pihole() sets the owner
+	const int conf_fd = create_new_file(DNSMASQ_TEMP_CONF, S_IRUSR | S_IWUSR);
 	FILE *pihole_conf = conf_fd >= 0 ? fdopen(conf_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!pihole_conf)
