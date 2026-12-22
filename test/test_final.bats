@@ -19,7 +19,11 @@ load 'bats_helper.bash'
   # as errors, too
   run bash -c 'tid=$(grep -oE "\[[0-9]+/T[0-9]+\] ERROR: Webserver option [0-9]+/[0-9]+: listening_ports=8085o," /var/log/pihole/FTL.log | cut -d" " -f1); grep "ERROR: " /var/log/pihole/FTL.log | grep -v -F "${tid:-no such thread}" | grep -v -E "(index\.html)|(Failed to create shared memory object)|(FTLCONF_debug_api is not a boolean)|(FTLCONF_files_pcap)|(Failed to set|adjust time during NTP sync: Insufficient permissions)|(nlrequest error)|(Failed to read ARP cache)|(Teleporter: dns\.(hostRecord|cnameRecords|hosts|revServers)(\[|:))|(FOREIGN KEY constraint failed; \[INSERT INTO domainlist_by_group )|(Invalid value: dns\.hosts\[1\]: invalid hostname)|(----> dns\.hosts\[1\] has been removed)|(Invalid value: webserver\.api\.excludeDomains\[1\]: not a valid regex)|(----> webserver\.api\.excludeDomains\[1\] has been removed)|(Start of webserver failed! Web interface will not be available!)|(Webserver option [0-9]+/[0-9]+: )|(Error:  \(error code 0\.0\))|(Hint: Check the webserver log at )|(Terminator: bind\(\) to 192\.0\.2\.1#9444 failed)|(Could not extract a TLS port from .80o,\[::\]:80o,8081r,192\.168\.1\.256:443s,44s3.)|(The configuration was applied but could not be written to /etc/pihole/pihole\.toml)"'
   refute_output
-  # restart.bats starts the web server once while its only port is taken
+}
+
+@test "The web server start blocked by restart.bats is logged once" {
+  # restart.bats starts the web server once while its only port is taken. Not
+  # one of the log checks the cluster job runs, as restart.bats is not part of it
   run bash -c 'grep -c "ERROR: Start of webserver failed" /var/log/pihole/FTL.log'
   assert_output "1"
 }
