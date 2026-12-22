@@ -41,7 +41,7 @@
 #include "gc.h"
 
 /// The version of shared memory used
-#define SHARED_MEMORY_VERSION 22
+#define SHARED_MEMORY_VERSION 23
 
 // Every struct below is stored in shared memory, so a change to any of their
 // layouts makes a segment written by an older build unreadable and needs the
@@ -78,7 +78,7 @@ _Static_assert(sizeof(overTimeData) ==
 ASSERT_SHM_SIZE(struct lookup_table,     8,      8,      8);
 ASSERT_SHM_SIZE(fifologData,        565280, 557088, 557072);
 ASSERT_SHM_SIZE(ShmSettings,           152,    140,    140);
-ASSERT_SHM_SIZE(countersStruct,        408,    408,    404);
+ASSERT_SHM_SIZE(countersStruct,        416,    416,    412);
 
 /// The name of the shared memory. Use this when connecting to the shared memory.
 #define SHMEM_PATH "/dev/shm"
