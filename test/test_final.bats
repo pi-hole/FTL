@@ -1955,3 +1955,55 @@ three.rename.ftl|new-rename.ftl"
   printf "reply: %s\n" "${reply}"
   assert_equal "${reply}" "CNAME cname-target.invalid."
 }
+
+@test "Wide query log pages skip missing client and domain IDs" {
+  db=/etc/pihole/query-page.db
+  ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".backup ${db}"
+  now=$(date +%s)
+  # The first and last stored rows have missing lookups. A gap inside
+  # either ID range and an old text domain must also stay off the page.
+  ./pihole-FTL sqlite3 "${db}" "
+    DELETE FROM query_storage;
+    DELETE FROM domain_by_id;
+    DELETE FROM client_by_id;
+    INSERT INTO domain_by_id (id,domain) VALUES (0,'first.ftl'),(262143,'last.ftl');
+    INSERT INTO client_by_id (id,ip,name) VALUES (1,'192.0.2.1','old'),(16383,'192.0.2.1','new');
+    INSERT INTO query_storage (timestamp,type,status,domain,client) VALUES
+      (${now},1,1,-1,1),(${now},1,3,0,1),(${now},1,1,1,1),
+      (${now},1,1,'legacy.ftl',1),(${now},1,3,0,2),
+      (${now},1,1,262143,16383),(${now},1,1,262144,1);
+    UPDATE query_storage SET forward=-23 WHERE domain=262143;"
+  chown pihole:pihole "${db}"
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_database_DBimport=false FTLCONF_webserver_api_excludeClients='' FTLCONF_webserver_api_excludeDomains='' /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  url="127.0.0.1/api/queries?disk=true&from=$((now-172800))&until=$((now+1))&length=1"
+  first=$(curl -fsS "${url}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  second=$(curl -fsS "${url}&start=1" | jq -c '[.recordsFiltered,.queries[].domain]')
+  empty=$(curl -fsS "${url}&start=2" | jq -c '[.recordsFiltered,.queries]')
+  by_status="columns%5B0%5D%5Bdata%5D=status&order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D=desc"
+  sorted=$(curl -fsS "${url}&start=1&${by_status}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  # Missing forwarders are optional, unlike domains and clients.
+  by_text="order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D=asc&columns%5B0%5D%5Bdata%5D"
+  domain=$(curl -fsS "${url}&start=1&${by_text}=domain" | jq -c '[.recordsFiltered,.queries[].domain]')
+  client=$(curl -fsS "${url}&${by_text}=client.name" | jq -c '[.recordsFiltered,.queries[].client.name]')
+  upstream=$(curl -fsS "${url}&start=1&${by_text}=upstream" | jq -c '[.recordsFiltered,(.queries | length)]')
+  # No time bounds means the page can supply the first WHERE.
+  all_rows="127.0.0.1/api/queries?disk=true&length=1"
+  all_sorted=$(curl -fsS "${all_rows}&start=1&${by_status}" | jq -c '[.queries[].domain]')
+  all_blocked=$(curl -fsS "${all_rows}&upstream=blocklist" | jq -c '[.recordsFiltered,.queries[].domain]')
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  assert_equal "${first}" '[2,"last.ftl"]'
+  assert_equal "${second}" '[2,"first.ftl"]'
+  assert_equal "${empty}" '[2,[]]'
+  assert_equal "${sorted}" '[2,"last.ftl"]'
+  assert_equal "${domain}" '[2,"last.ftl"]'
+  assert_equal "${client}" '[2,"new"]'
+  assert_equal "${upstream}" '[2,1]'
+  assert_equal "${all_sorted}" '["last.ftl"]'
+  assert_equal "${all_blocked}" '[1,"last.ftl"]'
+}

@@ -126,7 +126,9 @@ int api_queries_suggestions(struct ftl_conn *api)
 #define QUERYSTR "SELECT q.id,timestamp,q.type,status,d.domain,f.forward,additional_info,reply_type,reply_time,dnssec,c.ip,c.name,a.content,list_id,ede"
 // JOIN: Only return rows where there is a match in BOTH tables
 // LEFT JOIN: Return all rows from the left table, and the matched rows from the right table
-#define QUERY_FROM " FROM query_storage q JOIN client_by_id c ON q.client = c.id JOIN domain_by_id d ON q.domain = d.id"
+#define JOIN_CLIENTS " JOIN client_by_id c ON q.client = c.id"
+#define JOIN_DOMAINS " JOIN domain_by_id d ON q.domain = d.id"
+#define QUERY_FROM " FROM query_storage q" JOIN_CLIENTS JOIN_DOMAINS
 #define JOIN_FORWARD " LEFT JOIN forward_by_id f ON q.forward = f.id"
 #define JOIN_INFO " LEFT JOIN addinfo_by_id a ON a.id = q.additional_info"
 #define QUERYSTRBUFFERLEN 4096
@@ -793,6 +795,80 @@ static int prepare_query_log(struct ftl_conn *api, const struct qlog_request *re
 	return 0;
 }
 
+// Wide ranges hold millions of queries but only a few thousand distinct names,
+// the bitmaps tell which IDs exist without joining the names (34 KiB)
+struct qlog_ids {
+	uint8_t domains[32768];
+	uint8_t clients[2048];
+};
+
+static bool read_qlog_ids(sqlite3 *db, const char *sql, uint8_t *bits, const size_t bytes)
+{
+	sqlite3_stmt *stmt = NULL;
+	if(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return false;
+
+	// Read in descending order so an ID beyond the bitmap fails right away
+	int rc;
+	while((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+	{
+		const uint64_t id = sqlite3_column_int64(stmt, 0);
+		if(id >= bytes * 8)
+			break;
+
+		bits[id / 8] |= 1u << (id % 8);
+	}
+	sqlite3_finalize(stmt);
+	return rc == SQLITE_DONE;
+}
+
+// Old rows can hold text instead of integer IDs, returning NULL leaves them
+// to SQLite so its affinity rules agree with the joins of the page
+static void qlog_known(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+	(void)argc;
+	if(sqlite3_value_type(argv[0]) != SQLITE_INTEGER ||
+	   sqlite3_value_type(argv[1]) != SQLITE_INTEGER)
+	{
+		sqlite3_result_null(ctx);
+		return;
+	}
+
+	const struct qlog_ids *ids = sqlite3_user_data(ctx);
+	const uint64_t domain = sqlite3_value_int64(argv[0]);
+	const uint64_t client = sqlite3_value_int64(argv[1]);
+	sqlite3_result_int(ctx, domain < sizeof(ids->domains) * 8 &&
+	                        client < sizeof(ids->clients) * 8 &&
+	                        (ids->domains[domain / 8] & (1u << (domain % 8))) &&
+	                        (ids->clients[client / 8] & (1u << (client % 8))));
+}
+
+#define QLOG_KNOWN " COALESCE(qlog_known(q.domain,q.client)," \
+                   "q.domain IN (SELECT id FROM domain_by_id) AND q.client IN (SELECT id FROM client_by_id))"
+
+static bool prepare_qlog_ids(sqlite3 *db)
+{
+	// One snapshot for the bitmaps, the count and the page. The transaction
+	// of this read-only connection ends when it is closed
+	if(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
+		return false;
+
+	struct qlog_ids *ids = sqlite3_malloc(sizeof(*ids));
+	if(ids == NULL)
+		return false;
+	memset(ids, 0, sizeof(*ids));
+	if(!read_qlog_ids(db, "SELECT id FROM domain_by_id ORDER BY id DESC", ids->domains, sizeof(ids->domains)) ||
+	   !read_qlog_ids(db, "SELECT id FROM client_by_id ORDER BY id DESC", ids->clients, sizeof(ids->clients)))
+	{
+		sqlite3_free(ids);
+		return false;
+	}
+
+	// SQLite frees ids even when the registration fails
+	return sqlite3_create_function_v2(db, "qlog_known", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+	                                  ids, qlog_known, NULL, NULL, sqlite3_free) == SQLITE_OK;
+}
+
 // Read the query log from the on-disk database, with disk=true and while the
 // queries of the history window are still being imported into shared memory,
 // and count the matching queries. Returns 0, or the status of the error reply
@@ -866,16 +942,27 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 	                          req->start <= API_QUERIES_MAX_ROWS - (unsigned int)req->length;
 	const bool count_in_sql = req->filtering && !exact_domain && !exclusions &&
 	                          (req->sort == QLOG_SORT_ID || req->sort == QLOG_SORT_TIME || limited_sort);
-	char querystr[QUERYSTRBUFFERLEN + 512], bounds[96] = { 0 };
+	// Wide disk ranges without name filters check the IDs against bitmaps
+	// instead of joining the names into the count and the sorted page
+	const bool wide_range = (!req->has_from && !req->has_until) ||
+	                        (req->has_from && req->has_until && req->until - req->from > 86400.0);
+	const bool use_ids = req->disk && wide_range && (count_in_sql || limited_sort) &&
+	                     !req->has_domain && !req->has_domain_search &&
+	                     !req->has_client_ip && !req->has_client_name && !req->has_client_search &&
+	                     req->upstream != QLOG_UPSTREAM_NAME && prepare_qlog_ids(db);
+	const char *known = use_ids ? (where ? " AND" QLOG_KNOWN : " WHERE" QLOG_KNOWN) : "";
+	char querystr[QUERYSTRBUFFERLEN + 1024], bounds[96] = { 0 };
 	sqlite3_stmt *count_stmt = NULL, *read_stmt = NULL;
 	unsigned int counted = 0;
 	int rc;
 	if(count_in_sql)
 	{
-		// The inner joins skip orphaned rows, only an upstream filter needs a third
-		snprintf(querystr, sizeof(querystr), "SELECT COUNT(*)%s" QUERY_FROM "%s%s",
+		// The inner joins or the bitmaps skip orphaned rows, only an
+		// upstream filter needs a third join
+		snprintf(querystr, sizeof(querystr), "SELECT COUNT(*)%s%s%s%s%s",
 		         req->sort == QLOG_SORT_ID ? ",MIN(q.id),MAX(q.id)" : "",
-		         req->upstream == QLOG_UPSTREAM_NAME ? JOIN_FORWARD : "", filters);
+		         use_ids ? " FROM query_storage q" : QUERY_FROM,
+		         req->upstream == QLOG_UPSTREAM_NAME ? JOIN_FORWARD : "", filters, known);
 		const int ret = prepare_query_log(api, req, db, querystr, window_from, window_until, &count_stmt);
 		if(ret != 0)
 		{
@@ -913,8 +1000,29 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 	char limit[64] = { 0 };
 	if(paginate)
 		snprintf(limit, sizeof(limit), " LIMIT %d OFFSET %u", req->length, req->start);
-	snprintf(querystr, sizeof(querystr), QUERYSTR QUERY_FROM JOIN_FORWARD JOIN_INFO "%s%s ORDER BY %s %s%s",
-	         filters, bounds, sort_column_sql(req->sort), req->sort_desc ? "DESC" : "ASC", limit);
+	const char *column = sort_column_sql(req->sort);
+	const char *direction = req->sort_desc ? "DESC" : "ASC";
+	if(use_ids && limited_sort)
+	{
+		// Sort the IDs with only the name the order needs, then look up
+		// the details of the page. The page drives the outer loop so ties
+		// keep their order
+		const char *lookup = "";
+		if(req->sort == QLOG_SORT_DOMAIN)
+			lookup = JOIN_DOMAINS;
+		else if(req->sort == QLOG_SORT_CLIENT_IP || req->sort == QLOG_SORT_CLIENT_NAME)
+			lookup = JOIN_CLIENTS;
+		else if(req->sort == QLOG_SORT_UPSTREAM)
+			lookup = JOIN_FORWARD;
+		snprintf(querystr, sizeof(querystr),
+		         QUERYSTR " FROM (SELECT q.id FROM query_storage q%s%s%s"
+		         " ORDER BY %s %s%s) page CROSS JOIN query_storage q ON q.id = page.id"
+		         JOIN_CLIENTS JOIN_DOMAINS JOIN_FORWARD JOIN_INFO " ORDER BY %s %s",
+		         lookup, filters, known, column, direction, limit, column, direction);
+	}
+	else
+		snprintf(querystr, sizeof(querystr), QUERYSTR QUERY_FROM JOIN_FORWARD JOIN_INFO "%s%s ORDER BY %s %s%s",
+		         filters, bounds, column, direction, limit);
 	const int prepared = prepare_query_log(api, req, db, querystr, window_from, window_until, &read_stmt);
 	if(prepared != 0)
 	{
