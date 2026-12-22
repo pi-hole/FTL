@@ -99,6 +99,7 @@ char *get_domain(struct in_addr addr) { (void)addr; return NULL; }
 char *get_domain6(struct in6_addr *addr) { (void)addr; return NULL; }
 int hostname_isequal(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
 void my_syslog(int priority, const char *format, ...) { (void)priority; (void)format; }
+void pipe_hold_alarm(int hold) { (void)hold; }
 void pop_and_retry_query(struct frec *forward, int status, time_t now) { (void)forward; (void)status; (void)now; }
 int read_write(int fd, unsigned char *packet, int size, int rw) { (void)fd; (void)packet; (void)size; (void)rw; return 0; }
 void return_reply(time_t now, struct frec *forward, struct dns_header *header, ssize_t n, int status) { (void)now; (void)forward; (void)header; (void)n; (void)status; }
