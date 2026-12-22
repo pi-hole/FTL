@@ -142,6 +142,10 @@ wait_for_blocking() {
   run ./pihole-FTL wait-for "dotdoh: DoT server listening" "$FTL_LOG" 30 "$logsize"
   assert_success
 
+  # Every restart must let the listeners leave their waits and join cleanly.
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -cE 'Thread dotdoh-do[tq] .* (is still busy, cancelling it|did not terminate)' || true"
+  assert_output "0"
+
   run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -cE 'dotdoh: could not load|Terminator: loading' || true"
   assert_output "0"
 }
