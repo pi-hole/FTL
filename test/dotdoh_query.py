@@ -465,10 +465,28 @@ def doh3(host, port, qname, expected_ip):
     validate(answer, expected_ip)
 
 
-def slow_dns(port, delay_ms, readyfile, secs, logfile=None):
+def private_options(query, qend):
+    """The Pi-hole-private EDNS options of a query as code:payload-hex, where
+    qend is the end of its question and the OPT record is the only one after it."""
+    opts = []
+    i = qend + 1
+    if len(query) < i + 10 or struct.unpack("!H", query[i:i + 2])[0] != 41:
+        return opts
+    rdlen = struct.unpack("!H", query[i + 8:i + 10])[0]
+    k, end = i + 10, min(i + 10 + rdlen, len(query))
+    while k + 4 <= end:
+        code, ln = struct.unpack("!HH", query[k:k + 4])
+        if code in (65431, 65432):
+            opts.append("%d:%s" % (code, query[k + 4:k + 4 + ln].hex()))
+        k += 4 + ln
+    return opts
+
+
+def slow_dns(port, delay_ms, readyfile, secs, logfile=None, optfile=None):
     """Answer every query on 127.0.0.1:port, UDP and TCP, with 192.168.1.1
     after delay_ms, until secs pass. readyfile is created once both sockets are
-    bound, which waits for an earlier server on the port to go away."""
+    bound, which waits for an earlier server on the port to go away. optfile
+    gets each name with the private EDNS options its query carried."""
     import threading
 
     lock = threading.Lock()
@@ -481,6 +499,9 @@ def slow_dns(port, delay_ms, readyfile, secs, logfile=None):
         if logfile is not None:
             with lock, open(logfile, "a") as f:
                 f.write(".".join(labels) + "\n")
+        if optfile is not None:
+            with lock, open(optfile, "a") as f:
+                f.write(" ".join([".".join(labels)] + private_options(query, end + 5)) + "\n")
         time.sleep(delay_ms / 1000.0)
         end += 5
         reply = query[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + query[12:end]
@@ -1449,8 +1470,9 @@ def main():
         print("OK")
     elif cmd == "slowdns":
         _, _, port, delay_ms, readyfile, secs = sys.argv[:6]
-        logfile = sys.argv[6] if len(sys.argv) > 6 else None
-        slow_dns(int(port), int(delay_ms), readyfile, float(secs), logfile)
+        logfile = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "-" else None
+        optfile = sys.argv[7] if len(sys.argv) > 7 else None
+        slow_dns(int(port), int(delay_ms), readyfile, float(secs), logfile, optfile)
     elif cmd == "doh3fair":
         _, _, host, port, suffix, sources, count, domain = sys.argv[:8]
         status, elapsed, answered = doh3_fair(host, int(port), suffix, int(sources),
