@@ -386,6 +386,15 @@ static char *trim(char *str)
 	return start;
 }
 
+// Create path as a new file, replacing whatever is there. The directories under
+// /etc/pihole belong to the pihole user, so a root CLI call must not follow a
+// symlink it finds there
+int create_new_file(const char *path, const mode_t mode)
+{
+	unlink(path);
+	return open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+}
+
 // Credits: https://stackoverflow.com/a/2180157 (modified)
 static int copy_file(const char *source, const char *destination)
 {
@@ -405,7 +414,7 @@ static int copy_file(const char *source, const char *destination)
 	// The copy gets the permission bits of the original, also when it
 	// exists already or the umask would trim them
 	const mode_t mode = fileinfo.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
-	if ((output = open(destination, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, mode)) == -1 ||
+	if ((output = create_new_file(destination, mode)) == -1 ||
 	    fchmod(output, mode) == -1)
 	{
 			log_warn("copy_file(): Failed to open \"%s\" for writing: %s", destination, strerror(errno));

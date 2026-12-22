@@ -208,6 +208,7 @@ void queryIDMap_clear(void);
 int _findUpstreamID(const char *upstream, const in_port_t port, int line, const char *func, const char *file);
 #define findDomainID(domain, count, hidden) _findDomainID(domain, count, hidden, __LINE__, __FUNCTION__, __FILE__)
 int _findDomainID(const char *domain, const bool count, const bool hidden, int line, const char *func, const char *file);
+int lookupDomainID(const char *domain);
 #define findClientID(client, count, aliasclient, now, hidden) _findClientID(client, count, aliasclient, now, hidden, __LINE__, __FUNCTION__, __FILE__)
 int _findClientID(const char *client, const bool count, const bool aliasclient, const double now, const bool hidden, int line, const char *func, const char *file);
 #define findCacheID(domainID, clientID, query_type, create_new) _findCacheID(domainID, clientID, query_type, create_new, __FUNCTION__, __LINE__, __FILE__)

@@ -24,12 +24,16 @@
 
 // writeFTLtoml()
 #include "config/toml_writer.h"
+// lock_shm()
+#include "shmem.h"
 
 // crypto library
 #include <nettle/sha2.h>
 #include <nettle/base64.h>
 #include <nettle/version.h>
 #include <nettle/balloon.h>
+// memeql_sec()
+#include <nettle/memops.h>
 
 // Salt length for balloon hashing
 // The purpose of including salts is to modify the function used to hash each
@@ -331,14 +335,13 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 	salt_base64[sizeof(salt_base64) - 1] = '\0';
 	hash_base64[sizeof(hash_base64) - 1] = '\0';
 
-	// Debug output
-	log_debug(DEBUG_API, "Parsed PHC string: '%s'", phc);
+	// Debug output, never the salt or the hash: together they allow guessing
+	// the password offline
+	log_debug(DEBUG_API, "Parsed PHC string:");
 	log_debug(DEBUG_API, "   -> Algorithm: '%s'", algorithm);
 	log_debug(DEBUG_API, "   -> Version: %d", version);
 	log_debug(DEBUG_API, "   -> s_cost: %zu", *s_cost);
 	log_debug(DEBUG_API, "   -> t_cost: %zu", *t_cost);
-	log_debug(DEBUG_API, "   -> Salt: '%s'", salt_base64);
-	log_debug(DEBUG_API, "   -> Hash: '%s'", hash_base64);
 
 	// Check parsing result
 	if(size != 6)
@@ -440,27 +443,53 @@ enum password_result verify_login(const char *password)
 	// Check if this is the CLI password
 	if(config.webserver.api.cli_pw.v.b && cli_password != NULL)
 	{
-		if(strcmp(cli_password, password) == 0)
+		// Compare in constant time, the length check keeps memeql_sec()
+		// within both strings
+		const size_t len = strlen(cli_password);
+		if(strlen(password) == len && memeql_sec(cli_password, password, len))
 			return CLIPASSWORD_CORRECT;
 	}
 
-	enum password_result pw = verify_password(password, config.webserver.api.pwhash.v.s, true);
+	// replace_config() frees the hashes under the SHM lock, check copies
+	lock_shm();
+	char *pwhash = strdup(config.webserver.api.pwhash.v.s);
+	char *app_pwhash = strdup(config.webserver.api.app_pwhash.v.s);
+	unlock_shm();
+	if(pwhash == NULL || app_pwhash == NULL)
+	{
+		free(pwhash);
+		free(app_pwhash);
+		return PASSWORD_INCORRECT;
+	}
+
+	enum password_result pw = verify_password(password, pwhash, true);
 	log_debug(DEBUG_API, "Password %s correct", pw == PASSWORD_CORRECT ? "" : "not");
 
 	// Check if an application password is set and if it matches. The check
 	// above already counted this attempt against the rate limit, so this one
 	// does not count it again, and a correct app password hands it back
 	if(pw == PASSWORD_INCORRECT &&
-	   strlen(config.webserver.api.app_pwhash.v.s) > 0 &&
-	   verify_password(password, config.webserver.api.app_pwhash.v.s, false) == PASSWORD_CORRECT)
+	   strlen(app_pwhash) > 0 &&
+	   verify_password(password, app_pwhash, false) == PASSWORD_CORRECT)
 	{
 		refund_password_attempt();
 		log_debug(DEBUG_API, "App password correct");
-		return APPPASSWORD_CORRECT;
+		pw = APPPASSWORD_CORRECT;
 	}
 
-	// Return result
+	free(pwhash);
+	free(app_pwhash);
 	return pw;
+}
+
+// Callers must not hold the SHM lock, replace_config() frees the hash under it
+bool password_is_set(void)
+{
+	lock_shm();
+	const bool set = config.webserver.api.pwhash.v.s != NULL &&
+	                 config.webserver.api.pwhash.v.s[0] != '\0';
+	unlock_shm();
+	return set;
 }
 
 enum password_result verify_password(const char *password, const char *pwhash, const bool rate_limiting)
@@ -546,10 +575,14 @@ enum password_result verify_password(const char *password, const char *pwhash, c
 			{
 				log_info("Upgrading password from SHA256^2 to BALLOON-SHA256");
 				char *upgraded = strdup(new_hash);
-				if(config.webserver.api.pwhash.t == CONF_STRING_ALLOCATED)
-					free(config.webserver.api.pwhash.v.s);
+				// Swapped under the SHM lock, as replace_config() does
+				lock_shm();
+				char *old_hash = config.webserver.api.pwhash.t == CONF_STRING_ALLOCATED ?
+				                 config.webserver.api.pwhash.v.s : NULL;
 				config.webserver.api.pwhash.v.s = new_hash;
 				config.webserver.api.pwhash.t = CONF_STRING_ALLOCATED;
+				unlock_shm();
+				free(old_hash);
 				writeFTLtoml(true, NULL);
 
 				// Writing took in a password set through the CLI meanwhile,
@@ -783,7 +816,7 @@ bool set_and_check_password(struct conf_item *conf_item, const char *password)
 	// Set item
 	conf_item->v.s = pwhash;
 	conf_item->t = CONF_STRING_ALLOCATED;
-	log_debug(DEBUG_CONFIG, "Set %s to \"%s\"", conf_item->k, conf_item->v.s);
+	log_debug(DEBUG_CONFIG, "Set %s to (hidden)", conf_item->k);
 
 	return true;
 }
