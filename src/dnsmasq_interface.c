@@ -3996,6 +3996,23 @@ static void chown_pihole_own_dir(const char *path, struct passwd *pwd)
 // TCP children dnsmasq serves to clients, see dnsmasq_max_tcp_children()
 static unsigned int tcp_children = 0;
 
+// After dnsmasq returned, its script helper and TCP children may still be
+// finishing their work
+bool __attribute__((pure)) FTL_has_dnsmasq_children(void)
+{
+	if(daemon == NULL)
+		return true;
+#if defined(HAVE_SCRIPT) && defined(HAVE_DHCP)
+	if(daemon->helperfd != -1)
+		return true;
+#endif
+	if(daemon->tcp_pids != NULL)
+		for(int i = 0; i < daemon->max_procs; i++)
+			if(daemon->tcp_pids[i] != 0)
+				return true;
+	return false;
+}
+
 void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 {
 	// With DNSSEC, dnsmasq adds slots reserved for its own validation queries.
