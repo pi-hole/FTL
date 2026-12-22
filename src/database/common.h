@@ -39,6 +39,8 @@ int dbquery(sqlite3* db, const char *format, ...) __attribute__ ((format (printf
 int sqliteBusyCallback(void *ptr, int count);
 #define dbopen(readonly, create) _dbopen(readonly, create, __FUNCTION__, __LINE__, __FILE__)
 sqlite3 *_dbopen(const bool readonly, const bool create, const char *func, const int line, const char *file) __attribute__((warn_unused_result));
+#define dbopen_history() _dbopen_history(__FUNCTION__, __LINE__, __FILE__)
+sqlite3 *_dbopen_history(const char *func, const int line, const char *file) __attribute__((warn_unused_result));
 #define dbclose(db) _dbclose(db, __FUNCTION__, __LINE__, __FILE__)
 void _dbclose(sqlite3 **db, const char *func, const int line, const char *file);
 #define dbclose_handle(db) _dbclose_handle(db, __FUNCTION__, __LINE__, __FILE__)
