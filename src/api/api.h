@@ -118,9 +118,10 @@ enum totp_status {
 	TOTP_INVALID,
 	TOTP_CORRECT,
 	TOTP_REUSED,
-	TOTP_RATE_LIMIT
+	TOTP_RATE_LIMIT,
+	TOTP_LOCKED
 } __attribute__ ((packed));
-enum totp_status verifyTOTP(const uint32_t code);
+enum totp_status verifyTOTP(const uint32_t code, const char *remote_addr);
 // The last accepted TOTP time step, shared across a cluster so a code accepted
 // on one node cannot be replayed on another within its validity window
 uint64_t totp_last_counter(void);

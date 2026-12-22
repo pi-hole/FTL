@@ -479,7 +479,6 @@ struct config_apply {
 	bool dnsmasq_changed;      // an item requiring a restart changed
 	bool rewrite_hosts;        // the custom HOSTS file has to be written again
 	bool privacy_decreased;    // hidden queries have to be read back in
-	bool invalidate_sessions;  // a password changed
 	const char *failed_key;    // the item that made this fail, NULL if none
 	enum config_apply_error failure;
 	char error[VALIDATOR_ERRBUF_LEN];

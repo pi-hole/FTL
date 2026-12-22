@@ -265,7 +265,7 @@ unsigned int __attribute__ ((pure)) config_path_depth(char **paths)
 // with duplicate_config() and installs it with replace_config() holds this
 // from before the copy until the result is written to disk, so a concurrent
 // change cannot be overwritten by an outdated copy. Taken before lock_shm().
-// The resolver, housekeeper and timer threads only try it and retry later.
+// The resolver and housekeeper threads only try it and retry later.
 // Recursive, as the cluster takes it around code that takes it again (a
 // Teleporter restore, a peer's PATCH)
 static pthread_mutex_t config_write_lock;
@@ -3078,6 +3078,17 @@ void replace_config(struct config *newconf)
 
 	const enum blocking_status before = get_blockingstatus();
 
+	// A new password, app password or 2FA secret ends all sessions, whichever
+	// way the configuration arrives (API, Teleporter archive or pihole.toml)
+	bool invalidate_sessions = false;
+	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+	{
+		const struct conf_item *new_item = get_conf_item(newconf, i);
+		if(new_item->f & FLAG_INVALIDATE_SESSIONS && !(new_item->f & FLAG_PSEUDO_ITEM) &&
+		   !compare_config_item(new_item->t, &new_item->v, &get_conf_item(&config, i)->v))
+			invalidate_sessions = true;
+	}
+
 	// Backup old config struct (so we can free it)
 	struct config old_conf;
 	memcpy(&old_conf, &config, sizeof(struct config));
@@ -3094,6 +3105,10 @@ void replace_config(struct config *newconf)
 
 	// Unlock shared memory
 	unlock_shm();
+
+	// The CLI only writes pihole.toml, FTL rereads it and ends the sessions
+	if(invalidate_sessions && !cli_mode)
+		delete_all_sessions();
 
 	// The CLI only writes pihole.toml, FTL rereads it and applies the change
 	if(!cli_mode)
@@ -3152,7 +3167,7 @@ bool merge_config_file(void)
 		duplicate_config(&merged, &fileconf);
 		duplicate_config(&ours, &config);
 		struct config *base = &last_seen;
-		bool invalidate_sessions = false, rewrite_hosts = false;
+		bool rewrite_hosts = false;
 		for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 		{
 			struct conf_item *file_item = get_conf_item(&fileconf, i);
@@ -3180,8 +3195,6 @@ bool merge_config_file(void)
 				log_info("Restarting FTL due to change of %s", new_item->k);
 				restart = true;
 			}
-			if(new_item->f & FLAG_INVALIDATE_SESSIONS)
-				invalidate_sessions = true;
 			if(new_item == &merged.dns.hosts)
 				rewrite_hosts = true;
 		}
@@ -3200,8 +3213,6 @@ bool merge_config_file(void)
 		have_last_seen = true;
 
 		replace_config(&merged);
-		if(!cli_mode && invalidate_sessions)
-			delete_all_sessions();
 		if(!cli_mode && rewrite_hosts)
 			write_custom_list();
 	}
@@ -3578,8 +3589,6 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 
 		if(item->f & FLAG_RESTART_FTL)
 			result->dnsmasq_changed = true;
-		if(item->f & FLAG_INVALIDATE_SESSIONS)
-			result->invalidate_sessions = true;
 
 		// The custom HOSTS file is generated from this item rather than
 		// read from the configuration when a query arrives

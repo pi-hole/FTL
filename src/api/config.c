@@ -769,12 +769,6 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 		                       errbuf);
 	}
 
-	// Only now that the candidate is the live configuration: the dnsmasq
-	// test inside config_install() can still reject it, and that must not
-	// log everyone out for a change that never happened
-	if(applied.invalidate_sessions)
-		delete_all_sessions();
-
 	if(applied.changed)
 	{
 		// A change of a peer's does not restart this node right away: the

@@ -223,11 +223,14 @@ int get_lineno_from_string(const char *string)
 
 char *get_dnsmasq_line(const unsigned int lineno)
 {
-	// Open temporary file
-	FILE *fp = fopen(DNSMASQ_TEMP_CONF, "r");
+	// Open temporary file, but not through a symlink planted after it was written
+	const int fd = open(DNSMASQ_TEMP_CONF, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	FILE *fp = fd >= 0 ? fdopen(fd, "r") : NULL;
 	if (fp == NULL)
 	{
 		log_warn("Cannot read "DNSMASQ_TEMP_CONF);
+		if(fd >= 0)
+			close(fd);
 		return NULL;
 	}
 
@@ -401,11 +404,9 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	}
 
 	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_TEMP_CONF" for writing");
-	// Create it 0600 and atomically: it carries the randomised loopback tuples, and
-	// open(O_EXCL|O_NOFOLLOW) avoids the world-readable window fopen()+fchmod() would
-	// leave. The rename below preserves the mode; chown_pihole() sets the owner.
-	unlink(DNSMASQ_TEMP_CONF);
-	const int conf_fd = open(DNSMASQ_TEMP_CONF, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+	// 0600, it carries the randomized loopback tuples. The rename below keeps
+	// the mode, chown_pihole() sets the owner
+	const int conf_fd = create_new_file(DNSMASQ_TEMP_CONF, S_IRUSR | S_IWUSR);
 	FILE *pihole_conf = conf_fd >= 0 ? fdopen(conf_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!pihole_conf)
@@ -539,10 +540,6 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	{
 		fputs("# Use DNNSEC\n", pihole_conf);
 		fputs("dnssec\n", pihole_conf);
-		fputs("# 2017-02-02 root zone trust anchor\n", pihole_conf);
-		fputs("# https://www.iana.org/reports/2017/root-ksk-2017.pdf\n", pihole_conf);
-		fputs("trust-anchor=.,20326,8,2,E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n",
-		      pihole_conf);
 		fputs("# 2024-07-26 root zone trust anchor\n", pihole_conf);
 		fputs("# https://www.iana.org/reports/2024/root-ksk-2024.pdf\n", pihole_conf);
 		fputs("trust-anchor=.,38696,8,2,683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16\n",
@@ -1461,11 +1458,14 @@ bool write_custom_list(void)
 	}
 
 	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing");
-	FILE *custom_list = fopen(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", "w");
+	const int list_fd = create_new_file(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", 0666);
+	FILE *custom_list = list_fd >= 0 ? fdopen(list_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!custom_list)
 	{
 		log_err("Cannot open "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing, unable to update custom.list: %s", strerror(errno));
+		if(list_fd >= 0)
+			close(list_fd);
 		return false;
 	}
 

@@ -824,6 +824,9 @@ static int redirect_lp_handler(struct mg_connection *conn, void *input)
 	strcat(new_uri, prefix);
 	strncat(new_uri, uri, uri_len - 3);
 
+	// Logged without the query string, it may carry a session ID
+	log_web_debug(DEBUG_API, "Redirecting %s ==301==> %s", uri, new_uri);
+
 	// Append query string to the new URI if present
 	if(query_len > 0)
 	{
@@ -832,8 +835,6 @@ static int redirect_lp_handler(struct mg_connection *conn, void *input)
 	}
 
 	// Send a 301 redirect to the new URI
-	log_web_debug(DEBUG_API, "Redirecting %s?%s ==301==> %s",
-	          uri, query_string, new_uri);
 	mg_send_http_redirect(conn, new_uri, 301);
 	free(new_uri);
 
@@ -883,8 +884,12 @@ static int log_http_access(const struct mg_connection *conn, const char *message
 
 	// Escape the line before writing it: it contains attacker-controlled
 	// data, so logging it verbatim would allow log injection (forged log
-	// lines via CR/LF and other control characters).
-	char *escaped = escape_string(message);
+	// lines via CR/LF and other control characters). A session ID in the
+	// query string is masked, any session may read this log
+	char *masked = mask_sid(message);
+	char *escaped = escape_string(masked);
+	if(masked != NULL)
+		free(masked);
 	if(escaped != NULL)
 	{
 		log_web(LOG_INFO, "ACCESS: %s", escaped);

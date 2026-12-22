@@ -15,6 +15,8 @@
 #include "webserver/json_macros.h"
 // no_password_hint
 #include "api/api.h"
+// password_is_set()
+#include "config/password.h"
 // cluster_response_signature()
 #include "cluster/auth.h"
 // cluster_node_id()
@@ -110,7 +112,7 @@ int send_http_code(struct ftl_conn *api, const char *mime_type,
 int send_json_unauthorized(struct ftl_conn *api)
 {
 	// Without a password, only a refused browser request ends up here
-	const bool no_password = config.webserver.api.pwhash.v.s[0] == '\0';
+	const bool no_password = !password_is_set();
 
 	// Log API warnings only if debug.api is true
 	return send_json_error_free(api, 401,
@@ -219,7 +221,7 @@ bool get_bool_var(const char *source, const char *var, bool *boolean)
 		return true;
 	}
 	// else: error
-	log_web(LOG_WARNING, "Cannot parse parameter %s in query string \"%s\": \"%s\" is neither \"true\" nor \"false\"", var, source, buffer);
+	log_web(LOG_WARNING, "Cannot parse parameter %s in query string: \"%s\" is neither \"true\" nor \"false\"", var, buffer);
 	return false;
 }
 
@@ -349,7 +351,7 @@ bool get_int_var(const char *source, const char *var, int *num)
 	// We don't log an error here if msg == NULL, because it's perfectly valid
 	// for a parameter to be missing
 	if(!result && msg != NULL)
-		log_web(LOG_WARNING, "Cannot parse integer parameter %s in query string \"%s\": %s", var, source, msg);
+		log_web(LOG_WARNING, "Cannot parse integer parameter %s in query string: %s", var, msg);
 	return result;
 }
 
@@ -384,7 +386,7 @@ bool get_uint_var(const char *source, const char *var, unsigned int *num)
 	// We don't log an error here if msg == NULL, because it's perfectly valid
 	// for a parameter to be missing
 	if(!result && msg != NULL)
-		log_web(LOG_WARNING, "Cannot parse unsigned integer parameter %s in query string \"%s\": %s", var, source, msg);
+		log_web(LOG_WARNING, "Cannot parse unsigned integer parameter %s in query string: %s", var, msg);
 	return result;
 }
 
@@ -438,7 +440,7 @@ bool get_double_var(const char *source, const char *var, double *num)
 	// We don't log an error here if msg == NULL, because it's perfectly valid
 	// for a parameter to be missing
 	if(!result && msg != NULL)
-		log_web(LOG_WARNING, "Cannot parse double parameter %s in query string \"%s\": %s", var, source, msg);
+		log_web(LOG_WARNING, "Cannot parse double parameter %s in query string: %s", var, msg);
 	return result;
 }
 
@@ -482,6 +484,34 @@ int get_string_var(const char *source, const char *var, char *dest, size_t dest_
 
 	// Return the length of the decoded string
 	return len;
+}
+
+// Copy a query string, or a log line containing one, with the value of every
+// sid parameter masked so a session ID never ends up in a log
+char *mask_sid(const char *str)
+{
+	if(str == NULL)
+		return NULL;
+
+	char *masked = strdup(str);
+	if(masked == NULL)
+		return NULL;
+
+	// Keys are matched like mg_get_var() does, a raw query string has
+	// neither '&' nor ' ' inside a value
+	for(char *p = masked; *p != '\0'; p++)
+	{
+		if((p == masked || p[-1] == '?' || p[-1] == '&') &&
+		   strncasecmp(p, "sid=", 4) == 0)
+		{
+			for(p += 4; *p != '\0' && *p != '&' && *p != ' '; p++)
+				*p = '*';
+			if(*p == '\0')
+				break;
+		}
+	}
+
+	return masked;
 }
 
 const char* startsWith(const char *path, struct ftl_conn *api)
