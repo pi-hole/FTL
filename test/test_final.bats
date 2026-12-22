@@ -2249,3 +2249,29 @@ sessions_stop_ftl() {
   [[ ${alive} == 0 ]]
   [[ ${results} =~ ^\ direct:300:[1-9][0-9]*\ inspect:300:[1-9][0-9]*$ ]]
 }
+
+@test "A deferred IPv6 client lookup runs even without a second client" {
+  if ! grep -qs '^00000000000000000000000000000001 ' /proc/net/if_inet6; then
+    skip "No IPv6 loopback address"
+  fi
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_database_DBimport=false FTLCONF_database_DBinterval=2 FTLCONF_resolver_resolveIPv6=true FTLCONF_debug_resolver=true /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  # The first four seconds are reserved for address correlation. No
+  # subsequent DNS question or force-refresh signal should be needed.
+  pos=$(stat -c%s "$log")
+  dig -6 +short +tries=1 +time=2 @::1 a.ftl A >/dev/null
+  run ./pihole-FTL wait-for 'Postponing resolution of new client ::1 ' "$log" 10 "$pos"
+  deferred=$status
+  run ./pihole-FTL wait-for 'Trying to resolve ::1' "$log" 10 "$pos"
+  resolved=$status
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$deferred" "0"
+  assert_equal "$resolved" "0"
+}

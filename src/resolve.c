@@ -1193,8 +1193,11 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 }
 
 // Resolve client host names
-static void resolveClients(const bool onlynew, const bool force_refreshing)
+// Returns when the earliest postponed IPv6 lookup is due (0 if none) so the
+// resolver thread can retry it without waiting for another new client
+static double resolveClients(const bool onlynew, const bool force_refreshing)
 {
+	double retry = 0.0;
 	const double now = double_time();
 	// Lock counter access here, we use a copy in the following loop
 	lock_shm();
@@ -1280,7 +1283,9 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now)
 		{
 			log_debug(DEBUG_RESOLVER, "Postponing resolution of new client %s (IPv6) for at least %.0f more seconds",
-			          ipaddr, now - firstSeen + DELAY_V6_RESOLUTION);
+			          ipaddr, firstSeen + DELAY_V6_RESOLUTION - now);
+			if(retry <= 0.0 || firstSeen + DELAY_V6_RESOLUTION < retry)
+				retry = firstSeen + DELAY_V6_RESOLUTION;
 
 			skipped++;
 			continue;
@@ -1328,7 +1333,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		if(res == RESOLVE_NO_SOCKET)
 		{
 			log_err("Unable to create DNS resolver socket, client host name resolution failed");
-			return;
+			return retry;
 		}
 
 		lock_shm();
@@ -1398,6 +1403,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 	log_debug(DEBUG_RESOLVER, "%u / %u client host names resolved",
 	          clientscount - skipped, clientscount);
+	return retry;
 }
 
 // Resolve upstream destination host names
@@ -1531,24 +1537,29 @@ void *DNSclient_thread(void *val)
 
 	// Initial delay until we first try to resolve anything
 	thread_sleepms(DNSclient, 2000);
+	double retry = 0.0;
 
 	// Run as long as this thread is not canceled
 	while(!killed)
 	{
 		// Run whenever necessary to resolve only new clients and
 		// upstream servers
-		if(resolver_ready && get_and_clear_event(RESOLVE_NEW_HOSTNAMES))
+		const bool new_hosts = resolver_ready && get_and_clear_event(RESOLVE_NEW_HOSTNAMES);
+		if(new_hosts || (retry > 0.0 && double_time() >= retry))
 		{
 			// Try to resolve new client host names
 			// (onlynew=true)
 			// We're not forcing refreshing here
-			resolveClients(true, false);
-			// Try to resolve new upstream destination host names
-			// (onlynew=true)
-			resolveUpstreams(true);
+			retry = resolveClients(true, false);
+			if(new_hosts)
+			{
+				// Try to resolve new upstream destination host names
+				// (onlynew=true)
+				resolveUpstreams(true);
 
-			// Try to resolve regex CNAMEs (if any)
-			resolve_regex_cnames();
+				// Try to resolve regex CNAMEs (if any)
+				resolve_regex_cnames();
+			}
 		}
 
 		// Intermediate cancellation-point
