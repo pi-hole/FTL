@@ -61,6 +61,23 @@ struct DNS_HEADER
 {
 	uint16_t id; // identification number
 
+#if !defined(__BYTE_ORDER__)
+#error "Unknown byte order, cannot lay out the DNS header flags"
+#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	// On big-endian targets, bit-fields are allocated starting at the most
+	// significant bit, so the flags have to be listed in wire order
+	bool qr :1; // query/response flag
+	uint8_t opcode :4; // purpose of message
+	bool aa :1; // authoritative answer
+	bool tc :1; // truncated message
+	bool rd :1; // recursion desired
+
+	bool ra :1; // recursion available
+	bool z :1; // its z! reserved
+	bool ad :1; // authenticated data
+	bool cd :1; // checking disabled
+	uint8_t rcode :4; // response code
+#else
 	bool rd :1; // recursion desired
 	bool tc :1; // truncated message
 	bool aa :1; // authoritative answer
@@ -72,6 +89,7 @@ struct DNS_HEADER
 	bool ad :1; // authenticated data
 	bool z :1; // its z! reserved
 	bool ra :1; // recursion available
+#endif
 
 	uint16_t q_count; // number of question entries
 	uint16_t ans_count; // number of answer entries
@@ -1217,6 +1235,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		bool newflag = client->flags.new;
 		size_t ippos = client->ippos;
 		size_t oldnamepos = client->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Copy, do not keep pointing. Everything below runs with the
 		// lock released, and a concurrent mremap(MREMAP_MAYMOVE) of the
@@ -1338,8 +1357,9 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		}
 
 		// The slot may have been recycled and handed to another client
-		// while the lock was released, the name belongs to ipaddr only
-		if(client->ippos != ippos)
+		// while the lock was released, the name belongs to ipaddr only.
+		// A compacted string pool moved all positions, try again later
+		if(client->ippos != ippos || get_strings_generation() != strgen)
 		{
 			log_debug(DEBUG_RESOLVER, "Client ID %u no longer is %s, skipping the result", clientID, ipaddr);
 			skipped++;
@@ -1421,6 +1441,7 @@ static void resolveUpstreams(const bool onlynew)
 		bool newflag = upstream->flags.new;
 		size_t ippos = upstream->ippos;
 		size_t oldnamepos = upstream->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Encrypted (DoT/DoH) upstreams are recorded by their scheme URL, e.g.
 		// "https://dns.quad9.net@9.9.9.9/dns-query", not a bare IP. They have no
@@ -1477,6 +1498,14 @@ static void resolveUpstreams(const bool onlynew)
 		if(upstream == NULL)
 		{
 			log_warn("Unable to get upstream pointer (2) with ID %i in resolveUpstreams(), skipping...", upstreamID);
+			skipped++;
+			unlock_shm();
+			continue;
+		}
+
+		// A compacted string pool moved all positions, try again later
+		if(get_strings_generation() != strgen)
+		{
 			skipped++;
 			unlock_shm();
 			continue;
