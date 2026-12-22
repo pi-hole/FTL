@@ -211,7 +211,8 @@ static bool valid_abp_domain(const char *line, const size_t len, const bool anti
 	const int ret = ascii != NULL ?
 		asprintf(punycode, "%s%s^", prefix, ascii) :
 		asprintf(punycode, "%s%.*s^", prefix, (int)name_len, name);
-	free(ascii);
+	if(ascii != NULL)
+		free(ascii);
 
 	// asprintf() leaves the pointer undefined when it fails
 	if(ret < 0)
