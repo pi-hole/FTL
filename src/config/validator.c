@@ -88,11 +88,11 @@ bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDAT
 		// Check if it's in the form "IP[ \t]HOSTNAME"
 		char *str = strdup(item->valuestring);
 		char *tmp = str;
-		
+
 		// Strip leading spaces/tabs
 		while(isspace((unsigned char)*tmp))
 			tmp++;
-		
+
 		char *ip = strsep(&tmp, " \t");
 
 		// Skip any extra whitespace/tabs after the IP
@@ -1117,6 +1117,17 @@ bool validate_max_history(union conf_value *val, const char *key, char err[VALID
 	return true;
 }
 
+bool validate_restart_delay(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->ui > 60)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than 60", key);
+		return false;
+	}
+
+	return true;
+}
+
 // Sanitize the dns.hosts array
 // This function normalizes whitespace formatting in the dns.hosts entries
 // to ensure consistent formatting when saving to pihole.toml
@@ -1138,18 +1149,18 @@ void sanitize_dns_hosts(union conf_value *val)
 		// Parse and sanitize the entry
 		char *str = strdup(item->valuestring);
 		char *tmp = str;
-		
+
 		// Strip leading spaces/tabs
 		while(isspace((unsigned char)*tmp))
 			tmp++;
-		
+
 		// If the string is empty or starts with a comment, skip it
 		if(strlen(tmp) == 0 || tmp[0] == '#')
 		{
 			free(str);
 			continue;
 		}
-		
+
 		char *ip = strsep(&tmp, " \t");
 
 		// Skip any extra whitespace/tabs after the IP
@@ -1173,7 +1184,7 @@ void sanitize_dns_hosts(union conf_value *val)
 		}
 		strcpy(sanitized, ip);
 		size_t current_len = strlen(ip);
-		
+
 		// Process hostnames
 		char *host = NULL;
 		while(tmp && (host = strsep(&tmp, " \t")) != NULL)
@@ -1200,7 +1211,7 @@ void sanitize_dns_hosts(union conf_value *val)
 					strcpy(sanitized + current_len, host);
 					current_len += host_len;
 				}
-				
+
 				// Add any remaining content after this comment token
 				if(tmp && strlen(tmp) > 0)
 				{
