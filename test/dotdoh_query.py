@@ -19,12 +19,32 @@
 #   emitqr <domain> <outfile>                     like emit, but with QR set
 #   dotqr <host> <port> <domain> <src> <ca>       DoT query with QR set, print
 #                                                 the RCODE of the reply
+#   slowdns <port> <ms> <ready> <secs> [<log>]    plain UDP/TCP server on loopback
+#                                                 answering any A query after <ms>,
+#                                                 for <secs>; creates <ready> once
+#                                                 bound, logs each name to <log>
+#   doh3fair <host> <port> <suffix> <sources> <count> <domain>
+#                                                 <count> DoH3 POSTs for names under
+#                                                 <suffix> from each of <sources>
+#                                                 clients 127.0.0.2..., then time
+#                                                 one for <domain> from the next
+#   doh3abandon <host> <port> <suffix> <count> <close|reset> <secs>
+#                                                 <count> DoH3 POSTs from 127.0.0.2,
+#                                                 then close the connection or
+#                                                 cancel each request, and wait
 #   tcpkeep <host> <port> <count> <suffix>        <count> plain TCP queries, one
 #                                                 at a time, keeping each open
 #   tcpcross <ip#port> <ip#port> <count> <domain> <count> idle answered TCP
 #                                                 connections to the first, then
 #                                                 time one query on the second
 #                                                 and count the idle ones closed
+#   emitpad <domain> <size> <outfile>             like emit, padded to <size> bytes
+#                                                 with an EDNS padding option
+#   slowserver <port> <ms> <ready> <secs>         plain UDP server on loopback that
+#                                                 answers A queries after <ms>, for
+#                                                 <secs>; creates <ready> once bound
+#                                                 and leaves the first copy of each
+#                                                 drop-* name unanswered
 #
 # The whole 127.0.0.0/8 is loopback on Linux, so binding <src> (e.g. 127.0.0.2)
 # as the source address while connecting to 127.0.0.1 lets the test assert that
@@ -50,6 +70,54 @@ def build_query(qname, qtype=1):
         body += bytes([len(label)]) + label.encode()
     body += b"\x00" + struct.pack("!HH", qtype, 1)  # QTYPE, QCLASS=IN
     return header + body
+
+
+def build_padded_query(qname, size):
+    """build_query() plus an OPT record whose padding option (RFC 7830) brings
+    the message to exactly size bytes."""
+    q = bytearray(build_query(qname))
+    pad = size - len(q) - 11 - 4
+    if pad < 0:
+        sys.exit("size %d is too small" % size)
+    q[10:12] = struct.pack("!H", 1)  # ARCOUNT
+    q += b"\x00" + struct.pack("!HHIH", 41, 1232, 0, 4 + pad)
+    q += struct.pack("!HH", 12, pad) + bytes(pad)
+    return bytes(q)
+
+
+def slow_server(port, delay_ms, readyfile, secs):
+    """Answer A queries on 127.0.0.1:port with 192.168.1.1 after delay_ms until
+    secs pass. readyfile is created once the socket is bound."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    open(readyfile, "w").close()
+    end = time.monotonic() + secs
+    dropped = set()
+    while time.monotonic() < end:
+        s.settimeout(max(end - time.monotonic(), 0.01))
+        try:
+            query, peer = s.recvfrom(65535)
+        except socket.timeout:
+            break
+        if len(query) < 12:
+            continue
+        i = 12
+        while i < len(query) and query[i] != 0:
+            i += 1 + query[i]
+        qend = i + 5
+        # A lost query: only a repeat of a drop-* name is answered
+        name = bytes(query[12:i]).lower()
+        if name[1:6] == b"drop-" and name not in dropped:
+            dropped.add(name)
+            continue
+        time.sleep(delay_ms / 1000.0)
+        reply = bytearray(query[:qend])
+        reply[2] |= 0x80
+        reply[3] = 0x80  # RA, NOERROR
+        reply[6:12] = struct.pack("!HHH", 1, 0, 0)
+        reply += struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton("192.168.1.1")
+        s.sendto(bytes(reply), peer)
+    s.close()
 
 
 def tcp_keep(host, port, count, suffix):
@@ -148,10 +216,33 @@ def dns_udp(host, port, packet, source):
         s.close()
 
 
-def validate(answer, expected_ip):
+def check_id(answer, qid):
+    """Fail unless answer carries the query's message ID."""
+    (aid,) = struct.unpack("!H", answer[:2])
+    if aid != qid:
+        sys.exit("message ID 0x%04x, expected 0x%04x" % (aid, qid))
+
+
+def check_count(answer, count, qid):
+    """Fail unless answer is complete (not truncated), positive and holds count
+    records."""
+    if len(answer) < 12:
+        sys.exit("answer too short (%d bytes)" % len(answer))
+    check_id(answer, qid)
+    flags, _, ancount = struct.unpack("!HHH", answer[2:8])
+    if flags & 0x0200:
+        sys.exit("answer is truncated (TC set)")
+    if flags & 0x000F:
+        sys.exit("non-zero RCODE %d" % (flags & 0x000F))
+    if ancount != count:
+        sys.exit("%d answer records, expected %d" % (ancount, count))
+
+
+def validate(answer, expected_ip, qid=0x1234):
     """Fail (raise SystemExit) unless answer is a positive reply for expected_ip."""
     if len(answer) < 12:
         sys.exit("answer too short (%d bytes)" % len(answer))
+    check_id(answer, qid)
     flags, _, ancount = struct.unpack("!HHH", answer[2:8])
     if not (flags & 0x8000):
         sys.exit("QR bit not set (not a response)")
@@ -374,6 +465,221 @@ def doh3(host, port, qname, expected_ip):
     validate(answer, expected_ip)
 
 
+def private_options(query, qend):
+    """The Pi-hole-private EDNS options of a query as code:payload-hex, where
+    qend is the end of its question and the OPT record is the only one after it."""
+    opts = []
+    i = qend + 1
+    if len(query) < i + 10 or struct.unpack("!H", query[i:i + 2])[0] != 41:
+        return opts
+    rdlen = struct.unpack("!H", query[i + 8:i + 10])[0]
+    k, end = i + 10, min(i + 10 + rdlen, len(query))
+    while k + 4 <= end:
+        code, ln = struct.unpack("!HH", query[k:k + 4])
+        if code in (65431, 65432):
+            opts.append("%d:%s" % (code, query[k + 4:k + 4 + ln].hex()))
+        k += 4 + ln
+    return opts
+
+
+def slow_dns(port, delay_ms, readyfile, secs, logfile=None, optfile=None):
+    """Answer every query on 127.0.0.1:port, UDP and TCP, with 192.168.1.1
+    after delay_ms, until secs pass. readyfile is created once both sockets are
+    bound, which waits for an earlier server on the port to go away. optfile
+    gets each name with the private EDNS options its query carried."""
+    import threading
+
+    lock = threading.Lock()
+
+    def answer(query):
+        labels, end = [], 12
+        while end < len(query) and query[end] != 0:
+            labels.append(query[end + 1:end + 1 + query[end]].decode(errors="replace"))
+            end += 1 + query[end]
+        if logfile is not None:
+            with lock, open(logfile, "a") as f:
+                f.write(".".join(labels) + "\n")
+        if optfile is not None:
+            with lock, open(optfile, "a") as f:
+                f.write(" ".join([".".join(labels)] + private_options(query, end + 5)) + "\n")
+        time.sleep(delay_ms / 1000.0)
+        end += 5
+        reply = query[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + query[12:end]
+        return reply + struct.pack("!HHHIH", 0xc00c, 1, 1, 0, 4) + socket.inet_aton("192.168.1.1")
+
+    def udp_reply(sock, query, addr):
+        sock.sendto(answer(query), addr)
+
+    def tcp_serve(conn):
+        with conn:
+            while True:
+                hdr = conn.recv(2, socket.MSG_WAITALL)
+                if len(hdr) < 2:
+                    return
+                query = conn.recv(struct.unpack("!H", hdr)[0], socket.MSG_WAITALL)
+                reply = answer(query)
+                conn.sendall(struct.pack("!H", len(reply)) + reply)
+
+    def tcp_accept(srv):
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=tcp_serve, args=(conn,), daemon=True).start()
+
+    deadline = time.monotonic() + secs
+
+    def bind(s):
+        while True:
+            try:
+                s.bind(("127.0.0.1", port))
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    bind(srv)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    bind(sock)
+    srv.listen(64)
+    threading.Thread(target=tcp_accept, args=(srv,), daemon=True).start()
+    open(readyfile, "w").close()
+
+    while time.monotonic() < deadline:
+        sock.settimeout(max(deadline - time.monotonic(), 0.01))
+        try:
+            query, addr = sock.recvfrom(4096)
+        except socket.timeout:
+            break
+        if len(query) > 12:
+            threading.Thread(target=udp_reply, args=(sock, query, addr), daemon=True).start()
+
+
+def doh3_client(host, port):
+    """Return an async factory that opens an aioquic HTTP/3 connection from a
+    given source address, able to POST DoH queries and wait for each."""
+    import asyncio
+    import ssl as _ssl
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3Connection
+    from aioquic.h3.events import DataReceived, HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+
+    class H3Client(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.http = None
+            self.status = {}
+            self.done = {}
+
+        def quic_event_received(self, event):
+            if self.http is None:
+                return
+            for e in self.http.handle_event(event):
+                if isinstance(e, HeadersReceived):
+                    for hk, hv in e.headers:
+                        if hk == b":status":
+                            self.status[e.stream_id] = hv.decode()
+                if isinstance(e, (HeadersReceived, DataReceived)) and e.stream_ended:
+                    self.done.setdefault(e.stream_id, asyncio.Event()).set()
+
+        def post(self, qname):
+            query = build_query(qname)
+            sid = self._quic.get_next_available_stream_id()
+            self.done.setdefault(sid, asyncio.Event())
+            self.http.send_headers(sid, [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", b"pi.hole"),
+                (b":path", b"/dns-query"),
+                (b"content-type", b"application/dns-message"),
+                (b"content-length", str(len(query)).encode()),
+            ], end_stream=False)
+            self.http.send_data(sid, query, end_stream=True)
+            self.transmit()
+            return sid
+
+        async def wait(self, sid):
+            await asyncio.wait_for(self.done[sid].wait(), timeout=60)
+            return self.status.get(sid)
+
+        def cancel(self, sid):
+            # RFC 9114 Sec. 4.1.1: reset the request and abort reading the response
+            self._quic.reset_stream(sid, 0x10c)
+            self._quic.stop_stream(sid, 0x10c)
+            self.transmit()
+
+    async def open_client(source):
+        cfg = QuicConfiguration(is_client=True, alpn_protocols=["h3"])
+        cfg.verify_mode = _ssl.CERT_NONE
+        cfg.server_name = "pi.hole"
+        loop = asyncio.get_running_loop()
+        _, client = await loop.create_datagram_endpoint(
+            lambda: H3Client(QuicConnection(configuration=cfg)), local_addr=(source, 0))
+        client.connect((host, port))
+        await client.wait_connected()
+        client.http = H3Connection(client._quic)
+        return client
+
+    return open_client
+
+
+def doh3_fair(host, port, suffix, sources, count, domain):
+    """Send count DoH3 POSTs for distinct names under suffix from each of sources
+    clients (127.0.0.2 onwards, one connection each), then one for domain from
+    the next address. Returns that client's status and latency, and how many of
+    the other requests were answered 200."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        stamp = int(time.time())
+        busy = [await open_client("127.0.0.%d" % (2 + i)) for i in range(sources)]
+        sids = [[c.post("s%d-%d-%d.%s" % (i, j, stamp, suffix)) for j in range(count)]
+                for i, c in enumerate(busy)]
+        await asyncio.sleep(0.5)
+        b = await open_client("127.0.0.%d" % (2 + sources))
+        start = time.monotonic()
+        status = await b.wait(b.post(domain))
+        elapsed = time.monotonic() - start
+        answered = 0
+        for c, cs in zip(busy, sids):
+            for sid in cs:
+                if await c.wait(sid) == "200":
+                    answered += 1
+            c.close()
+        b.close()
+        return status, elapsed, answered
+
+    return asyncio.run(run())
+
+
+def doh3_abandon(host, port, suffix, count, how, secs):
+    """Send count DoH3 POSTs for distinct names under suffix from 127.0.0.2 and,
+    half a second later, close the connection or cancel every request. Then
+    wait secs, with the connection still open when cancelling."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        stamp = int(time.time())
+        a = await open_client("127.0.0.2")
+        sids = [a.post("s%d-%d.%s" % (i, stamp, suffix)) for i in range(count)]
+        await asyncio.sleep(0.5)
+        if how == "close":
+            a.close()
+        else:
+            for sid in sids:
+                a.cancel(sid)
+        await asyncio.sleep(secs)
+        a.close()
+
+    asyncio.run(run())
+
 
 # --- DoQ (DNS-over-QUIC, RFC 9250) client -----------------------------------
 #
@@ -511,6 +817,440 @@ def doq_handshake_rejected(host, port, alpn, source=None, timeout=10.0):
     sys.exit("DoQ: handshake with ALPN %r was accepted, expected refusal" % alpn)
 
 
+class DoqConn:
+    """One DoQ client connection pumped by hand, for the tests that need exact
+    control over when each stream is opened, or several connections at once."""
+
+    def __init__(self, host, port, source=None):
+        QuicConfiguration, QuicConnection, self.events = _doq_import()
+        cfg = QuicConfiguration(is_client=True, alpn_protocols=["doq"])
+        cfg.verify_mode = ssl.CERT_NONE
+        cfg.server_name = "pi.hole"
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        self.sock = socket.socket(family, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        if source:
+            self.sock.bind((source, 0))
+        self.conn = QuicConnection(configuration=cfg)
+        self.conn.connect((host, port), now=time.monotonic())
+        self.handshaked = False
+        self.closed = None  # error code of the connection close, once it ended
+        self.closed_at = None
+        self.bufs = {}
+        self.answers = {}   # stream id -> answer
+        self.resets = {}    # stream id -> application error code
+        self.flush()
+
+    def flush(self):
+        for data, dest in self.conn.datagrams_to_send(now=time.monotonic()):
+            try:
+                self.sock.sendto(data, dest)
+            except OSError:
+                pass
+
+    def pump(self, wait=0.01):
+        if select.select([self.sock], [], [], wait)[0]:
+            while True:
+                try:
+                    data, src = self.sock.recvfrom(65536)
+                except BlockingIOError:
+                    break
+                self.conn.receive_datagram(data, src, now=time.monotonic())
+        timer = self.conn.get_timer()
+        if timer is not None and time.monotonic() >= timer:
+            self.conn.handle_timer(now=time.monotonic())
+        while True:
+            event = self.conn.next_event()
+            if event is None:
+                break
+            if isinstance(event, self.events.HandshakeCompleted):
+                self.handshaked = True
+            elif isinstance(event, self.events.ConnectionTerminated):
+                self.closed = event.error_code
+                self.closed_at = time.monotonic()
+            elif isinstance(event, self.events.StreamReset):
+                self.resets[event.stream_id] = event.error_code
+            elif isinstance(event, self.events.StreamDataReceived):
+                buf = self.bufs.setdefault(event.stream_id, bytearray())
+                buf.extend(event.data)
+                alen = (buf[0] << 8) | buf[1] if len(buf) >= 2 else -1
+                if 0 <= alen <= len(buf) - 2:
+                    self.answers.setdefault(event.stream_id, bytes(buf[2:2 + alen]))
+        self.flush()
+
+    def ignore(self, min_len, timeout):
+        """Drop whatever arrives, as if it was lost on the way, until a datagram
+        of at least min_len bytes was dropped or timeout passed. Returns how
+        many such datagrams were dropped (0 or 1)."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if select.select([self.sock], [], [], end - time.monotonic())[0]:
+                try:
+                    data, _ = self.sock.recvfrom(65536)
+                except BlockingIOError:
+                    continue
+                if len(data) >= min_len:
+                    return 1
+        return 0
+
+    def wait(self, cond, timeout):
+        """Pump until cond() holds, the connection ended or timeout passed."""
+        end = time.monotonic() + timeout
+        while not cond() and self.closed is None and time.monotonic() < end:
+            self.pump()
+        return cond()
+
+    def send(self, data, fin=True):
+        sid = self.conn.get_next_available_stream_id()
+        self.conn.send_stream_data(sid, data, end_stream=fin)
+        self.flush()
+        return sid
+
+    def done(self, sid):
+        return sid in self.answers or sid in self.resets
+
+    def close(self):
+        try:
+            self.conn.close()
+            self.flush()
+        finally:
+            self.sock.close()
+
+
+def doq_connect(host, port, source=None):
+    c = DoqConn(host, port, source)
+    if not c.wait(lambda: c.handshaked, 10):
+        sys.exit("DoQ: no handshake")
+    return c
+
+
+def doq_refused(host, port, sources, count, last):
+    """Open count connections from each address in sources, then one more from
+    last, and keep all of them pumped until 3 s after the last one's handshake.
+    Returns how many of the first ones are still open then, and the close code
+    the last one ended with (None if it did not end)."""
+    kept, c = [], None
+    try:
+        for source in sources:
+            for _ in range(count):
+                kept.append(doq_connect(host, port, source))
+        c = DoqConn(host, port, last)
+        end = time.monotonic() + 10
+        while not c.handshaked and c.closed is None and time.monotonic() < end:
+            for k in kept + [c]:
+                k.pump(0.002)
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            for k in kept + [c]:
+                k.pump(0.002)
+        return sum(1 for k in kept if k.closed is None), c.closed
+    finally:
+        for k in kept + ([c] if c is not None else []):
+            k.close()
+
+
+def doq_busy_error(host, port, qname, source, count):
+    """Ask count queries one after the other on one connection, then one more
+    whose answer is lost on the way and so not acknowledged, and then one with a
+    non-zero Message ID. Returns the close code the connection ended with (None
+    if it did not end within 3 s). Fails if no answer was lost, as the close
+    then does not have to wait for one."""
+    c = doq_connect(host, port, source)
+    query = b"\x00\x00" + build_query(qname)[2:]
+    try:
+        for _ in range(count):
+            sid = c.send(struct.pack("!H", len(query)) + query)
+            c.wait(lambda: c.done(sid), 10)
+        c.send(struct.pack("!H", len(query)) + query)
+        # The answer repeats the query and adds QUIC overhead (header, frame,
+        # 16-byte AEAD tag), so a datagram this large is more than an ACK
+        if c.ignore(2 + len(query) + 32, 5) == 0:
+            sys.exit("DoQ: no answer arrived to be lost")
+        c.send(struct.pack("!H", len(query)) + b"\x12\x34" + query[2:])
+        c.wait(lambda: False, 3)
+        return c.closed
+    finally:
+        c.close()
+
+
+def doq_pipeline(host, port, qname, source, expected_ip, count, window):
+    """Ask count queries on one connection, at most window of them in flight.
+    Returns how many were answered, how many were reset and the close code the
+    connection ended with (None if it did not end within 1 s of the last
+    answer or reset; a close of the server arrives well within that)."""
+    c = doq_connect(host, port, source)
+    query = b"\x00\x00" + build_query(qname)[2:]
+    framed = struct.pack("!H", len(query)) + query
+    sent, inflight = 0, []
+    last = time.monotonic()
+    try:
+        while c.closed is None and (sent < count or inflight) and time.monotonic() - last < 3:
+            while sent < count and len(inflight) < window:
+                inflight.append(c.send(framed))
+                sent += 1
+            c.pump()
+            for sid in [s for s in inflight if c.done(s)]:
+                inflight.remove(sid)
+                last = time.monotonic()
+        c.wait(lambda: False, 1 - (time.monotonic() - last))
+        for answer in c.answers.values():
+            validate(answer, expected_ip, qid=0)
+        closed = c.closed if c.closed is not None and c.closed_at - last <= 1 else None
+        return len(c.answers), len(c.resets), closed
+    finally:
+        c.close()
+
+
+def doq_hold(host, port, qname, source, expected_ip, holder):
+    """From holder, open 16 streams on each of two connections and send only one
+    byte on each, as a client holding stream slots would. Then ask one query
+    from source. Returns whether it was answered within 3 s, and the reset codes
+    of the held streams reset in the first wave: from the first reset, within 8 s
+    of opening them, until 1 s later. The streams FTL accepted in one go share a
+    read deadline, the ones it accepts after that are reset seconds later."""
+    held = []
+    try:
+        for _ in range(2):
+            held.append(doq_connect(host, port, holder))
+            for _ in range(16):
+                held[-1].send(b"\x00", fin=False)
+        start = time.monotonic()
+        while time.monotonic() - start < 0.5:
+            for c in held:
+                c.pump(0.01)
+        v = doq_connect(host, port, source)
+        try:
+            query = b"\x00\x00" + build_query(qname)[2:]
+            sid = v.send(struct.pack("!H", len(query)) + query)
+            answered = v.wait(lambda: sid in v.answers, 3)
+            if answered:
+                validate(v.answers[sid], expected_ip, qid=0)
+        finally:
+            v.close()
+        while time.monotonic() - start < 8 and not any(c.resets for c in held):
+            for c in held:
+                c.pump(0.01)
+        settle = time.monotonic() + 1
+        while time.monotonic() < settle:
+            for c in held:
+                c.pump(0.01)
+        return answered, [code for c in held for code in c.resets.values()]
+    finally:
+        for c in held:
+            c.close()
+
+
+def doq_pump_all(conns, secs):
+    """Pump every connection in conns for secs seconds."""
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        for c in conns:
+            c.pump(0.002)
+
+
+def doq_waiting(host, port, qname, source, expected_ip, count):
+    """Open 16 streams that send only one byte on one connection from source,
+    holding all of its stream slots, then ask count queries, half of them on
+    that connection and half on a second one from source. All of them have to
+    wait for a slot. Returns how many of the queries were answered within 8 s,
+    and the reset codes of those reset within 1 s of sending them, long before
+    the held streams reach their read deadline."""
+    conns = [doq_connect(host, port, source), doq_connect(host, port, source)]
+    query = b"\x00\x00" + build_query(qname)[2:]
+    framed = struct.pack("!H", len(query)) + query
+    try:
+        for _ in range(16):
+            conns[0].send(b"\x00", fin=False)
+        doq_pump_all(conns, 0.3)
+        sids = [(conns[0], conns[0].send(framed)) for _ in range(count // 2)]
+        doq_pump_all(conns, 0.3)
+        sids += [(conns[1], conns[1].send(framed)) for _ in range(count - count // 2)]
+        doq_pump_all(conns, 1)
+        early = [c.resets[s] for c, s in sids if s in c.resets]
+        end = time.monotonic() + 8
+        while time.monotonic() < end and not all(c.done(s) for c, s in sids):
+            for c in conns:
+                c.pump(0.002)
+        for c, s in sids:
+            if s in c.answers:
+                validate(c.answers[s], expected_ip, qid=0)
+        return sum(1 for c, s in sids if s in c.answers), early
+    finally:
+        for c in conns:
+            c.close()
+
+
+def doq_waiting_all(host, port, qname, holders, waiters, count):
+    """From each address in holders, open 16 streams that send only one byte,
+    which together take every stream slot of the listener. Then ask count
+    queries from each address in waiters, one address after the other, all of
+    which have to wait for a slot. Returns how many queries of each waiter were
+    reset within 0.3 s of sending them, long before the held streams reach
+    their read deadline."""
+    held = [doq_connect(host, port, h) for h in holders]
+    waiting = [doq_connect(host, port, w) for w in waiters]
+    query = b"\x00\x00" + build_query(qname)[2:]
+    framed = struct.pack("!H", len(query)) + query
+    every = held + waiting
+    try:
+        for c in held:
+            for _ in range(16):
+                c.send(b"\x00", fin=False)
+        doq_pump_all(every, 0.3)
+        early = []
+        for c in waiting:
+            sids = [c.send(framed) for _ in range(count)]
+            doq_pump_all(every, 0.3)
+            early.append(sum(1 for s in sids if s in c.resets))
+        return early
+    finally:
+        for c in every:
+            c.close()
+
+
+def doq_ask_many(c, framed, count):
+    """Ask count queries on connection c, at most 8 at a time."""
+    sent, inflight = 0, []
+    end = time.monotonic() + 60
+    while (sent < count or inflight) and c.closed is None and time.monotonic() < end:
+        while sent < count and len(inflight) < 8:
+            inflight.append(c.send(framed))
+            sent += 1
+        c.pump()
+        inflight = [s for s in inflight if not c.done(s)]
+
+
+def doq_drain(host, port, qname, source, expected_ip, budget):
+    """On one connection, ask budget - 16 queries, at most 8 at a time, then
+    open 15 streams that send only one byte and ask one more query, which
+    makes budget streams taken. Then ask 8 more queries, which have to wait
+    while the 15 streams hold their slots until their read deadline. Returns
+    whether the query that made budget was answered, how many of the 8 were
+    answered within 1 s of sending them and how many before the connection
+    ended (within 10 s), and the close code it ended with."""
+    c = doq_connect(host, port, source)
+    query = b"\x00\x00" + build_query(qname)[2:]
+    framed = struct.pack("!H", len(query)) + query
+    try:
+        doq_ask_many(c, framed, budget - 16)
+        for _ in range(15):
+            c.send(b"\x00", fin=False)
+        last = c.send(framed)
+        c.wait(lambda: c.done(last), 1)
+        c.wait(lambda: False, 0.3)
+        sids = [c.send(framed) for _ in range(8)]
+        c.wait(lambda: False, 1)
+        early = sum(1 for s in sids if s in c.answers)
+        c.wait(lambda: False, 10)
+        for s in sids:
+            if s in c.answers:
+                validate(c.answers[s], expected_ip, qid=0)
+        return last in c.answers, early, sum(1 for s in sids if s in c.answers), c.closed
+    finally:
+        c.close()
+
+
+def doq_budget_burst(host, port, qname, source, expected_ip, first, count):
+    """On one connection, ask first queries, at most 8 at a time, and then
+    count more at once. Returns how many of those count were answered and how
+    many reset, waiting until all of them are done, the connection ended or
+    20 s passed."""
+    c = doq_connect(host, port, source)
+    query = b"\x00\x00" + build_query(qname)[2:]
+    framed = struct.pack("!H", len(query)) + query
+    try:
+        doq_ask_many(c, framed, first)
+        sids = [c.send(framed) for _ in range(count)]
+        c.wait(lambda: all(c.done(s) for s in sids), 20)
+        for s in sids:
+            if s in c.answers:
+                validate(c.answers[s], expected_ip, qid=0)
+        return sum(1 for s in sids if s in c.answers), sum(1 for s in sids if s in c.resets)
+    finally:
+        c.close()
+
+
+def doq_retire_queued(host, port, qname, source, expected_ip, budget, count):
+    """On one connection, ask budget - 16 queries, at most 8 at a time, and
+    open 15 streams that send only one byte, which hold all but one stream slot
+    of source until their read deadline. Then ask count queries in a single
+    datagram: the first one makes budget streams taken, and the others have to
+    wait. Returns how many of the count were answered and the close code the
+    connection ended with, within 10 s."""
+    c = doq_connect(host, port, source)
+    query = b"\x00\x00" + build_query(qname)[2:]
+    framed = struct.pack("!H", len(query)) + query
+    try:
+        doq_ask_many(c, framed, budget - 16)
+        for _ in range(15):
+            c.send(b"\x00", fin=False)
+        c.wait(lambda: False, 0.3)
+        sids = []
+        for _ in range(count):
+            sid = c.conn.get_next_available_stream_id()
+            c.conn.send_stream_data(sid, framed, end_stream=True)
+            sids.append(sid)
+        c.flush()
+        c.wait(lambda: False, 10)
+        for s in sids:
+            if s in c.answers:
+                validate(c.answers[s], expected_ip, qid=0)
+        return sum(1 for s in sids if s in c.answers), c.closed
+    finally:
+        c.close()
+
+
+def doq_retire_flood(host, port, qname, source, budget, count):
+    """On one connection, ask budget - 16 queries, at most 8 at a time, then
+    open 16 streams that send only one byte, which makes budget streams taken
+    and holds every stream slot of source until the read deadline. Then ask
+    count more queries at once. Returns the close code the connection ended
+    with within 1.5 s of sending them, long before the held streams reach their
+    read deadline (None if it did not end by then)."""
+    c = doq_connect(host, port, source)
+    query = b"\x00\x00" + build_query(qname)[2:]
+    framed = struct.pack("!H", len(query)) + query
+    try:
+        doq_ask_many(c, framed, budget - 16)
+        for _ in range(16):
+            c.send(b"\x00", fin=False)
+        c.wait(lambda: False, 0.3)
+        for _ in range(count):
+            c.send(framed)
+        c.wait(lambda: False, 1.5)
+        return c.closed
+    finally:
+        c.close()
+
+
+def doq_cycle(host, port, source):
+    """Open 100 streams that send only one byte on one connection from source.
+    Then keep 100 such streams open on a second connection from source,
+    opening a new one for every one reset, for at most 10 s. Returns the close
+    code the second connection ended with (None if it did not end) and how
+    many of its streams were reset before that."""
+    hold = doq_connect(host, port, source)
+    c = doq_connect(host, port, source)
+    opened = 0
+    try:
+        for _ in range(100):
+            hold.send(b"\x00", fin=False)
+        doq_pump_all([hold, c], 0.3)
+        end = time.monotonic() + 10
+        while c.closed is None and time.monotonic() < end:
+            while opened - len(c.resets) < 100:
+                c.conn.send_stream_data(c.conn.get_next_available_stream_id(), b"\x00",
+                                        end_stream=False)
+                opened += 1
+            c.flush()
+            c.pump(0.001)
+            hold.pump(0)
+        return c.closed, len(c.resets)
+    finally:
+        hold.close()
+        c.close()
+
+
 def doh_proxy(host, port, qname, client_ip, source, method="POST", pad=0, drip=0.0, ssl=True):
     """Plaintext DoH request as a reverse proxy at address source sends it: a
     PROXY v2 header announcing client_ip, over TLS unless ssl is False. POST
@@ -531,17 +1271,25 @@ def doh_proxy(host, port, qname, client_ip, source, method="POST", pad=0, drip=0
 
 def proxy_request(host, port, client_ip, source, req, pad=0, drip=0.0, ssl=True):
     """Send req from address source behind a PROXY v2 header announcing
-    client_ip, over TLS unless ssl is False. Returns (HTTP status, lowercased response headers,
-    body). pad adds another TLV of that many bytes, drip sends the header after
-    its fixed 16 bytes one byte per drip seconds. A connection closed without
-    an answer reports status "none"."""
-    addrs = socket.inet_aton(client_ip) + socket.inet_aton(host) + struct.pack("!HH", 40000, port)
+    client_ip (IPv4 or IPv6), over TLS unless ssl is False. Returns (HTTP
+    status, lowercased response headers, body). pad adds another TLV of that
+    many bytes, drip sends the header after its fixed 16 bytes one byte per
+    drip seconds. A connection closed without an answer reports status "none"."""
+    if ":" in client_ip:
+        # TCP over IPv6, an IPv4 destination as ::ffff:a.b.c.d
+        dest = host if ":" in host else "::ffff:" + host
+        family = 0x21
+        addrs = (socket.inet_pton(socket.AF_INET6, client_ip) + socket.inet_pton(socket.AF_INET6, dest) +
+                 struct.pack("!HH", 40000, port))
+    else:
+        family = 0x11
+        addrs = socket.inet_aton(client_ip) + socket.inet_aton(host) + struct.pack("!HH", 40000, port)
     # PP2_TYPE_SSL (client=SSL or plain, verify=0)
     tlvs = bytes([0x20, 0x00, 0x05, 0x01 if ssl else 0x00, 0, 0, 0, 0])
     if pad:
         tlvs += bytes([0xE1]) + struct.pack("!H", pad) + bytes(pad)
     body = addrs + tlvs
-    hdr = b"\r\n\r\n\x00\r\nQUIT\n" + bytes([0x21, 0x11]) + struct.pack("!H", len(body)) + body
+    hdr = b"\r\n\r\n\x00\r\nQUIT\n" + bytes([0x21, family]) + struct.pack("!H", len(body)) + body
     resp = b""
     with socket.create_connection((host, port), timeout=5, source_address=(source, 0)) as s:
         try:
@@ -574,15 +1322,23 @@ def proxy_request(host, port, client_ip, source, req, pad=0, drip=0.0, ssl=True)
 
 def main():
     if len(sys.argv) < 2:
-        sys.exit("usage: dotdoh_query.py <emit|emitqr|emiturl|check|tcpkeep|tcpcross|dot|dotqr|dotmulti|dotgarbage|"
+        sys.exit("usage: dotdoh_query.py <emit|emitpad|emitqr|emiturl|slowserver|check|tcpkeep|tcpcross|dot|dotqr|dotmulti|dotgarbage|"
                  "forge|dotcert|doh3|doq|doqnodata|doqmulti|doqgarbage|doqerror|doqalpn|"
                  "dohproxy|dohproxyget|dohproxyplain|dohproxypad|dohproxydrip|dohproxyerror|dohproxymethod|proxyget> ...")
     cmd = sys.argv[1]
 
     if cmd == "emit":
         _, _, domain, outfile = sys.argv[:4]
+        qtype = int(sys.argv[4]) if len(sys.argv) > 4 else 1
         with open(outfile, "wb") as f:
-            f.write(build_query(domain))
+            f.write(build_query(domain, qtype))
+    elif cmd == "emitpad":
+        _, _, domain, size, outfile = sys.argv[:5]
+        with open(outfile, "wb") as f:
+            f.write(build_padded_query(domain, int(size)))
+    elif cmd == "slowserver":
+        _, _, port, delay_ms, readyfile, secs = sys.argv[:6]
+        slow_server(int(port), int(delay_ms), readyfile, float(secs))
     elif cmd == "emitqr":
         # A message with the QR (response) bit set, which is not a query.
         _, _, domain, outfile = sys.argv[:4]
@@ -608,6 +1364,25 @@ def main():
         _, _, infile, expected_ip = sys.argv[:4]
         with open(infile, "rb") as f:
             validate(f.read(), expected_ip)
+        print("OK")
+    elif cmd == "checkcount":
+        # A complete (not truncated) positive answer with this many records
+        _, _, infile, count = sys.argv[:4]
+        with open(infile, "rb") as f:
+            answer = f.read()
+        check_count(answer, int(count), 0x1234)
+        print("OK")
+    elif cmd == "dotcount":
+        _, _, host, port, domain, source, cafile, qtype, count = sys.argv[:9]
+        answer = dot_exchange(host, int(port), domain, source, cafile, qtype=int(qtype))
+        check_count(answer, int(count), 0x1234)
+        print("OK")
+    elif cmd == "doqcount":
+        _, _, host, port, domain, source, qtype, count = sys.argv[:8]
+        query = build_query(domain, int(qtype))
+        query = b"\x00\x00" + query[2:]
+        answers = doq_exchange(host, int(port), [query], source=source)
+        check_count(answers[0], int(count), 0)
         print("OK")
     elif cmd == "dot":
         _, _, host, port, domain, source, cafile, expected_ip = sys.argv[:8]
@@ -693,13 +1468,28 @@ def main():
         _, _, host, port, domain, expected_ip = sys.argv[:6]
         doh3(host, int(port), domain, expected_ip)
         print("OK")
+    elif cmd == "slowdns":
+        _, _, port, delay_ms, readyfile, secs = sys.argv[:6]
+        logfile = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "-" else None
+        optfile = sys.argv[7] if len(sys.argv) > 7 else None
+        slow_dns(int(port), int(delay_ms), readyfile, float(secs), logfile, optfile)
+    elif cmd == "doh3fair":
+        _, _, host, port, suffix, sources, count, domain = sys.argv[:8]
+        status, elapsed, answered = doh3_fair(host, int(port), suffix, int(sources),
+                                              int(count), domain)
+        print("last client %s after %.2f s, the others %d/%d answered"
+              % (status, elapsed, answered, int(sources) * int(count)))
+    elif cmd == "doh3abandon":
+        _, _, host, port, suffix, count, how, secs = sys.argv[:8]
+        doh3_abandon(host, int(port), suffix, int(count), how, float(secs))
+        print("OK")
     elif cmd == "doq":
         # RFC 9250 Sec. 4.2.1: a DoQ query carries Message ID 0.
         _, _, host, port, domain, source, expected_ip = sys.argv[:7]
         query = build_query(domain)
         query = b"\x00\x00" + query[2:]
         answers = doq_exchange(host, int(port), [query], source=source)
-        validate(answers[0], expected_ip)
+        validate(answers[0], expected_ip, qid=0)
         print("OK")
     elif cmd == "doqnodata":
         # Cross-family pi.hole over DoQ: with the connected-address hint conveyed,
@@ -720,7 +1510,7 @@ def main():
         if len(answers) != int(count):
             sys.exit("DoQ: got %d/%s answers" % (len(answers), count))
         for a in answers:
-            validate(a, expected_ip)
+            validate(a, expected_ip, qid=0)
         print("OK")
     elif cmd == "doqgarbage":
         # A framed but non-DNS message must not wedge the listener.
@@ -766,6 +1556,78 @@ def main():
         _, _, host, port, alpn, source = sys.argv[:6]
         doq_handshake_rejected(host, int(port), alpn, source=source)
         print("OK")
+    elif cmd == "doqrefused":
+        # A connection beyond the connection caps learns that it was refused.
+        # <sources> is a comma-separated list, [last] defaults to its first one
+        _, _, host, port, sources, count = sys.argv[:6]
+        sources = sources.split(",")
+        last = sys.argv[6] if len(sys.argv) > 6 else sources[0]
+        kept, closed = doq_refused(host, int(port), sources, int(count), last)
+        print("kept %d open, closed %s" % (kept, closed))
+    elif cmd == "doqbusyerror":
+        # A protocol error on a connection with an answer not acknowledged yet
+        # must still reach the client as a connection close with that code
+        _, _, host, port, domain, source, count = sys.argv[:7]
+        print("closed %s" % doq_busy_error(host, int(port), domain, source, int(count)))
+    elif cmd == "doqpipeline":
+        # <count> queries on one connection, at most <window> of them in flight
+        _, _, host, port, domain, source, expected_ip, count, window = sys.argv[:9]
+        answered, reset, closed = doq_pipeline(host, int(port), domain, source, expected_ip,
+                                               int(count), int(window))
+        print("answered %d reset %d closed %s" % (answered, reset, closed))
+    elif cmd == "doqhold":
+        # One client holding many streams must leave slots for another, and
+        # streams that never deliver their query must not hold one for long
+        _, _, host, port, domain, source, expected_ip, holder = sys.argv[:8]
+        answered, codes = doq_hold(host, int(port), domain, source, expected_ip, holder)
+        print("other client answered %s, %d held streams reset with codes %s"
+              % (answered, len(codes), sorted(set(codes))))
+    elif cmd == "doqwaiting":
+        # Queries beyond the stream slots of a client wait for one, but only
+        # as many as may wait for a slot; the others are reset right away
+        _, _, host, port, domain, source, expected_ip, count = sys.argv[:8]
+        answered, early = doq_waiting(host, int(port), domain, source, expected_ip, int(count))
+        print("answered %d, %d reset at once with codes %s"
+              % (answered, len(early), sorted(set(early))))
+    elif cmd == "doqwaitingall":
+        # Only as many queries may wait for a slot across all addresses as
+        # the listener allows; the others are reset right away
+        _, _, host, port, domain, holders, waiters, count = sys.argv[:8]
+        early = doq_waiting_all(host, int(port), domain, holders.split(","),
+                                waiters.split(","), int(count))
+        print("reset at once per address %s" % early)
+    elif cmd == "doqdrain":
+        # A connection that reaches its stream budget answers the queries that
+        # queued while its last ones were in flight before it closes
+        _, _, host, port, domain, source, expected_ip, budget = sys.argv[:8]
+        last, early, before, closed = doq_drain(host, int(port), domain, source,
+                                                expected_ip, int(budget))
+        print("last answered %s, 8 queued: %d answered at once, %d before the close, closed %s"
+              % (last, early, before, closed))
+    elif cmd == "doqbudgetburst":
+        # A burst across the stream budget of a connection is answered in full
+        _, _, host, port, domain, source, expected_ip, first, count = sys.argv[:9]
+        answered, reset = doq_budget_burst(host, int(port), domain, source, expected_ip,
+                                           int(first), int(count))
+        print("answered %d of %s, reset %d" % (answered, count, reset))
+    elif cmd == "doqretirequeued":
+        # Streams queued when a connection retires are answered before it closes
+        _, _, host, port, domain, source, expected_ip, budget, count = sys.argv[:9]
+        answered, closed = doq_retire_queued(host, int(port), domain, source, expected_ip,
+                                             int(budget), int(count))
+        print("answered %d of %s, closed %s" % (answered, count, closed))
+    elif cmd == "doqretireflood":
+        # A retiring connection is closed once more queries queue on it than
+        # its last round can take
+        _, _, host, port, domain, source, budget, count = sys.argv[:8]
+        print("closed %s" % doq_retire_flood(host, int(port), domain, source,
+                                             int(budget), int(count)))
+    elif cmd == "doqcycle":
+        # A client that opens a new stream for every one reset gets a bounded
+        # number of resets before the connection is closed
+        _, _, host, port, source = sys.argv[:5]
+        closed, reset = doq_cycle(host, int(port), source)
+        print("closed %s after %d resets" % (closed, reset))
     else:
         sys.exit("unknown subcommand: %s" % cmd)
 

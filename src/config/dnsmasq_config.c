@@ -220,11 +220,14 @@ int get_lineno_from_string(const char *string)
 
 char *get_dnsmasq_line(const unsigned int lineno)
 {
-	// Open temporary file
-	FILE *fp = fopen(DNSMASQ_TEMP_CONF, "r");
+	// Open temporary file, but not through a symlink planted after it was written
+	const int fd = open(DNSMASQ_TEMP_CONF, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	FILE *fp = fd >= 0 ? fdopen(fd, "r") : NULL;
 	if (fp == NULL)
 	{
 		log_warn("Cannot read "DNSMASQ_TEMP_CONF);
+		if(fd >= 0)
+			close(fd);
 		return NULL;
 	}
 
@@ -453,11 +456,9 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	}
 
 	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_TEMP_CONF" for writing");
-	// Create it 0600 and atomically: it carries the randomised loopback tuples, and
-	// open(O_EXCL|O_NOFOLLOW) avoids the world-readable window fopen()+fchmod() would
-	// leave. The rename below preserves the mode; chown_pihole() sets the owner.
-	unlink(DNSMASQ_TEMP_CONF);
-	const int conf_fd = open(DNSMASQ_TEMP_CONF, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+	// 0600, it carries the randomized loopback tuples. The rename below keeps
+	// the mode, chown_pihole() sets the owner
+	const int conf_fd = create_new_file(DNSMASQ_TEMP_CONF, S_IRUSR | S_IWUSR);
 	FILE *pihole_conf = conf_fd >= 0 ? fdopen(conf_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!pihole_conf)
@@ -506,8 +507,11 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 				// nothing and only add failover delay.
 				if(enc >= DOTDOH_MAX_UPSTREAMS)
 				{
+					char *escaped = escape_control_chars(server->valuestring);
 					log_warn("Ignoring encrypted upstream '%s': at most %d are supported",
-					         server->valuestring, DOTDOH_MAX_UPSTREAMS);
+					         escaped != NULL ? escaped : "(unable to display)",
+					         DOTDOH_MAX_UPSTREAMS);
+					free(escaped);
 					continue;
 				}
 				// Settle on a tuple that actually binds (redrawing on a collision) so
@@ -588,10 +592,6 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	{
 		fputs("# Use DNNSEC\n", pihole_conf);
 		fputs("dnssec\n", pihole_conf);
-		fputs("# 2017-02-02 root zone trust anchor\n", pihole_conf);
-		fputs("# https://www.iana.org/reports/2017/root-ksk-2017.pdf\n", pihole_conf);
-		fputs("trust-anchor=.,20326,8,2,E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n",
-		      pihole_conf);
 		fputs("# 2024-07-26 root zone trust anchor\n", pihole_conf);
 		fputs("# https://www.iana.org/reports/2024/root-ksk-2024.pdf\n", pihole_conf);
 		fputs("trust-anchor=.,38696,8,2,683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16\n",
@@ -691,14 +691,20 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 		   strcmp(active, "true") != 0 &&
 		   strcmp(active, "1") != 0)
 		{
-			log_debug(DEBUG_CONFIG, "Skipping inactive reverse server: %s", revServer->valuestring);
+			char *escaped = escape_control_chars(revServer->valuestring);
+			log_debug(DEBUG_CONFIG, "Skipping inactive reverse server: %s",
+			          escaped != NULL ? escaped : "(unable to display)");
+			free(escaped);
 			free(copy);
 			continue;
 		}
 
 		if(active == NULL || cidr == NULL || target == NULL)
 		{
-			log_err("Skipped invalid dns.revServers[%u]: %s (not fully defined)", idx, revServer->valuestring);
+			char *escaped = escape_control_chars(revServer->valuestring);
+			log_err("Skipped invalid dns.revServers[%u]: %s (not fully defined)", idx,
+			        escaped != NULL ? escaped : "(unable to display)");
+			free(escaped);
 			free(copy);
 			continue;
 		}
@@ -1168,7 +1174,7 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	return true;
 }
 
-bool read_legacy_dhcp_static_config(void)
+bool read_legacy_dhcp_static_config(struct config *conf)
 {
 	// Check if file exists, if not, there is nothing to do
 	const char *path = DNSMASQ_STATIC_LEASES;
@@ -1184,9 +1190,9 @@ bool read_legacy_dhcp_static_config(void)
 	}
 
 	// Clear out config.dhcp.hosts array if it exists
-	if(config.dhcp.hosts.v.json != NULL)
-		cJSON_Delete(config.dhcp.hosts.v.json);
-	config.dhcp.hosts.v.json = cJSON_CreateArray();
+	if(conf->dhcp.hosts.v.json != NULL)
+		cJSON_Delete(conf->dhcp.hosts.v.json);
+	conf->dhcp.hosts.v.json = cJSON_CreateArray();
 
 	// Read file line by line
 	char *linebuffer = NULL;
@@ -1213,10 +1219,10 @@ bool read_legacy_dhcp_static_config(void)
 
 		// Add entry to config.dhcp.hosts
 		cJSON *item = cJSON_CreateString(value);
-		cJSON_AddItemToArray(config.dhcp.hosts.v.json, item);
+		cJSON_AddItemToArray(conf->dhcp.hosts.v.json, item);
 
 		log_debug(DEBUG_CONFIG, DNSMASQ_STATIC_LEASES": Setting %s[%u] = %s\n",
-		          config.dhcp.hosts.k, j++, item->valuestring);
+		          conf->dhcp.hosts.k, j++, item->valuestring);
 	}
 
 	// Free allocated memory
@@ -1233,7 +1239,7 @@ bool read_legacy_dhcp_static_config(void)
 }
 
 
-bool read_legacy_cnames_config(void)
+bool read_legacy_cnames_config(struct config *conf)
 {
 	// Check if file exists, if not, there is nothing to do
 	const char *path = DNSMASQ_CNAMES;
@@ -1249,9 +1255,9 @@ bool read_legacy_cnames_config(void)
 	}
 
 	// Clear out config.dns.cnameRecords array if it exists
-	if(config.dns.cnameRecords.v.json != NULL)
-		cJSON_Delete(config.dns.cnameRecords.v.json);
-	config.dns.cnameRecords.v.json = cJSON_CreateArray();
+	if(conf->dns.cnameRecords.v.json != NULL)
+		cJSON_Delete(conf->dns.cnameRecords.v.json);
+	conf->dns.cnameRecords.v.json = cJSON_CreateArray();
 
 	// Read file line by line
 	char *linebuffer = NULL;
@@ -1278,10 +1284,10 @@ bool read_legacy_cnames_config(void)
 
 		// Add entry to config.dns.cnameRecords
 		cJSON *item = cJSON_CreateString(value);
-		cJSON_AddItemToArray(config.dns.cnameRecords.v.json, item);
+		cJSON_AddItemToArray(conf->dns.cnameRecords.v.json, item);
 
 		log_debug(DEBUG_CONFIG, DNSMASQ_CNAMES": Setting %s[%u] = %s\n",
-		          config.dns.cnameRecords.k, j++, item->valuestring);
+		          conf->dns.cnameRecords.k, j++, item->valuestring);
 	}
 
 	// Free allocated memory
@@ -1297,7 +1303,7 @@ bool read_legacy_cnames_config(void)
 	return true;
 }
 
-bool read_legacy_custom_hosts_config(void)
+bool read_legacy_custom_hosts_config(struct config *conf)
 {
 	// Check if file exists, if not, there is nothing to do
 	const char *path = DNSMASQ_CUSTOM_LIST_LEGACY;
@@ -1314,9 +1320,9 @@ bool read_legacy_custom_hosts_config(void)
 	}
 
 	// Clear out config.dns.hosts array if it exists
-	if(config.dns.hosts.v.json != NULL)
-		cJSON_Delete(config.dns.hosts.v.json);
-	config.dns.hosts.v.json = cJSON_CreateArray();
+	if(conf->dns.hosts.v.json != NULL)
+		cJSON_Delete(conf->dns.hosts.v.json);
+	conf->dns.hosts.v.json = cJSON_CreateArray();
 
 	// Read file line by line
 	char *linebuffer = NULL;
@@ -1346,7 +1352,7 @@ bool read_legacy_custom_hosts_config(void)
 
 		// Add entry to config.dns.hosts
 		cJSON *item = cJSON_CreateString(linebuffer);
-		cJSON_AddItemToArray(config.dns.hosts.v.json, item);
+		cJSON_AddItemToArray(conf->dns.hosts.v.json, item);
 	}
 
 	// Free allocated memory
@@ -1381,11 +1387,14 @@ bool write_custom_list(void)
 	}
 
 	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing");
-	FILE *custom_list = fopen(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", "w");
+	const int list_fd = create_new_file(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", 0666);
+	FILE *custom_list = list_fd >= 0 ? fdopen(list_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!custom_list)
 	{
 		log_err("Cannot open "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing, unable to update custom.list: %s", strerror(errno));
+		if(list_fd >= 0)
+			close(list_fd);
 		return false;
 	}
 

@@ -284,6 +284,16 @@ static int api_teleporter_POST(struct ftl_conn *api)
 		                       "The current CLI session is not allowed to modify Pi-hole config settings");
 	}
 
+	// An import replaces the configuration, so it is refused in read-only
+	// mode like any other change through api_config()
+	if(config.misc.readOnly.v.b)
+	{
+		return send_json_error(api, 403,
+		                       "forbidden",
+		                       "The config is currently in read-only mode",
+		                       NULL);
+	}
+
 	struct upload_data data;
 	memset(&data, 0, sizeof(struct upload_data));
 	const struct mg_request_info *req_info = mg_get_request_info(api->conn);
@@ -406,9 +416,11 @@ static int process_received_zip(struct ftl_conn *api, struct upload_data *data)
 	// Free allocated memory
 	free_upload_data(data);
 
-	// Signal FTL we want to restart for re-import
+	// Signal FTL we want to restart for re-import. An import is a deliberate
+	// one-off, so it takes effect immediately instead of being collected
 	api->ftl.restart_reason = "Teleporter (ZIP) import";
 	api->ftl.restart = true;
+	api->ftl.restart_now = true;
 
 	// Send response
 	cJSON *json = JSON_NEW_OBJECT();
@@ -906,6 +918,10 @@ static int process_received_tar_gz(struct ftl_conn *api, struct upload_data *dat
 		}
 	}
 
+	// No other change of the config may run until the migration below has
+	// installed the imported one, and webserver.port is read right here
+	lock_config();
+
 	// Append WEB_PORTS to setupVars.conf
 	FILE *fp = fopen(SETUPVARS_CONF, "a");
 	if(fp == NULL)
@@ -943,15 +959,18 @@ static int process_received_tar_gz(struct ftl_conn *api, struct upload_data *dat
 	free(archive);
 	free_upload_data(data);
 
-	// Migrate the config to v6. This changes the running config in place, so
-	// no other change of it may run at the same time
-	lock_config();
-	migrate_config_v6();
+	// Migrate the config to v6 on a copy of the running config, which
+	// migrate_config_v6() installs once it is complete
+	struct config conf = { 0 };
+	duplicate_config(&conf, &config);
+	migrate_config_v6(&conf);
 	unlock_config();
 
-	// Signal FTL we want to restart for re-import
+	// Signal FTL we want to restart for re-import. An import is a deliberate
+	// one-off, so it takes effect immediately instead of being collected
 	api->ftl.restart_reason = "Teleporter (TAR.GZ) import";
 	api->ftl.restart = true;
+	api->ftl.restart_now = true;
 
 	// Send response
 	cJSON *json = JSON_NEW_OBJECT();

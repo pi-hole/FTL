@@ -9,6 +9,9 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 #include "config/cli.h"
 // validate_config_paths()
 #include "config/validator.h"
@@ -109,9 +112,23 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_UINT16:
 		{
-			uint16_t val;
-			if(sscanf(value, "%hu", &val) == 1)
-				conf_item->v.u16 = val;
+			const char *start = value;
+			while(isspace((unsigned char)*start))
+				start++;
+
+			char *end = NULL;
+			errno = 0;
+			const unsigned long val = strtoul(start, &end, 10);
+
+			// Reject invalid conversions before narrowing to uint16_t
+			const bool valid = errno == 0 && end != start &&
+				             *start != '-' && val <= UINT16_MAX;
+
+			while(isspace((unsigned char)*end))
+				end++;
+
+			if(valid && *end == '\0')
+				conf_item->v.u16 = (uint16_t)val;
 			else
 			{
 				log_err("Config setting %s is invalid, allowed options are: unsigned integer (16 bit)", conf_item->k);
@@ -353,7 +370,9 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			cJSON *elem = cJSON_ParseWithOpts(value, &json_error, 0);
 			if(elem == NULL)
 			{
-				log_err("Config setting %s is invalid: not valid JSON, error at: %.20s", conf_item->k, json_error);
+				char *json_error_escaped = escape_control_chars(json_error);
+				log_err("Config setting %s is invalid: not valid JSON, error at: %.20s", conf_item->k, json_error_escaped != NULL ? json_error_escaped : "(unable to display)");
+				free(json_error_escaped);
 				return false;
 			}
 			if(!cJSON_IsArray(elem))
@@ -380,6 +399,16 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 	}
 
 	return true;
+}
+
+static void log_unknown_conf_key(const char *key)
+{
+	char *escaped = escape_control_chars(key);
+
+	log_err("Unknown config option %s, did you mean:",
+	        escaped != NULL ? escaped : "(unable to display)");
+
+	free(escaped);
 }
 
 int set_config_from_CLI(const char *key, const char *value, const bool test_only)
@@ -460,7 +489,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	{
 		unsigned int N = 0;
 		char **matches = suggest_closest_conf_key(false, key, &N);
-		log_err("Unknown config option %s, did you mean:", key);
+		log_unknown_conf_key(key);
 		for(unsigned int i = 0; i < N; i++)
 			log_err(" - %s", matches[i]);
 		free(matches);
@@ -627,7 +656,7 @@ int get_config_from_CLI(const char *key, const bool quiet)
 	{
 		unsigned int N = 0;
 		char **matches = suggest_closest_conf_key(false, key, &N);
-		log_err("Unknown config option %s, did you mean:", key);
+		log_unknown_conf_key(key);
 		for(unsigned int i = 0; i < N; i++)
 			log_err(" - %s", matches[i]);
 		free(matches);
