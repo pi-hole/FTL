@@ -259,6 +259,11 @@ int main_dnsmasq (int argc, char **argv)
   if (option_bool(OPT_UBUS))
     die(_("Ubus not available: set HAVE_UBUS in src/config.h"), NULL, EC_BADCONF);
 #endif
+
+#ifndef HAVE_LANDLOCK
+  if (option_bool(OPT_SANDBOX))
+    die(_("sandbox not available: set HAVE_LANDLOCK in src/config.h"), NULL, EC_BADCONF);
+#endif
   
   /* Handle only one of min_port/max_port being set. */
   if (daemon->min_port != 0 && daemon->max_port == 0)
@@ -1101,6 +1106,16 @@ int main_dnsmasq (int argc, char **argv)
     }
 #endif
 
+#ifdef HAVE_LANDLOCK
+  /* Last thing before releasing the original process: everything which
+     needs to be opened at start-up has been, and the helper has forked. */
+  if (option_bool(OPT_SANDBOX) && landlock_sandbox() == -1)
+    {
+      send_event(err_pipe[1], EVENT_SANDBOX_ERR, errno, NULL);
+      _exit(0);
+    }
+#endif
+
   /* finished start-up - release original process */
   if (err_pipe[1] != -1)
     close(err_pipe[1]);
@@ -1358,10 +1373,6 @@ int main_dnsmasq (int argc, char **argv)
 
 static void sig_handler(int sig)
 {
-  /**** Pi-hole modification ****/
-  send_event(pipewrite, EVENT_SIGNAL, sig, NULL);
-  /******************************/
-
   if (pid == 0)
     {
       /* ignore anything other than TERM during startup
@@ -1388,7 +1399,7 @@ static void sig_handler(int sig)
 	  else
 	    {
 	      /* udp_to_tcp transfer.
-		 If daemon->header_to_tcp is NULL the waiting is over and
+		 If daemon->header_to_tcp is NULL we're in debug mode and
 		 we can let things take their course, otherwise, send a failure
 		 return down the pipe to unblock the UDP transaction and kill
 		 the process. */
@@ -1420,6 +1431,13 @@ static void sig_handler(int sig)
       /* master process */
       int event, errsave = errno;
       
+      /**** Pi-hole modification ****/
+      // Only here the pipe exists and is the own one, startup, the
+      // helper and TCP workers do not report their signals
+      send_event(pipewrite, EVENT_SIGNAL, sig, NULL);
+      errno = errsave;
+      /******************************/
+
       if (sig == SIGHUP)
 	event = EVENT_RELOAD;
       else if (sig == SIGCHLD)
@@ -1460,6 +1478,17 @@ void send_alarm(time_t event, time_t now)
       else 
 	alarm((unsigned)difftime(event, now)); 
     }
+}
+
+
+/* Don't let the alarm handler interleave messages on the parent pipe. */
+void pipe_hold_alarm(int hold)
+{
+  sigset_t set;
+
+  sigemptyset(&set);
+  sigaddset(&set, SIGALRM);
+  sigprocmask(hold ? SIG_BLOCK : SIG_UNBLOCK, &set, NULL);
 }
 
 void queue_event(int event)
@@ -1587,6 +1616,9 @@ static void fatal_event(struct event_desc *ev, char *msg)
       /* fall through */
     case EVENT_IFILE_ERR:
       die(_("failed to create inotify for %s: %s"), msg, EC_MISC);
+
+    case EVENT_SANDBOX_ERR:
+      die(_("failed to enable sandbox: %s"), NULL, EC_MISC);
     }
 }	
       
@@ -2025,7 +2057,7 @@ static void check_dns_listeners(time_t now)
   
   for (i = 0; i < daemon->numrrand; i++)
     if (daemon->randomsocks[i].refcount != 0 && 
-	poll_check(daemon->randomsocks[i].fd, POLLIN))
+	poll_check(daemon->randomsocks[i].fd, POLLIN | POLLERR))
       {
 	reply_query(daemon->randomsocks[i].fd, now);
 	return;
@@ -2033,7 +2065,7 @@ static void check_dns_listeners(time_t now)
   
   /* Check overflow random sockets too. */
   for (rfl = daemon->rfl_poll; rfl; rfl = rfl->next)
-    if (poll_check(rfl->rfd->fd, POLLIN))
+    if (poll_check(rfl->rfd->fd, POLLIN | POLLERR))
       {
 	reply_query(rfl->rfd->fd, now);
 	return;
@@ -2306,7 +2338,9 @@ static void do_tcp_connection(struct listener *listener, time_t now, int slot)
   if (!option_bool(OPT_DEBUG))
     {
 #ifdef HAVE_DNSSEC
+       pipe_hold_alarm(1);
        cache_update_hwm(); /* Sneak out possibly updated crypto HWM values. */
+       pipe_hold_alarm(0);
 #endif
 
       close(daemon->pipe_to_parent);
@@ -2444,6 +2478,8 @@ int swap_to_tcp(struct frec *forward, time_t now, int status, struct dns_header 
      {
        unsigned char op = PIPE_OP_RESULT;
 
+       pipe_hold_alarm(1); /* Released below, once the pipe is closed. */
+
        /* tell our parent we're done, and what the result was then exit. */
        read_write(daemon->pipe_to_parent, &op, sizeof(op), RW_WRITE);
        read_write(daemon->pipe_to_parent, (unsigned char *)&status, sizeof(status), RW_WRITE);
@@ -2459,7 +2495,11 @@ int swap_to_tcp(struct frec *forward, time_t now, int status, struct dns_header 
        cache_update_hwm(); /* Sneak out possibly updated crypto HWM values. */
               
        close(daemon->pipe_to_parent);
-       
+       /* Nothing more goes up the pipe. Let the alarm in again, so a log
+	  socket that never drains can't hold us in flush_log() for ever.
+	  With forward_to_tcp clear, the handler just exits. */
+       daemon->forward_to_tcp = NULL;
+       pipe_hold_alarm(0);
        flush_log();
        _exit(0);
      }

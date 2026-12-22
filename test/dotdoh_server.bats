@@ -126,6 +126,42 @@ teardown() {
   assert_output "OK"
 }
 
+@test "dotdoh-server: the client attribution does not reach the upstream, over UDP and TCP" {
+  # The padded query is handed to dnsmasq over TCP, the other one over UDP
+  local ca q a ready opts name
+  ca="$(pwd)/test/test_ca.crt"
+  q="${BATS_FILE_TMPDIR}/doh_priv_q.bin"
+  a="${BATS_FILE_TMPDIR}/doh_priv_a.bin"
+  ready="${BATS_FILE_TMPDIR}/priv_upstream.ready"
+  opts="${BATS_FILE_TMPDIR}/priv_upstream.opts"
+  python3 test/dotdoh_query.py slowdns 5556 0 "$ready" 15 - "$opts" >/dev/null 2>&1 3>&- &
+  for i in $(seq 1 100); do [[ -f "$ready" ]] && break; sleep 0.1; done
+  for name in privudp.slow.ftl privtcp.slow.ftl; do
+    if [[ "$name" == privtcp.* ]]; then
+      python3 test/dotdoh_query.py emitpad "$name" 1250 "$q"
+    else
+      python3 test/dotdoh_query.py emit "$name" "$q"
+    fi
+    run curl -s --max-time 10 --cacert "$ca" --resolve "pi.hole:443:127.0.0.1" \
+             --interface "$CLIENT" \
+             -H 'content-type: application/dns-message' \
+             --data-binary "@$q" \
+             "https://pi.hole/dns-query" --output "$a"
+    assert_success
+    run python3 test/dotdoh_query.py check "$a" "$EXPECT_IP"
+    assert_output "OK"
+  done
+  pkill -f 'dotdoh_query.py slowdns 5556 0' || true
+  cat "$opts"
+  # The options stay in place with their payload zeroed
+  for name in privudp.slow.ftl privtcp.slow.ftl; do
+    run grep -E "^${name} 65432:0+( |$)" "$opts"
+    assert_success
+  done
+  run grep -E " 6543[12]:0*[1-9a-f]" "$opts"
+  assert_failure
+}
+
 @test "dotdoh-server: a slow DoH query is counted once" {
   # The upstream for slow.ftl answers after 1.5 s. A resend of the handoff in
   # the meantime would be another query for FTL
@@ -360,6 +396,15 @@ print(q[0]["status"] if q else "-")' "$out"
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   run python3 test/dotdoh_query.py doh3 127.0.0.1 443 "$DOMAIN" "$EXPECT_IP"
   assert_output "OK"
+}
+
+@test "dotdoh-server: HTTP/3 completes a handshake whose ClientHello spans two Initial packets" {
+  # An X25519MLKEM768 key share does not fit into one Initial packet, so the
+  # ClientHello spans two
+  openssl s_client -help 2>&1 | grep -q -- '-quic' || skip "openssl CLI without QUIC"
+  run bash -c 'timeout 10 openssl s_client -quic -alpn h3 -connect 127.0.0.1:443 -servername pi.hole -groups X25519MLKEM768 </dev/null 2>&1'
+  assert_output --partial "Protocol: QUICv1"
+  assert_output --partial "ALPN protocol: h3"
 }
 
 @test "dotdoh-server: the DoT listener presents the expected certificate" {
