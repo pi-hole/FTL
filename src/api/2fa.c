@@ -245,13 +245,26 @@ static time_t last_attempt = 0;
 // been accepted, that step and any earlier one can never be replayed, even
 // though the code stays numerically valid across the -1..+1 acceptance window.
 static uint64_t last_counter = 0;
+// Invalid codes in a row lock 2FA logins for a while, a valid code resets the
+// count. All webserver threads share this state, guarded by totp_lock
+#define TOTP_MAX_FAILURES 10
+#define TOTP_LOCKOUT_TIME 300
+static unsigned int failed_codes = 0;
+static time_t locked_until = 0;
 static pthread_mutex_t totp_lock = PTHREAD_MUTEX_INITIALIZER;
-enum totp_status verifyTOTP(const uint32_t incode)
+enum totp_status verifyTOTP(const uint32_t incode, const char *remote_addr)
 {
 	pthread_mutex_lock(&totp_lock);
 
-	// Only one attempt per second is allowed
+	// Refuse even a valid code while 2FA logins are locked
 	const time_t now = time(NULL);
+	if(now < locked_until)
+	{
+		pthread_mutex_unlock(&totp_lock);
+		return TOTP_LOCKED;
+	}
+
+	// Only one attempt per second is allowed
 	if(now == last_attempt)
 	{
 		pthread_mutex_unlock(&totp_lock);
@@ -310,6 +323,7 @@ enum totp_status verifyTOTP(const uint32_t incode)
 			const char *which = i == -1 ? "previous" : i == 0 ? "current" : "next";
 			log_web_debug(DEBUG_API, "2FA code from %s time step is valid", which);
 			last_counter = counter;
+			failed_codes = 0;
 			pthread_mutex_unlock(&totp_lock);
 			return TOTP_CORRECT;
 		}
@@ -321,6 +335,17 @@ enum totp_status verifyTOTP(const uint32_t incode)
 		         (unsigned long)(RFC6238_X - (now % RFC6238_X)));
 		pthread_mutex_unlock(&totp_lock);
 		return TOTP_REUSED;
+	}
+
+	if(++failed_codes < TOTP_MAX_FAILURES)
+		log_warn("Invalid 2FA code from %s (%u of %d failed attempts)",
+		         remote_addr, failed_codes, TOTP_MAX_FAILURES);
+	else
+	{
+		log_warn("Invalid 2FA code from %s, locking 2FA logins for %d seconds after %d failed attempts",
+		         remote_addr, TOTP_LOCKOUT_TIME, TOTP_MAX_FAILURES);
+		failed_codes = 0;
+		locked_until = now + TOTP_LOCKOUT_TIME;
 	}
 
 	pthread_mutex_unlock(&totp_lock);

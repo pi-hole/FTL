@@ -400,6 +400,10 @@ static void send_ra_alias(time_t now, int iface, char *iface_name, struct in6_ad
 	up = &context->next;
     }
     
+  /* Adding the prefixes above may have moved the packet buffer,
+     so find the header again before writing to it. */
+  ra = daemon->outpacket.iov_base;
+
   /* If we're advertising only old prefixes, set router lifetime to zero. */
   if (old_prefix && !parm.found_context)
     ra->lifetime = htons(0);
@@ -530,6 +534,9 @@ static void send_ra_alias(time_t now, int iface, char *iface_name, struct in6_ad
       put_opt6_long(min_pref_time); 
       put_opt6(&parm.link_local, IN6ADDRSZ);
     }
+
+  /* The options added since then may have moved the buffer again. */
+  ra = daemon->outpacket.iov_base;
 
   /* set managed bits unless we're providing only RA on this link */
   if (parm.managed)

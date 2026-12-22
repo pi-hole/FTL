@@ -118,7 +118,16 @@ def restore_by_hand():
     pihole.toml and start FTL again the way test/run.sh does"""
     pid = ftl_pid()
     os.kill(pid, signal.SIGTERM)
-    # Including its TCP workers, which still hold the webserver ports
+    # Including its TCP workers, which still hold the webserver ports. With no
+    # port bound, CivetWeb's mg_stop() never returns, so kill what is left
+    end = time.time() + 30
+    while ftl_processes() and time.time() < end:
+        time.sleep(0.05)
+    for left in ftl_processes():
+        try:
+            os.kill(left, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     wait_for(lambda: not ftl_processes(), "FTL and its TCP workers to exit")
     with open(TOML) as f:
         toml = f.read()
