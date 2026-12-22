@@ -81,6 +81,7 @@ pdnsutil rrset add ftl. cname-5.ftl. CNAME cname-4.ftl.
 pdnsutil rrset add ftl. cname-6.ftl. CNAME cname-5.ftl.
 pdnsutil rrset add ftl. cname-7.ftl. CNAME cname-6.ftl.
 pdnsutil rrset add ftl. cname-ok.ftl. CNAME a.ftl.
+pdnsutil rrset add ftl. cname-mid.ftl. CNAME cname-ok.ftl.
 pdnsutil rrset add ftl. cname-tcp.ftl. CNAME gravity.ftl.
 
 # Create CNAME for SOA test domain
@@ -90,12 +91,29 @@ pdnsutil rrset add ftl. soa.ftl. CNAME ftl.
 pdnsutil rrset add ftl. aaaa-cname.ftl. CNAME gravity-aaaa.ftl.
 pdnsutil rrset add ftl. a-cname.ftl. CNAME gravity.ftl.
 
+# Create CNAMEs for the remembered CNAME target tests in test_final.bats
+pdnsutil rrset add ftl. cname-memo-1.ftl. CNAME memo-target-1.ftl.
+pdnsutil rrset add ftl. cname-memo-2.ftl. CNAME memo-target-2.ftl.
+pdnsutil rrset add ftl. cname-memo-3.ftl. CNAME memo-target-3.ftl.
+pdnsutil rrset add ftl. cname-memo-4.ftl. CNAME memo-target-4.ftl.
+pdnsutil rrset add ftl. memo-target-1.ftl. A 192.168.6.1
+pdnsutil rrset add ftl. memo-target-1.ftl. A 192.168.6.2
+pdnsutil rrset add ftl. memo-target-1.ftl. A 192.168.6.3
+pdnsutil rrset add ftl. memo-target-1.ftl. A 192.168.6.4
+pdnsutil rrset add ftl. memo-target-2.ftl. A 192.168.6.5
+pdnsutil rrset add ftl. memo-target-3.ftl. A 192.168.6.6
+pdnsutil rrset add ftl. memo-target-4.ftl. A 192.168.6.7
+
 # Create PTR records
 pdnsutil rrset add ftl. ptr.ftl. PTR ptr.ftl.
 
 # Other testing records
 pdnsutil rrset add ftl. srv.ftl. SRV "0 1 80 a.ftl"
 pdnsutil rrset add ftl. txt.ftl. TXT "\"Some example text\""
+# An answer larger than a 1232-byte UDP reply
+for i in 1 2 3 4 5 6; do
+  pdnsutil rrset add ftl. big.ftl. TXT "\"${i}$(printf '%0249d' 0)\""
+done
 # We want this to output $1 without expansion
 # shellcheck disable=SC2016
 pdnsutil rrset add ftl. naptr.ftl. NAPTR '10 10 "u" "smtp+E2U" "!.*([^\.]+[^\.]+)$!mailto:postmaster@$1!i" .'

@@ -12,6 +12,8 @@
 
 // pid_t
 #include <sys/types.h>
+// bool
+#include <stdbool.h>
 
 #include "enums.h"
 
@@ -19,6 +21,8 @@
 #define SIGUSR32 (SIGRTMIN + 32)
 
 void handle_signals(void);
+void start_crash_watchdog(void);
+void crash_watchdog_progress(void);
 void handle_realtime_signals(void);
 void log_sigterm_info(void);
 pid_t main_pid(void);
@@ -29,6 +33,10 @@ void generate_backtrace(void);
 int sigtest(void);
 int sigrtmin(void);
 void restart_ftl(const char *reason);
+void request_restart(const char *reason);
+void check_pending_restart(void);
+int decide_exit_code(void);
+void pass_on_late_stop(void);
 const char *get_term_source(void);
 pid_t debugger(void);
 

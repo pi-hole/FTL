@@ -55,9 +55,10 @@
 
 static ednsData edns = { 0 };
 
-ednsData *getEDNS(void)
+// Only the query or reply whose packet carried the data may consume it
+ednsData *getEDNS(const int id)
 {
-	if(edns.valid)
+	if(edns.valid && edns.id == abs(id))
 	{
 		// Return pointer to ednsData structure and reset it for the
 		// next query
@@ -67,6 +68,12 @@ ednsData *getEDNS(void)
 
 	// No valid EDNS data available
 	return NULL;
+}
+
+// Like getEDNS(), but leaves the data to the next consumer of the same packet
+const ednsData * __attribute__((pure)) peekEDNS(const int id)
+{
+	return edns.valid && edns.id == abs(id) ? &edns : NULL;
 }
 
 // Per-run secret shared between our inbound DoT/DoH server (which injects the
@@ -264,7 +271,34 @@ size_t dotdoh_inject_client(unsigned char *buf, size_t plen, size_t cap,
 	return plen;
 }
 
-void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
+// Blank the Pi-hole-private options in the OPT of msg
+static void blank_private_options(unsigned char *msg, const size_t msglen)
+{
+	size_t plen = 0;
+	unsigned char *p = find_pseudoheader((struct dns_header *)(void *)msg, msglen, &plen, NULL, NULL, NULL);
+	// NAME, TYPE, CLASS, TTL and RDLEN take 11 bytes
+	if(p == NULL || plen < 11)
+		return;
+	p += 9;
+	unsigned short rdlen;
+	GETSHORT(rdlen, p);
+	if(rdlen > plen - 11)
+		return;
+	const unsigned char *end = p + rdlen;
+	while(end - p >= 4)
+	{
+		unsigned short code, optlen;
+		GETSHORT(code, p);
+		GETSHORT(optlen, p);
+		if(optlen > end - p)
+			return;
+		if(code == EDNS0_OPTION_PIHOLE_CLIENT || code == EDNS0_OPTION_PIHOLE_DEST)
+			memset(p, 0, optlen);
+		p += optlen;
+	}
+}
+
+void FTL_parse_pseudoheaders(unsigned char *msg, const size_t msglen,
                              unsigned char *pheader, const size_t plen)
 {
 	// Invalidate any previous query's EDNS up front. getEDNS() is consume-once,
@@ -282,17 +316,18 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 
 	// Working pointer
 	unsigned char *p = pheader;
+	bool private_seen = false;
 
 // RFC 6891                   EDNS(0) Extensions                   6.1.2.  Wire Format
-// 
+//
 //    An OPT RR has a fixed part and a variable set of options expressed as
 //    {attribute, value} pairs.  The fixed part holds some DNS metadata,
 //    and also a small collection of basic extension elements that we
 //    expect to be so popular that it would be a waste of wire space to
 //    encode them as {attribute, value} pairs.
-// 
+//
 //    The fixed part of an OPT RR is structured as follows:
-// 
+//
 //        +------------+--------------+------------------------------+
 //        | Field Name | Field Type   | Description                  |
 //        +------------+--------------+------------------------------+
@@ -378,6 +413,7 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 	// Reset EDNS(0) data
 	memset(&edns, 0, sizeof(ednsData));
 	edns.ede = EDE_UNSET;
+	edns.id = abs(daemon->log_display_id);
 	edns.valid = true;
 
 	size_t offset; // The header is 11 bytes before the beginning of OPTION-DATA
@@ -552,6 +588,7 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 			// zero the payload - because shortening it would require changing the
 			// caller's plen at the dnsmasq call sites (a core patch).
 			memset(p, 0, optlen);
+			private_seen = true;
 			p += optlen; // advance to the next option
 		}
 		else if(code == EDNS0_COOKIE && optlen == 8)
@@ -718,6 +755,11 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 			p += optlen;
 		}
 	}
+
+	// Over TCP, pheader is a copy of what the client sent, so blank the options
+	// in the query dnsmasq forwards, too
+	if(private_seen && (pheader < msg || pheader >= msg + msglen))
+		blank_private_options(msg, msglen);
 
 	// Debug dump AFTER the parse loop: if our private-client option was present
 	// it has been neutralised above, so its per-run MAC is never written to

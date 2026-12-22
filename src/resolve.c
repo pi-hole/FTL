@@ -31,8 +31,6 @@
 #include "events.h"
 // resolve_regex_cnames()
 #include "regex_r.h"
-// statis_assert()
-#include <assert.h>
 #include <poll.h>
 #include <time.h>
 // TCP_MAX_QUERIES
@@ -41,6 +39,8 @@
 #include "config/password.h"
 // dotdoh_fd_track(), dotdoh_fd_close()
 #include "dotdoh/server.h"
+// rename_client()
+#include "name-history.h"
 
 // Wall-clock budget for a single PTR lookup, used both as the socket-level
 // receive timeout and as the deadline bounding the receive loops below
@@ -52,7 +52,7 @@ static unsigned char *nameFromDNS(unsigned char *reader, unsigned char *buffer, 
 
 // Avoid "error: packed attribute causes inefficient alignment for ..." on ARM32
 // builds due to the use of __attribute__((packed)) in the following structs
-// Their correct size is ensured for each by check_struct_sizes() below
+// Their correct size is enforced for each by the _Static_assert below
 _Pragma("GCC diagnostic push")
 _Pragma("GCC diagnostic ignored \"-Wattributes\"")
 
@@ -61,6 +61,23 @@ struct DNS_HEADER
 {
 	uint16_t id; // identification number
 
+#if !defined(__BYTE_ORDER__)
+#error "Unknown byte order, cannot lay out the DNS header flags"
+#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	// On big-endian targets, bit-fields are allocated starting at the most
+	// significant bit, so the flags have to be listed in wire order
+	bool qr :1; // query/response flag
+	uint8_t opcode :4; // purpose of message
+	bool aa :1; // authoritative answer
+	bool tc :1; // truncated message
+	bool rd :1; // recursion desired
+
+	bool ra :1; // recursion available
+	bool z :1; // its z! reserved
+	bool ad :1; // authenticated data
+	bool cd :1; // checking disabled
+	uint8_t rcode :4; // response code
+#else
 	bool rd :1; // recursion desired
 	bool tc :1; // truncated message
 	bool aa :1; // authoritative answer
@@ -72,6 +89,7 @@ struct DNS_HEADER
 	bool ad :1; // authenticated data
 	bool z :1; // its z! reserved
 	bool ra :1; // recursion available
+#endif
 
 	uint16_t q_count; // number of question entries
 	uint16_t ans_count; // number of answer entries
@@ -96,15 +114,10 @@ struct R_DATA
 } __attribute__((packed));
 _Pragma("GCC diagnostic pop")
 
-static bool check_struct_sizes(void)
-{
-	// Check sizes of structs
-	assert(sizeof(struct DNS_HEADER) == 12);
-	assert(sizeof(struct QUESTION) == 4);
-	assert(sizeof(struct R_DATA) == 10);
-
-	return true;
-}
+// Wire-format sizes, checked at compile time as assert() is gone with NDEBUG
+_Static_assert(sizeof(struct DNS_HEADER) == 12, "DNS_HEADER must be 12 bytes");
+_Static_assert(sizeof(struct QUESTION) == 4, "QUESTION must be 4 bytes");
+_Static_assert(sizeof(struct R_DATA) == 10, "R_DATA must be 10 bytes");
 
 // Pointers to resource record contents
 struct RES_RECORD
@@ -468,7 +481,7 @@ static bool validate_udp_ptr_response(uint8_t *buf, const size_t response_len,
 // Perform a name lookup by sending a packet to ourselves
 static bool ngethostbyname(const int sock, const bool tcp,
                            char hostn[MAXDOMAINLEN], const char *host, const char *ipaddr, bool *truncated)
-{	
+{
 	// Initialize request DNS header
 	struct DNS_HEADER dns = { 0 };
 	// Random query ID. This has to be unpredictable, as an off-path
@@ -1214,6 +1227,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		bool newflag = client->flags.new;
 		size_t ippos = client->ippos;
 		size_t oldnamepos = client->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Copy, do not keep pointing. Everything below runs with the
 		// lock released, and a concurrent mremap(MREMAP_MAYMOVE) of the
@@ -1325,7 +1339,19 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		client = getClient(clientID, true);
 		if(client == NULL)
 		{
-			log_warn("Unable to get client pointer (2) with ID %u in resolveClients(), skipping...", clientID);
+			// Recycled while the lock was released
+			log_debug(DEBUG_RESOLVER, "Client ID %u was recycled while resolving %s, skipping", clientID, ipaddr);
+			skipped++;
+			unlock_shm();
+			continue;
+		}
+
+		// The slot may have been recycled and handed to another client
+		// while the lock was released, the name belongs to ipaddr only.
+		// A compacted string pool moved all positions, try again later
+		if(client->ippos != ippos || get_strings_generation() != strgen)
+		{
+			log_debug(DEBUG_RESOLVER, "Client ID %u no longer is %s, skipping the result", clientID, ipaddr);
 			skipped++;
 			unlock_shm();
 			continue;
@@ -1348,7 +1374,8 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// Store obtained host name (may be unchanged)
 		if(client->namepos != newnamepos)
 		{
-			client->namepos = newnamepos;
+			// Its queries so far keep the name they were made with
+			rename_client(client, clientID, newnamepos, counters->next_query_id);
 			// Reset in_database flag and cached row ID so the new
 			// (ip, name) pair gets inserted as a new record into
 			// client_by_id on the next batch insertion of queries
@@ -1400,6 +1427,7 @@ static void resolveUpstreams(const bool onlynew)
 		bool newflag = upstream->flags.new;
 		size_t ippos = upstream->ippos;
 		size_t oldnamepos = upstream->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Encrypted (DoT/DoH) upstreams are recorded by their scheme URL, e.g.
 		// "https://dns.quad9.net@9.9.9.9/dns-query", not a bare IP. They have no
@@ -1461,6 +1489,14 @@ static void resolveUpstreams(const bool onlynew)
 			continue;
 		}
 
+		// A compacted string pool moved all positions, try again later
+		if(get_strings_generation() != strgen)
+		{
+			skipped++;
+			unlock_shm();
+			continue;
+		}
+
 		if(res != RESOLVE_OK)
 		{
 			// We could not resolve the hostname, so we keep the old one
@@ -1492,13 +1528,6 @@ void *DNSclient_thread(void *val)
 {
 	// Set thread name
 	prctl(PR_SET_NAME, thread_names[DNSclient], 0, 0, 0);
-
-	// Test struct sizes
-	if(!check_struct_sizes())
-	{
-		log_err("Struct sizes do not match expected sizes, aborting resolver thread");
-		return NULL;
-	}
 
 	// Initial delay until we first try to resolve anything
 	thread_sleepms(DNSclient, 2000);

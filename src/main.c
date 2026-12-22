@@ -115,15 +115,17 @@ int main (int argc, char *argv[])
 	// We configure real-time signals later (after dnsmasq has forked)
 	handle_signals();
 
+	// Check if another FTL process is already running. This comes before
+	// reading the config, which rewrites pihole.toml, dnsmasq.conf and
+	// custom.list, the files a running instance uses and reloads
+	if(another_FTL())
+		return EXIT_FAILURE;
+
 	// Process pihole.toml configuration file
 	// The file is rewritten after parsing to ensure that all
 	// settings are present and have a valid value
 	if(readFTLconf(&config, true))
 		log_info("Parsed config file "GLOBALTOMLPATH" successfully");
-
-	// Check if another FTL process is already running
-	if(another_FTL())
-		return EXIT_FAILURE;
 
 	// Set process priority
 	set_nice();
@@ -157,8 +159,9 @@ int main (int argc, char *argv[])
 	// prints is behind DEBUG_CAPS, but the warnings about the ones FTL needs
 	// and does not have are not, and they are the reason to run this at all:
 	// hiding them behind a debug flag means nobody sees them until they
-	// already suspect the problem
-	check_capabilities();
+	// already suspect the problem. The database is not ready yet, the first
+	// reload repeats the check for the web interface
+	check_capabilities(false);
 
 	// Initialize pseudo-random number generator
 	srand(time(NULL) + getpid());
@@ -209,39 +212,44 @@ int main (int argc, char *argv[])
 			sleepms(100);
 	}
 
-	log_info("Shutting down (exit code %d, jmpret %d)", exit_code, jmpret);
+	// Decided once, so the messages, cleanup() and the restart below agree
+	const int code = decide_exit_code();
+
+	log_info("Shutting down (exit code %d, jmpret %d)", code, jmpret);
 	// Extra grace time is needed as dnsmasq script-helpers and the API may not
 	// be terminating immediately
 	sleepms(250);
 
-	// Save new queries to database. The initial import still occupies the
-	// in-memory database when it is not done, and there is nothing to export
-	// before it is. terminate_threads() aborts it
+	// Save new queries to database. There is nothing to export before the
+	// initial import is done, terminate_threads() aborts it
 	if(db_import_done)
 	{
 		// The database thread has seen killed by now but may still be
-		// inside its periodic export on the shared in-memory connection
-		// or the daily cleanup, which locks the disk file. Let it return
-		// before the final export touches either
+		// inside its periodic export or the daily cleanup, which locks the
+		// disk file. Let it return before the final export. A periodic
+		// export still running when it gives up finishes first
+		crash_watchdog_progress();
 		const bool joined = join_db_thread(DB_THREAD_JOIN_TIMEOUT);
+		crash_watchdog_progress();
 		if(!joined)
 			log_warn("Database thread still busy after %d seconds, exporting anyway",
 			         DB_THREAD_JOIN_TIMEOUT);
 
-		// Store what the periodic runs have not, then move it to disk. Not
-		// while the database thread may still be inside a run of its own
-		if(joined)
-			queries_to_database(true);
+		// Store what the periodic runs have not
 		if(export_queries_to_disk(true))
 			log_info("Finished final database update");
 		else
 			log_err("Final database update failed");
+		crash_watchdog_progress();
 	}
 
-	cleanup(exit_code);
+	cleanup(code);
 
-	if(exit_code == RESTART_FTL_CODE)
+#ifndef FTL_EXIT_ON_RESTART
+	if(code == RESTART_FTL_CODE)
 	{
+		pass_on_late_stop();
+
 		// A binary without file capabilities only keeps the ambient set
 		// across execvp(). All threads are gone and nothing else is
 		// executed from here, the restarted FTL withholds it again
@@ -252,6 +260,7 @@ int main (int argc, char *argv[])
 		alarm(0);
 		execvp(argv[0], argv);
 	}
+#endif
 
-	return exit_code;
+	return code;
 }

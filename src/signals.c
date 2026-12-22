@@ -20,6 +20,8 @@
 #  include <sys/wait.h>  // waitpid()/WIFEXITED() - reap the addr2line child
 #endif
 #include <sys/mman.h>    // mmap() - alternate signal stack with a guard page
+#include <semaphore.h>   // sem_post() - async-signal-safe wakeup of the crash watchdog
+#include <stdatomic.h>   // atomic_exchange() - crash watchdog progress flag
 #include "signals.h"
 // logging routines
 #include "log.h"
@@ -36,18 +38,28 @@
 // struct config
 #include "config/config.h"
 
-#define BINARY_NAME "pihole-FTL"
-
 volatile sig_atomic_t killed = 0;
 static volatile pid_t mpid = 0;
 static time_t FTLstarttime = 0;
 volatile int exit_code = EXIT_SUCCESS;
+
+// Seconds the shutdown after a crash may go without finishing a step before
+// the watchdog ends the process. The longest single step is the wait for the
+// database thread in main()
+#define CRASH_EXIT_TIMEOUT (DB_THREAD_JOIN_TIMEOUT + 10)
+static sem_t crash_sem;
+static volatile sig_atomic_t crash_watchdog_ready = 0;
+static atomic_bool crash_shutdown_progress = false;
 
 // Saved by the SIGTERM handler for deferred logging in the main loop.
 // Only pid_t and uid_t (both integer types) are safe to write from a
 // signal handler via volatile.
 static volatile pid_t term_sender_pid = 0;
 static volatile uid_t term_sender_uid = 0;
+
+// Set when a SIGTERM comes from another process, i.e., an intentional stop.
+// restart_ftl() sends its SIGTERM from this process
+static volatile sig_atomic_t stop_requested = 0;
 
 // Store the SIGTERM source for re-logging during cleanup so the termination
 // reason is always visible near the final "FTL terminated" message, even if
@@ -868,6 +880,7 @@ const char * const thread_names[THREADS_MAX] = {
 	"webserver",
 	"dotdoh",
 	"dotdoh-dot",
+	"dotdoh-doq",
 };
 
 // Private prototypes
@@ -1024,6 +1037,11 @@ static void terminate_error(void)
 
 static void __attribute__((noreturn)) signal_handler(int sig, siginfo_t *si, void *context)
 {
+	// Arm the watchdog first, anything below may block on a lock the
+	// crashed thread holds
+	if(crash_watchdog_ready)
+		sem_post(&crash_sem);
+
 	log_info("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
 	log_info("---------------------------->  FTL crashed!  <----------------------------");
 	log_info("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
@@ -1165,6 +1183,10 @@ static void __attribute__((noreturn)) signal_handler(int sig, siginfo_t *si, voi
 		exit_code = EXIT_FAILURE;
 		terminate();
 
+		// The report must not stay buffered if the watchdog ends the
+		// process with _exit() later
+		fflush(stdout);
+
 		// Exit the thread here, it failed anyway
 		pthread_exit(NULL);
 	}
@@ -1261,6 +1283,8 @@ static void SIGTERM_handler(int signum, siginfo_t *si, void *context)
 	// called from the main loop after the signal handler returns.
 	term_sender_pid = si->si_pid;
 	term_sender_uid = si->si_uid;
+	if(si->si_pid != getpid())
+		stop_requested = true;
 
 	// Request deferred termination. The actual raise(SIGUSR6)/killed
 	// assignment happens in terminate(), called from check_if_want_terminate()
@@ -1378,6 +1402,70 @@ static void terminate(void)
 	}
 }
 
+// Ends the process when the shutdown after a crash does not finish, e.g.,
+// because the crashed thread died holding a stdio lock exit() waits for
+static void *crash_watchdog(void *arg)
+{
+	(void)arg;
+	prctl(PR_SET_NAME, "crash-watchdog", 0, 0, 0);
+	while(sem_wait(&crash_sem) != 0 && errno == EINTR);
+
+	// Every finished shutdown step restarts the countdown
+	atomic_store(&crash_shutdown_progress, false);
+	unsigned int left = CRASH_EXIT_TIMEOUT;
+	while(left > 0)
+	{
+		sleep(1);
+		if(atomic_exchange(&crash_shutdown_progress, false))
+			left = CRASH_EXIT_TIMEOUT;
+		else
+			left--;
+	}
+
+	static const char msg[] = "CRIT: FTL did not shut down after the crash, exiting now\n";
+	log_ftl_raw(msg, sizeof(msg) - 1);
+	// libc's write(): FTLwrite() logs a failure, which may wait for a lock
+	// the crashed thread holds. Nothing left to do if this fails
+	const ssize_t ret = (write)(STDERR_FILENO, msg, sizeof(msg) - 1);
+	(void)ret;
+	_exit(EXIT_FAILURE);
+}
+
+// Tell the crash watchdog the shutdown is still moving
+void crash_watchdog_progress(void)
+{
+	atomic_store(&crash_shutdown_progress, true);
+}
+
+// Start the crash watchdog. Threads do not survive fork(), so call this in
+// the process that is to be watched
+void start_crash_watchdog(void)
+{
+	if(sem_init(&crash_sem, 0, 0) != 0)
+	{
+		log_warn("Cannot initialize crash watchdog: %s", strerror(errno));
+		return;
+	}
+
+	// The watchdog inherits this mask, so it never handles process signals
+	sigset_t all, old;
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+
+	pthread_t tid;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	const int ret = pthread_create(&tid, &attr, crash_watchdog, NULL);
+	if(ret == 0)
+		crash_watchdog_ready = 1;
+	else
+		log_warn("Cannot start crash watchdog: %s", strerror(ret));
+	pthread_attr_destroy(&attr);
+
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
 // Register ordinary signals handler
 // Alternate signal stack so the crash handler can run even when the
 // regular stack has overflowed. The crash handler runs the backtrace,
@@ -1442,6 +1530,13 @@ void handle_signals(void)
 		SIGaction.sa_sigaction = &SIGTERM_handler;
 		sigaction(SIGTERM, &SIGaction, NULL);
 	}
+
+	// A restart execs FTL with SIGTERM blocked, so that a stop arriving
+	// meanwhile is still pending here
+	sigset_t term;
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	sigprocmask(SIG_UNBLOCK, &term, NULL);
 
 	// Log start time of FTL
 	FTLstarttime = time(NULL);
@@ -1585,6 +1680,124 @@ void restart_ftl(const char *reason)
 	exit_code = RESTART_FTL_CODE;
 	// Send SIGTERM to FTL
 	kill(main_pid(), SIGTERM);
+}
+
+// Restart requested by a configuration change, not yet carried out. Written by
+// the webserver worker threads, read by the housekeeping thread, hence the lock.
+// The timestamps are monotonic milliseconds: seconds are too coarse to tell a
+// change that arrived just now from one a full delay ago, and a wall clock can
+// step (we restart on system time updates ourselves) which would either fire
+// the restart at once or defer it until the clock catches up again.
+static pthread_mutex_t restart_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t restart_first_request = 0, restart_last_request = 0;
+static const char *restart_reason = NULL;
+
+// Monotonic milliseconds, or -1 if the clock cannot be read
+static int64_t restart_monotonic_msec(void)
+{
+	struct timespec now;
+	if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return -1;
+
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// Ask for a restart once the configuration has settled. Clients writing many
+// settings one after another do not know which of their requests is the last
+// one, so we collect everything arriving within misc.restart_delay seconds and
+// tear the resolver down once instead of per request.
+void request_restart(const char *reason)
+{
+	const int64_t now = restart_monotonic_msec();
+	if(config.misc.restart_delay.v.ui == 0 || now < 0)
+	{
+		// Collecting is either disabled or impossible without a clock we
+		// can trust, so fall back to restarting right away. That covers a
+		// change still waiting from before, too
+		pthread_mutex_lock(&restart_lock);
+		restart_first_request = restart_last_request = 0;
+		restart_reason = NULL;
+		pthread_mutex_unlock(&restart_lock);
+		restart_ftl(reason);
+		return;
+	}
+
+	pthread_mutex_lock(&restart_lock);
+	restart_last_request = now;
+	if(restart_first_request == 0)
+	{
+		restart_first_request = now;
+		restart_reason = reason;
+	}
+	pthread_mutex_unlock(&restart_lock);
+
+	log_debug(DEBUG_CONFIG, "Restart requested (%s), waiting %u seconds for further changes",
+	          reason, config.misc.restart_delay.v.ui);
+}
+
+// Carry out a delayed restart once the requests have stopped coming in, or
+// after five times the delay so that a client writing continuously cannot
+// postpone the restart forever. Called once a second from the housekeeping
+// thread, so the wait is rounded up to the next full check.
+void check_pending_restart(void)
+{
+	const int64_t delay = (int64_t)config.misc.restart_delay.v.ui * 1000;
+	const char *reason = NULL;
+
+	pthread_mutex_lock(&restart_lock);
+	if(restart_first_request > 0)
+	{
+		const int64_t now = restart_monotonic_msec();
+		// Without a readable clock we cannot tell when the wait is over,
+		// so carry the restart out rather than defer it indefinitely
+		if(now < 0 ||
+		   now - restart_last_request >= delay ||
+		   now - restart_first_request >= 5 * delay)
+		{
+			reason = restart_reason;
+			restart_first_request = restart_last_request = 0;
+			restart_reason = NULL;
+		}
+	}
+	pthread_mutex_unlock(&restart_lock);
+
+	if(reason != NULL)
+		restart_ftl(reason);
+}
+
+// Whether a stop had arrived when decide_exit_code() ran
+static bool stop_seen = false;
+
+// Decide once how FTL exits: an intentional stop takes precedence over a
+// restart FTL asked for itself. From here on, SIGTERM stays pending in this
+// thread, so a later stop reaches the restarted FTL instead of being lost
+int decide_exit_code(void)
+{
+	if(exit_code != RESTART_FTL_CODE)
+		return exit_code;
+
+	sigset_t term;
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	sigprocmask(SIG_BLOCK, &term, NULL);
+
+	stop_seen = stop_requested;
+	if(stop_seen)
+	{
+		log_info("Not restarting as FTL was asked to stop");
+		exit_code = EXIT_SUCCESS;
+	}
+
+	return exit_code;
+}
+
+// A stop that another thread handled after decide_exit_code() is raised again,
+// so it is pending across execvp() and ends the restarted FTL once
+// handle_signals() unblocks it
+void pass_on_late_stop(void)
+{
+	if(stop_requested && !stop_seen)
+		raise(SIGTERM);
 }
 
 /**

@@ -24,12 +24,16 @@
 
 // writeFTLtoml()
 #include "config/toml_writer.h"
+// lock_shm()
+#include "shmem.h"
 
 // crypto library
 #include <nettle/sha2.h>
 #include <nettle/base64.h>
 #include <nettle/version.h>
 #include <nettle/balloon.h>
+// memeql_sec()
+#include <nettle/memops.h>
 
 // Salt length for balloon hashing
 // The purpose of including salts is to modify the function used to hash each
@@ -331,14 +335,13 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 	salt_base64[sizeof(salt_base64) - 1] = '\0';
 	hash_base64[sizeof(hash_base64) - 1] = '\0';
 
-	// Debug output
-	log_debug(DEBUG_API, "Parsed PHC string: '%s'", phc);
+	// Debug output, never the salt or the hash: together they allow guessing
+	// the password offline
+	log_debug(DEBUG_API, "Parsed PHC string:");
 	log_debug(DEBUG_API, "   -> Algorithm: '%s'", algorithm);
 	log_debug(DEBUG_API, "   -> Version: %d", version);
 	log_debug(DEBUG_API, "   -> s_cost: %zu", *s_cost);
 	log_debug(DEBUG_API, "   -> t_cost: %zu", *t_cost);
-	log_debug(DEBUG_API, "   -> Salt: '%s'", salt_base64);
-	log_debug(DEBUG_API, "   -> Hash: '%s'", hash_base64);
 
 	// Check parsing result
 	if(size != 6)
@@ -377,6 +380,8 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 		// Error
 		log_err("Invalid decoded salt length: %zu, should be %d",
 		        salt_len, SALT_LEN);
+		free(*salt);
+		*salt = NULL;
 		return false;
 	}
 
@@ -386,6 +391,8 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 	{
 		// Error
 		log_err("Error while decoding hash");
+		free(*salt);
+		*salt = NULL;
 		return false;
 	}
 	if(hash_len != SHA256_DIGEST_SIZE)
@@ -393,6 +400,10 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 		// Error
 		log_err("Invalid decoded hash length: %zu, should be %d",
 		        hash_len, SHA256_DIGEST_SIZE);
+		free(*salt);
+		free(*hash);
+		*salt = NULL;
+		*hash = NULL;
 		return false;
 	}
 
@@ -411,29 +422,74 @@ char * __attribute__((malloc)) create_password(const char *password)
 	return balloon_password(password, salt, true);
 }
 
+// Password attempts within the current second, shared by all webserver worker
+// threads, so they are guarded by a mutex to keep the rate limit effective
+static pthread_mutex_t rate_limit_lock = PTHREAD_MUTEX_INITIALIZER;
+static time_t last_password_attempt = 0;
+static unsigned int num_password_attempts = 0;
+
+// Hand back the attempt a correct password used up, successful logins do not
+// count against the rate limit
+static void refund_password_attempt(void)
+{
+	pthread_mutex_lock(&rate_limit_lock);
+	if(num_password_attempts > 0)
+		num_password_attempts--;
+	pthread_mutex_unlock(&rate_limit_lock);
+}
+
 enum password_result verify_login(const char *password)
 {
 	// Check if this is the CLI password
 	if(config.webserver.api.cli_pw.v.b && cli_password != NULL)
 	{
-		if(strcmp(cli_password, password) == 0)
+		// Compare in constant time, the length check keeps memeql_sec()
+		// within both strings
+		const size_t len = strlen(cli_password);
+		if(strlen(password) == len && memeql_sec(cli_password, password, len))
 			return CLIPASSWORD_CORRECT;
 	}
 
-	enum password_result pw = verify_password(password, config.webserver.api.pwhash.v.s, true);
-	log_debug(DEBUG_API, "Password %s correct", pw == PASSWORD_CORRECT ? "" : "not");
-
-	// Check if an application password is set and if it matches
-	if(pw == PASSWORD_INCORRECT &&
-	   strlen(config.webserver.api.app_pwhash.v.s) > 0 &&
-	   verify_password(password, config.webserver.api.app_pwhash.v.s, true) == PASSWORD_CORRECT)
+	// replace_config() frees the hashes under the SHM lock, check copies
+	lock_shm();
+	char *pwhash = strdup(config.webserver.api.pwhash.v.s);
+	char *app_pwhash = strdup(config.webserver.api.app_pwhash.v.s);
+	unlock_shm();
+	if(pwhash == NULL || app_pwhash == NULL)
 	{
-		log_debug(DEBUG_API, "App password correct");
-		return APPPASSWORD_CORRECT;
+		free(pwhash);
+		free(app_pwhash);
+		return PASSWORD_INCORRECT;
 	}
 
-	// Return result
+	enum password_result pw = verify_password(password, pwhash, true);
+	log_debug(DEBUG_API, "Password %s correct", pw == PASSWORD_CORRECT ? "" : "not");
+
+	// Check if an application password is set and if it matches. The check
+	// above already counted this attempt against the rate limit, so this one
+	// does not count it again, and a correct app password hands it back
+	if(pw == PASSWORD_INCORRECT &&
+	   strlen(app_pwhash) > 0 &&
+	   verify_password(password, app_pwhash, false) == PASSWORD_CORRECT)
+	{
+		refund_password_attempt();
+		log_debug(DEBUG_API, "App password correct");
+		pw = APPPASSWORD_CORRECT;
+	}
+
+	free(pwhash);
+	free(app_pwhash);
 	return pw;
+}
+
+// Callers must not hold the SHM lock, replace_config() frees the hash under it
+bool password_is_set(void)
+{
+	lock_shm();
+	const bool set = config.webserver.api.pwhash.v.s != NULL &&
+	                 config.webserver.api.pwhash.v.s[0] != '\0';
+	unlock_shm();
+	return set;
 }
 
 enum password_result verify_password(const char *password, const char *pwhash, const bool rate_limiting)
@@ -446,34 +502,31 @@ enum password_result verify_password(const char *password, const char *pwhash, c
 	if(password == NULL || password[0] == '\0')
 		return PASSWORD_INCORRECT;
 
-	// Check if there has already been one login attempt within this second.
-	// verify_password() runs concurrently from multiple webserver worker
-	// threads, so the shared counters must be guarded by a mutex to keep
-	// the rate limit effective.
-	static pthread_mutex_t rate_limit_lock = PTHREAD_MUTEX_INITIALIZER;
-	static time_t last_password_attempt = 0;
-	static unsigned int num_password_attempts = 0;
-	pthread_mutex_lock(&rate_limit_lock);
-	if(rate_limiting &&
-	   last_password_attempt > 0 &&
-	   last_password_attempt == time(NULL))
+	// Check if there have already been login attempts within this second. A
+	// check without rate limiting leaves the counters alone
+	if(rate_limiting)
 	{
-		// Check if we have reached the maximum number of attempts
-		if(++num_password_attempts > MAX_PASSWORD_ATTEMPTS_PER_SECOND)
+		pthread_mutex_lock(&rate_limit_lock);
+		if(last_password_attempt > 0 &&
+		   last_password_attempt == time(NULL))
 		{
-			// Rate limit reached
-			pthread_mutex_unlock(&rate_limit_lock);
-			sleepms(250);
-			return PASSWORD_RATE_LIMITED;
+			// Check if we have reached the maximum number of attempts
+			if(++num_password_attempts > MAX_PASSWORD_ATTEMPTS_PER_SECOND)
+			{
+				// Rate limit reached
+				pthread_mutex_unlock(&rate_limit_lock);
+				sleepms(250);
+				return PASSWORD_RATE_LIMITED;
+			}
 		}
+		else
+		{
+			// Reset counter
+			num_password_attempts = 1;
+			last_password_attempt = time(NULL);
+		}
+		pthread_mutex_unlock(&rate_limit_lock);
 	}
-	else
-	{
-		// Reset counter
-		num_password_attempts = 1;
-		last_password_attempt = time(NULL);
-	}
-	pthread_mutex_unlock(&rate_limit_lock);
 
 	// Check password hash format
 	if(pwhash[0] == '$')
@@ -495,15 +548,9 @@ enum password_result verify_password(const char *password, const char *pwhash, c
 		free(salt);
 		free(config_hash);
 
-		// Successful logins do not count against rate-limiting. Take the
-		// same lock the increment above uses - this is a read-modify-write
-		// on a variable that mutex otherwise protects
-		if(result)
-		{
-			pthread_mutex_lock(&rate_limit_lock);
-			num_password_attempts--;
-			pthread_mutex_unlock(&rate_limit_lock);
-		}
+		// Successful logins do not count against rate-limiting
+		if(result && rate_limiting)
+			refund_password_attempt();
 
 		return result ? PASSWORD_CORRECT : PASSWORD_INCORRECT;
 	}
@@ -511,28 +558,47 @@ enum password_result verify_password(const char *password, const char *pwhash, c
 	{
 		// Legacy password
 		char *supplied = double_sha256_password(password);
-		const bool result = strcmp(pwhash, supplied) == 0;
-		free(supplied);
+		bool result = strcmp(pwhash, supplied) == 0;
 
-		// Upgrade double-hashed password to BALLOON hash
-		if(result)
+		// Upgrade double-hashed password to BALLOON hash. Only logins do,
+		// the other callers check a new hash or already hold the config lock
+		if(result && rate_limiting)
 		{
-			char *new_hash = create_password(password);
+			lock_config();
+			char *new_hash = NULL;
+			// A reread may have replaced the hash just verified meanwhile
+			if(strcmp(config.webserver.api.pwhash.v.s, supplied) != 0)
+				result = false;
+			else
+				new_hash = create_password(password);
 			if(new_hash != NULL)
 			{
 				log_info("Upgrading password from SHA256^2 to BALLOON-SHA256");
-				if(config.webserver.api.pwhash.t == CONF_STRING_ALLOCATED)
-					free(config.webserver.api.pwhash.v.s);
+				char *upgraded = strdup(new_hash);
+				// Swapped under the SHM lock, as replace_config() does
+				lock_shm();
+				char *old_hash = config.webserver.api.pwhash.t == CONF_STRING_ALLOCATED ?
+				                 config.webserver.api.pwhash.v.s : NULL;
 				config.webserver.api.pwhash.v.s = new_hash;
 				config.webserver.api.pwhash.t = CONF_STRING_ALLOCATED;
+				unlock_shm();
+				free(old_hash);
 				writeFTLtoml(true, NULL);
-			}
 
-			// Successful logins do not count against rate-limiting
-			pthread_mutex_lock(&rate_limit_lock);
-			num_password_attempts--;
-			pthread_mutex_unlock(&rate_limit_lock);
+				// Writing took in a password set through the CLI meanwhile,
+				// the one just verified is no longer valid
+				if(upgraded == NULL || strcmp(config.webserver.api.pwhash.v.s, upgraded) != 0)
+					result = false;
+				free(upgraded);
+			}
+			unlock_config();
 		}
+
+		free(supplied);
+
+		// Successful logins do not count against rate-limiting
+		if(result && rate_limiting)
+			refund_password_attempt();
 
 		return result ? PASSWORD_CORRECT : PASSWORD_INCORRECT;
 	}
@@ -750,7 +816,7 @@ bool set_and_check_password(struct conf_item *conf_item, const char *password)
 	// Set item
 	conf_item->v.s = pwhash;
 	conf_item->t = CONF_STRING_ALLOCATED;
-	log_debug(DEBUG_CONFIG, "Set %s to \"%s\"", conf_item->k, conf_item->v.s);
+	log_debug(DEBUG_CONFIG, "Set %s to (hidden)", conf_item->k);
 
 	return true;
 }
