@@ -2644,7 +2644,6 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
 	  // client's pseudoheader as it arrived, like for UDP
 	  unsigned char *client_pheader = NULL;
 	  size_t client_phlen = 0;
-	  size_t client_msglen = (size_t)size;
 	  { unsigned char *ph = find_pseudoheader(header, (size_t)size, &client_phlen, NULL, NULL, NULL);
 	    if (ph && (client_pheader = whine_malloc(client_phlen)))
 	      memcpy(client_pheader, ph, client_phlen);
@@ -2669,7 +2668,7 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
 	  daemon->log_source_addr = &peer_addr;
 
 	  //********************** Pi-hole modification **********************//
-	  FTL_parse_pseudoheaders((unsigned char *)header, client_msglen, client_pheader, client_phlen);
+	  FTL_parse_pseudoheaders((unsigned char *)header, (size_t)size, client_pheader, client_phlen);
 	  free(client_pheader);
 	  //******************************************************************//
 	  
