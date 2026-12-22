@@ -252,10 +252,12 @@ load 'bats_helper.bash'
   [[ "${resets}" == "1" ]]
 }
 
-@test "An answer from the cache does not look up its CNAME target again until the lists change" {
+@test "An answer from the cache does not look up a known CNAME target again until the lists change" {
   # The upstream answer checks memo-target-1.ftl, the answer from the cache
-  # (one check per address record) reuses that result
+  # (one check per address record) reuses that result. Only a target with a
+  # domain record is remembered, so it is queried directly first
   blocked="$(dig +short +tries=1 +time=2 gravity.ftl @127.0.0.1)"
+  dig +short +tries=1 +time=2 -b 127.0.0.42 memo-target-1.ftl @127.0.0.1 > /dev/null
   first="$(dig +short +tries=1 +time=2 -b 127.0.0.42 cname-memo-1.ftl @127.0.0.1)"
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
   cached="$(dig +short +tries=1 +time=2 -b 127.0.0.42 cname-memo-1.ftl @127.0.0.1)"
@@ -2165,7 +2167,8 @@ sessions_stop_ftl() {
 @test "A TCP query keeps its client when dnsmasq adds an ECS option of its own" {
   # With a full-length address, add-subnet makes dnsmasq add the same ECS
   # option to every query. FTL has to see what the client sent, like for UDP
-  saved="$(./pihole-FTL --config misc.dnsmasq_lines)"
+  # The CLI does not print the array as JSON
+  saved="$(python3 -c 'import json, tomllib; print(json.dumps(tomllib.load(open("/etc/pihole/pihole.toml", "rb"))["misc"]["dnsmasq_lines"]))')"
   run ./pihole-FTL --config misc.dnsmasq_lines '["add-subnet=192.0.2.77/32"]'
   assert_success
   logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
