@@ -1751,6 +1751,11 @@ three.rename.ftl|new-rename.ftl"
   check_names() {
     run names "$1"
     assert_output '[["three.names.ftl","new-name.ftl"],["two.names.ftl","old-name.ftl"],["one.names.ftl",null]]'
+    # Paging must retain the full filtered count, even past the last row
+    run bash -c "curl -s '127.0.0.1/api/queries?domain=*.names.ftl&start=1&length=1$1' | jq -c '[.recordsFiltered, .queries[].domain]'"
+    assert_output '[3,"two.names.ftl"]'
+    run bash -c "curl -s '127.0.0.1/api/queries?domain=*.names.ftl&start=3&length=1$1' | jq -c '[.recordsFiltered, .queries]'"
+    assert_output '[3,[]]'
     run names "&client_name=old-name.ftl$1"
     assert_output '[["two.names.ftl","old-name.ftl"]]'
     run names "&columns%5B4%5D%5Bdata%5D=client&columns%5B4%5D%5Bsearch%5D%5Bvalue%5D=old-name$1"
@@ -1809,6 +1814,8 @@ three.rename.ftl|new-rename.ftl"
   for disk in "" "&disk=true"; do
     run names "${disk}"
     assert_output '[["three.names.ftl","new-name.ftl"],["one.names.ftl",null]]'
+    run bash -c "curl -s '127.0.0.1/api/queries?domain=*.names.ftl&start=1&length=1${disk}' | jq -c '[.recordsFiltered, .queries[].domain]'"
+    assert_output '[2,"one.names.ftl"]'
   done
 
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)

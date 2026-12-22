@@ -126,7 +126,9 @@ int api_queries_suggestions(struct ftl_conn *api)
 #define QUERYSTR "SELECT q.id,timestamp,q.type,status,d.domain,f.forward,additional_info,reply_type,reply_time,dnssec,c.ip,c.name,a.content,list_id,ede"
 // JOIN: Only return rows where there is a match in BOTH tables
 // LEFT JOIN: Return all rows from the left table, and the matched rows from the right table
-#define JOINSTR "JOIN client_by_id c ON q.client = c.id JOIN domain_by_id d ON q.domain = d.id LEFT JOIN forward_by_id f ON q.forward = f.id LEFT JOIN addinfo_by_id a ON a.id = q.additional_info"
+#define QUERY_FROM " FROM query_storage q JOIN client_by_id c ON q.client = c.id JOIN domain_by_id d ON q.domain = d.id"
+#define JOIN_FORWARD " LEFT JOIN forward_by_id f ON q.forward = f.id"
+#define JOIN_INFO " LEFT JOIN addinfo_by_id a ON a.id = q.additional_info"
 #define QUERYSTRBUFFERLEN 4096
 
 static void add_querystr_string(char *querystr, const char *sql, const char *val, bool *where)
@@ -709,101 +711,16 @@ oom:
 	return send_http_internal_error(api);
 }
 
-// Read the query log from the on-disk database, with disk=true and while the
-// queries of the history window are still being imported into shared memory,
-// and count the matching queries. Returns 0, or the status of the error reply
-// it sent
-static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req, cJSON *queries,
-                            unsigned int *records)
+// Use identical filters and bindings for the page and its count.
+static int prepare_query_log(struct ftl_conn *api, const struct qlog_request *req, sqlite3 *db,
+                             const char *querystr, const double window_from, const double window_until,
+                             sqlite3_stmt **stmt)
 {
-	// The conditions, the filters on the joined tables as ID subqueries so
-	// SQLite tests them before it joins anything
-	char conds[QUERYSTRBUFFERLEN] = { 0 };
-	char *querystr = conds;
-
-	bool where = false;
-	// Until the import is done, the query log in memory is its window
-	double window_from = 0.0, window_until = 0.0;
-	if(!req->disk)
-	{
-		get_import_window(&window_from, &window_until);
-		add_querystr_string(querystr, "timestamp BETWEEN :tswfrom AND ", ":tswuntil", &where);
-	}
-	if(req->has_from)
-		add_querystr_string(querystr, "timestamp>=", ":tsfrom", &where);
-	if(req->has_until)
-		add_querystr_string(querystr, "timestamp<", ":tsuntil", &where);
-	if(req->has_domain)
-		add_querystr_string(querystr, req->domain_like ? "q.domain IN (SELECT id FROM domain_by_id WHERE domain LIKE " :
-		                                                 "q.domain IN (SELECT id FROM domain_by_id WHERE domain=", ":domain)", &where);
-	if(req->upstream == QLOG_UPSTREAM_BLOCKLIST)
-		add_querystr_string(querystr, "q.status IN ", get_blocked_statuslist(), &where);
-	else if(req->upstream == QLOG_UPSTREAM_CACHE)
-		add_querystr_string(querystr, "q.status IN ", get_cached_statuslist(), &where);
-	else if(req->upstream == QLOG_UPSTREAM_PERMITTED)
-		add_querystr_string(querystr, "q.status IN ", get_permitted_statuslist(), &where);
-	else if(req->upstream == QLOG_UPSTREAM_NAME)
-		add_querystr_string(querystr, req->upstream_like ? "q.forward IN (SELECT id FROM forward_by_id WHERE forward LIKE " :
-		                                                   "q.forward IN (SELECT id FROM forward_by_id WHERE forward=", ":upstream)", &where);
-	if(req->has_client_ip)
-		add_querystr_string(querystr, req->client_ip_like ? "q.client IN (SELECT id FROM client_by_id WHERE ip LIKE " :
-		                                                    "q.client IN (SELECT id FROM client_by_id WHERE ip=", ":cip)", &where);
-	if(req->has_client_name)
-		add_querystr_string(querystr, req->client_name_like ? "q.client IN (SELECT id FROM client_by_id WHERE name LIKE " :
-		                                                      "q.client IN (SELECT id FROM client_by_id WHERE name=", ":cname)", &where);
-	if(req->cursor_set)
-		add_querystr_string(querystr, "q.id<=", ":cursor", &where);
-	// Unmapped query types are stored as 100 + the DNS type, so OTHER
-	// matches everything at or above 100
-	if(req->has_type)
-		add_querystr_string(querystr, req->type_other ? "q.type>=" : "q.type=", ":type", &where);
-	if(req->has_status)
-		add_querystr_string(querystr, "q.status=", ":status", &where);
-	if(req->has_reply)
-		add_querystr_string(querystr, "q.reply_type=", ":reply_type", &where);
-	if(req->has_dnssec)
-		add_querystr_string(querystr, "q.dnssec=", ":dnssec", &where);
-	if(req->has_domain_search)
-		add_querystr_string(querystr, "q.domain IN (SELECT id FROM domain_by_id WHERE domain LIKE ", ":domain_search ESCAPE '\\')", &where);
-	// We search both client IP and name
-	if(req->has_client_search)
-		add_querystr_string(querystr, "q.client IN (SELECT id FROM client_by_id WHERE ip LIKE :client_search ESCAPE '\\' OR name LIKE ",
-		                    ":client_search ESCAPE '\\')", &where);
-
-	// Without exclusion regexes, which have to see every row, SQLite pages
-	// itself and a count of the conditions gives the number of matches
-	const bool sql_paging = req->N_regex_domains == 0 && req->N_regex_clients == 0;
-	char pagestr[2 * QUERYSTRBUFFERLEN] = { 0 };
-	snprintf(pagestr, sizeof(pagestr), "%s FROM query_storage q %s%s ORDER BY %s %s%s",
-	         QUERYSTR, JOINSTR, conds, sort_column_sql(req->sort), req->sort_desc ? "DESC" : "ASC",
-	         sql_paging ? " LIMIT :limit OFFSET :offset" : "");
-	querystr = pagestr;
-
-	// Each request reads on a connection of its own
-	sqlite3 *db = dbopen(true, false);
-	if(db == NULL)
-	{
-		return send_json_error(api, 500, // 500 Internal error
-		                       "database_error",
-		                       "Could not read from the long-term database",
-		                       NULL);
-	}
-
-	// Prepare the SQLite3 statements, then count only when it is needed. It
-	// keeps the inner joins, which leave out rows without a domain or client
-	sqlite3_stmt *read_stmt = NULL, *count_stmt = NULL;
+	// Prepare SQLite3 statement
+	sqlite3_stmt *read_stmt = NULL;
 	int rc = sqlite3_prepare_v2(db, querystr, -1, &read_stmt, NULL);
-	if(rc == SQLITE_OK && sql_paging && req->filtering)
-	{
-		char countstr[2 * QUERYSTRBUFFERLEN] = { 0 };
-		snprintf(countstr, sizeof(countstr), "SELECT COUNT(*) FROM query_storage q "
-		         "JOIN client_by_id c ON q.client = c.id JOIN domain_by_id d ON q.domain = d.id%s", conds);
-		rc = sqlite3_prepare_v2(db, countstr, -1, &count_stmt, NULL);
-	}
 	if( rc != SQLITE_OK )
 	{
-		sqlite3_finalize(read_stmt);
-		dbclose(&db);
 		return send_json_error(api, 500,
 		                       "internal_error",
 		                       "Internal server error, failed to prepare read SQL query",
@@ -833,46 +750,38 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		{ ":cursor", false, NULL, 0.0, "count" },
 		{ ":domain_search", true, req->domain_search, 0.0, "domain_search" },
 		{ ":client_search", true, req->client_search, 0.0, "client_search" },
-		{ ":limit", false, NULL, req->length, "limit" },
-		{ ":offset", false, NULL, 0.0, "offset" },
 	};
-	for(unsigned int i = 0; i < 2 * ArraySize(binds); i++)
+	for(unsigned int i = 0; i < ArraySize(binds); i++)
 	{
-		sqlite3_stmt *stmt = i < ArraySize(binds) ? read_stmt : count_stmt;
-		const unsigned int b = i % ArraySize(binds);
-		const int idx = stmt != NULL ? sqlite3_bind_parameter_index(stmt, binds[b].name) : 0;
+		const int idx = sqlite3_bind_parameter_index(read_stmt, binds[i].name);
 		if(idx <= 0)
 			continue;
-		if(binds[b].text)
+		if(binds[i].text)
 		{
-			log_web_debug(DEBUG_API, "adding %s = \"%s\" to query", binds[b].name, binds[b].str);
-			rc = sqlite3_bind_text(stmt, idx, binds[b].str, -1, SQLITE_STATIC);
+			log_web_debug(DEBUG_API, "adding %s = \"%s\" to query", binds[i].name, binds[i].str);
+			rc = sqlite3_bind_text(read_stmt, idx, binds[i].str, -1, SQLITE_STATIC);
 		}
-		else if(strcmp(binds[b].name, ":offset") == 0)
-			rc = sqlite3_bind_int64(stmt, idx, req->start);
-		else if(strcmp(binds[b].name, ":cursor") == 0)
+		else if(strcmp(binds[i].name, ":cursor") == 0)
 		{
 			log_web_debug(DEBUG_API, "adding :cursor = %"PRIu64" to query", req->cursor);
-			rc = sqlite3_bind_int64(stmt, idx, req->cursor);
+			rc = sqlite3_bind_int64(read_stmt, idx, req->cursor);
 		}
-		else if(strncmp(binds[b].name, ":ts", 3) == 0)
+		else if(strncmp(binds[i].name, ":ts", 3) == 0)
 		{
-			log_web_debug(DEBUG_API, "adding %s = %lf to query", binds[b].name, binds[b].num);
-			rc = sqlite3_bind_double(stmt, idx, binds[b].num);
+			log_web_debug(DEBUG_API, "adding %s = %lf to query", binds[i].name, binds[i].num);
+			rc = sqlite3_bind_double(read_stmt, idx, binds[i].num);
 		}
 		else
 		{
-			log_web_debug(DEBUG_API, "adding %s = %d to query", binds[b].name, (int)binds[b].num);
-			rc = sqlite3_bind_int(stmt, idx, (int)binds[b].num);
+			log_web_debug(DEBUG_API, "adding %s = %d to query", binds[i].name, (int)binds[i].num);
+			rc = sqlite3_bind_int(read_stmt, idx, (int)binds[i].num);
 		}
 		if(rc != SQLITE_OK)
 		{
 			char message[96] = { 0 };
 			snprintf(message, sizeof(message), "Internal server error, failed to bind %s to SQL query",
-			         binds[b].what);
+			         binds[i].what);
 			sqlite3_finalize(read_stmt);
-			sqlite3_finalize(count_stmt);
-			dbclose(&db);
 			return send_json_error(api, 500,
 			                       "internal_error",
 			                       message,
@@ -880,14 +789,148 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		}
 	}
 
+	*stmt = read_stmt;
+	return 0;
+}
+
+// Read the query log from the on-disk database, with disk=true and while the
+// queries of the history window are still being imported into shared memory,
+// and count the matching queries. Returns 0, or the status of the error reply
+// it sent
+static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req, cJSON *queries,
+                            unsigned int *records)
+{
+	// Start building database query string
+	char filters[QUERYSTRBUFFERLEN] = { 0 };
+
+	bool where = false;
+	// Until the import is done, the query log in memory is its window
+	double window_from = 0.0, window_until = 0.0;
+	if(!req->disk)
+	{
+		get_import_window(&window_from, &window_until);
+		add_querystr_string(filters, "timestamp BETWEEN :tswfrom AND ", ":tswuntil", &where);
+	}
+	if(req->has_from)
+		add_querystr_string(filters, "timestamp>=", ":tsfrom", &where);
+	if(req->has_until)
+		add_querystr_string(filters, "timestamp<", ":tsuntil", &where);
+	if(req->has_domain)
+		add_querystr_string(filters, req->domain_like ? "d.domain LIKE" : "d.domain=", ":domain", &where);
+	if(req->upstream == QLOG_UPSTREAM_BLOCKLIST)
+		add_querystr_string(filters, "q.status IN ", get_blocked_statuslist(), &where);
+	else if(req->upstream == QLOG_UPSTREAM_CACHE)
+		add_querystr_string(filters, "q.status IN ", get_cached_statuslist(), &where);
+	else if(req->upstream == QLOG_UPSTREAM_PERMITTED)
+		add_querystr_string(filters, "q.status IN ", get_permitted_statuslist(), &where);
+	else if(req->upstream == QLOG_UPSTREAM_NAME)
+		add_querystr_string(filters, req->upstream_like ? "f.forward LIKE" : "f.forward=", ":upstream", &where);
+	if(req->has_client_ip)
+		add_querystr_string(filters, req->client_ip_like ? "c.ip LIKE" : "c.ip=", ":cip", &where);
+	if(req->has_client_name)
+		add_querystr_string(filters, req->client_name_like ? "c.name LIKE" : "c.name=", ":cname", &where);
+	if(req->cursor_set)
+		add_querystr_string(filters, "q.id<=", ":cursor", &where);
+	// Unmapped query types are stored as 100 + the DNS type, so OTHER
+	// matches everything at or above 100
+	if(req->has_type)
+		add_querystr_string(filters, req->type_other ? "q.type>=" : "q.type=", ":type", &where);
+	if(req->has_status)
+		add_querystr_string(filters, "q.status=", ":status", &where);
+	if(req->has_reply)
+		add_querystr_string(filters, "q.reply_type=", ":reply_type", &where);
+	if(req->has_dnssec)
+		add_querystr_string(filters, "q.dnssec=", ":dnssec", &where);
+	if(req->has_domain_search)
+		add_querystr_string(filters, "d.domain LIKE", ":domain_search ESCAPE '\\'", &where);
+	// We search both client IP and name
+	if(req->has_client_search)
+		add_querystr_string(filters, "c.ip LIKE :client_search ESCAPE '\\' OR c.name LIKE", ":client_search ESCAPE '\\'", &where);
+
+	// Each request reads on a connection of its own
+	sqlite3 *db = dbopen(true, false);
+	if(db == NULL)
+	{
+		return send_json_error(api, 500, // 500 Internal error
+		                       "database_error",
+		                       "Could not read from the long-term database",
+		                       NULL);
+	}
+
+	// Count in SQL where an index can page the result. Regex exclusions, other
+	// sorts and exact domains (few matches, a count would scan twice) keep one pass
+	const bool exact_domain = req->has_domain && !req->domain_like;
+	const bool count_in_sql = req->filtering && !exact_domain &&
+	                          req->N_regex_domains == 0 && req->N_regex_clients == 0 &&
+	                          (req->sort == QLOG_SORT_ID || req->sort == QLOG_SORT_TIME);
+	char querystr[QUERYSTRBUFFERLEN + 512], bounds[96] = { 0 };
+	sqlite3_stmt *count_stmt = NULL, *read_stmt = NULL;
+	unsigned int counted = 0;
+	int rc;
+	if(count_in_sql)
+	{
+		// The inner joins skip orphaned rows, only an upstream filter needs a third
+		snprintf(querystr, sizeof(querystr), "SELECT COUNT(*)%s" QUERY_FROM "%s%s",
+		         req->sort == QLOG_SORT_ID ? ",MIN(q.id),MAX(q.id)" : "",
+		         req->upstream == QLOG_UPSTREAM_NAME ? JOIN_FORWARD : "", filters);
+		const int ret = prepare_query_log(api, req, db, querystr, window_from, window_until, &count_stmt);
+		if(ret != 0)
+		{
+			dbclose(&db);
+			return ret;
+		}
+
+		// Leave the count statement on its row so the page reads the
+		// same snapshot even if a database write arrives in between.
+		if((rc = sqlite3_step(count_stmt)) != SQLITE_ROW)
+		{
+			sqlite3_finalize(count_stmt);
+			dbclose(&db);
+			return send_json_error(api, 500, "internal_error", "Failed to count queries", sqlite3_errstr(rc));
+		}
+		counted = sqlite3_column_int(count_stmt, 0);
+		if(counted <= req->start)
+		{
+			sqlite3_finalize(count_stmt);
+			dbclose(&db);
+			*records = counted;
+			return 0;
+		}
+
+		// Seek to the matching IDs, the filters stay for gaps and for queries
+		// stored out of timestamp order
+		if(req->sort == QLOG_SORT_ID)
+			snprintf(bounds, sizeof(bounds), " AND q.id BETWEEN %lld AND %lld",
+			         sqlite3_column_int64(count_stmt, 1), sqlite3_column_int64(count_stmt, 2));
+	}
+
+	// LIMIT can change SQLite's choice of index and the order of equal
+	// timestamps. Only push the offset into SQL for the unique ID sort.
+	const bool paginate = count_in_sql && req->sort == QLOG_SORT_ID;
+	char limit[64] = { 0 };
+	if(paginate)
+		snprintf(limit, sizeof(limit), " LIMIT %d OFFSET %u", req->length, req->start);
+	snprintf(querystr, sizeof(querystr), QUERYSTR QUERY_FROM JOIN_FORWARD JOIN_INFO "%s%s ORDER BY %s %s%s",
+	         filters, bounds, sort_column_sql(req->sort), req->sort_desc ? "DESC" : "ASC", limit);
+	const int prepared = prepare_query_log(api, req, db, querystr, window_from, window_until, &read_stmt);
+	if(prepared != 0)
+	{
+		sqlite3_finalize(count_stmt);
+		dbclose(&db);
+		return prepared;
+	}
+
 	// Debug logging
 	log_web_debug(DEBUG_API, "SQL: %s", querystr);
 	log_web_debug(DEBUG_API, "  with cursor: %"PRIu64", start: %u, length: %d",
 	              req->cursor, req->start, req->length);
 
-	unsigned int added = 0, counted = 0, regex_skipped = 0;
+	unsigned int added = 0, seen = 0, regex_skipped = 0;
 	while((rc = sqlite3_step(read_stmt)) == SQLITE_ROW)
 	{
+		if(count_in_sql && !paginate && ++seen <= req->start)
+			continue;
+
 		struct qlog_row row = { 0 };
 		row.id = sqlite3_column_int64(read_stmt, 0); // q.id
 		row.time = sqlite3_column_double(read_stmt, 1); // timestamp
@@ -918,20 +961,18 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 			continue;
 		}
 
-		// Server-side pagination: skip all records before start, take
-		// length of them, unless SQLite already did
-		counted++;
-		if(!sql_paging && counted <= req->start)
-			continue;
-		if(added >= (unsigned int)req->length)
+		// Regex exclusions have to count every surviving row, not only the page
+		if(!count_in_sql)
 		{
-			// We are filtering, so we have to continue to step over
-			// the remaining rows to get the correct number of total
-			// records. If not, the total number of records is the
-			// number of records in the database
-			if(req->filtering)
+			counted++;
+			if(counted <= req->start)
 				continue;
-			break;
+			if(added >= (unsigned int)req->length)
+			{
+				if(!req->filtering)
+					break;
+				continue;
+			}
 		}
 
 		// Add list_id if it exists
@@ -955,30 +996,18 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 			return ret;
 		}
 		added++;
+		if(count_in_sql && added >= (unsigned int)req->length)
+			break;
 	}
 	log_web_debug(DEBUG_API, "Sending %u queries (counted %u, skipped %u)",
 	              added, counted, regex_skipped);
-
-	// The number of matches, counted by SQLite when it paged
-	if(count_stmt != NULL)
-	{
-		if((rc = sqlite3_step(count_stmt)) != SQLITE_ROW)
-		{
-			sqlite3_finalize(read_stmt);
-			sqlite3_finalize(count_stmt);
-			dbclose(&db);
-			return send_json_error(api, 500,
-			                       "internal_error",
-			                       "Internal server error, failed to count the queries",
-			                       sqlite3_errstr(rc));
-		}
-		counted = sqlite3_column_int(count_stmt, 0);
-	}
 
 	// Finalize statements
 	sqlite3_finalize(read_stmt);
 	sqlite3_finalize(count_stmt);
 	dbclose(&db);
+	if(rc != SQLITE_DONE && rc != SQLITE_ROW)
+		return send_json_error(api, 500, "internal_error", "Failed to read queries", sqlite3_errstr(rc));
 
 	*records = counted;
 	return 0;
