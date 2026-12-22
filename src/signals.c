@@ -1657,7 +1657,7 @@ const char *get_term_source(void)
 #pragma GCC diagnostic pop
 #endif
 
-// Interrupt retry delays when terminate_threads() wakes the listeners.
+// Interrupt idle and retry delays when shutdown starts.
 void wait_for_shutdown(const int milliseconds)
 {
 	struct pollfd wake = { .fd = shutdown_event_fd, .events = POLLIN };
@@ -1670,7 +1670,9 @@ void thread_sleepms(const enum thread_types thread, const int milliseconds)
 		return;
 
 	thread_cancellable[thread] = true;
-	if(thread == GC && term_event_fd >= 0)
+	if(thread == DB)
+		wait_for_shutdown(milliseconds);
+	else if(thread == GC && term_event_fd >= 0)
 	{
 		struct pollfd wake = { .fd = term_event_fd, .events = POLLIN };
 		poll(&wake, 1, milliseconds);
