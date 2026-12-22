@@ -16,9 +16,10 @@
 #  include <dlfcn.h>     // dladdr() - dynamic symbol lookup from .dynsym
 #  include <ucontext.h>  // ucontext_t - register snapshot from SA_SIGINFO handlers
 #  include <fcntl.h>     // open() - raw, signal-safe /proc/self/maps reading
-#  include <poll.h>      // poll() - bound the addr2line subprocess wall-clock
 #  include <sys/wait.h>  // waitpid()/WIFEXITED() - reap the addr2line child
 #endif
+#include <poll.h>        // poll() - wait on the shutdown eventfds
+#include <sys/eventfd.h> // eventfd() - wake sleeping threads on shutdown
 #include <sys/mman.h>    // mmap() - alternate signal stack with a guard page
 #include <semaphore.h>   // sem_post() - async-signal-safe wakeup of the crash watchdog
 #include <stdatomic.h>   // atomic_exchange() - crash watchdog progress flag
@@ -39,6 +40,9 @@
 #include "config/config.h"
 
 volatile sig_atomic_t killed = 0;
+// Created after dnsmasq closes inherited descriptors, before worker threads
+// start. Kept until exit or exec so it cannot be reused under a listener.
+int shutdown_event_fd = -1;
 static volatile pid_t mpid = 0;
 static time_t FTLstarttime = 0;
 volatile int exit_code = EXIT_SUCCESS;
@@ -1569,6 +1573,10 @@ void handle_realtime_signals(void)
 	// the main process
 	mpid = getpid();
 
+	// If eventfd is unavailable, poll ignores -1 and the normal listener
+	// timeouts still bound the wait for shutdown.
+	shutdown_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+
 	// Catch all real-time signals
 	for(int signum = SIGRTMIN; signum <= SIGRTMAX; signum++)
 	{
@@ -1625,6 +1633,13 @@ const char *get_term_source(void)
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+
+// Interrupt retry delays when terminate_threads() wakes the listeners.
+void wait_for_shutdown(const int milliseconds)
+{
+	struct pollfd wake = { .fd = shutdown_event_fd, .events = POLLIN };
+	poll(&wake, 1, milliseconds);
+}
 
 void thread_sleepms(const enum thread_types thread, const int milliseconds)
 {

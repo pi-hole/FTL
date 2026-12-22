@@ -31,6 +31,8 @@
 #include <errno.h>
 // getprio(), setprio()
 #include <sys/resource.h>
+// eventfd_write()
+#include <sys/eventfd.h>
 // free_regex()
 #include "regex_r.h"
 // close_query_database()
@@ -350,6 +352,14 @@ static void terminate_threads(void)
 {
 	// Terminate threads before closing database connections and finishing shared memory
 	killed = true;
+
+	// Wake both encrypted DNS listeners. Neither reads the event, so it
+	// stays readable even if one thread has yet to enter poll().
+	if(shutdown_event_fd >= 0)
+	{
+		while(eventfd_write(shutdown_event_fd, 1) < 0 && errno == EINTR)
+			;
+	}
 
 	// Abort a long-running statement on the query database (the initial
 	// query import) so its thread can see the flag above and return
