@@ -857,12 +857,15 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		                       NULL);
 	}
 
-	// Count in SQL where an index can page the result. Regex exclusions, other
-	// sorts and exact domains (few matches, a count would scan twice) keep one pass
+	// Count in SQL unless regex exclusions need every row or an exact domain
+	// (few matches) would scan twice; other sorts page with a bounded LIMIT
 	const bool exact_domain = req->has_domain && !req->domain_like;
-	const bool count_in_sql = req->filtering && !exact_domain &&
-	                          req->N_regex_domains == 0 && req->N_regex_clients == 0 &&
-	                          (req->sort == QLOG_SORT_ID || req->sort == QLOG_SORT_TIME);
+	const bool exclusions = req->N_regex_domains != 0 || req->N_regex_clients != 0;
+	const bool limited_sort = req->sort != QLOG_SORT_ID && req->sort != QLOG_SORT_TIME &&
+	                          !exclusions && !exact_domain &&
+	                          req->start <= API_QUERIES_MAX_ROWS - (unsigned int)req->length;
+	const bool count_in_sql = req->filtering && !exact_domain && !exclusions &&
+	                          (req->sort == QLOG_SORT_ID || req->sort == QLOG_SORT_TIME || limited_sort);
 	char querystr[QUERYSTRBUFFERLEN + 512], bounds[96] = { 0 };
 	sqlite3_stmt *count_stmt = NULL, *read_stmt = NULL;
 	unsigned int counted = 0;
@@ -904,9 +907,9 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 			         sqlite3_column_int64(count_stmt, 1), sqlite3_column_int64(count_stmt, 2));
 	}
 
-	// LIMIT can change SQLite's choice of index and the order of equal
-	// timestamps. Only push the offset into SQL for the unique ID sort.
-	const bool paginate = count_in_sql && req->sort == QLOG_SORT_ID;
+	// LIMIT can change the order of equal timestamps, so time order keeps
+	// paging in C
+	const bool paginate = (count_in_sql && req->sort == QLOG_SORT_ID) || limited_sort;
 	char limit[64] = { 0 };
 	if(paginate)
 		snprintf(limit, sizeof(limit), " LIMIT %d OFFSET %u", req->length, req->start);
@@ -965,7 +968,7 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		if(!count_in_sql)
 		{
 			counted++;
-			if(counted <= req->start)
+			if(!paginate && counted <= req->start)
 				continue;
 			if(added >= (unsigned int)req->length)
 			{

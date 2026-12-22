@@ -1808,6 +1808,12 @@ three.rename.ftl|new-rename.ftl"
     run bash -c "curl -s '127.0.0.1/api/queries?domain=*.rows.ftl${disk}' | jq -c '[.queries[] | [.domain, .client.name]]'"
     assert_output '[["b.rows.ftl","row-b.ftl"],["a.rows.ftl","row-a.ftl"]]'
   done
+  # Sorting by domain must apply the offset once and keep the total
+  by_domain="columns%5B3%5D%5Bdata%5D=domain&order%5B0%5D%5Bcolumn%5D=3&order%5B0%5D%5Bdir%5D=asc"
+  run bash -c "curl -s '127.0.0.1/api/queries?disk=true&domain=*.rows.ftl&start=1&length=1&${by_domain}' | jq -c '[.recordsFiltered,.queries[].domain]'"
+  assert_output '[2,"b.rows.ftl"]'
+  run bash -c "curl -s '127.0.0.1/api/queries?disk=true&domain=*.rows.ftl&start=2&length=1&${by_domain}' | jq -c '[.recordsFiltered,.queries]'"
+  assert_output '[2,[]]'
   # And so do the exclusion regexes
   run patch '{"webserver": {"api": {"excludeClients": ["^old-name\\.ftl$"]}}}'
   assert_success
