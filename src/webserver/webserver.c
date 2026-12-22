@@ -825,7 +825,7 @@ static int redirect_lp_handler(struct mg_connection *conn, void *input)
 	strncat(new_uri, uri, uri_len - 3);
 
 	// Logged without the query string, it may carry a session ID
-	log_debug(DEBUG_API, "Redirecting %s ==301==> %s", uri, new_uri);
+	log_web_debug(DEBUG_API, "Redirecting %s ==301==> %s", uri, new_uri);
 
 	// Append query string to the new URI if present
 	if(query_len > 0)

@@ -2338,6 +2338,7 @@ void replace_config(struct config *newconf)
 	// The CLI only writes pihole.toml, FTL rereads it and ends the sessions
 	if(invalidate_sessions && !cli_mode)
 		delete_all_sessions();
+
 	// The CLI only writes pihole.toml, FTL rereads it and applies the change
 	if(!cli_mode)
 		apply_blockingstatus(before);
