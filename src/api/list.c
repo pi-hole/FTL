@@ -24,6 +24,23 @@
 // parse_groupIDs()
 #include "webserver/http-common.h"
 #include <idn2.h>
+#include <pthread.h>
+
+// List writers drop the SHM lock while they wait for another gravity.db
+// writer, this mutex keeps them serialized. Taken before SHM, never after
+static pthread_mutex_t list_write_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void start_list_write(void)
+{
+	pthread_mutex_lock(&list_write_lock);
+	lock_shm();
+}
+
+static void end_list_write(void)
+{
+	unlock_shm();
+	pthread_mutex_unlock(&list_write_lock);
+}
 
 // cJSON_AddStringToObject() that reports a failure rather than returning 500
 // from the middle of a loop that is holding a database handle open
@@ -750,7 +767,7 @@ static int api_list_write(struct ftl_conn *api,
 	// deadlock. The batch would fail instantly with "database is locked"
 	// during a gravity run, where every item used to get the full
 	// DATABASE_BUSY_TIMEOUT to itself
-	bool in_transaction = sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", NULL, NULL, NULL) == SQLITE_OK;
+	const bool in_transaction = gravityDB_write_begin(db);
 	if(!in_transaction)
 		log_warn("Could not start transaction for gravity batch add: %s",
 		         sqlite3_errmsg(db));
@@ -1376,9 +1393,9 @@ int api_list(struct ftl_conn *api)
 			char *reply_item = NULL;
 			cJSON *processed = NULL;
 
-			lock_shm();
+			start_list_write();
 			ret = api_list_write(api, listtype, item, item_from_query != NULL && item == item_from_query, &code, &reply_item, &processed);
-			unlock_shm();
+			end_list_write();
 
 			if(ret == 0)
 			{
@@ -1407,9 +1424,9 @@ int api_list(struct ftl_conn *api)
 			char *reply_item = NULL;
 			cJSON *processed = NULL;
 
-			lock_shm();
+			start_list_write();
 			ret = api_list_write(api, listtype, item, false, &code, &reply_item, &processed);
-			unlock_shm();
+			end_list_write();
 
 			if(ret == 0)
 			{
@@ -1429,9 +1446,9 @@ int api_list(struct ftl_conn *api)
 	else if(can_modify && (api->method == HTTP_DELETE || (api->method == HTTP_POST && batchDelete)))
 	{
 		// Delete item from list, under the lock: it writes
-		lock_shm();
+		start_list_write();
 		ret = api_list_remove(api, listtype, item);
-		unlock_shm();
+		end_list_write();
 	}
 	else if(!can_modify)
 	{

@@ -86,6 +86,7 @@ bool gravityDB_readTableGetRow(const enum gravity_list_type listtype, tablerow *
                                sqlite3_stmt *stmt);
 void gravityDB_readTableFinalize(sqlite3_stmt *stmt);
 sqlite3 *gravityDB_write_open(const char **message);
+bool gravityDB_write_begin(sqlite3 *db);
 void gravityDB_write_close(sqlite3 *db);
 bool gravityDB_addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
                           const char **message, const enum http_method method);

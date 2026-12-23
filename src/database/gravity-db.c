@@ -2012,6 +2012,17 @@ sqlite3 *gravityDB_write_open(const char **message)
 	return db;
 }
 
+// Called with SHM locked. Wait for other writers without blocking DNS, the
+// RESERVED lock still lets the resolver read. SHM is taken back before any
+// page is written, as a spill or COMMIT locks the resolver out
+bool gravityDB_write_begin(sqlite3 *db)
+{
+	unlock_shm();
+	const int rc = sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", NULL, NULL, NULL);
+	lock_shm();
+	return rc == SQLITE_OK;
+}
+
 static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
                        const char **message, const enum http_method method)
 {
@@ -2357,17 +2368,17 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 		return false;
 	}
 
-	// Begin transaction
-	const char *querystr = "BEGIN TRANSACTION;";
-	int rc = sqlite3_exec(db, querystr, NULL, NULL, NULL);
-	if(rc != SQLITE_OK)
+	// IMMEDIATE waits for other writers here, outside of the SHM lock
+	if(!gravityDB_write_begin(db))
 	{
 		*message = sqlite3_errmsg(db);
-		log_err("gravityDB_delFromTable(%d): SQL error exec(\"%s\"): %s",
-		        listtype, querystr, *message);
+		log_err("gravityDB_delFromTable(%d): Cannot begin transaction: %s",
+		        listtype, *message);
 		return false;
 	}
 
+	const char *querystr;
+	int rc;
 	// Create temporary table for JSON argument
 	if(hasType)
 		// Create temporary table for domains to be deleted
