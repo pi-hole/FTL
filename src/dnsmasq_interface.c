@@ -3997,20 +3997,33 @@ static void chown_pihole_own_dir(const char *path, struct passwd *pwd)
 static unsigned int tcp_children = 0;
 
 // After dnsmasq returned, its script helper and TCP children may still be
-// finishing their work
-bool __attribute__((pure)) FTL_has_dnsmasq_children(void)
+// finishing their work. Nobody handles SIGCHLD any more, so reap the TCP
+// children here or they survive an internal restart as zombies
+bool FTL_has_dnsmasq_children(void)
 {
 	if(daemon == NULL)
 		return true;
+
+	bool active = false;
 #if defined(HAVE_SCRIPT) && defined(HAVE_DHCP)
+	// The helper's PID is unknown, it keeps the full grace
 	if(daemon->helperfd != -1)
-		return true;
+		active = true;
 #endif
-	if(daemon->tcp_pids != NULL)
-		for(int i = 0; i < daemon->max_procs; i++)
-			if(daemon->tcp_pids[i] != 0)
-				return true;
-	return false;
+	if(daemon->tcp_pids == NULL)
+		return active;
+
+	for(int i = 0; i < daemon->max_procs; i++)
+	{
+		const pid_t pid = daemon->tcp_pids[i];
+		if(pid == 0)
+			continue;
+		if(pid > 0 && waitpid(pid, NULL, WNOHANG) == pid)
+			daemon->tcp_pids[i] = 0;
+		else
+			active = true;
+	}
+	return active;
 }
 
 void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)

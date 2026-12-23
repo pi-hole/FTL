@@ -1942,3 +1942,72 @@ three.rename.ftl|new-rename.ftl"
   printf "reply: %s\n" "${reply}"
   assert_equal "${reply}" "CNAME cname-target.invalid."
 }
+
+@test "A clean service stop flushes the last UDP query to both logs exactly once" {
+  db=/etc/pihole/stop.db
+  dnslog=/var/log/pihole/stop.log
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_files_log_dnsmasq=${dnslog} /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  pid=$(cat /run/pihole-FTL.pid)
+  dig +short +tries=1 +time=2 @127.0.0.1 a.ftl A >/dev/null
+  kill "$pid"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  tail -c +$((pos + 1)) "$log" > /tmp/FTL.stop.log
+  run grep -Fc 'Finished final database update' /tmp/FTL.stop.log
+  assert_output '1'
+  run grep -Fc 'All threads joined' /tmp/FTL.stop.log
+  assert_output '1'
+  run grep -Fc 'query[A] a.ftl from ' "$dnslog"
+  assert_output '1'
+  run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
+  assert_output '1'
+}
+
+@test "An internal restart reaps the open TCP worker and saves its query" {
+  db=/etc/pihole/stop-tcp.db
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  pos=$(stat -c%s "$log")
+  # Identify the new worker after a complete answer. Hold the connection
+  # open until the restart and check that the worker was reaped before exec.
+  run python3 -c 'import json, socket, struct, sys, urllib.request
+from pathlib import Path
+children = Path("/proc/{0}/task/{0}/children".format(sys.argv[1]))
+before = set(children.read_text().split())
+with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
+    data = struct.pack("!6H", 42, 256, 1, 0, 0, 0) + b"\x01a\x03ftl\0\0\1\0\1"
+    s.sendall(struct.pack("!H", len(data)) + data)
+    with s.makefile("rb") as f:
+        size, = struct.unpack("!H", f.read(2))
+        reply = f.read(size)
+        assert len(reply) == size and reply[:2] == data[:2]
+        worker, = set(children.read_text().split()) - before
+        with urllib.request.urlopen("http://127.0.0.1/api/action/restartdns", data=b"", timeout=10) as r:
+            assert json.load(r)["status"] == "success"
+        assert f.read(1) == b""
+        print(worker)' "$(cat /run/pihole-FTL.pid)"
+  assert_success
+  worker=$output
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  pos=$(stat -c%s "$log")
+  run test ! -e "/proc/${worker}"
+  reaped=$status
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$reaped" "0"
+  run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
+  assert_output '1'
+}
