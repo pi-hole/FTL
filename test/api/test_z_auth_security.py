@@ -120,7 +120,7 @@ def _session_valid(sid):
 
 
 def _log_end():
-    with open(FTL_LOG, "r") as f:
+    with open(FTL_LOG, "r", errors="replace") as f:
         f.seek(0, 2)
         return f.tell()
 
@@ -140,7 +140,7 @@ def _import_toml(sid, toml_text, timeout=30):
     # written by the new one
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        with open(FTL_LOG, "r") as f:
+        with open(FTL_LOG, "r", errors="replace") as f:
             f.seek(pos)
             if any("CLI password set and stored in file" in line for line in f):
                 return
@@ -171,7 +171,7 @@ def _import_v5_setupvars(sid, setupvars, timeout=30):
     # _import_toml() needs, so wait for the start line of the new process
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        with open(FTL_LOG, "r") as f:
+        with open(FTL_LOG, "r", errors="replace") as f:
             f.seek(pos)
             started = any("########## FTL started on" in line for line in f)
         if started:
