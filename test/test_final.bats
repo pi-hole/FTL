@@ -2301,6 +2301,16 @@ sessions_stop_ftl() {
   all_rows="127.0.0.1/api/queries?disk=true&length=1"
   all_sorted=$(curl -fsS "${all_rows}&start=1&${by_status}" | jq -c '[.queries[].domain]')
   all_blocked=$(curl -fsS "${all_rows}&upstream=blocklist" | jq -c '[.recordsFiltered,.queries[].domain]')
+  # Both historical names of this IP match. A column search narrows
+  # the result to one ID, without admitting orphaned queries.
+  one_ip="${all_rows}&client_ip=192.0.2.1"
+  previous=$(curl -fsS "${one_ip}&start=1" | jq -c '[.recordsFiltered,.queries[].client.name]')
+  search="columns%5B4%5D%5Bdata%5D=client&columns%5B4%5D%5Bsearch%5D%5Bvalue%5D"
+  renamed=$(curl -fsS "${one_ip}&${search}=NEW&domain=last.*" | jq -c '[.recordsFiltered,.queries[].domain]')
+  absent=$(curl -fsS "${url}&${search}=absent" | jq -c '[.recordsFiltered,.queries]')
+  conflict=$(curl -fsS "${url}&client_name=old&domain=last.*" | jq -c '[.recordsFiltered,.queries]')
+  sorted_ip=$(curl -fsS "${one_ip}&${by_status}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  absent_domain=$(curl -fsS "${url}&domain=absent.*" | jq -c '[.recordsFiltered,.queries]')
   kill "$(cat /run/pihole-FTL.pid)"
   run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
   assert_success
@@ -2313,4 +2323,10 @@ sessions_stop_ftl() {
   assert_equal "${upstream}" '[2,1]'
   assert_equal "${all_sorted}" '["last.ftl"]'
   assert_equal "${all_blocked}" '[1,"last.ftl"]'
+  assert_equal "${previous}" '[2,"old"]'
+  assert_equal "${renamed}" '[1,"last.ftl"]'
+  assert_equal "${absent}" '[0,[]]'
+  assert_equal "${conflict}" '[0,[]]'
+  assert_equal "${sorted_ip}" '[2,"first.ftl"]'
+  assert_equal "${absent_domain}" '[0,[]]'
 }
