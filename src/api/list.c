@@ -1284,19 +1284,19 @@ int api_list(struct ftl_conn *api)
 			else
 			{
 				// Invalid type parameter
-				return send_json_error(api, 400,
-				                       "bad_request",
-				                       "Invalid request: Invalid type parameter (should be either \"allow\" or \"block\")",
-				                       api->request->query_string);
+				return send_json_error_free(api, 400,
+				                            "bad_request",
+				                            "Invalid request: Invalid type parameter (should be either \"allow\" or \"block\")",
+				                            mask_sid(api->request->query_string), true, true);
 			}
 		}
 		else if(!listtype_optional)
 		{
 			// If this is not a GET request, we require the type parameter
-			return send_json_error(api, 400,
-			                       "bad_request",
-			                       "Invalid request: Specify type parameter (should be either \"allow\" or \"block\")",
-			                       api->request->query_string);
+			return send_json_error_free(api, 400,
+			                            "bad_request",
+			                            "Invalid request: Specify type parameter (should be either \"allow\" or \"block\")",
+			                            mask_sid(api->request->query_string), true, true);
 		}
 	}
 
@@ -1417,6 +1417,14 @@ int api_list(struct ftl_conn *api)
 				free(reply_item);
 			}
 		}
+	}
+	else if(can_modify && api->method == HTTP_DELETE && item != NULL && strlen(item) == 0)
+	{
+		// Delete without an item in the URI or in ?item=
+		ret = send_json_error(api, 400,
+		                      "uri_error",
+		                      "Invalid request: Specify item in URI",
+		                      NULL);
 	}
 	else if(can_modify && (api->method == HTTP_DELETE || (api->method == HTTP_POST && batchDelete)))
 	{

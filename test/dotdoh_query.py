@@ -19,12 +19,32 @@
 #   emitqr <domain> <outfile>                     like emit, but with QR set
 #   dotqr <host> <port> <domain> <src> <ca>       DoT query with QR set, print
 #                                                 the RCODE of the reply
+#   slowdns <port> <ms> <ready> <secs> [<log>]    plain UDP/TCP server on loopback
+#                                                 answering any A query after <ms>,
+#                                                 for <secs>; creates <ready> once
+#                                                 bound, logs each name to <log>
+#   doh3fair <host> <port> <suffix> <sources> <count> <domain>
+#                                                 <count> DoH3 POSTs for names under
+#                                                 <suffix> from each of <sources>
+#                                                 clients 127.0.0.2..., then time
+#                                                 one for <domain> from the next
+#   doh3abandon <host> <port> <suffix> <count> <close|reset> <secs>
+#                                                 <count> DoH3 POSTs from 127.0.0.2,
+#                                                 then close the connection or
+#                                                 cancel each request, and wait
 #   tcpkeep <host> <port> <count> <suffix>        <count> plain TCP queries, one
 #                                                 at a time, keeping each open
 #   tcpcross <ip#port> <ip#port> <count> <domain> <count> idle answered TCP
 #                                                 connections to the first, then
 #                                                 time one query on the second
 #                                                 and count the idle ones closed
+#   emitpad <domain> <size> <outfile>             like emit, padded to <size> bytes
+#                                                 with an EDNS padding option
+#   slowserver <port> <ms> <ready> <secs>         plain UDP server on loopback that
+#                                                 answers A queries after <ms>, for
+#                                                 <secs>; creates <ready> once bound
+#                                                 and leaves the first copy of each
+#                                                 drop-* name unanswered
 #
 # The whole 127.0.0.0/8 is loopback on Linux, so binding <src> (e.g. 127.0.0.2)
 # as the source address while connecting to 127.0.0.1 lets the test assert that
@@ -50,6 +70,54 @@ def build_query(qname, qtype=1):
         body += bytes([len(label)]) + label.encode()
     body += b"\x00" + struct.pack("!HH", qtype, 1)  # QTYPE, QCLASS=IN
     return header + body
+
+
+def build_padded_query(qname, size):
+    """build_query() plus an OPT record whose padding option (RFC 7830) brings
+    the message to exactly size bytes."""
+    q = bytearray(build_query(qname))
+    pad = size - len(q) - 11 - 4
+    if pad < 0:
+        sys.exit("size %d is too small" % size)
+    q[10:12] = struct.pack("!H", 1)  # ARCOUNT
+    q += b"\x00" + struct.pack("!HHIH", 41, 1232, 0, 4 + pad)
+    q += struct.pack("!HH", 12, pad) + bytes(pad)
+    return bytes(q)
+
+
+def slow_server(port, delay_ms, readyfile, secs):
+    """Answer A queries on 127.0.0.1:port with 192.168.1.1 after delay_ms until
+    secs pass. readyfile is created once the socket is bound."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    open(readyfile, "w").close()
+    end = time.monotonic() + secs
+    dropped = set()
+    while time.monotonic() < end:
+        s.settimeout(max(end - time.monotonic(), 0.01))
+        try:
+            query, peer = s.recvfrom(65535)
+        except socket.timeout:
+            break
+        if len(query) < 12:
+            continue
+        i = 12
+        while i < len(query) and query[i] != 0:
+            i += 1 + query[i]
+        qend = i + 5
+        # A lost query: only a repeat of a drop-* name is answered
+        name = bytes(query[12:i]).lower()
+        if name[1:6] == b"drop-" and name not in dropped:
+            dropped.add(name)
+            continue
+        time.sleep(delay_ms / 1000.0)
+        reply = bytearray(query[:qend])
+        reply[2] |= 0x80
+        reply[3] = 0x80  # RA, NOERROR
+        reply[6:12] = struct.pack("!HHH", 1, 0, 0)
+        reply += struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton("192.168.1.1")
+        s.sendto(bytes(reply), peer)
+    s.close()
 
 
 def tcp_keep(host, port, count, suffix):
@@ -148,10 +216,33 @@ def dns_udp(host, port, packet, source):
         s.close()
 
 
-def validate(answer, expected_ip):
+def check_id(answer, qid):
+    """Fail unless answer carries the query's message ID."""
+    (aid,) = struct.unpack("!H", answer[:2])
+    if aid != qid:
+        sys.exit("message ID 0x%04x, expected 0x%04x" % (aid, qid))
+
+
+def check_count(answer, count, qid):
+    """Fail unless answer is complete (not truncated), positive and holds count
+    records."""
+    if len(answer) < 12:
+        sys.exit("answer too short (%d bytes)" % len(answer))
+    check_id(answer, qid)
+    flags, _, ancount = struct.unpack("!HHH", answer[2:8])
+    if flags & 0x0200:
+        sys.exit("answer is truncated (TC set)")
+    if flags & 0x000F:
+        sys.exit("non-zero RCODE %d" % (flags & 0x000F))
+    if ancount != count:
+        sys.exit("%d answer records, expected %d" % (ancount, count))
+
+
+def validate(answer, expected_ip, qid=0x1234):
     """Fail (raise SystemExit) unless answer is a positive reply for expected_ip."""
     if len(answer) < 12:
         sys.exit("answer too short (%d bytes)" % len(answer))
+    check_id(answer, qid)
     flags, _, ancount = struct.unpack("!HHH", answer[2:8])
     if not (flags & 0x8000):
         sys.exit("QR bit not set (not a response)")
@@ -373,6 +464,221 @@ def doh3(host, port, qname, expected_ip):
         sys.exit("DoH3: HTTP status %s" % (status,))
     validate(answer, expected_ip)
 
+
+def private_options(query, qend):
+    """The Pi-hole-private EDNS options of a query as code:payload-hex, where
+    qend is the end of its question and the OPT record is the only one after it."""
+    opts = []
+    i = qend + 1
+    if len(query) < i + 10 or struct.unpack("!H", query[i:i + 2])[0] != 41:
+        return opts
+    rdlen = struct.unpack("!H", query[i + 8:i + 10])[0]
+    k, end = i + 10, min(i + 10 + rdlen, len(query))
+    while k + 4 <= end:
+        code, ln = struct.unpack("!HH", query[k:k + 4])
+        if code in (65431, 65432):
+            opts.append("%d:%s" % (code, query[k + 4:k + 4 + ln].hex()))
+        k += 4 + ln
+    return opts
+
+
+def slow_dns(port, delay_ms, readyfile, secs, logfile=None, optfile=None):
+    """Answer every query on 127.0.0.1:port, UDP and TCP, with 192.168.1.1
+    after delay_ms, until secs pass. readyfile is created once both sockets are
+    bound, which waits for an earlier server on the port to go away. optfile
+    gets each name with the private EDNS options its query carried."""
+    import threading
+
+    lock = threading.Lock()
+
+    def answer(query):
+        labels, end = [], 12
+        while end < len(query) and query[end] != 0:
+            labels.append(query[end + 1:end + 1 + query[end]].decode(errors="replace"))
+            end += 1 + query[end]
+        if logfile is not None:
+            with lock, open(logfile, "a") as f:
+                f.write(".".join(labels) + "\n")
+        if optfile is not None:
+            with lock, open(optfile, "a") as f:
+                f.write(" ".join([".".join(labels)] + private_options(query, end + 5)) + "\n")
+        time.sleep(delay_ms / 1000.0)
+        end += 5
+        reply = query[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + query[12:end]
+        return reply + struct.pack("!HHHIH", 0xc00c, 1, 1, 0, 4) + socket.inet_aton("192.168.1.1")
+
+    def udp_reply(sock, query, addr):
+        sock.sendto(answer(query), addr)
+
+    def tcp_serve(conn):
+        with conn:
+            while True:
+                hdr = conn.recv(2, socket.MSG_WAITALL)
+                if len(hdr) < 2:
+                    return
+                query = conn.recv(struct.unpack("!H", hdr)[0], socket.MSG_WAITALL)
+                reply = answer(query)
+                conn.sendall(struct.pack("!H", len(reply)) + reply)
+
+    def tcp_accept(srv):
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=tcp_serve, args=(conn,), daemon=True).start()
+
+    deadline = time.monotonic() + secs
+
+    def bind(s):
+        while True:
+            try:
+                s.bind(("127.0.0.1", port))
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    bind(srv)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    bind(sock)
+    srv.listen(64)
+    threading.Thread(target=tcp_accept, args=(srv,), daemon=True).start()
+    open(readyfile, "w").close()
+
+    while time.monotonic() < deadline:
+        sock.settimeout(max(deadline - time.monotonic(), 0.01))
+        try:
+            query, addr = sock.recvfrom(4096)
+        except socket.timeout:
+            break
+        if len(query) > 12:
+            threading.Thread(target=udp_reply, args=(sock, query, addr), daemon=True).start()
+
+
+def doh3_client(host, port):
+    """Return an async factory that opens an aioquic HTTP/3 connection from a
+    given source address, able to POST DoH queries and wait for each."""
+    import asyncio
+    import ssl as _ssl
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3Connection
+    from aioquic.h3.events import DataReceived, HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+
+    class H3Client(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.http = None
+            self.status = {}
+            self.done = {}
+
+        def quic_event_received(self, event):
+            if self.http is None:
+                return
+            for e in self.http.handle_event(event):
+                if isinstance(e, HeadersReceived):
+                    for hk, hv in e.headers:
+                        if hk == b":status":
+                            self.status[e.stream_id] = hv.decode()
+                if isinstance(e, (HeadersReceived, DataReceived)) and e.stream_ended:
+                    self.done.setdefault(e.stream_id, asyncio.Event()).set()
+
+        def post(self, qname):
+            query = build_query(qname)
+            sid = self._quic.get_next_available_stream_id()
+            self.done.setdefault(sid, asyncio.Event())
+            self.http.send_headers(sid, [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", b"pi.hole"),
+                (b":path", b"/dns-query"),
+                (b"content-type", b"application/dns-message"),
+                (b"content-length", str(len(query)).encode()),
+            ], end_stream=False)
+            self.http.send_data(sid, query, end_stream=True)
+            self.transmit()
+            return sid
+
+        async def wait(self, sid):
+            await asyncio.wait_for(self.done[sid].wait(), timeout=60)
+            return self.status.get(sid)
+
+        def cancel(self, sid):
+            # RFC 9114 Sec. 4.1.1: reset the request and abort reading the response
+            self._quic.reset_stream(sid, 0x10c)
+            self._quic.stop_stream(sid, 0x10c)
+            self.transmit()
+
+    async def open_client(source):
+        cfg = QuicConfiguration(is_client=True, alpn_protocols=["h3"])
+        cfg.verify_mode = _ssl.CERT_NONE
+        cfg.server_name = "pi.hole"
+        loop = asyncio.get_running_loop()
+        _, client = await loop.create_datagram_endpoint(
+            lambda: H3Client(QuicConnection(configuration=cfg)), local_addr=(source, 0))
+        client.connect((host, port))
+        await client.wait_connected()
+        client.http = H3Connection(client._quic)
+        return client
+
+    return open_client
+
+
+def doh3_fair(host, port, suffix, sources, count, domain):
+    """Send count DoH3 POSTs for distinct names under suffix from each of sources
+    clients (127.0.0.2 onwards, one connection each), then one for domain from
+    the next address. Returns that client's status and latency, and how many of
+    the other requests were answered 200."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        stamp = int(time.time())
+        busy = [await open_client("127.0.0.%d" % (2 + i)) for i in range(sources)]
+        sids = [[c.post("s%d-%d-%d.%s" % (i, j, stamp, suffix)) for j in range(count)]
+                for i, c in enumerate(busy)]
+        await asyncio.sleep(0.5)
+        b = await open_client("127.0.0.%d" % (2 + sources))
+        start = time.monotonic()
+        status = await b.wait(b.post(domain))
+        elapsed = time.monotonic() - start
+        answered = 0
+        for c, cs in zip(busy, sids):
+            for sid in cs:
+                if await c.wait(sid) == "200":
+                    answered += 1
+            c.close()
+        b.close()
+        return status, elapsed, answered
+
+    return asyncio.run(run())
+
+
+def doh3_abandon(host, port, suffix, count, how, secs):
+    """Send count DoH3 POSTs for distinct names under suffix from 127.0.0.2 and,
+    half a second later, close the connection or cancel every request. Then
+    wait secs, with the connection still open when cancelling."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        stamp = int(time.time())
+        a = await open_client("127.0.0.2")
+        sids = [a.post("s%d-%d.%s" % (i, stamp, suffix)) for i in range(count)]
+        await asyncio.sleep(0.5)
+        if how == "close":
+            a.close()
+        else:
+            for sid in sids:
+                a.cancel(sid)
+        await asyncio.sleep(secs)
+        a.close()
+
+    asyncio.run(run())
 
 
 # --- DoQ (DNS-over-QUIC, RFC 9250) client -----------------------------------
@@ -688,7 +994,7 @@ def doq_pipeline(host, port, qname, source, expected_ip, count, window):
                 last = time.monotonic()
         c.wait(lambda: False, 1 - (time.monotonic() - last))
         for answer in c.answers.values():
-            validate(answer, expected_ip)
+            validate(answer, expected_ip, qid=0)
         closed = c.closed if c.closed is not None and c.closed_at - last <= 1 else None
         return len(c.answers), len(c.resets), closed
     finally:
@@ -718,7 +1024,7 @@ def doq_hold(host, port, qname, source, expected_ip, holder):
             sid = v.send(struct.pack("!H", len(query)) + query)
             answered = v.wait(lambda: sid in v.answers, 3)
             if answered:
-                validate(v.answers[sid], expected_ip)
+                validate(v.answers[sid], expected_ip, qid=0)
         finally:
             v.close()
         while time.monotonic() - start < 8 and not any(c.resets for c in held):
@@ -767,7 +1073,7 @@ def doq_waiting(host, port, qname, source, expected_ip, count):
                 c.pump(0.002)
         for c, s in sids:
             if s in c.answers:
-                validate(c.answers[s], expected_ip)
+                validate(c.answers[s], expected_ip, qid=0)
         return sum(1 for c, s in sids if s in c.answers), early
     finally:
         for c in conns:
@@ -838,7 +1144,7 @@ def doq_drain(host, port, qname, source, expected_ip, budget):
         c.wait(lambda: False, 10)
         for s in sids:
             if s in c.answers:
-                validate(c.answers[s], expected_ip)
+                validate(c.answers[s], expected_ip, qid=0)
         return last in c.answers, early, sum(1 for s in sids if s in c.answers), c.closed
     finally:
         c.close()
@@ -858,7 +1164,7 @@ def doq_budget_burst(host, port, qname, source, expected_ip, first, count):
         c.wait(lambda: all(c.done(s) for s in sids), 20)
         for s in sids:
             if s in c.answers:
-                validate(c.answers[s], expected_ip)
+                validate(c.answers[s], expected_ip, qid=0)
         return sum(1 for s in sids if s in c.answers), sum(1 for s in sids if s in c.resets)
     finally:
         c.close()
@@ -888,7 +1194,7 @@ def doq_retire_queued(host, port, qname, source, expected_ip, budget, count):
         c.wait(lambda: False, 10)
         for s in sids:
             if s in c.answers:
-                validate(c.answers[s], expected_ip)
+                validate(c.answers[s], expected_ip, qid=0)
         return sum(1 for s in sids if s in c.answers), c.closed
     finally:
         c.close()
@@ -1016,15 +1322,23 @@ def proxy_request(host, port, client_ip, source, req, pad=0, drip=0.0, ssl=True)
 
 def main():
     if len(sys.argv) < 2:
-        sys.exit("usage: dotdoh_query.py <emit|emitqr|emiturl|check|tcpkeep|tcpcross|dot|dotqr|dotmulti|dotgarbage|"
+        sys.exit("usage: dotdoh_query.py <emit|emitpad|emitqr|emiturl|slowserver|check|tcpkeep|tcpcross|dot|dotqr|dotmulti|dotgarbage|"
                  "forge|dotcert|doh3|doq|doqnodata|doqmulti|doqgarbage|doqerror|doqalpn|"
                  "dohproxy|dohproxyget|dohproxyplain|dohproxypad|dohproxydrip|dohproxyerror|dohproxymethod|proxyget> ...")
     cmd = sys.argv[1]
 
     if cmd == "emit":
         _, _, domain, outfile = sys.argv[:4]
+        qtype = int(sys.argv[4]) if len(sys.argv) > 4 else 1
         with open(outfile, "wb") as f:
-            f.write(build_query(domain))
+            f.write(build_query(domain, qtype))
+    elif cmd == "emitpad":
+        _, _, domain, size, outfile = sys.argv[:5]
+        with open(outfile, "wb") as f:
+            f.write(build_padded_query(domain, int(size)))
+    elif cmd == "slowserver":
+        _, _, port, delay_ms, readyfile, secs = sys.argv[:6]
+        slow_server(int(port), int(delay_ms), readyfile, float(secs))
     elif cmd == "emitqr":
         # A message with the QR (response) bit set, which is not a query.
         _, _, domain, outfile = sys.argv[:4]
@@ -1050,6 +1364,25 @@ def main():
         _, _, infile, expected_ip = sys.argv[:4]
         with open(infile, "rb") as f:
             validate(f.read(), expected_ip)
+        print("OK")
+    elif cmd == "checkcount":
+        # A complete (not truncated) positive answer with this many records
+        _, _, infile, count = sys.argv[:4]
+        with open(infile, "rb") as f:
+            answer = f.read()
+        check_count(answer, int(count), 0x1234)
+        print("OK")
+    elif cmd == "dotcount":
+        _, _, host, port, domain, source, cafile, qtype, count = sys.argv[:9]
+        answer = dot_exchange(host, int(port), domain, source, cafile, qtype=int(qtype))
+        check_count(answer, int(count), 0x1234)
+        print("OK")
+    elif cmd == "doqcount":
+        _, _, host, port, domain, source, qtype, count = sys.argv[:8]
+        query = build_query(domain, int(qtype))
+        query = b"\x00\x00" + query[2:]
+        answers = doq_exchange(host, int(port), [query], source=source)
+        check_count(answers[0], int(count), 0)
         print("OK")
     elif cmd == "dot":
         _, _, host, port, domain, source, cafile, expected_ip = sys.argv[:8]
@@ -1135,13 +1468,28 @@ def main():
         _, _, host, port, domain, expected_ip = sys.argv[:6]
         doh3(host, int(port), domain, expected_ip)
         print("OK")
+    elif cmd == "slowdns":
+        _, _, port, delay_ms, readyfile, secs = sys.argv[:6]
+        logfile = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "-" else None
+        optfile = sys.argv[7] if len(sys.argv) > 7 else None
+        slow_dns(int(port), int(delay_ms), readyfile, float(secs), logfile, optfile)
+    elif cmd == "doh3fair":
+        _, _, host, port, suffix, sources, count, domain = sys.argv[:8]
+        status, elapsed, answered = doh3_fair(host, int(port), suffix, int(sources),
+                                              int(count), domain)
+        print("last client %s after %.2f s, the others %d/%d answered"
+              % (status, elapsed, answered, int(sources) * int(count)))
+    elif cmd == "doh3abandon":
+        _, _, host, port, suffix, count, how, secs = sys.argv[:8]
+        doh3_abandon(host, int(port), suffix, int(count), how, float(secs))
+        print("OK")
     elif cmd == "doq":
         # RFC 9250 Sec. 4.2.1: a DoQ query carries Message ID 0.
         _, _, host, port, domain, source, expected_ip = sys.argv[:7]
         query = build_query(domain)
         query = b"\x00\x00" + query[2:]
         answers = doq_exchange(host, int(port), [query], source=source)
-        validate(answers[0], expected_ip)
+        validate(answers[0], expected_ip, qid=0)
         print("OK")
     elif cmd == "doqnodata":
         # Cross-family pi.hole over DoQ: with the connected-address hint conveyed,
@@ -1162,7 +1510,7 @@ def main():
         if len(answers) != int(count):
             sys.exit("DoQ: got %d/%s answers" % (len(answers), count))
         for a in answers:
-            validate(a, expected_ip)
+            validate(a, expected_ip, qid=0)
         print("OK")
     elif cmd == "doqgarbage":
         # A framed but non-DNS message must not wedge the listener.
