@@ -797,8 +797,9 @@ static int prepare_query_log(struct ftl_conn *api, const struct qlog_request *re
 
 // Wide ranges hold millions of queries but only a few thousand distinct names,
 // the bitmaps tell which IDs exist without joining the names (34 KiB)
+#define QLOG_DOMAIN_IDS 262144
 struct qlog_ids {
-	uint8_t domains[32768];
+	uint8_t domains[QLOG_DOMAIN_IDS / 8];
 	uint8_t clients[2048];
 };
 
@@ -867,6 +868,68 @@ static bool prepare_qlog_ids(sqlite3 *db)
 	// SQLite frees ids even when the registration fails
 	return sqlite3_create_function_v2(db, "qlog_known", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY,
 	                                  ids, qlog_known, NULL, NULL, sqlite3_free) == SQLITE_OK;
+}
+
+// Sorting a wide range by domain compares each domain's position in the name
+// order instead of the names themselves
+struct domain_order {
+	unsigned int size;
+	uint32_t rank[];
+};
+
+static void qlog_domain_rank(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+	(void)argc;
+	const struct domain_order *order = sqlite3_user_data(ctx);
+	// Apply numeric affinity first, a legacy text key may use an exponent
+	if(sqlite3_value_type(argv[0]) == SQLITE_TEXT)
+		sqlite3_value_numeric_type(argv[0]);
+	const uint64_t id = sqlite3_value_int64(argv[0]);
+	if(id < order->size)
+		sqlite3_result_int(ctx, (int)order->rank[id]);
+	else
+		sqlite3_result_null(ctx);
+}
+
+// Only called after prepare_qlog_ids() has checked all domain IDs
+static bool prepare_domain_order(sqlite3 *db)
+{
+	sqlite3_stmt *stmt = NULL;
+	if(sqlite3_prepare_v2(db, "SELECT MAX(id) FROM domain_by_id", -1, &stmt, NULL) != SQLITE_OK)
+		return false;
+	const sqlite3_int64 max_id = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : -1;
+	sqlite3_finalize(stmt);
+	if(max_id < 0 || max_id >= QLOG_DOMAIN_IDS)
+		return false;
+
+	const unsigned int size = (unsigned int)max_id + 1;
+	struct domain_order *order = sqlite3_malloc64(sizeof(*order) + size * sizeof(*order->rank));
+	if(order == NULL)
+		return false;
+	order->size = size;
+	memset(order->rank, 0, size * sizeof(*order->rank));
+
+	// The unique index on domain gives the same order as d.domain
+	int rc = sqlite3_prepare_v2(db, "SELECT id FROM domain_by_id ORDER BY domain", -1, &stmt, NULL);
+	if(rc == SQLITE_OK)
+	{
+		unsigned int rank = 0;
+		while((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+		{
+			const sqlite3_int64 id = sqlite3_column_int64(stmt, 0);
+			if(id >= 0 && (uint64_t)id < size)
+				order->rank[id] = rank++;
+		}
+		sqlite3_finalize(stmt);
+	}
+	if(rc != SQLITE_DONE)
+	{
+		sqlite3_free(order);
+		return false;
+	}
+
+	return sqlite3_create_function_v2(db, "qlog_domain_rank", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+	                                  order, qlog_domain_rank, NULL, NULL, sqlite3_free) == SQLITE_OK;
 }
 
 static void add_client_filters(const struct qlog_request *req, char *filters, bool *where)
@@ -1099,9 +1162,14 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		// Sort the IDs with only the name the order needs, then look up
 		// the details of the page. The page drives the outer loop so ties
 		// keep their order
-		const char *lookup = "";
+		const char *lookup = "", *key = column;
 		if(req->sort == QLOG_SORT_DOMAIN)
-			lookup = JOIN_DOMAINS;
+		{
+			if(prepare_domain_order(db))
+				key = "qlog_domain_rank(q.domain)";
+			else
+				lookup = JOIN_DOMAINS;
+		}
 		else if(req->sort == QLOG_SORT_CLIENT_IP || req->sort == QLOG_SORT_CLIENT_NAME)
 			lookup = JOIN_CLIENTS;
 		else if(req->sort == QLOG_SORT_UPSTREAM)
@@ -1110,7 +1178,7 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		         QUERYSTR " FROM (SELECT q.id FROM query_storage q%s%s%s"
 		         " ORDER BY %s %s%s) page CROSS JOIN query_storage q ON q.id = page.id"
 		         JOIN_CLIENTS JOIN_DOMAINS JOIN_FORWARD JOIN_INFO " ORDER BY %s %s",
-		         lookup, filters, known, column, direction, limit, column, direction);
+		         lookup, filters, known, key, direction, limit, column, direction);
 	}
 	else
 		snprintf(querystr, sizeof(querystr), QUERYSTR QUERY_FROM JOIN_FORWARD JOIN_INFO "%s%s ORDER BY %s %s%s",
