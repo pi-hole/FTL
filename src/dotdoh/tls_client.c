@@ -955,9 +955,15 @@ static struct tls_conn *borrow(struct tls_pool *p, uint64_t deadline, bool *reus
 			if(c->in_use || !c->connected)
 				continue;
 			const uint64_t idle_age = now > c->last_used_ms ? now - c->last_used_ms : 0;
-			if(idle_age > p->idle_est_ms)
+			const bool expired = idle_age > p->idle_est_ms;
+			// Skip sockets the server already closed, so that several of them
+			// cannot use up both exchange attempts. POLLIN may be a TLS ticket
+			struct pollfd pfd = { .fd = c->fd, .events = POLLRDHUP };
+			if(expired || poll(&pfd, 1, 0) > 0)
 			{
 				// Almost certainly closed by the server - reap and resume.
+				if(!expired)
+					adapt_idle(p, idle_age, false);
 				p->stats.conns_reaped_idle++;
 				retire_slot(p, i);
 				if(free_slot < 0)

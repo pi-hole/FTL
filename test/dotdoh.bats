@@ -255,6 +255,23 @@ teardown_file() {
 # back the answer. Going via dnsmasq instead would only add a trivial plaintext
 # UDP hop and, worse, .ftl is pinned to the plaintext recursor by a server=/ftl/
 # rule in 01-pihole-tests.conf, so it would never traverse the proxy at all.
+@test "dotdoh-client: the first query after two pooled TLS connections close succeeds" {
+  # The shim answers both queries together and closes both connections.
+  # A single subsequent question must work without a client retry.
+  local at first second
+  at=$(proxy_at 1)
+  dig +tries=1 +time=8 $at pool-close.ftl >/dev/null &
+  first=$!
+  dig +tries=1 +time=8 $at pool-close.ftl >/dev/null &
+  second=$!
+  wait "$first"
+  wait "$second"
+
+  run dig +short +tries=1 +time=5 $at a.ftl
+  assert_success
+  assert_output --partial "192.168.1.1"
+}
+
 @test "dotdoh-client: a query resolves through the DoT proxy path" {
   run bash -c "dig +short +tries=1 +time=5 $(proxy_at 1) a.ftl"
   assert_output --partial "192.168.1.1"
