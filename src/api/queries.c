@@ -951,20 +951,30 @@ static void add_domain_filters(const struct qlog_request *req, char *filters, bo
 		add_querystr_string(filters, "d.domain LIKE", ":domain_search ESCAPE '\\'", where);
 }
 
-// Match the names in the small dictionary instead of once per stored query.
-// No match ends the request, one becomes an ID comparison. Several client IDs
-// (an IP seen under several names) become a subquery
-static int filter_query_ids(struct ftl_conn *api, const struct qlog_request *req, sqlite3 *db,
-                            const bool client, char *filters, bool *where, bool *empty, bool *single)
+static void add_upstream_filter(const struct qlog_request *req, char *filters, bool *where)
 {
+	if(req->upstream == QLOG_UPSTREAM_NAME)
+		add_querystr_string(filters, req->upstream_like ? "f.forward LIKE" : "f.forward=", ":upstream", where);
+}
+
+enum qlog_dict { QLOG_DICT_CLIENT, QLOG_DICT_DOMAIN, QLOG_DICT_UPSTREAM };
+
+// Match the names in the small dictionary instead of once per stored query.
+// No match ends the request, one becomes an ID comparison. Several client or
+// upstream IDs (an IP seen under several names, a wildcard) become a subquery
+static int filter_query_ids(struct ftl_conn *api, const struct qlog_request *req, sqlite3 *db,
+                            const enum qlog_dict dict, char *filters, bool *where, bool *empty, bool *single)
+{
+	static const struct { const char *table, *column; void (*add)(const struct qlog_request *, char *, bool *); } dicts[] = {
+		[QLOG_DICT_CLIENT] = { "client_by_id c", "q.client", add_client_filters },
+		[QLOG_DICT_DOMAIN] = { "domain_by_id d", "q.domain", add_domain_filters },
+		[QLOG_DICT_UPSTREAM] = { "forward_by_id f", "q.forward", add_upstream_filter },
+	};
 	// One byte more for the closing parenthesis of IN below
-	char sql[QUERYSTRBUFFERLEN + 1];
-	snprintf(sql, sizeof(sql), "SELECT id FROM %s", client ? "client_by_id c" : "domain_by_id d");
+	char sql[QUERYSTRBUFFERLEN + 1], column[16];
+	snprintf(sql, sizeof(sql), "SELECT id FROM %s", dicts[dict].table);
 	bool predicate = false;
-	if(client)
-		add_client_filters(req, sql, &predicate);
-	else
-		add_domain_filters(req, sql, &predicate);
+	dicts[dict].add(req, sql, &predicate);
 
 	sqlite3_stmt *stmt = NULL;
 	const int ret = prepare_query_log(api, req, db, sql, 0.0, 0.0, &stmt);
@@ -983,15 +993,17 @@ static int filter_query_ids(struct ftl_conn *api, const struct qlog_request *req
 			// CAST keeps the integer affinity of q.client = c.id for legacy rows
 			char value[64];
 			snprintf(value, sizeof(value), "CAST(%lld AS INTEGER)", (long long)id);
-			add_querystr_string(filters, client ? "q.client=" : "q.domain=", value, where);
+			snprintf(column, sizeof(column), "%s=", dicts[dict].column);
+			add_querystr_string(filters, column, value, where);
 			*single = true;
 		}
-		else if(rc == SQLITE_ROW && client)
+		else if(rc == SQLITE_ROW && dict != QLOG_DICT_DOMAIN)
 		{
 			const size_t len = strlen(sql);
 			sql[len] = ')';
 			sql[len + 1] = '\0';
-			add_querystr_string(filters, "q.client IN (", sql, where);
+			snprintf(column, sizeof(column), "%s IN (", dicts[dict].column);
+			add_querystr_string(filters, column, sql, where);
 			*single = true;
 		}
 	}
@@ -1029,8 +1041,6 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		add_querystr_string(filters, "q.status IN ", get_cached_statuslist(), &where);
 	else if(req->upstream == QLOG_UPSTREAM_PERMITTED)
 		add_querystr_string(filters, "q.status IN ", get_permitted_statuslist(), &where);
-	else if(req->upstream == QLOG_UPSTREAM_NAME)
-		add_querystr_string(filters, req->upstream_like ? "f.forward LIKE" : "f.forward=", ":upstream", &where);
 	if(req->cursor_set)
 		add_querystr_string(filters, "q.id<=", ":cursor", &where);
 	// Unmapped query types are stored as 100 + the DNS type, so OTHER
@@ -1073,8 +1083,9 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 	const bool client_ids = resolve_ids &&
 	                        (req->has_client_ip || req->has_client_name || req->has_client_search);
 	const bool domain_ids = resolve_ids && (req->domain_like || req->has_domain_search);
-	bool client_done = false, domain_done = false;
-	if(client_ids || domain_ids)
+	const bool upstream_ids = resolve_ids && req->upstream == QLOG_UPSTREAM_NAME;
+	bool client_done = false, domain_done = false, upstream_done = false;
+	if(client_ids || domain_ids || upstream_ids)
 	{
 		const int begin = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
 		if(begin != SQLITE_OK)
@@ -1085,10 +1096,12 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		}
 		bool empty = false;
 		int ret = 0;
-		if(client_ids)
-			ret = filter_query_ids(api, req, db, true, filters, &where, &empty, &client_done);
+		if(upstream_ids)
+			ret = filter_query_ids(api, req, db, QLOG_DICT_UPSTREAM, filters, &where, &empty, &upstream_done);
+		if(client_ids && ret == 0 && !empty)
+			ret = filter_query_ids(api, req, db, QLOG_DICT_CLIENT, filters, &where, &empty, &client_done);
 		if(domain_ids && ret == 0 && !empty)
-			ret = filter_query_ids(api, req, db, false, filters, &where, &empty, &domain_done);
+			ret = filter_query_ids(api, req, db, QLOG_DICT_DOMAIN, filters, &where, &empty, &domain_done);
 		if(ret != 0 || empty)
 		{
 			dbclose(&db);
@@ -1100,11 +1113,14 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		add_client_filters(req, filters, &where);
 	if(!domain_done)
 		add_domain_filters(req, filters, &where);
+	if(!upstream_done)
+		add_upstream_filter(req, filters, &where);
+	const bool join_forward = req->upstream == QLOG_UPSTREAM_NAME && !upstream_done;
 
 	const bool use_ids = req->disk && wide_range && (count_in_sql || limited_sort) &&
 	                     !req->has_domain && !req->has_domain_search &&
 	                     !req->has_client_ip && !req->has_client_name && !req->has_client_search &&
-	                     req->upstream != QLOG_UPSTREAM_NAME && prepare_qlog_ids(db);
+	                     !join_forward && prepare_qlog_ids(db);
 	const char *known = use_ids ? (where ? " AND" QLOG_KNOWN : " WHERE" QLOG_KNOWN) : "";
 	char querystr[QUERYSTRBUFFERLEN + 1024], bounds[96] = { 0 };
 	sqlite3_stmt *count_stmt = NULL, *read_stmt = NULL;
@@ -1117,7 +1133,7 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		snprintf(querystr, sizeof(querystr), "SELECT COUNT(*)%s%s%s%s%s",
 		         req->sort == QLOG_SORT_ID ? ",MIN(q.id),MAX(q.id)" : "",
 		         use_ids ? " FROM query_storage q" : client_done ? " FROM query_storage q" JOIN_DOMAINS : QUERY_FROM,
-		         req->upstream == QLOG_UPSTREAM_NAME ? JOIN_FORWARD : "", filters, known);
+		         join_forward ? JOIN_FORWARD : "", filters, known);
 		const int ret = prepare_query_log(api, req, db, querystr, window_from, window_until, &count_stmt);
 		if(ret != 0)
 		{

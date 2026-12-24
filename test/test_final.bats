@@ -2316,6 +2316,15 @@ sessions_stop_ftl() {
   conflict=$(curl -fsS "${url}&client_name=old&domain=last.*" | jq -c '[.recordsFiltered,.queries]')
   sorted_ip=$(curl -fsS "${one_ip}&${by_status}" | jq -c '[.recordsFiltered,.queries[].domain]')
   absent_domain=$(curl -fsS "${url}&domain=absent.*" | jq -c '[.recordsFiltered,.queries]')
+  # Both upstreams also have orphaned queries. Count only the valid rows,
+  # also when sorting and paging a wildcard search.
+  ./pihole-FTL sqlite3 "${db}" ".timeout 5000" "
+    INSERT INTO forward_by_id VALUES (-23,'192.0.2.53#53'),(-24,'192.0.2.54#53');
+    UPDATE query_storage SET forward=-24 WHERE domain IN (262143,262144);"
+  server=$(curl -fsS "${url}&upstream=192.0.2.53%2353" | jq -c '[.recordsFiltered,.queries[].domain]')
+  servers=$(curl -fsS "${all_rows}&upstream=192.0.2.*&${by_text}=upstream&start=1" | jq -c '[.recordsFiltered,.queries[].upstream]')
+  pair=$(curl -fsS "${one_ip}&upstream=*54%2353&domain=first.*" | jq -c '[.recordsFiltered,.queries[].client.name]')
+  no_server=$(curl -fsS "${url}&upstream=missing*" | jq -c '[.recordsFiltered,.queries]')
   kill "$(cat /run/pihole-FTL.pid)"
   run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
   assert_success
@@ -2337,4 +2346,8 @@ sessions_stop_ftl() {
   assert_equal "${conflict}" '[0,[]]'
   assert_equal "${sorted_ip}" '[2,"first.ftl"]'
   assert_equal "${absent_domain}" '[0,[]]'
+  assert_equal "${server}" '[1,"last.ftl"]'
+  assert_equal "${servers}" '[2,"192.0.2.54#53"]'
+  assert_equal "${pair}" '[1,"old"]'
+  assert_equal "${no_server}" '[0,[]]'
 }
