@@ -22,6 +22,8 @@
 
 #include "FTL.h"
 #include "log.h"
+// killed
+#include "signals.h"
 #include "tls_client.h"
 
 #ifdef HAVE_TLS
@@ -230,6 +232,22 @@ void tls_client_global_free(void)
 	g_ready = false;
 }
 
+// Closing the proxy listeners does not wake a worker waiting on its upstream,
+// so check for shutdown at least once a second until the deadline
+static bool wait_for_socket(struct pollfd *pfd, const uint64_t deadline)
+{
+	while(!killed)
+	{
+		const int left = ms_left(deadline, 1000);
+		if(left == 0)
+			return false;
+		const int ready = poll(pfd, 1, left);
+		if(ready != 0)
+			return ready == 1;
+	}
+	return false;
+}
+
 // Bounded, non-blocking TCP connect returning a connected socket in *out_fd. A
 // blocking connect() has no timeout, so a black-holed upstream would pin the
 // worker for the kernel's full SYN timeout (~2 min); connect non-blocking and
@@ -252,7 +270,7 @@ static int net_connect_timeout(int *out_fd, const char *host,
 	const uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
 
 	int ret = -1;
-	for(struct addrinfo *cur = res; cur != NULL; cur = cur->ai_next)
+	for(struct addrinfo *cur = res; !killed && cur != NULL; cur = cur->ai_next)
 	{
 		// SOCK_CLOEXEC so a connected upstream socket is not inherited across
 		// FTL's execvp() self-restart.
@@ -278,7 +296,7 @@ static int net_connect_timeout(int *out_fd, const char *host,
 		int soerr = 0;
 		socklen_t sl = sizeof(soerr);
 		if((connect(fd, cur->ai_addr, cur->ai_addrlen) == 0 || errno == EINPROGRESS) &&
-		   poll(&pfd, 1, ms_left(deadline, timeout_ms)) == 1 && (pfd.revents & POLLOUT) &&
+		   wait_for_socket(&pfd, deadline) && (pfd.revents & POLLOUT) &&
 		   getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0)
 		{
 			// Leave the socket non-blocking: the handshake and exchange are driven
@@ -302,12 +320,9 @@ static int net_connect_timeout(int *out_fd, const char *host,
 // Returns false on timeout, deadline reached, or poll error (all fail-closed).
 static bool ssl_io_wait(int fd, int ssl_err, uint64_t deadline)
 {
-	const uint64_t now = now_ms();
-	if(now >= deadline)
-		return false;
 	struct pollfd pfd = { .fd = fd,
 	                      .events = (ssl_err == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN };
-	return poll(&pfd, 1, (int)(deadline - now)) == 1;
+	return wait_for_socket(&pfd, deadline);
 }
 
 // Free the OpenSSL/socket objects of a connection that is being discarded. Does
@@ -361,7 +376,8 @@ static bool conn_connect(struct tls_pool *p, struct tls_conn *c,
 	if(net_connect_timeout(&c->fd, u->connect_host, portstr,
 	                       ms_left(deadline, TLS_CONNECT_TIMEOUT_MS)) != 0)
 	{
-		log_warn("dotdoh: connect to %s#%d failed", u->connect_host, u->port);
+		if(!killed)
+			log_warn("dotdoh: connect to %s#%d failed", u->connect_host, u->port);
 		goto fail;
 	}
 
@@ -435,8 +451,9 @@ static bool conn_connect(struct tls_pool *p, struct tls_conn *c,
 		}
 		if(!ssl_io_wait(c->fd, err, deadline))
 		{
-			log_warn("dotdoh: TLS handshake with %s (%s#%d) timed out",
-			         u->verify_name, u->connect_host, u->port);
+			if(!killed)
+				log_warn("dotdoh: TLS handshake with %s (%s#%d) timed out",
+				         u->verify_name, u->connect_host, u->port);
 			goto fail;
 		}
 	}
@@ -916,6 +933,14 @@ static struct tls_conn *borrow(struct tls_pool *p, uint64_t deadline, bool *reus
 	pthread_mutex_lock(&p->lock);
 	for(;;)
 	{
+		if(killed)
+		{
+			// A worker returning a slot wakes just one waiter. Release
+			// any others before leaving the pool on shutdown.
+			pthread_cond_broadcast(&p->cond);
+			pthread_mutex_unlock(&p->lock);
+			return NULL;
+		}
 		int free_slot = -1;
 		const uint64_t now = now_ms();
 		for(int i = 0; i < p->max; i++)
@@ -1063,7 +1088,7 @@ ssize_t tls_pool_exchange(struct tls_pool *p, const uint8_t *query, size_t qlen,
 	// the upstream closed while idle is rebuilt once; a second failure fails closed.
 	const uint64_t deadline = now_ms() + TLS_EXCHANGE_TIMEOUT_MS;
 
-	for(int attempt = 0; attempt < 2; attempt++)
+	for(int attempt = 0; !killed && attempt < 2; attempt++)
 	{
 		bool reused = false;
 		struct tls_conn *c = borrow(p, deadline, &reused);

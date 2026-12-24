@@ -2314,3 +2314,59 @@ sessions_stop_ftl() {
   assert_equal "${all_sorted}" '["last.ftl"]'
   assert_equal "${all_blocked}" '[1,"last.ftl"]'
 }
+
+@test "A silent encrypted upstream does not hold up FTL shutdown" {
+  [ "${CI_ARCH}" != "linux/riscv64" ] || skip "Encrypted DNS is too slow under emulation"
+  # Wait for the first handshake bytes on each transport. Keep every socket
+  # open without answering until FTL exits, so nothing else wakes its workers.
+  cp -p /etc/pihole/pihole.toml /tmp/pihole.toml.stop
+  run python3 -c '
+import os, re, socket, struct, subprocess, time
+from pathlib import Path
+servers, uris = [], []
+for scheme in ("tls", "https", "doq", "h3"):
+    udp = scheme in ("doq", "h3")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    if not udp:
+        s.listen()
+    s.settimeout(8)
+    servers.append(s)
+    path = "/dns-query" if scheme in ("https", "h3") else ""
+    uris.append(f"{scheme}://pi.hole@127.0.0.1#{s.getsockname()[1]}{path}")
+os.environ.update(FTLCONF_dns_upstreams=";".join(uris), FTLCONF_database_DBimport="false",
+                  FTLCONF_dns_upstreamCA=str(Path("test/test_ca.crt").resolve()))
+log = open("/var/log/pihole/FTL.log")
+log.seek(0, 2)
+p = subprocess.Popen(["/home/pihole/pihole-FTL", "no-daemon"], user="pihole", group="pihole",
+                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+try:
+    text = ""
+    for _ in range(300):
+        text += log.read()
+        proxies = re.findall(r"armed on (127\.[.0-9]+)#(\d+)\n", text)
+        if len(proxies) == len(servers):
+            break
+        time.sleep(0.05)
+    assert len(proxies) == len(servers)
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    query = struct.pack("!6H", 42, 256, 1, 0, 0, 0) + b"\x01a\x03ftl\0\0\1\0\1"
+    for host, port in proxies:
+        client.sendto(query, (host, int(port)))
+    peers = [s.accept()[0] if s.type == socket.SOCK_STREAM else s for s in servers]
+    for peer in peers:
+        peer.settimeout(8)
+        assert peer.recv(4096)
+    start = time.monotonic()
+    p.terminate()
+    assert p.wait(timeout=20) == 0
+    elapsed = time.monotonic() - start
+    assert elapsed < 7, elapsed
+finally:
+    if p.poll() is None:
+        p.kill()
+        p.wait()
+'
+  mv /tmp/pihole.toml.stop /etc/pihole/pihole.toml
+  assert_success
+}
