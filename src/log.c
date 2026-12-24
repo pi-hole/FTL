@@ -64,6 +64,8 @@ static int dnsmasq_syslog_fd = -1;
 struct log_batch {
 	char *buf;
 	size_t used;
+	// Lines from here on were queued after a SIGUSR2, SIZE_MAX if none
+	size_t reopen_at;
 	unsigned int nwarn;
 	struct {
 		size_t off;
@@ -128,6 +130,7 @@ static void log_atfork_child(void)
 	// child writes its own lines directly once the parent's are written
 	log_queue.running = false;
 	log_queue.cur->used = 0;
+	log_queue.cur->reopen_at = SIZE_MAX;
 	log_queue.cur->nwarn = 0;
 	log_queue.fork_wait = log_queue.queued;
 	log_queue.fork_waiting = log_done != NULL;
@@ -606,6 +609,9 @@ static bool queue_dnsmasq_log(const char *line, const size_t len, const size_t m
 	}
 
 	struct log_batch *cur = log_queue.cur;
+	// The first line after logrotate's SIGUSR2 starts the new file
+	if(dnsmasq_log.reopen_needed && cur->reopen_at == SIZE_MAX)
+		cur->reopen_at = cur->used;
 	if(warn && cur->nwarn < LOG_QUEUE_WARN)
 	{
 		cur->warn[cur->nwarn].off = cur->used + msg_off;
@@ -717,20 +723,33 @@ static void log_queue_wait(const long ms)
 	pthread_cond_timedwait(&log_queue.wake, &log_queue.lock, &ts);
 }
 
-// Write a batch to pihole.log through a duplicate of its fd, so the log lock
-// is not held during the write and a reopen cannot close the fd meanwhile
-static bool write_log_batch(const struct log_batch *batch)
+// Write to pihole.log through a duplicate of its fd, so the log lock is not
+// held during the write and a reopen cannot close the fd meanwhile
+static bool write_log_part(const char *buf, const size_t len, const bool reopen)
 {
+	if(len == 0)
+		return true;
+
 	pthread_mutex_lock(&dnsmasq_log.lock);
-	reopen_log_fd(&dnsmasq_log);
+	if(reopen || dnsmasq_log.fd == -1)
+		reopen_log_fd(&dnsmasq_log);
 	const int fd = dnsmasq_log.fd == -1 ? -1 : fcntl(dnsmasq_log.fd, F_DUPFD_CLOEXEC, 0);
 	pthread_mutex_unlock(&dnsmasq_log.lock);
 	if(fd == -1)
 		return false;
 
-	const bool written = write_all(fd, batch->buf, batch->used);
+	const bool written = write_all(fd, buf, len);
 	close(fd);
 	return written;
+}
+
+// Lines queued before logrotate's SIGUSR2 still go to the rotated file
+static bool write_log_batch(const struct log_batch *batch)
+{
+	const size_t split = batch->reopen_at < batch->used ? batch->reopen_at : batch->used;
+	const bool before = write_log_part(batch->buf, split, false);
+	const bool after = write_log_part(batch->buf + split, batch->used - split, true);
+	return before && after;
 }
 
 // Write out the lines queued for pihole.log until FTL shuts down, also those
@@ -779,6 +798,7 @@ void *dnsmasq_log_thread(void *val)
 	log_batches[1].buf = back;
 	log_queue.cur = &log_batches[0];
 	log_queue.cur->used = 0;
+	log_queue.cur->reopen_at = SIZE_MAX;
 	log_queue.cur->nwarn = 0;
 	log_queue.running = true;
 	while(true)
@@ -805,6 +825,7 @@ void *dnsmasq_log_thread(void *val)
 		const unsigned int generation = log_queue_generation;
 		log_queue.cur = batch == &log_batches[0] ? &log_batches[1] : &log_batches[0];
 		log_queue.cur->used = 0;
+		log_queue.cur->reopen_at = SIZE_MAX;
 		log_queue.cur->nwarn = 0;
 		log_queue.hurry = false;
 		pthread_cond_broadcast(&log_queue.space);
@@ -1473,6 +1494,7 @@ bool flush_dnsmasq_log(void)
 	if(log_done != NULL)
 		atomic_fetch_add(log_done, log_queue.cur->used);
 	log_queue.cur->used = 0;
+	log_queue.cur->reopen_at = SIZE_MAX;
 	log_queue.cur->nwarn = 0;
 	log_queue_generation++;
 	pthread_cond_broadcast(&log_queue.space);

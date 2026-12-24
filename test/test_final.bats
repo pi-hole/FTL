@@ -2439,3 +2439,32 @@ sessions_stop_ftl() {
   assert_equal "${all_sorted}" '["last.ftl"]'
   assert_equal "${all_blocked}" '[1,"last.ftl"]'
 }
+
+@test "pihole.log lines logged before a rotation stay in the rotated file" {
+  log=/var/log/pihole/rotation-test.log
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  run su pihole -s /bin/sh -c "FTLCONF_files_log_dnsmasq=${log} /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  pid=$(cat /run/pihole-FTL.pid)
+  dig +short +tries=1 +time=2 @127.0.0.1 a.ftl A >/dev/null
+  mv "${log}" "${log}.old"
+  kill -USR2 "${pid}"
+  # The first parent write after SIGUSR2 must reopen the log before a
+  # TCP child inherits the descriptor.
+  dig +short +tries=1 +time=2 @127.0.0.1 gravity.ftl A >/dev/null
+  dig +tcp +short +tries=1 +time=2 @127.0.0.1 gravity.ftl A >/dev/null
+  dig +short +tries=1 +time=2 @127.0.0.1 gravity.ftl A >/dev/null
+  kill "${pid}"
+  run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  run grep -Fc 'query[A] a.ftl from ' "${log}.old"
+  assert_output '1'
+  run grep -Fc 'query[A] gravity.ftl from ' "${log}.old"
+  assert_output '0'
+  run grep -Fc 'query[A] a.ftl from ' "${log}"
+  assert_output '0'
+  run grep -Fc 'query[A] gravity.ftl from ' "${log}"
+  assert_output '3'
+}
