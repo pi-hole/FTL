@@ -1707,7 +1707,7 @@ void cluster_lists_accounted(const double written)
 
 void cluster_state_load(struct cluster_sync_state *state)
 {
-	bool generated_id = false;
+	bool generated_id = false, dropped_pin = false;
 	// Zero unless the file carries them in the form written below. A file
 	// that does not is one this node cannot compare against, and what it
 	// holds now becomes the baseline instead
@@ -1778,10 +1778,18 @@ void cluster_state_load(struct cluster_sync_state *state)
 				const int i = cluster_item_index(key);
 				if(i < 0)
 					continue;
+				// The version of an item pinned through the environment belongs
+				// to an older value, as does one saved with a zero fingerprint
+				const uint64_t value = strtoull(hash, NULL, 16);
+				if(value == 0 || config_env_pinned(get_conf_item(&config, i)))
+				{
+					dropped_pin = true;
+					continue;
+				}
 				pthread_mutex_lock(&item_changed_lock);
 				item_changed[i] = isfinite(when) && when > 0.0 ? fmin(when, double_time()) : 0.0;
 				pthread_mutex_unlock(&item_changed_lock);
-				stored_items[i] = strtoull(hash, NULL, 16);
+				stored_items[i] = value;
 				stored_any = true;
 			}
 			else if(sscanf(line, "version %63s", built) == 1)
@@ -1904,7 +1912,10 @@ void cluster_state_load(struct cluster_sync_state *state)
 	// leaving the old one in the file would refuse the comparison at every
 	// start from now on, and an edit made while this node was down would
 	// never be noticed again
-	if(generated_id || !same_build)
+	//
+	// ...and once a pinned item's version was dropped, which must be gone
+	// from the file before the override is removed
+	if(generated_id || !same_build || dropped_pin)
 		cluster_state_save(state);
 
 	state_loaded = true;

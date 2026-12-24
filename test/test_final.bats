@@ -2294,3 +2294,29 @@ finally:
   mv /tmp/pihole.toml.stop-poll /etc/pihole/pihole.toml
   assert_success
 }
+
+@test "An environment override retires only that setting's cluster version" {
+  # The suite pins this setting in test/run.sh. It is the unpinned control here.
+  unset FTLCONF_MISC_CHECK_SHMEM
+  state=/etc/pihole/cluster.state
+  cp -p /etc/pihole/pihole.toml /tmp/pihole.toml.pin
+  if [[ -f "$state" ]]; then mv "$state" /tmp/cluster.state.pin; fi
+  # The disk setting is pinned now. The load setting was saved while
+  # pinned by an older build. The shared memory setting is unchanged.
+  printf 'version previous\nitem misc.check.disk 11 1234\nitem misc.check.load 12 0\nitem misc.check.shmem 13 5678\n' > "$state"
+  chown pihole:pihole "$state"
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  su pihole -s /bin/sh -c "FTLCONF_cluster_enabled=true FTLCONF_cluster_sync_credentials=false FTLCONF_cluster_members='http://127.0.0.1:9;http://127.0.0.1:10' FTLCONF_misc_check_disk=73 FTLCONF_database_DBimport=false /home/pihole/pihole-FTL" || true
+  run ./pihole-FTL wait-for 'cluster: this node is "' "$log" 30 "$pos"
+  started=$status
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  versions=$(awk '$1 == "item" && $2 ~ /^misc[.]check[.]/ && $3 > 0 {print $2, $3}' "$state")
+  mv /tmp/pihole.toml.pin /etc/pihole/pihole.toml
+  rm -f "$state"
+  if [[ -f /tmp/cluster.state.pin ]]; then mv /tmp/cluster.state.pin "$state"; fi
+  assert_success
+  assert_equal "$started" 0
+  assert_equal "$versions" "misc.check.shmem 13"
+}

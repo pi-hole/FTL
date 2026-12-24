@@ -903,13 +903,18 @@ static void poll_peer(struct cluster_peer *peer)
 	peer->accepts_credentials = cJSON_IsTrue(cJSON_GetObjectItem(theirconf, "accepts_credentials"));
 	peer->wants_credentials = cJSON_IsTrue(cJSON_GetObjectItem(theirconf, "wants_credentials"));
 	const cJSON *theirpinned = cJSON_GetObjectItem(theirconf, "pinned");
-	strncpy(peer->pinned, cJSON_IsString(theirpinned) ? theirpinned->valuestring : "",
-	        sizeof(peer->pinned) - 1);
-	peer->pinned[sizeof(peer->pinned) - 1] = '\0';
 	const cJSON *theirpinnedcreds = cJSON_GetObjectItem(theirconf, "pinned_credentials");
-	strncpy(peer->pinned_credentials,
-	        cJSON_IsString(theirpinnedcreds) ? theirpinnedcreds->valuestring : "",
-	        sizeof(peer->pinned_credentials) - 1);
+	const char *pinned = cJSON_IsString(theirpinned) ? theirpinned->valuestring : "";
+	const char *pinned_creds = cJSON_IsString(theirpinnedcreds) ? theirpinnedcreds->valuestring : "";
+	// Forget the last push once the peer moved on or its overrides changed:
+	// dropping one that equals the default leaves its fingerprint as it was
+	if(strcmp(peer->confhash, peer->pushed_confhash) != 0 ||
+	   strncmp(peer->pinned, pinned, sizeof(peer->pinned) - 1) != 0 ||
+	   strncmp(peer->pinned_credentials, pinned_creds, sizeof(peer->pinned_credentials) - 1) != 0)
+		peer->pushed_confhash[0] = '\0';
+	strncpy(peer->pinned, pinned, sizeof(peer->pinned) - 1);
+	peer->pinned[sizeof(peer->pinned) - 1] = '\0';
+	strncpy(peer->pinned_credentials, pinned_creds, sizeof(peer->pinned_credentials) - 1);
 	peer->pinned_credentials[sizeof(peer->pinned_credentials) - 1] = '\0';
 	const cJSON *theirlists = cJSON_GetObjectItem(sync, "gravity");
 	read_domain(theirlists, peer->gravityhash, &peer->gravity_changed);
