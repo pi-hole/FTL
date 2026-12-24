@@ -114,7 +114,17 @@ uint8_t *dotdoh_thread_buf(uint8_t **slot, size_t size);
 size_t FTL_dnsmasq_query_max(void) __attribute__((pure));
 size_t FTL_dnsmasq_udp_query_max(void) __attribute__((pure));
 
-// UDP handoff of the DoT and DoQ reactors, answered from dnsmasq's main cache. A
+// Bound on a blocking loopback exchange, so a slow dnsmasq child cannot pin a
+// webserver worker (and a concurrency slot) for its full 300 s lifetime.
+// dnsmasq waits up to 10 s for one upstream exchange, allow a little more so
+// its answer arrives before we give up. Failover to another server or DNSSEC
+// validation over TCP can still take longer than this
+#define LOOPBACK_IO_TIMEOUT_S 12
+
+// Blocking TCP fallback for a framed, client-attributed DNS query.
+ssize_t dotdoh_tcp_exchange(const uint8_t *framed, size_t flen, uint8_t *answer, size_t answer_sz);
+
+// UDP handoff for DoT, DoQ and HTTP/2, answered from dnsmasq's main cache. A
 // socket whose answer arrived goes back with dotdoh_udp_give(), any other one is
 // closed with dotdoh_fd_close(), the idle ones with dotdoh_udp_release()
 int dotdoh_udp_take(void);
