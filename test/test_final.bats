@@ -1661,6 +1661,33 @@ three.rename.ftl|new-rename.ftl"
   refute_output
 }
 
+@test "A slow first DoT address does not delay a working second address" {
+  first_start_ftl "FTLCONF_dns_upstreams='tls://pi.hole@localhost#8853' FTLCONF_dns_upstreamCA=$(pwd)/test/test_ca.crt"
+  run env PYTHONPATH=test python3 - <<'PY'
+import socket, sys
+from dotdoh_query import build_query, validate
+
+# The DoT shim listens on IPv4. Leave the IPv6 listener's single
+# queue slot occupied so a new connect stays pending.
+hosts = socket.getaddrinfo("localhost", 8853, 0, socket.SOCK_STREAM)
+if hosts[0][4][0] != "::1" or not any(h[4][0] == "127.0.0.1" for h in hosts):
+    sys.exit(77)
+with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener:
+    try:
+        listener.bind(("::1", 8853))
+    except OSError:
+        sys.exit(77)
+    listener.listen(0)
+    with socket.create_connection(("::1", 8853), timeout=2), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
+        dns.settimeout(3)
+        dns.sendto(build_query("a.ftl"), ("127.0.0.1", 5397))
+        validate(dns.recv(4096), "192.168.1.1")
+PY
+  first_start_stop
+  if [[ "$status" == 77 ]]; then skip "requires IPv6 loopback first on localhost"; fi
+  assert_success
+}
+
 @test "An encrypted upstream keeps its URI through the long-term database" {
   # An encrypted upstream is recorded by its dns.upstreams URI, which gives
   # the port after a '#' and can be longer than an IP address. A query sent
