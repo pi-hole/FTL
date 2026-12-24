@@ -376,7 +376,9 @@ static void poll_peer(struct cluster_peer *peer)
 	if(!cluster_http_json(peer, path, &json, err, sizeof(err),
 	                      signer, sizeof(signer)))
 	{
-		mark_unreachable(peer, err);
+		// Interrupting our own poll says nothing about the peer.
+		if(!stopping())
+			mark_unreachable(peer, err);
 		return;
 	}
 
@@ -3720,7 +3722,7 @@ static void cluster_round(void)
 		peers[i].relayed_vip_held = false;
 	}
 
-	for(unsigned int i = 0; i < num_peers; i++)
+	for(unsigned int i = 0; i < num_peers && !stopping(); i++)
 		poll_peer(&peers[i]);
 
 	// A TOTP code accepted on a peer is spent here too, so one code logs in

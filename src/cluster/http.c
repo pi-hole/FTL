@@ -10,6 +10,9 @@
 
 #include "FTL.h"
 #include "log.h"
+// killed, want_terminate
+#include "signals.h"
+#include "daemon.h"
 #include "config/config.h"
 // get_bound_https_port()
 #include "webserver/webserver.h"
@@ -278,6 +281,19 @@ static struct curl_slist *resolve_entry(struct cluster_peer *peer)
 	return curl_slist_append(list, entry);
 }
 
+// A status poll can outlive the shutdown grace period for the cluster
+// thread. Let libcurl unwind the transfer while the thread still owns it.
+static int stop_poll(void *data, curl_off_t dltotal, curl_off_t dlnow,
+                     curl_off_t ultotal, curl_off_t ulnow)
+{
+	(void)data;
+	(void)dltotal;
+	(void)dlnow;
+	(void)ultotal;
+	(void)ulnow;
+	return killed || want_terminate;
+}
+
 // Perform one request against a peer. postdata == NULL requests a GET
 static bool request(struct cluster_peer *peer, const char *method, const char *path,
                     const char *postdata, struct buffer *buf, long *code,
@@ -341,6 +357,13 @@ static bool request(struct cluster_peer *peer, const char *method, const char *p
 	curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
 	curl_easy_setopt(curl, CURLOPT_HEADERDATA, (void *)&answer);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout);
+	// Only poll_peer() asks for the signer of the status response.
+	// Leave pushes, enrollment and in-progress synchronization alone.
+	if(signer != NULL)
+	{
+		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, stop_poll);
+	}
 	// A peer that answers at a trickle would otherwise hold this thread for
 	// the whole budget, and the DHCP hand-over waits behind it
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 100L);
@@ -436,6 +459,12 @@ static bool request(struct cluster_peer *peer, const char *method, const char *p
 
 	if(rc != CURLE_OK)
 	{
+		if(asked_unpinned)
+			strncpy(peer->pin, previous_pin, sizeof(peer->pin) - 1);
+		snprintf(err, errlen, "%s", curl_easy_strerror(rc));
+		if(rc == CURLE_ABORTED_BY_CALLBACK)
+			return false;
+
 		// The address we had is not where this peer answers any more, so
 		// the next attempt asks the resolver again rather than insisting
 		if(strlen(peer->address) > 0)
@@ -450,9 +479,6 @@ static bool request(struct cluster_peer *peer, const char *method, const char *p
 			peer->hint[0] = '\0';
 		}
 
-		if(asked_unpinned)
-			strncpy(peer->pin, previous_pin, sizeof(peer->pin) - 1);
-		snprintf(err, errlen, "%s", curl_easy_strerror(rc));
 		return false;
 	}
 

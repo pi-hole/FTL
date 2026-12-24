@@ -2259,3 +2259,38 @@ sessions_stop_ftl() {
   [[ ${alive} == 0 ]]
   [[ ${results} =~ ^\ direct:300:[1-9][0-9]*\ inspect:300:[1-9][0-9]*$ ]]
 }
+
+@test "A stop during a cluster poll ends the round without forced thread cancellation" {
+  cp -p /etc/pihole/pihole.toml /tmp/pihole.toml.stop-poll
+  run python3 -c '
+import os, select, socket, subprocess
+peers = [socket.socket(), socket.socket()]
+for s in peers:
+    s.bind(("127.0.0.1", 0))
+    s.listen()
+    s.settimeout(15)
+urls = ["http://127.0.0.1:" + str(s.getsockname()[1]) for s in peers]
+os.environ.update(FTLCONF_cluster_enabled="true", FTLCONF_cluster_sync_credentials="false",
+                  FTLCONF_cluster_members=";".join(urls), FTLCONF_cluster_interval="50",
+                  FTLCONF_database_DBimport="false")
+log = open("/var/log/pihole/FTL.log")
+log.seek(0, 2)
+p = subprocess.Popen(["/home/pihole/pihole-FTL", "no-daemon"], user="pihole", group="pihole",
+                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+try:
+    # Let the first poll start but keep its answer outstanding.
+    first, _ = peers[0].accept()
+    first.settimeout(5)
+    assert first.makefile("rb").readline(128).startswith(b"GET /api/cluster/status")
+    p.terminate()
+    assert p.wait(timeout=20) == 0
+    assert "cluster: terminating" in log.read()
+    assert not select.select(peers[1:], [], [], 0)[0]
+finally:
+    if p.poll() is None:
+        p.kill()
+        p.wait()
+'
+  mv /tmp/pihole.toml.stop-poll /etc/pihole/pihole.toml
+  assert_success
+}
