@@ -1865,6 +1865,32 @@ three.rename.ftl|new-rename.ftl"
   done
 }
 
+@test "A new IPv6 client with a local DNS record gets its name before network table correlation" {
+  if ! grep -qs '^00000000000000000000000000000001 ' /proc/net/if_inet6; then
+    skip "No IPv6 loopback address"
+  fi
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  # Exclude the container's /etc/hosts entry for ::1. Use a different
+  # spelling of the address in dns.hosts to exercise address matching.
+  run su pihole -s /bin/sh -c 'FTLCONF_database_DBimport=false FTLCONF_database_DBinterval=60 FTLCONF_resolver_resolveIPv6=true FTLCONF_resolver_networkNames=true FTLCONF_misc_dnsmasq_lines=no-hosts FTLCONF_dns_hosts="0:0:0:0:0:0:0:1 local-v6.ftl" /home/pihole/pihole-FTL'
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  dig -6 +short +tries=1 +time=2 @::1 local-v6.ftl AAAA >/dev/null
+  name=""
+  for i in $(seq 1 10); do
+    name=$(curl -s '127.0.0.1/api/stats/top_clients?count=100' | jq -r '.clients[] | select(.ip == "::1") | .name')
+    [[ "$name" == "local-v6.ftl" ]] && break
+    sleep 1
+  done
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$name" "local-v6.ftl"
+}
+
 @test "Queries keep the client name they were made with, in memory, on disk and after a restart" {
   # The test configuration resolves no client names. This instance resolves
   # 127.0.0.20 through dns.hosts, which names it old-name.ftl after its first

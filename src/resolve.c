@@ -1192,6 +1192,32 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	return RESOLVE_OK;
 }
 
+// A local DNS record answers the PTR, the network table fallback is not
+// needed. Do not wait for a config writer, the lookup is merely postponed
+static bool has_local_ipv6_record(const char *ip)
+{
+	struct in6_addr client;
+	if(inet_pton(AF_INET6, ip, &client) != 1 || !trylock_config())
+		return false;
+
+	bool found = false;
+	const cJSON *entry;
+	cJSON_ArrayForEach(entry, config.dns.hosts.v.json)
+	{
+		const char *line = cJSON_GetStringValue(entry);
+		char addr[INET6_ADDRSTRLEN];
+		struct in6_addr host;
+		if(line != NULL && sscanf(line, "%45s", addr) == 1 &&
+		   inet_pton(AF_INET6, addr, &host) == 1 && IN6_ARE_ADDR_EQUAL(&client, &host))
+		{
+			found = true;
+			break;
+		}
+	}
+	unlock_config();
+	return found;
+}
+
 // Resolve client host names
 // Returns when the earliest postponed IPv6 lookup is due (0 if none) so the
 // resolver thread can retry it without waiting for another new client
@@ -1280,7 +1306,9 @@ static double resolveClients(const bool onlynew, const bool force_refreshing)
 		// slightly to ensure the network table has had time to possibly
 		// correlate the IPv6 address via a related other address (e.g.,
 		// IPv4 address) though an identical MAC address.
-		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now)
+		// There is nothing to wait for without this fallback or with a local DNS record
+		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now &&
+		   config.resolver.networkNames.v.b && !has_local_ipv6_record(ipaddr))
 		{
 			log_debug(DEBUG_RESOLVER, "Postponing resolution of new client %s (IPv6) for at least %.0f more seconds",
 			          ipaddr, firstSeen + DELAY_V6_RESOLUTION - now);
