@@ -1933,7 +1933,7 @@ three.rename.ftl|new-rename.ftl"
   dig A two.names.ftl -b 127.0.0.20 @127.0.0.1 +tries=1 +time=2 > /dev/null
   run set_name new-name.ftl
   assert_success
-  kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)"
+  # An edit to dns.hosts must update existing clients without a manual refresh.
   run wait_for_name new-name.ftl
   assert_success
   dig A three.names.ftl -b 127.0.0.20 @127.0.0.1 +tries=1 +time=2 > /dev/null
