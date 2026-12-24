@@ -615,7 +615,7 @@ bool cluster_leases_hash(char out[CLUSTER_HASHLEN])
 // Replace this node's copy with the serving node's. Written through a temporary
 // file and renamed: a node that takes DHCP over reads this file at startup, and
 // half of it is worse than none of it
-bool cluster_leases_write(const uint8_t *data, const size_t size)
+static bool cluster_leases_write(const uint8_t *data, const size_t size)
 {
 	char tmp[PATH_MAX] = "";
 	snprintf(tmp, sizeof(tmp), "%s.cluster", DHCPLEASESFILE);
@@ -849,12 +849,8 @@ static uint8_t *merged_from = NULL;
 static size_t merged_from_size = 0;
 static char merged_from_id[CLUSTER_HASHLEN] = "";
 
-bool cluster_leases_merge(const uint8_t *incoming, const size_t insize, const char *from,
-                          uint8_t **out, size_t *outsize)
+bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const char *from)
 {
-	*out = NULL;
-	*outsize = 0;
-
 	// Our own copy, if any. Its absence is the first pull, which leaves the
 	// incoming file to stand on its own
 	uint8_t *ours = NULL;
@@ -881,12 +877,12 @@ bool cluster_leases_merge(const uint8_t *incoming, const size_t insize, const ch
 	if(theirs.leases == NULL || theirs.extras == NULL || mine.leases == NULL ||
 	   mine.extras == NULL || before.leases == NULL || before.extras == NULL ||
 	   chosen == NULL || keep == NULL)
-		goto done;
+		goto fallback;
 
 	const bool same_server = from != NULL && strcmp(from, merged_from_id) == 0;
 	if(!lease_parse(incoming, insize, &theirs) || !lease_parse(ours, oursize, &mine) ||
 	   !lease_parse(same_server ? merged_from : NULL, merged_from_size, &before))
-		goto done;
+		goto fallback;
 
 	// The serving node's lease for an address is the one its clients hold,
 	// whatever ours says. One of ours stays only where the server has none and
@@ -929,7 +925,7 @@ bool cluster_leases_merge(const uint8_t *incoming, const size_t insize, const ch
 
 	buf = malloc(oursize + insize + 2);
 	if(buf == NULL)
-		goto done;
+		goto fallback;
 
 	size_t used = 0;
 	// The serving node's DUID where it has one, so its DHCPv6 identity carries
@@ -947,12 +943,12 @@ bool cluster_leases_merge(const uint8_t *incoming, const size_t insize, const ch
 		                    l->addr, l->addrlen);
 	}
 
-	*out = buf;
-	*outsize = used;
-	buf = NULL;
-	ok = true;
+	// Remembered for the next merge only once it is saved, so that a retry
+	// still recognizes the leases the server released
+	ok = cluster_leases_write(buf, used);
+	if(!ok)
+		goto done;
 
-	// Remembered for the next merge
 	if(insize > 0)
 		memcpy(keep, incoming, insize);
 	if(merged_from != NULL)
@@ -962,6 +958,11 @@ bool cluster_leases_merge(const uint8_t *incoming, const size_t insize, const ch
 	keep = NULL;
 	strncpy(merged_from_id, from != NULL ? from : "", sizeof(merged_from_id) - 1);
 	merged_from_id[sizeof(merged_from_id) - 1] = '\0';
+	goto done;
+
+fallback:
+	// Too large to merge cheaply or out of memory: take the whole file
+	ok = cluster_leases_write(incoming, insize);
 
 done:
 	if(ours != NULL)

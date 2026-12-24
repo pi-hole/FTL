@@ -2466,17 +2466,7 @@ static void take_leases(void)
 		// serves next starts from the union. The whole file is taken when it
 		// is too large to merge cheaply, which is the previous behavior
 		if(taken)
-		{
-			uint8_t *merged = NULL;
-			size_t mergedsize = 0;
-			if(cluster_leases_merge(data, size, peer->id, &merged, &mergedsize))
-			{
-				taken = cluster_leases_write(merged, mergedsize);
-				free(merged);
-			}
-			else
-				taken = cluster_leases_write(data, size);
-		}
+			taken = cluster_leases_take(data, size, peer->id);
 		// An empty lease file arrives as no buffer at all
 		if(data != NULL)
 			free(data);

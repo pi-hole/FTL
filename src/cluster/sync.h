@@ -46,12 +46,10 @@ void cluster_config_hash(char out[CLUSTER_HASHLEN]);
 bool cluster_leases_read(uint8_t **data, size_t *size);
 bool cluster_leases_hash(char out[CLUSTER_HASHLEN]);
 void cluster_leases_hash_bytes(const uint8_t *data, const size_t size, char out[CLUSTER_HASHLEN]);
-bool cluster_leases_write(const uint8_t *data, const size_t size);
-// Merge the serving node's lease file into this node's copy: its leases win,
+// Merge the serving node's lease file into this node's copy and save it: its leases win,
 // ours stay where it never had one, so an outage does not drop the leases
 // granted meanwhile. from is the serving node's identity
-bool cluster_leases_merge(const uint8_t *incoming, const size_t insize, const char *from,
-                          uint8_t **out, size_t *outsize);
+bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const char *from);
 void cluster_credentials_hash(char out[CLUSTER_HASHLEN]);
 
 // What each item's value hashes to, zero for one that never takes part
