@@ -2531,7 +2531,7 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 				continue;
 			break;
 		}
-		if(pr == 0)
+		if(pr == 0 && !more_to_pump)
 			break; // idle timeout
 
 		// Service backend fds first. These never free stream state, so the pmap
