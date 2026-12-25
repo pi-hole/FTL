@@ -2314,3 +2314,38 @@ sessions_stop_ftl() {
   assert_equal "${all_sorted}" '["last.ftl"]'
   assert_equal "${all_blocked}" '[1,"last.ftl"]'
 }
+
+@test "Query log exclusions apply to the count and the page of wide ranges" {
+  db=/etc/pihole/query-excl.db
+  ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".backup ${db}"
+  now=$(date +%s)
+  ./pihole-FTL sqlite3 "${db}" "
+    DELETE FROM query_storage;
+    DELETE FROM domain_by_id;
+    DELETE FROM client_by_id;
+    INSERT INTO domain_by_id (id,domain) VALUES (1,'first.ftl'),(2,'second.ftl'),(3,'hidden.ftl');
+    INSERT INTO client_by_id (id,ip,name) VALUES (1,'192.0.2.1',''),(2,'192.0.2.2','hidden-client');
+    INSERT INTO query_storage (timestamp,type,status,domain,client) VALUES
+      ($((now-90000)),1,2,1,1),(${now},1,2,2,1),(${now},1,2,3,1),(${now},1,2,1,2),(${now},1,1,2,1);"
+  chown pihole:pihole "${db}"
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_database_DBimport=false FTLCONF_webserver_api_excludeDomains='^hidden\.ftl$' FTLCONF_webserver_api_excludeClients='^hidden-client$' /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  # Two days take the SQL path, one hour the check in C
+  wide="127.0.0.1/api/queries?disk=true&from=$((now-172800))&until=$((now+1))&length=1"
+  short="127.0.0.1/api/queries?disk=true&from=$((now-3600))&until=$((now+1))&length=10"
+  by_domain="columns%5B0%5D%5Bdata%5D=domain&order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D=asc"
+  first=$(curl -fsS "${wide}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  last=$(curl -fsS "${wide}&start=2" | jq -c '[.recordsFiltered,.queries[].domain]')
+  sorted=$(curl -fsS "${wide}&start=1&${by_domain}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  hour=$(curl -fsS "${short}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  assert_equal "${first}" '[3,"second.ftl"]'
+  assert_equal "${last}" '[3,"first.ftl"]'
+  assert_equal "${sorted}" '[3,"second.ftl"]'
+  assert_equal "${hour}" '[2,"second.ftl","second.ftl"]'
+}
