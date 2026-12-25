@@ -219,11 +219,17 @@ static bool write_log_line(struct log_fd *log, const char *line, size_t len)
 	if(log->path == NULL)
 		return false;
 
+	// write() is a cancellation point, a thread cancelled in it during the
+	// shutdown would keep the lock
+	int state;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+
 	// log->fd and log->reopen_needed are only accessed under the lock so a
 	// reopen (e.g. from flush_dnsmasq_log()) can never race a concurrent write
 	pthread_mutex_lock(&log->lock);
 	const bool written = write_log_locked(log, line, len);
 	pthread_mutex_unlock(&log->lock);
+	pthread_setcancelstate(state, NULL);
 	return written;
 }
 
