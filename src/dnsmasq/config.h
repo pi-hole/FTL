@@ -148,6 +148,11 @@ HAVE_INOTIFY
    use the Linux and FreeBSD >= 15 inotify facility
    to efficiently re-read configuration files.
 
+HAVE_LANDLOCK
+   include the --sandbox option, which uses Linux Landlock to limit
+   the files the running daemon can access. Enabled by default on Linux,
+   it does nothing unless --sandbox is given.
+
 NO_ID
    Don't report *.bind CHAOS info to clients, forward such requests upstream instead.
 NO_TFTP
@@ -159,6 +164,7 @@ NO_AUTH
 NO_DUMPFILE
 NO_LOOP
 NO_INOTIFY
+NO_LANDLOCK
 NO_IPSET
    these are available to explicitly disable compile time options which would 
    otherwise be enabled automatically or which are enabled  by default 
@@ -396,6 +402,10 @@ HAVE_SOCKADDR_SA_LEN
 #  endif
 #endif
 
+#if !defined(HAVE_LINUX_NETWORK) || defined(NO_LANDLOCK)
+#  undef HAVE_LANDLOCK
+#endif
+
 /* This never compiles code, it's only used by the makefile to fingerprint builds. */
 #ifdef DNSMASQ_COMPILE_FLAGS
 static char *compile_flags = DNSMASQ_COMPILE_FLAGS;
@@ -488,6 +498,10 @@ static char *compile_opts =
 "no-"
 #endif
 "inotify "
+#ifndef HAVE_LANDLOCK
+"no-"
+#endif
+"Landlock "
 #ifndef HAVE_DUMPFILE
 "no-"
 #endif

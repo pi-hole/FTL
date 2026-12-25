@@ -204,7 +204,7 @@ def _wait_for_ftl_restart(timeout=10):
 
     # Record current end-of-file so we only scan new output
     try:
-        with open(log_path, "r") as f:
+        with open(log_path, "r", errors="replace") as f:
             f.seek(0, 2)
             start_pos = f.tell()
     except FileNotFoundError:
@@ -213,7 +213,7 @@ def _wait_for_ftl_restart(timeout=10):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            with open(log_path, "r") as f:
+            with open(log_path, "r", errors="replace") as f:
                 f.seek(start_pos)
                 for line in f:
                     if marker in line:

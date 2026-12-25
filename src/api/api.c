@@ -161,12 +161,19 @@ int api_handler(struct mg_connection *conn, void *ignored)
 		{ API_FLAG_NONE, 0 }
 	};
 
-	log_web_debug(DEBUG_API, "Requested API URI: %s -> %s %s ? %s (Content-Type %s)",
-	          api.request->remote_addr,
-	          api.request->request_method,
-	          api.request->local_uri_raw,
-	          api.request->query_string,
-	          mg_get_header(conn, "Content-Type"));
+	if(config.debug.api.v.b)
+	{
+		// The query string may carry a session ID
+		char *query = mask_sid(api.request->query_string);
+		log_web_debug(DEBUG_API, "Requested API URI: %s -> %s %s ? %s (Content-Type %s)",
+		          api.request->remote_addr,
+		          api.request->request_method,
+		          api.request->local_uri_raw,
+		          query,
+		          mg_get_header(conn, "Content-Type"));
+		if(query != NULL)
+			free(query);
+	}
 
 	int ret = 0;
 
@@ -312,9 +319,17 @@ int api_handler(struct mg_connection *conn, void *ignored)
 		}
 	}
 
-	// Restart FTL if requested
+	// Restart FTL if requested. Config changes go through the delay so that a
+	// burst of them results in a single restart. An explicit action such as a
+	// Teleporter import restarts right away, as does /api/action/restartdns
+	// which never reaches this point.
 	if(api.ftl.restart)
-		restart_ftl(api.ftl.restart_reason);
+	{
+		if(api.ftl.restart_now)
+			restart_ftl(api.ftl.restart_reason);
+		else
+			request_restart(api.ftl.restart_reason);
+	}
 
 	return ret;
 }
