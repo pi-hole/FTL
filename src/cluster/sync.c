@@ -935,12 +935,19 @@ bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const cha
 	if(duid != NULL)
 		lease_append(buf, &used, duid, duidlen);
 
-	for(unsigned int i = 0; i < nchosen; i++)
+	// dnsmasq gives a name shared by two IPv4 leases to the last one
+	// it reads. Keep local grants, but let the serving node own the name.
+	for(unsigned int pass = 0; pass < 2; pass++)
 	{
-		const struct lease_line *l = chosen[i].lease;
-		lease_append(buf, &used, l->line, l->len);
-		lease_append_extras(buf, &used, chosen[i].from_theirs ? &theirs : &mine,
-		                    l->addr, l->addrlen);
+		for(unsigned int i = 0; i < nchosen; i++)
+		{
+			if(chosen[i].from_theirs != (pass == 1))
+				continue;
+			const struct lease_line *l = chosen[i].lease;
+			lease_append(buf, &used, l->line, l->len);
+			lease_append_extras(buf, &used, chosen[i].from_theirs ? &theirs : &mine,
+			                    l->addr, l->addrlen);
+		}
 	}
 
 	// Remembered for the next merge only once it is saved, so that a retry
