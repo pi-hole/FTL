@@ -21,7 +21,6 @@
 #define EDNS_PAD_RESPONSE_BLOCK 468
 // EDNS(0) OPT resource record type (RFC 6891) and Padding option (RFC 7830).
 #define DNS_TYPE_OPT   41
-#define EDNS_OPT_PAD   12
 // Requestor's UDP payload size advertised when we add an OPT ourselves. The
 // transport to the upstream is a reliable stream (DoT/DoH), so this does not
 // cap the answer; a conservative value keeps the record neutral.
@@ -220,8 +219,10 @@ size_t edns_remove_option(uint8_t *buf, size_t len, uint16_t code)
 		else if(c == EDNS_OPT_PAD && o + total == rdata_end)
 			pad_len_off = o + 2;
 	}
-	if(opt_total == 0)
-		return len; // not present
+	// Removing response padding must never shift later records, which may
+	// be targets of DNS compression pointers.
+	if(opt_total == 0 || (code == EDNS_OPT_PAD && !is_last))
+		return len;
 
 	// Absorb the freed bytes into a trailing Padding option rather than shrinking
 	// the message: the query was padded to a block boundary before it reached us
