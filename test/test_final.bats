@@ -84,7 +84,7 @@ load 'bats_helper.bash'
   # pytest: 4x pihole.toml writes (v5 setupVars.conf import twice, migration + restart each)
   # pytest: 6x pihole.toml writes (v5 Teleporter import: migration, restart and restoring the config, twice)
   # webserver_acl.bats: 10x pihole.toml writes (five ACLs + restore, two proxy ACLs + restore each)
-  # webserver_tls_ports.bats: 11x pihole.toml writes (nine port lists, two with another certificate, + two restores)
+  # webserver_tls_ports.bats: 12x pihole.toml writes (ten port lists, two with another certificate, + two restores)
   # restart.bats: 6x pihole.toml writes (blocking disabled permanently + enabled again, three times)
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
@@ -98,9 +98,9 @@ load 'bats_helper.bash'
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "37"
+    assert_line --index 0 "38"
   else
-    [[ ${lines[0]} == "154" ]]
+    [[ ${lines[0]} == "155" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -1909,6 +1909,11 @@ three.rename.ftl|new-rename.ftl"
   check_names() {
     run names "$1"
     assert_output '[["three.names.ftl","new-name.ftl"],["two.names.ftl","old-name.ftl"],["one.names.ftl",null]]'
+    # Paging must retain the full filtered count, even past the last row
+    run bash -c "curl -s '127.0.0.1/api/queries?domain=*.names.ftl&start=1&length=1$1' | jq -c '[.recordsFiltered, .queries[].domain]'"
+    assert_output '[3,"two.names.ftl"]'
+    run bash -c "curl -s '127.0.0.1/api/queries?domain=*.names.ftl&start=3&length=1$1' | jq -c '[.recordsFiltered, .queries]'"
+    assert_output '[3,[]]'
     run names "&client_name=old-name.ftl$1"
     assert_output '[["two.names.ftl","old-name.ftl"]]'
     run names "&columns%5B4%5D%5Bdata%5D=client&columns%5B4%5D%5Bsearch%5D%5Bvalue%5D=old-name$1"
@@ -1961,12 +1966,20 @@ three.rename.ftl|new-rename.ftl"
     run bash -c "curl -s '127.0.0.1/api/queries?domain=*.rows.ftl${disk}' | jq -c '[.queries[] | [.domain, .client.name]]'"
     assert_output '[["b.rows.ftl","row-b.ftl"],["a.rows.ftl","row-a.ftl"]]'
   done
+  # Sorting by domain must apply the offset once and keep the total
+  by_domain="columns%5B3%5D%5Bdata%5D=domain&order%5B0%5D%5Bcolumn%5D=3&order%5B0%5D%5Bdir%5D=asc"
+  run bash -c "curl -s '127.0.0.1/api/queries?disk=true&domain=*.rows.ftl&start=1&length=1&${by_domain}' | jq -c '[.recordsFiltered,.queries[].domain]'"
+  assert_output '[2,"b.rows.ftl"]'
+  run bash -c "curl -s '127.0.0.1/api/queries?disk=true&domain=*.rows.ftl&start=2&length=1&${by_domain}' | jq -c '[.recordsFiltered,.queries]'"
+  assert_output '[2,[]]'
   # And so do the exclusion regexes
   run patch '{"webserver": {"api": {"excludeClients": ["^old-name\\.ftl$"]}}}'
   assert_success
   for disk in "" "&disk=true"; do
     run names "${disk}"
     assert_output '[["three.names.ftl","new-name.ftl"],["one.names.ftl",null]]'
+    run bash -c "curl -s '127.0.0.1/api/queries?domain=*.names.ftl&start=1&length=1${disk}' | jq -c '[.recordsFiltered, .queries[].domain]'"
+    assert_output '[2,"one.names.ftl"]'
   done
 
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
@@ -2249,4 +2262,91 @@ sessions_stop_ftl() {
   printf "FTL alive: %s, results:%s\n" "${alive}" "${results}"
   [[ ${alive} == 0 ]]
   [[ ${results} =~ ^\ direct:300:[1-9][0-9]*\ inspect:300:[1-9][0-9]*$ ]]
+}
+
+@test "Wide query log pages skip missing client and domain IDs" {
+  db=/etc/pihole/query-page.db
+  ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".backup ${db}"
+  now=$(date +%s)
+  # The first and last stored rows have missing lookups. A gap inside
+  # either ID range and an old text domain must also stay off the page.
+  ./pihole-FTL sqlite3 "${db}" "
+    DELETE FROM query_storage;
+    DELETE FROM domain_by_id;
+    DELETE FROM client_by_id;
+    INSERT INTO domain_by_id (id,domain) VALUES (0,'first.ftl'),(262143,'last.ftl');
+    INSERT INTO client_by_id (id,ip,name) VALUES (1,'192.0.2.1','old'),(16383,'192.0.2.1','new');
+    INSERT INTO query_storage (timestamp,type,status,domain,client) VALUES
+      (${now},1,1,-1,1),(${now},1,3,0,1),(${now},1,1,1,1),
+      (${now},1,1,'legacy.ftl',1),(${now},1,3,0,2),
+      (${now},1,1,262143,16383),(${now},1,1,262144,1);
+    UPDATE query_storage SET forward=-23 WHERE domain=262143;"
+  chown pihole:pihole "${db}"
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_database_DBimport=false FTLCONF_webserver_api_excludeClients='' FTLCONF_webserver_api_excludeDomains='' /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  url="127.0.0.1/api/queries?disk=true&from=$((now-172800))&until=$((now+1))&length=1"
+  first=$(curl -fsS "${url}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  second=$(curl -fsS "${url}&start=1" | jq -c '[.recordsFiltered,.queries[].domain]')
+  empty=$(curl -fsS "${url}&start=2" | jq -c '[.recordsFiltered,.queries]')
+  by_status="columns%5B0%5D%5Bdata%5D=status&order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D=desc"
+  sorted=$(curl -fsS "${url}&start=1&${by_status}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  # Missing forwarders are optional, unlike domains and clients.
+  by_text="order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D=asc&columns%5B0%5D%5Bdata%5D"
+  domain=$(curl -fsS "${url}&start=1&${by_text}=domain" | jq -c '[.recordsFiltered,.queries[].domain]')
+  client=$(curl -fsS "${url}&${by_text}=client.name" | jq -c '[.recordsFiltered,.queries[].client.name]')
+  upstream=$(curl -fsS "${url}&start=1&${by_text}=upstream" | jq -c '[.recordsFiltered,(.queries | length)]')
+  # No time bounds means the page can supply the first WHERE.
+  all_rows="127.0.0.1/api/queries?disk=true&length=1"
+  all_sorted=$(curl -fsS "${all_rows}&start=1&${by_status}" | jq -c '[.queries[].domain]')
+  all_blocked=$(curl -fsS "${all_rows}&upstream=blocklist" | jq -c '[.recordsFiltered,.queries[].domain]')
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  assert_equal "${first}" '[2,"last.ftl"]'
+  assert_equal "${second}" '[2,"first.ftl"]'
+  assert_equal "${empty}" '[2,[]]'
+  assert_equal "${sorted}" '[2,"last.ftl"]'
+  assert_equal "${domain}" '[2,"last.ftl"]'
+  assert_equal "${client}" '[2,"new"]'
+  assert_equal "${upstream}" '[2,1]'
+  assert_equal "${all_sorted}" '["last.ftl"]'
+  assert_equal "${all_blocked}" '[1,"last.ftl"]'
+}
+
+@test "Query log exclusions apply to the count and the page of wide ranges" {
+  db=/etc/pihole/query-excl.db
+  ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".backup ${db}"
+  now=$(date +%s)
+  ./pihole-FTL sqlite3 "${db}" "
+    DELETE FROM query_storage;
+    DELETE FROM domain_by_id;
+    DELETE FROM client_by_id;
+    INSERT INTO domain_by_id (id,domain) VALUES (1,'first.ftl'),(2,'second.ftl'),(3,'hidden.ftl');
+    INSERT INTO client_by_id (id,ip,name) VALUES (1,'192.0.2.1',''),(2,'192.0.2.2','hidden-client');
+    INSERT INTO query_storage (timestamp,type,status,domain,client) VALUES
+      ($((now-90000)),1,2,1,1),(${now},1,2,2,1),(${now},1,2,3,1),(${now},1,2,1,2),(${now},1,1,2,1);"
+  chown pihole:pihole "${db}"
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_database_DBimport=false FTLCONF_webserver_api_excludeDomains='^hidden\.ftl$' FTLCONF_webserver_api_excludeClients='^hidden-client$' /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  # Two days take the SQL path, one hour the check in C
+  wide="127.0.0.1/api/queries?disk=true&from=$((now-172800))&until=$((now+1))&length=1"
+  short="127.0.0.1/api/queries?disk=true&from=$((now-3600))&until=$((now+1))&length=10"
+  by_domain="columns%5B0%5D%5Bdata%5D=domain&order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D=asc"
+  first=$(curl -fsS "${wide}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  last=$(curl -fsS "${wide}&start=2" | jq -c '[.recordsFiltered,.queries[].domain]')
+  sorted=$(curl -fsS "${wide}&start=1&${by_domain}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  hour=$(curl -fsS "${short}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
+  assert_success
+  assert_equal "${first}" '[3,"second.ftl"]'
+  assert_equal "${last}" '[3,"first.ftl"]'
+  assert_equal "${sorted}" '[3,"second.ftl"]'
+  assert_equal "${hour}" '[2,"second.ftl","second.ftl"]'
 }
