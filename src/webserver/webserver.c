@@ -824,6 +824,9 @@ static int redirect_lp_handler(struct mg_connection *conn, void *input)
 	strcat(new_uri, prefix);
 	strncat(new_uri, uri, uri_len - 3);
 
+	// Logged without the query string, it may carry a session ID
+	log_web_debug(DEBUG_API, "Redirecting %s ==301==> %s", uri, new_uri);
+
 	// Append query string to the new URI if present
 	if(query_len > 0)
 	{
@@ -832,8 +835,6 @@ static int redirect_lp_handler(struct mg_connection *conn, void *input)
 	}
 
 	// Send a 301 redirect to the new URI
-	log_web_debug(DEBUG_API, "Redirecting %s?%s ==301==> %s",
-	          uri, query_string, new_uri);
 	mg_send_http_redirect(conn, new_uri, 301);
 	free(new_uri);
 
@@ -883,8 +884,12 @@ static int log_http_access(const struct mg_connection *conn, const char *message
 
 	// Escape the line before writing it: it contains attacker-controlled
 	// data, so logging it verbatim would allow log injection (forged log
-	// lines via CR/LF and other control characters).
-	char *escaped = escape_string(message);
+	// lines via CR/LF and other control characters). A session ID in the
+	// query string is masked, any session may read this log
+	char *masked = mask_sid(message);
+	char *escaped = escape_string(masked);
+	if(masked != NULL)
+		free(masked);
 	if(escaped != NULL)
 	{
 		log_web(LOG_INFO, "ACCESS: %s", escaped);
@@ -1051,19 +1056,31 @@ void http_close_inherited_listeners(void)
 	closedir(dir);
 }
 
-// Fill a port table row for a terminator listener from its own bind address
-// ("" = all interfaces), not from an unrelated plaintext socket
+// Whether a terminator listener on bind address a also answers on address b
+// (both without brackets): "" ("+port", one dual-stack socket) on every
+// address, "0.0.0.0" on every IPv4 and "::" on every IPv6 address
+static bool tls_addr_covers(const char *a, const char *b)
+{
+	if(a[0] == '\0' || strcmp(a, b) == 0)
+		return true;
+	const int af = strchr(a, ':') != NULL ? AF_INET6 : AF_INET;
+	if(b[0] == '\0' || (strchr(b, ':') != NULL ? AF_INET6 : AF_INET) != af)
+		return false;
+	static const unsigned char any[sizeof(struct in6_addr)] = { 0 };
+	unsigned char x[sizeof(struct in6_addr)], y[sizeof(struct in6_addr)];
+	const size_t len = af == AF_INET6 ? sizeof(struct in6_addr) : sizeof(struct in_addr);
+	return inet_pton(af, a, x) == 1 && inet_pton(af, b, y) == 1 &&
+	       (memcmp(x, any, len) == 0 || memcmp(x, y, len) == 0);
+}
+
+// Fill a port table row for a terminator listener on address a (never "")
 static void tls_port_row(struct serverports *row, const char *a, const int port,
                          const bool bound, const bool optional)
 {
-	// An IPv6 literal needs brackets, or "::1" + ":443" reads as "::1:443".
-	// A bare entry is dual-stack; report it as IPv6, matching how the
-	// terminator binds it (one AF_INET6 socket also serving IPv4).
-	const bool v6 = a[0] == '\0' || strchr(a, ':') != NULL;
+	// An IPv6 literal needs brackets, or "::1" + ":443" reads as "::1:443"
+	const bool v6 = strchr(a, ':') != NULL;
 	memset(row, 0, sizeof(*row));
-	if(a[0] == '\0')
-		strncpy(row->addr, "[::]", sizeof(row->addr) - 1);
-	else if(v6)
+	if(v6)
 		snprintf(row->addr, sizeof(row->addr), "[%s]", a);
 	else
 		strncpy(row->addr, a, sizeof(row->addr) - 1);
@@ -1072,6 +1089,41 @@ static void tls_port_row(struct serverports *row, const char *a, const int port,
 	row->is_bound = bound;
 	row->is_optional = optional;
 	row->protocol = v6 ? 3 : 1;
+}
+
+// Add a port table row per family a terminator listener serves, from its own
+// bind address ("" = "+port", both families). Returns the new number of rows.
+static unsigned int tls_port_rows(unsigned int n, const char *a, const int port,
+                                  const bool bound, const bool optional,
+                                  const bool want_v4, const bool want_v6)
+{
+	const char *rows[2] = { NULL, NULL };
+	if(a[0] == '\0')
+	{
+		rows[0] = want_v4 ? "0.0.0.0" : NULL;
+		rows[1] = want_v6 ? "::" : NULL;
+	}
+	else if(strchr(a, ':') != NULL ? want_v6 : want_v4)
+		rows[0] = a;
+
+	for(unsigned int r = 0; r < 2; r++)
+	{
+		if(rows[r] == NULL)
+			continue;
+		if(n >= MAXPORTS)
+		{
+			log_warn("Cannot list TLS port %d on %s, at most %d ports are supported",
+			         port, rows[r], MAXPORTS);
+			continue;
+		}
+		tls_port_row(&server_ports[n], rows[r], port, bound, optional);
+		log_info("  - %s:%d (HTTPS%s, terminator, %s)",
+		         server_ports[n].addr, server_ports[n].port,
+		         optional ? ", optional" : "",
+		         bound ? "OK" : "NOT bound");
+		n++;
+	}
+	return n;
 }
 
 // Whether terminator_port comes from an optional ('o') entry
@@ -1085,22 +1137,16 @@ static bool terminator_optional(void)
 }
 
 // Whether the primary TLS listener also answers on a plaintext row's address
-// ("a.b.c.d" or "[v6]"): a bare entry is one dual-stack socket serving every
-// address, an address-scoped one only its own
+// ("a.b.c.d" or "[v6]")
 static bool terminator_covers(const char *row_addr)
 {
-	if(terminator_addr[0] == '\0')
-		return true;
 	char a[INET6_ADDRSTRLEN] = { 0 };
 	const size_t rl = strlen(row_addr);
 	if(row_addr[0] == '[' && rl > 2 && rl - 2 < sizeof(a))
 		memcpy(a, row_addr + 1, rl - 2);
 	else
 		strncpy(a, row_addr, sizeof(a) - 1);
-	const int af = strchr(terminator_addr, ':') != NULL ? AF_INET6 : AF_INET;
-	unsigned char x[sizeof(struct in6_addr)], y[sizeof(struct in6_addr)];
-	return inet_pton(af, terminator_addr, x) == 1 && inet_pton(af, a, y) == 1 &&
-	       memcmp(x, y, af == AF_INET6 ? sizeof(struct in6_addr) : sizeof(struct in_addr)) == 0;
+	return tls_addr_covers(terminator_addr, a);
 }
 
 /**
@@ -1144,7 +1190,7 @@ static bool get_server_ports(void)
 	// plaintext port with the terminator's TLS port on the same address.
 	log_info("Web server ports:");
 	unsigned int n = 0;
-	bool mirrored = false;
+	bool mirrored_v4 = false, mirrored_v6 = false;
 	for(unsigned int i = 0; i < (unsigned int)ports && n < MAXPORTS; i++)
 	{
 		// Stop if no more ports are configured
@@ -1220,8 +1266,11 @@ static bool get_server_ports(void)
 			         server_ports[n].protocol == 1 ? "4" : "6",
 			         server_ports[n].is_optional ? ", optional" : "",
 			         terminator_bound ? "OK" : "NOT bound");
+			if(server_ports[n].protocol == 1)
+				mirrored_v4 = true;
+			else
+				mirrored_v6 = true;
 			n++;
-			mirrored = true;
 		}
 	}
 
@@ -1231,17 +1280,14 @@ static bool get_server_ports(void)
 	// plaintext port ("80r,443s") - register it explicitly here. Otherwise
 	// get_server_ports() would report failure (aborting the whole web interface)
 	// or leave https_port at 0, which mis-reports the port in /info.
-	if(terminator_port > 0 && !mirrored && n < MAXPORTS)
+	if(terminator_port > 0)
 	{
-		tls_port_row(&server_ports[n], terminator_addr, terminator_port, terminator_bound,
-		             terminator_optional());
-		if(terminator_bound)
+		// A "+port" entry also gets a row for the family no mirrored row lists
+		const unsigned int before = n;
+		n = tls_port_rows(n, terminator_addr, terminator_port, terminator_bound,
+		                  terminator_optional(), !mirrored_v4, !mirrored_v6);
+		if(n > before && terminator_bound)
 			https_port = (in_port_t)terminator_port;
-		log_info("  - %s:%d (HTTPS%s, terminator, %s)",
-		         server_ports[n].addr, server_ports[n].port,
-		         server_ports[n].is_optional ? ", optional" : "",
-		         terminator_bound ? "OK" : "NOT bound");
-		n++;
 	}
 
 #ifdef HAVE_TLS
@@ -1249,24 +1295,9 @@ static bool get_server_ports(void)
 	// the remaining ones so /info and the web interface report every port the
 	// terminator was asked to serve, and whether it could.
 	for(unsigned t = 0; t < n_tls_listeners; t++)
-	{
-		if(t == tls_primary)
-			continue;
-		const char *a = tls_listeners[t].addr;
-		if(n >= MAXPORTS)
-		{
-			log_warn("Cannot list TLS port %d on %s, at most %d ports are supported",
-			         tls_listeners[t].port, a[0] == '\0' ? "all interfaces" : a, MAXPORTS);
-			continue;
-		}
-		tls_port_row(&server_ports[n], a, tls_listeners[t].port, tls_listeners[t].bound,
-		             tls_listeners[t].optional);
-		log_info("  - %s:%d (HTTPS%s, terminator, %s)",
-		         server_ports[n].addr, server_ports[n].port,
-		         tls_listeners[t].optional ? ", optional" : "",
-		         tls_listeners[t].bound ? "OK" : "NOT bound");
-		n++;
-	}
+		if(t != tls_primary)
+			n = tls_port_rows(n, tls_listeners[t].addr, tls_listeners[t].port,
+			                  tls_listeners[t].bound, tls_listeners[t].optional, true, true);
 #endif
 
 	return n > 0;
@@ -1454,20 +1485,12 @@ static void str_append(char *dst, size_t dstsz, const char *src)
 	strncat(dst, src, dstsz - used - 1);
 }
 
-// Whether a bind address covers every interface. Only a bare port does: the
-// terminator binds it as one dual-stack socket, so any other entry for the same
-// port can only collide with it. "0.0.0.0" and "[::]" are the IPv4 and IPv6
-// halves of a port and are bound as two sockets that coexist.
-static bool tls_addr_is_wildcard(const char *addr)
-{
-	return addr[0] == '\0';
-}
-
 // Parse one secure webserver.port entry with CivetWeb's syntax, as these never
 // reach CivetWeb's own check: "[ipv6]:", "ipv4:" or "+" (none of them for a
 // bare port), a port 1-65535, then only the flags 'o', 'r' and 's', each at
 // most once, 's' required and 'r' not with it. addr receives the address
-// without brackets, or "" for all interfaces, optional the 'o' flag.
+// without brackets, "0.0.0.0" for a bare port (IPv4 only, as CivetWeb binds
+// it) or "" for "+port" (one dual-stack socket), optional the 'o' flag.
 static bool parse_tls_entry(const char *ent, char addr[64], int *port, bool *optional)
 {
 	const char *p = ent;
@@ -1491,6 +1514,8 @@ static bool parse_tls_entry(const char *ent, char addr[64], int *port, bool *opt
 	}
 	else if(*p == '+')
 		p++;
+	else
+		strcpy(addr, "0.0.0.0");
 
 	if(!isdigit((unsigned char)*p))
 		return false;
@@ -1557,12 +1582,10 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 				continue;
 			}
 
-			// Collapse entries that would bind the same socket. The default
-			// "443os,[::]:443os" names the dual-stack listener and then its IPv6
-			// half, and binding both is simply EADDRINUSE. A bare port therefore
-			// covers every address-scoped entry for that port, before or after
-			// it: the first one is widened in place, the others are removed.
-			// Distinct addresses (e.g. "0.0.0.0" and "[::]") each get a socket.
+			// Collapse entries on one port that a wider entry already serves,
+			// binding both would be EADDRINUSE: "+443s" covers every address,
+			// "443s" every IPv4 and "[::]:443s" every IPv6 one, before or after
+			// it. The first one is widened in place, the others are removed.
 			// The socket stays mandatory if any entry it serves is.
 			bool dup = false;
 			unsigned k = 0, kept = 0;
@@ -1570,13 +1593,13 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 			{
 				if(tls[j].port == port)
 				{
-					if(tls_addr_is_wildcard(tls[j].addr) || strcmp(tls[j].addr, addr) == 0)
+					if(tls_addr_covers(tls[j].addr, addr))
 					{
 						tls[j].optional = tls[j].optional && optional;
 						dup = true;
 						kept = k;
 					}
-					else if(tls_addr_is_wildcard(addr))
+					else if(tls_addr_covers(addr, tls[j].addr))
 					{
 						if(dup)
 						{
@@ -1584,7 +1607,7 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 							tls[kept].optional = tls[kept].optional && tls[j].optional;
 							continue;
 						}
-						tls_addrs[j][0] = '\0';
+						strcpy(tls_addrs[j], addr);
 						tls[j].optional = tls[j].optional && optional;
 						dup = true;
 						kept = k;

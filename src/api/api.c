@@ -161,12 +161,19 @@ static int handle_request(struct mg_connection *conn)
 		{ API_FLAG_NONE, 0 }
 	};
 
-	log_web_debug(DEBUG_API, "Requested API URI: %s -> %s %s ? %s (Content-Type %s)",
-	          api.request->remote_addr,
-	          api.request->request_method,
-	          api.request->local_uri_raw,
-	          api.request->query_string,
-	          mg_get_header(conn, "Content-Type"));
+	if(config.debug.api.v.b)
+	{
+		// The query string may carry a session ID
+		char *query = mask_sid(api.request->query_string);
+		log_web_debug(DEBUG_API, "Requested API URI: %s -> %s %s ? %s (Content-Type %s)",
+		          api.request->remote_addr,
+		          api.request->request_method,
+		          api.request->local_uri_raw,
+		          query,
+		          mg_get_header(conn, "Content-Type"));
+		if(query != NULL)
+			free(query);
+	}
 
 	int ret = 0;
 
