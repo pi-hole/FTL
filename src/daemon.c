@@ -372,8 +372,9 @@ static void terminate_threads(void)
 			continue;
 		}
 
-		// Cancel thread if it is idle
-		if(thread_cancellable[i])
+		// On a clean stop the cluster thread still has to tell its peers
+		// to take over, even when it is asleep between polls.
+		if(thread_cancellable[i] && !(i == CLUSTER && exit_code == EXIT_SUCCESS))
 		{
 			log_info("Thread %s (%d) is idle, terminating it.",
 			         thread_names[i], i);
