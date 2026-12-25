@@ -795,6 +795,69 @@ static int prepare_query_log(struct ftl_conn *api, const struct qlog_request *re
 	return 0;
 }
 
+// Exclusion check for one name of the dictionaries, with the same functions
+// and empty names as the page
+static void qlog_excluded(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+	const struct qlog_request *req = sqlite3_user_data(ctx);
+	const char *value = (const char *)sqlite3_value_text(argv[0]);
+	if(value == NULL)
+	{
+		sqlite3_result_error_nomem(ctx);
+		return;
+	}
+
+	if(argc == 1)
+	{
+		sqlite3_result_int(ctx, qlog_domain_excluded(req, value));
+		return;
+	}
+
+	const char *name = NULL;
+	if(sqlite3_value_type(argv[1]) == SQLITE_TEXT)
+	{
+		name = (const char *)sqlite3_value_text(argv[1]);
+		if(name == NULL)
+		{
+			sqlite3_result_error_nomem(ctx);
+			return;
+		}
+		if(sqlite3_value_bytes(argv[1]) == 0)
+			name = NULL;
+	}
+	sqlite3_result_int(ctx, qlog_client_excluded(req, value, name));
+}
+
+// Match the exclusion regexes once against the names instead of every stored
+// query, so the count and the page can stay in SQL. The private connection
+// closes before the compiled regexes of the request are freed
+static bool add_exclusions(sqlite3 *db, const struct qlog_request *req, char *filters, bool *where)
+{
+	// Checking every domain costs more than filtering a day of queries
+	if(req->N_regex_domains != 0 &&
+	   (!req->disk || (req->has_from && req->has_until && req->until - req->from <= 86400.0)))
+		return false;
+
+	// On failure the filters stay untouched and the exclusions apply in C
+	const int flags = SQLITE_UTF8 | SQLITE_DIRECTONLY;
+	if(req->N_regex_domains != 0 &&
+	   sqlite3_create_function(db, "qlog_excluded", 1, flags, (void *)req,
+	                           qlog_excluded, NULL, NULL) != SQLITE_OK)
+		return false;
+	if(req->N_regex_clients != 0 &&
+	   sqlite3_create_function(db, "qlog_excluded", 2, flags, (void *)req,
+	                           qlog_excluded, NULL, NULL) != SQLITE_OK)
+		return false;
+
+	if(req->N_regex_domains != 0)
+		add_querystr_string(filters, "q.domain NOT IN ",
+		                    "(SELECT id FROM domain_by_id WHERE qlog_excluded(domain))", where);
+	if(req->N_regex_clients != 0)
+		add_querystr_string(filters, "q.client NOT IN ",
+		                    "(SELECT id FROM client_by_id WHERE qlog_excluded(ip,name))", where);
+	return true;
+}
+
 // Wide ranges hold millions of queries but only a few thousand distinct names,
 // the bitmaps tell which IDs exist without joining the names (34 KiB)
 struct qlog_ids {
@@ -933,14 +996,15 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		                       NULL);
 	}
 
-	// Count in SQL unless regex exclusions need every row or an exact domain
-	// (few matches) would scan twice; other sorts page with a bounded LIMIT
+	// Count in SQL unless exclusions left for C need every row or an exact
+	// domain (few matches) would scan twice; other sorts page with a LIMIT
 	const bool exact_domain = req->has_domain && !req->domain_like;
 	const bool exclusions = req->N_regex_domains != 0 || req->N_regex_clients != 0;
+	const bool filter_in_c = exclusions && (exact_domain || !add_exclusions(db, req, filters, &where));
 	const bool limited_sort = req->sort != QLOG_SORT_ID && req->sort != QLOG_SORT_TIME &&
-	                          !exclusions && !exact_domain &&
+	                          !filter_in_c && !exact_domain &&
 	                          req->start <= API_QUERIES_MAX_ROWS - (unsigned int)req->length;
-	const bool count_in_sql = req->filtering && !exact_domain && !exclusions &&
+	const bool count_in_sql = req->filtering && !exact_domain && !filter_in_c &&
 	                          (req->sort == QLOG_SORT_ID || req->sort == QLOG_SORT_TIME || limited_sort);
 	// Wide disk ranges without name filters check the IDs against bitmaps
 	// instead of joining the names into the count and the sorted page
