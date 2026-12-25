@@ -632,6 +632,29 @@ for s in socks:
   [[ "${statuses}" == '["FORWARDED","IN_PROGRESS"]' ]]
 }
 
+@test "Clients answered from stale cache keep their status when the refresh gets no reply" {
+  # The upstream answers only the first query, with a TTL of one second
+  python3 test/slow_upstream.py 5559 0 1 once > "${BATS_TEST_TMPDIR}/slow_upstream.out" 2>&1 3>&- &
+  pid=$!
+  for i in $(seq 1 50); do
+    grep -q ready "${BATS_TEST_TMPDIR}/slow_upstream.out" && break
+    sleep 0.1
+  done
+  dig +short +tries=1 +time=2 stale.delayed.ftl @127.0.0.1 > /dev/null
+  sleep 2.2
+  # Both are answered from the expired record, the second one joins the
+  # refresh the first one started
+  dig +short +tries=1 +time=2 stale.delayed.ftl @127.0.0.1 > "${BATS_TEST_TMPDIR}/first.out"
+  dig +short +tries=1 +time=2 stale.delayed.ftl @127.0.0.1 > "${BATS_TEST_TMPDIR}/second.out"
+  kill "${pid}"
+
+  answers="$(cat "${BATS_TEST_TMPDIR}/first.out" "${BATS_TEST_TMPDIR}/second.out")"
+  statuses="$(curl -s '127.0.0.1/api/queries?domain=stale.delayed.ftl' | jq -c '[.queries[].status] | sort')"
+  printf "answers: %s, statuses: %s\n" "${answers//$'\n'/ }" "${statuses}"
+  [[ "${answers}" == $'192.168.7.1\n192.168.7.1' ]]
+  [[ "${statuses}" == '["CACHE_STALE","CACHE_STALE","FORWARDED"]' ]]
+}
+
 @test "The EDE of an upstream reply is recorded, with and without records" {
   run bash -c "dig A ede-answer.ftl @127.0.0.1 +short"
   assert_output "192.0.2.18"
