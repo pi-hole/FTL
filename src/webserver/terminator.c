@@ -401,7 +401,7 @@ static bool fill_bind_addr(struct sockaddr_in6 *sa, const char *addr, int port)
 
 // Whether addr is an explicit IPv6 literal. Such an entry is bound IPv6-only, so
 // "0.0.0.0:443" and "[::]:443" can coexist as the two halves of one port, while a
-// bare port (empty addr) stays dual-stack and covers both. This matches the
+// "+port" entry (empty addr) is dual-stack and covers both. This matches the
 // webserver.port semantics documented for CivetWeb, where "[::]:80" is IPv6 only.
 static bool addr_is_v6_literal(const char *addr)
 {
@@ -420,8 +420,8 @@ static int set_nonblocking(int fd)
 	return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-// Bind a TCP listener for the given address and port: dual-stack for a bare
-// port, IPv6-only for an explicit IPv6 literal. Returns the fd or -1.
+// Bind a TCP listener for the given address and port: dual-stack for a "+port"
+// entry (empty addr), IPv6-only for an explicit IPv6 literal. Returns the fd or -1.
 static int bind_listener(const char *addr, int port, bool optional)
 {
 	// SOCK_CLOEXEC so the fd is not inherited across FTL's execvp() self-restart,
@@ -435,8 +435,8 @@ static int bind_listener(const char *addr, int port, bool optional)
 
 	const int on = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-	// A bare port accepts both IPv4 (as v4-mapped) and IPv6 on this one socket;
-	// an explicit IPv6 literal is bound IPv6-only.
+	// A "+port" entry accepts both IPv4 (as v4-mapped) and IPv6 on this one
+	// socket; an explicit IPv6 literal is bound IPv6-only.
 	const int v6only = addr_is_v6_literal(addr) ? 1 : 0;
 	setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
 

@@ -21,9 +21,9 @@
     "test": "npm run openapi-enforcer && npm run validate-examples"
   },
   "devDependencies": {
-    "brace-expansion": "^5.1.4",
+    "brace-expansion": "^5.1.5",
     "fast-uri": "^4.2.4",
-    "js-yaml": "^5.5.1",
+    "js-yaml": "^5.6.0",
     "openapi-enforcer": "^1.23.0",
     "openapi-examples-validator": "^7.1.0"
   }

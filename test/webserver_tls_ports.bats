@@ -225,7 +225,9 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   # optional entry, not the mandatory one
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -E 'ERROR: .*5443'"
   refute_output
-  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -cF 'Terminator: optional TLS port *#5443 not available'"
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -cF 'Terminator: optional TLS port 0.0.0.0#5443 not available'"
+  assert_output "1"
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -cF 'Terminator: optional TLS port ::#5443 not available'"
   assert_output "1"
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -E ':5443 \(HTTPS[^)]*optional[^)]*NOT bound\)'"
   assert_success
@@ -248,16 +250,16 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   # The rows mirroring the optional plaintext ports keep 4443 mandatory
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -E ':4443 \(HTTPS[^)]*optional'"
   refute_output
-  # The wildcard 9443 covers 127.0.0.1:9443 and every other address
+  # The bare 9443 covers 127.0.0.1:9443 and every other IPv4 address
   run status_at 127.0.0.2 9443 --http2
   assert_output "200"
   if ipv6_loopback_available; then
     run status_at "[::1]" 4443 --http2
     assert_output "200"
     run status_at "[::1]" 9443 --http2
-    assert_output "200"
+    assert_output "000"
   fi
-  wait_h3 "HTTP/3 (QUIC) listening on *#9443"
+  wait_h3 "HTTP/3 (QUIC) listening on 0.0.0.0#9443"
   run python3 test/dotdoh_query.py doh3 127.0.0.1 4443 a.ftl 192.168.1.1
   assert_output "OK"
   if ipv6_loopback_available; then
@@ -266,17 +268,45 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   fi
 }
 
-@test "webserver.port: a bare TLS entry after two address-scoped ones on its port" {
-  set_ports "80o,[::]:80o,8081r,0.0.0.0:4443s,[::]:4443s,4443s"
+@test "webserver.port: a '+' TLS entry after two address-scoped ones on its port" {
+  set_ports "80o,[::]:80o,8081r,0.0.0.0:4443s,[::]:4443s,+4443s"
   run status_at 127.0.0.1 4443 --http2
   assert_output "200"
   if ipv6_loopback_available; then
     run status_at "[::1]" 4443 --http2
     assert_output "200"
   fi
-  # The bare entry serves both halves, so neither half is bound on its own
+  # The '+' entry serves both halves, so neither half is bound on its own
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep 'Terminator: bind'"
   refute_output
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -c 'TLS terminator listening on'"
+  assert_output "1"
+}
+
+@test "webserver.port: a bare TLS entry is IPv4 only, a '+' entry serves both families" {
+  set_ports "80o,[::]:80o,8081r,4443s,+9443s"
+  run status_at 127.0.0.1 4443 --http2
+  assert_output "200"
+  run status_at 127.0.0.1 9443 --http2
+  assert_output "200"
+  if ipv6_loopback_available; then
+    run status_at "[::1]" 4443 --http2
+    assert_output "000"
+    run status_at "[::1]" 9443 --http2
+    assert_output "200"
+  fi
+  # The port list names each entry with the family it serves
+  run ./pihole-FTL wait-for "[::]:9443 (HTTPS" /var/log/pihole/FTL.log 30 "$LOG_OFFSET"
+  assert_success
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -oE '[^ ]+:(4443|9443) \(HTTPS'"
+  assert_output $'0.0.0.0:4443 (HTTPS\n0.0.0.0:9443 (HTTPS\n[::]:9443 (HTTPS'
+  wait_h3 "HTTP/3 (QUIC) listening on *#9443"
+  run python3 test/dotdoh_query.py doh3 127.0.0.1 9443 a.ftl 192.168.1.1
+  assert_output "OK"
+  if ipv6_loopback_available; then
+    run python3 test/dotdoh_query.py doh3 ::1 9443 a.ftl 192.168.1.1
+    assert_output "OK"
+  fi
 }
 
 # Write a Pi-hole certificate to /etc/pihole/renew.pem that expires within the
