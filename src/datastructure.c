@@ -834,6 +834,9 @@ void FTL_reload_all_domainlists(void)
 	counters->regex_change++;
 	read_regex_from_database();
 
+	// Look up the CNAME targets of the new regex (if any)
+	set_event(RESOLVE_NEW_HOSTNAMES);
+
 	// Check for inaccessible adlist URLs
 	check_inaccessible_adlists();
 

@@ -725,16 +725,29 @@ bool in_regex(const char *domain, DNSCacheData *dns_cache, const int clientID, c
 	return false;
 }
 
-// A regex CNAME target being resolved outside the lock
+// A regex CNAME target and its addresses, looked up outside the lock or kept
+// across a reload of the regex
 struct cname_job {
 	enum regex_type regexid;
 	unsigned int index;
 	int database_id;
 	char *target;
+	bool want4, want6;
 	bool resolved4, resolved6;
+	bool gone4, gone6;
 	struct in_addr addr4;
 	struct in6_addr addr6;
 };
+
+// getaddrinfo() found that the name has no address of the asked family
+static bool no_address(const int rc)
+{
+#ifdef EAI_NODATA
+	if(rc == EAI_NODATA)
+		return true;
+#endif
+	return rc == EAI_NONAME;
+}
 
 // Resolve CNAME targets for regex entries. getaddrinfo() can block for long, so
 // the targets are copied under the lock, resolved without it, and only stored if
@@ -763,6 +776,12 @@ void resolve_regex_cnames(void)
 			if(!regex[index].available || regex[index].ext.cname_target == NULL)
 				continue;
 
+			// An address given with ;reply=<IP> is kept
+			const bool want4 = !regex[index].ext.custom_ip4 || regex[index].ext.resolved_ip4;
+			const bool want6 = !regex[index].ext.custom_ip6 || regex[index].ext.resolved_ip6;
+			if(!want4 && !want6)
+				continue;
+
 			// Grow geometrically, the lock is held while collecting
 			if(num_jobs == max_jobs)
 			{
@@ -786,6 +805,8 @@ void resolve_regex_cnames(void)
 			jobs[num_jobs].regexid = regexid;
 			jobs[num_jobs].index = index;
 			jobs[num_jobs].database_id = regex[index].database_id;
+			jobs[num_jobs].want4 = want4;
+			jobs[num_jobs].want6 = want6;
 			num_jobs++;
 		}
 	}
@@ -808,8 +829,10 @@ void resolve_regex_cnames(void)
 		hints.ai_socktype = SOCK_STREAM;
 
 		// Resolve CNAME target to IPv4 address using getaddrinfo()
+		// EAI_AGAIN when not looked up keeps the address
 		struct addrinfo *result = NULL;
-		if(getaddrinfo(job->target, NULL, &hints, &result) == 0)
+		const int rc4 = job->want4 ? getaddrinfo(job->target, NULL, &hints, &result) : EAI_AGAIN;
+		if(rc4 == 0)
 		{
 			if(result->ai_family == AF_INET)
 			{
@@ -822,13 +845,15 @@ void resolve_regex_cnames(void)
 			}
 			freeaddrinfo(result);
 		}
+		job->gone4 = no_address(rc4);
 
 		// Prepare hints for getaddrinfo()
 		hints.ai_family = AF_INET6;
 
 		// Resolve CNAME target to IPv6 address using getaddrinfo()
 		result = NULL;
-		if(getaddrinfo(job->target, NULL, &hints, &result) == 0)
+		const int rc6 = job->want6 ? getaddrinfo(job->target, NULL, &hints, &result) : EAI_AGAIN;
+		if(rc6 == 0)
 		{
 			if(result->ai_family == AF_INET6)
 			{
@@ -841,6 +866,7 @@ void resolve_regex_cnames(void)
 			}
 			freeaddrinfo(result);
 		}
+		job->gone6 = no_address(rc6);
 	}
 
 	lock_shm();
@@ -857,12 +883,26 @@ void resolve_regex_cnames(void)
 			if(job->resolved4)
 			{
 				regex[job->index].ext.custom_ip4 = true;
+				regex[job->index].ext.resolved_ip4 = true;
 				memcpy(&regex[job->index].ext.addr4, &job->addr4, sizeof(job->addr4));
+			}
+			else if(job->gone4 && regex[job->index].ext.resolved_ip4)
+			{
+				// The target has no IPv4 address any more
+				regex[job->index].ext.custom_ip4 = false;
+				regex[job->index].ext.resolved_ip4 = false;
 			}
 			if(job->resolved6)
 			{
 				regex[job->index].ext.custom_ip6 = true;
+				regex[job->index].ext.resolved_ip6 = true;
 				memcpy(&regex[job->index].ext.addr6, &job->addr6, sizeof(job->addr6));
+			}
+			else if(job->gone6 && regex[job->index].ext.resolved_ip6)
+			{
+				// The target has no IPv6 address any more
+				regex[job->index].ext.custom_ip6 = false;
+				regex[job->index].ext.resolved_ip6 = false;
 			}
 		}
 	}
@@ -1067,8 +1107,114 @@ static void read_regex_table(const enum regex_type regexid)
 	          regextype[regexid]);
 }
 
+// Copy the addresses looked up for CNAME targets before the regex are freed
+static struct cname_job *keep_cname_addrs(unsigned int *num_kept)
+{
+	struct cname_job *kept = NULL;
+	unsigned int max_kept = 0;
+	*num_kept = 0;
+
+	for(enum regex_type regexid = REGEX_DENY; regexid < REGEX_MAX; regexid++)
+	{
+		const regexData *regex = get_regex_ptr(regexid);
+		if(regex == NULL)
+			continue;
+
+		for(unsigned int index = 0; index < num_regex[regexid]; index++)
+		{
+			const regexData *r = &regex[index];
+			if(r->ext.cname_target == NULL || (!r->ext.resolved_ip4 && !r->ext.resolved_ip6))
+				continue;
+
+			if(*num_kept == max_kept)
+			{
+				const unsigned int grow_to = max_kept > 0 ? 2 * max_kept : 8;
+				struct cname_job *grown = realloc(kept, grow_to * sizeof(*kept));
+				if(grown == NULL)
+				{
+					log_err("Memory allocation failed in keep_cname_addrs()");
+					return kept;
+				}
+				kept = grown;
+				max_kept = grow_to;
+			}
+
+			struct cname_job *k = &kept[*num_kept];
+			memset(k, 0, sizeof(*k));
+			k->target = strdup(r->ext.cname_target);
+			if(k->target == NULL)
+			{
+				log_err("Memory allocation failed in keep_cname_addrs()");
+				return kept;
+			}
+			k->resolved4 = r->ext.resolved_ip4;
+			k->resolved6 = r->ext.resolved_ip6;
+			k->addr4 = r->ext.addr4;
+			k->addr6 = r->ext.addr6;
+			(*num_kept)++;
+		}
+	}
+
+	return kept;
+}
+
+// Give the new regex the addresses kept for their CNAME target until it is
+// looked up again. Frees the kept addresses
+static void restore_cname_addrs(struct cname_job *kept, const unsigned int num_kept)
+{
+	if(kept == NULL)
+		return;
+
+	for(enum regex_type regexid = REGEX_DENY; regexid < REGEX_MAX; regexid++)
+	{
+		regexData *regex = get_regex_ptr(regexid);
+		if(regex == NULL)
+			continue;
+
+		for(unsigned int index = 0; index < num_regex[regexid]; index++)
+		{
+			regexData *r = &regex[index];
+			if(r->ext.cname_target == NULL)
+				continue;
+
+			for(unsigned int i = 0; i < num_kept; i++)
+			{
+				const struct cname_job *k = &kept[i];
+				if(strcmp(k->target, r->ext.cname_target) != 0)
+					continue;
+
+				// An address given with ;reply=<IP> is kept, further
+				// entries of the same target fill in the other family
+				if(k->resolved4 && !r->ext.custom_ip4)
+				{
+					r->ext.custom_ip4 = true;
+					r->ext.resolved_ip4 = true;
+					r->ext.addr4 = k->addr4;
+				}
+				if(k->resolved6 && !r->ext.custom_ip6)
+				{
+					r->ext.custom_ip6 = true;
+					r->ext.resolved_ip6 = true;
+					r->ext.addr6 = k->addr6;
+				}
+			}
+		}
+	}
+
+	for(unsigned int i = 0; i < num_kept; i++)
+		free(kept[i].target);
+	free(kept);
+}
+
 void read_regex_from_database(void)
 {
+	// Keep the addresses of CNAME targets: forked TCP workers cannot look
+	// them up, and the main process does so only after the reload. A TCP
+	// worker keeps the address it already had until it exits, also when the
+	// target's address has changed since
+	unsigned int num_kept = 0;
+	struct cname_job *kept = keep_cname_addrs(&num_kept);
+
 	// Free regex filters
 	// This routine is safe to be called even when there
 	// are no regex filters at the moment
@@ -1082,6 +1228,9 @@ void read_regex_from_database(void)
 
 	// Read and compile regex whitelist
 	read_regex_table(REGEX_ALLOW);
+
+	// Restore the addresses of CNAME targets that are still used
+	restore_cname_addrs(kept, num_kept);
 
 	// This process is now up to date with the shared regex generation
 	regex_change = counters->regex_change;
