@@ -298,13 +298,6 @@ static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static int pool_fds[LOOPBACK_POOL_SLOTS];
 static int pool_n = 0;
 
-// Bound on a blocking loopback exchange, so a slow dnsmasq child cannot pin a
-// webserver worker (and a concurrency slot) for its full 300 s lifetime.
-// dnsmasq waits up to 10 s for one upstream exchange, allow a little more so
-// its answer arrives before we give up. Failover to another server or DNSSEC
-// validation over TCP can still take longer than this
-#define LOOPBACK_IO_TIMEOUT_S 12
-
 // Children to leave dnsmasq for plain TCP queries and DNSSEC fallback, which
 // draw on the same pool. Encrypted listeners get the rest.
 #define LOOPBACK_RESERVE 20
@@ -659,7 +652,7 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 	return -1;
 }
 
-// UDP sockets of the DoT and DoQ reactors. Each carries one query at a time, so
+// UDP sockets of the DoT, DoQ and HTTP/2 handlers. Each carries one query at a time, so
 // an answer on it belongs to the exchange holding it. A reactor keeps its idle
 // sockets, and one goes back only once the answer to its query has arrived
 #define UDP_IDLE_MAX 16
@@ -775,13 +768,31 @@ ssize_t dotdoh_server_resolve(const char *client, const char *dest,
 	if(msg_len <= FTL_dnsmasq_udp_query_max())
 		alen = loopback_udp_exchange(framed + 2, msg_len, answer, answer_sz);
 
+	if(alen == 0)
+		alen = dotdoh_tcp_exchange(framed, (size_t)flen, answer, answer_sz);
+	if(alen < 2)
+		return -1;
+	memcpy(answer, client_id, sizeof(client_id));
+
+	// Pad the answer to a 468-octet boundary (RFC 8467 Sec. 4.1) so its ciphertext
+	// length leaks less, but only when the client's query asked for padding, which
+	// RFC 7830 Sec. 4 makes a MUST. The original query is checked, not the
+	// client-injected copy.
+	if(edns_has_padding_option(query, qlen))
+		alen = (ssize_t)edns_pad_response(answer, (size_t)alen, answer_sz);
+	return alen;
+}
+
+ssize_t dotdoh_tcp_exchange(const uint8_t *framed, size_t flen, uint8_t *answer, size_t answer_sz)
+{
+	ssize_t alen = 0;
 	// Borrow a loopback connection for the duration of this query, exactly as the
 	// DoT and DoQ reactors do, so all three share one accounted pool of dnsmasq
 	// children. dnsmasq closes a pooled connection after its keep-alive limit or
 	// an idle period. Only that case is retried, once, on a fresh connection: a
 	// timeout or any other failure is not, as the query may already be on its
 	// way upstream.
-	for(int attempt = 0; alen == 0 && attempt < 2; attempt++)
+	for(int attempt = 0; attempt < 2; attempt++)
 	{
 		bool pooled = true;
 		int fd = dotdoh_loopback_take();
@@ -805,7 +816,7 @@ ssize_t dotdoh_server_resolve(const char *client, const char *dest,
 			continue;
 		}
 		bool closed = false;
-		alen = loopback_exchange(fd, framed, (size_t)flen, answer, answer_sz, &closed);
+		alen = loopback_exchange(fd, framed, flen, answer, answer_sz, &closed);
 		if(alen <= 0)
 		{
 			dotdoh_loopback_drop(fd);
@@ -821,16 +832,6 @@ ssize_t dotdoh_server_resolve(const char *client, const char *dest,
 			dotdoh_loopback_drop(fd);
 		break;
 	}
-	if(alen < 2)
-		return -1;
-	memcpy(answer, client_id, sizeof(client_id));
-
-	// Pad the answer to a 468-octet boundary (RFC 8467 Sec. 4.1) so its ciphertext
-	// length leaks less, but only when the client's query asked for padding, which
-	// RFC 7830 Sec. 4 makes a MUST. The original query is checked, not the
-	// client-injected copy.
-	if(alen > 0 && edns_has_padding_option(query, qlen))
-		alen = (ssize_t)edns_pad_response(answer, (size_t)alen, answer_sz);
 	return alen;
 }
 
