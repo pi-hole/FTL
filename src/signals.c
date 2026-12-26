@@ -16,9 +16,10 @@
 #  include <dlfcn.h>     // dladdr() - dynamic symbol lookup from .dynsym
 #  include <ucontext.h>  // ucontext_t - register snapshot from SA_SIGINFO handlers
 #  include <fcntl.h>     // open() - raw, signal-safe /proc/self/maps reading
-#  include <poll.h>      // poll() - bound the addr2line subprocess wall-clock
 #  include <sys/wait.h>  // waitpid()/WIFEXITED() - reap the addr2line child
 #endif
+#include <poll.h>        // poll() - wait on the shutdown eventfds
+#include <sys/eventfd.h> // eventfd() - wake sleeping threads on shutdown
 #include <sys/mman.h>    // mmap() - alternate signal stack with a guard page
 #include <semaphore.h>   // sem_post() - async-signal-safe wakeup of the crash watchdog
 #include <stdatomic.h>   // atomic_exchange() - crash watchdog progress flag
@@ -39,6 +40,12 @@
 #include "config/config.h"
 
 volatile sig_atomic_t killed = 0;
+// Created after dnsmasq closes inherited descriptors, before worker threads
+// start. Kept until exit or exec so it cannot be reused under a listener.
+int shutdown_event_fd = -1;
+// SIGTERM requests a stop. The listeners stay up until the housekeeper
+// has checked that gravity is no longer running and shutdown has begun.
+static volatile sig_atomic_t term_event_fd = -1;
 static volatile pid_t mpid = 0;
 static time_t FTLstarttime = 0;
 volatile int exit_code = EXIT_SUCCESS;
@@ -1293,6 +1300,17 @@ static void SIGTERM_handler(int signum, siginfo_t *si, void *context)
 	// the signal handler free of non-async-signal-safe calls like
 	// log_info(), time(), and gravity_running checks.
 	want_terminate = true;
+
+	// Wake the housekeeper now instead of at its next tick. Raw write(), as
+	// FTL's wrapper is not async-signal-safe; the flag covers a failed write
+	if(term_event_fd >= 0)
+	{
+		const int saved_errno = errno;
+		const uint64_t one = 1;
+		const ssize_t sent = (write)(term_event_fd, &one, sizeof(one));
+		(void)sent;
+		errno = saved_errno;
+	}
 }
 
 // Log details about who sent the SIGTERM. Called from the main shutdown
@@ -1370,6 +1388,14 @@ void check_if_want_terminate(void)
 	if(!want_terminate)
 		// We are not asked to terminate
 		return;
+
+	// Drain any pending wakeup here, including when SIGTERM arrived
+	// outside poll(). If gravity is busy, retry on the next normal tick.
+	if(term_event_fd >= 0)
+	{
+		eventfd_t count;
+		eventfd_read(term_event_fd, &count);
+	}
 
 	// Return early if we are not allowed to terminate
 	if(gravity_running)
@@ -1570,6 +1596,11 @@ void handle_realtime_signals(void)
 	// the main process
 	mpid = getpid();
 
+	// If eventfd is unavailable, poll ignores -1 and the normal listener
+	// timeouts still bound the wait for shutdown.
+	shutdown_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	term_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+
 	// Catch all real-time signals
 	for(int signum = SIGRTMIN; signum <= SIGRTMAX; signum++)
 	{
@@ -1627,13 +1658,28 @@ const char *get_term_source(void)
 #pragma GCC diagnostic pop
 #endif
 
+// Interrupt idle and retry delays when shutdown starts.
+void wait_for_shutdown(const int milliseconds)
+{
+	struct pollfd wake = { .fd = shutdown_event_fd, .events = POLLIN };
+	poll(&wake, 1, milliseconds);
+}
+
 void thread_sleepms(const enum thread_types thread, const int milliseconds)
 {
 	if(killed)
 		return;
 
 	thread_cancellable[thread] = true;
-	sleepms(milliseconds);
+	if(thread == DB)
+		wait_for_shutdown(milliseconds);
+	else if(thread == GC && term_event_fd >= 0)
+	{
+		struct pollfd wake = { .fd = term_event_fd, .events = POLLIN };
+		poll(&wake, 1, milliseconds);
+	}
+	else
+		sleepms(milliseconds);
 	thread_cancellable[thread] = false;
 }
 

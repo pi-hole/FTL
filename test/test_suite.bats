@@ -1238,6 +1238,23 @@ setup() {
   assert_success
 }
 
+@test "Regex Test 65: Useful hint for invalid regular expression \"[[:alpha:\": Missing ']'" {
+  run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:alpha:"'
+  assert_line --index 1 "Invalid regex CLI filter \"[[:alpha:\": Missing ']'"
+  assert_failure 1
+}
+
+@test "Regex Test 66: Useful hint for invalid regular expression \"[[:digit:x]\": Missing ']'" {
+  run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:digit:x]"'
+  assert_line --index 1 "Invalid regex CLI filter \"[[:digit:x]\": Missing ']'"
+  assert_failure 1
+}
+
+@test "Regex Test 67: Back-reference followed by an assertion: MATCH" {
+  run bash -c './pihole-FTL regex-test "x-a-a" "(-a)\1\>"'
+  assert_success
+}
+
 @test "API addresses reported correctly by CHAOS TXT domain.api.ftl" {
   run bash -c 'dig CHAOS TXT domain.api.ftl +short @127.0.0.1'
   assert_line --index 0 '"http://pi.hole:80/api/" "https://pi.hole:443/api/" "https://pi.hole:9443/api/"'

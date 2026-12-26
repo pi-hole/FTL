@@ -4015,6 +4015,36 @@ static void chown_pihole_own_dir(const char *path, struct passwd *pwd)
 // TCP children dnsmasq serves to clients, see dnsmasq_max_tcp_children()
 static unsigned int tcp_children = 0;
 
+// After dnsmasq returned, its script helper and TCP children may still be
+// finishing their work. Nobody handles SIGCHLD any more, so reap the TCP
+// children here or they survive an internal restart as zombies
+bool FTL_has_dnsmasq_children(void)
+{
+	if(daemon == NULL)
+		return true;
+
+	bool active = false;
+#if defined(HAVE_SCRIPT) && defined(HAVE_DHCP)
+	// The helper's PID is unknown, it keeps the full grace
+	if(daemon->helperfd != -1)
+		active = true;
+#endif
+	if(daemon->tcp_pids == NULL)
+		return active;
+
+	for(int i = 0; i < daemon->max_procs; i++)
+	{
+		const pid_t pid = daemon->tcp_pids[i];
+		if(pid == 0)
+			continue;
+		if(pid > 0 && waitpid(pid, NULL, WNOHANG) == pid)
+			daemon->tcp_pids[i] = 0;
+		else
+			active = true;
+	}
+	return active;
+}
+
 void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 {
 	// With DNSSEC, dnsmasq adds slots reserved for its own validation queries.
@@ -4628,6 +4658,11 @@ void FTL_query_in_progress(const int id)
 	// Query (possibly from new source), but the same query may be in
 	// progress from another source.
 
+	// dnsmasq clears the source address before it forwards the refresh of a
+	// stale cache reply. That client has its answer already and is not waiting
+	if(daemon->log_source_addr == NULL)
+		return;
+
 	// Lock shared memory
 	lock_shm();
 
@@ -4715,6 +4750,14 @@ void FTL_multiple_replies(const int id, int *firstID)
 	if(duplicated_query == NULL || source_query == NULL)
 	{
 		// Memory error, skip this duplicate
+		unlock_shm();
+		return;
+	}
+
+	// A client answered from cache before the refresh did not wait for
+	// this reply and keeps its own
+	if(duplicated_query->status == QUERY_CACHE_STALE || duplicated_query->status == QUERY_CACHE)
+	{
 		unlock_shm();
 		return;
 	}
