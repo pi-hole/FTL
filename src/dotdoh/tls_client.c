@@ -22,6 +22,8 @@
 
 #include "FTL.h"
 #include "log.h"
+// killed
+#include "signals.h"
 #include "tls_client.h"
 
 #ifdef HAVE_TLS
@@ -42,7 +44,6 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
-#include <fcntl.h>
 #include <time.h>
 #include <pthread.h>
 
@@ -51,6 +52,7 @@
 // hard deadlines also bound a black-holed connect, a full receive window, or a
 // peer trickling one byte per idle window, so one bad upstream cannot pin a worker.
 #define TLS_CONNECT_TIMEOUT_MS 5000
+#define TLS_CONNECT_STAGGER_MS 250
 #define TLS_EXCHANGE_TIMEOUT_MS 10000
 
 // Learned per-upstream idle window (ms): how long a pooled connection may sit
@@ -230,6 +232,27 @@ void tls_client_global_free(void)
 	g_ready = false;
 }
 
+// Closing the proxy listeners does not wake a worker waiting on its upstream,
+// so check for shutdown at least once a second until the deadline
+static int wait_for_sockets(struct pollfd *pfd, const nfds_t n, const uint64_t deadline)
+{
+	while(!killed)
+	{
+		const int left = ms_left(deadline, 1000);
+		if(left == 0)
+			return 0;
+		const int ready = poll(pfd, n, left);
+		if(ready != 0)
+			return ready;
+	}
+	return 0;
+}
+
+static bool wait_for_socket(struct pollfd *pfd, const uint64_t deadline)
+{
+	return wait_for_sockets(pfd, 1, deadline) == 1;
+}
+
 // Bounded, non-blocking TCP connect returning a connected socket in *out_fd. A
 // blocking connect() has no timeout, so a black-holed upstream would pin the
 // worker for the kernel's full SYN timeout (~2 min); connect non-blocking and
@@ -251,46 +274,78 @@ static int net_connect_timeout(int *out_fd, const char *host,
 	// full timeout for each, so a multi-homed host cannot blow the deadline.
 	const uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
 
+	// A stalled address must not use up the whole budget: the next one joins
+	// after TLS_CONNECT_STAGGER_MS, and the first connected socket wins
+	struct pollfd pending[2];
+	nfds_t n = 0;
+	const struct addrinfo *cur = res;
 	int ret = -1;
-	for(struct addrinfo *cur = res; cur != NULL; cur = cur->ai_next)
+	while(!killed && (cur != NULL || n > 0))
 	{
-		// SOCK_CLOEXEC so a connected upstream socket is not inherited across
-		// FTL's execvp() self-restart.
-		const int fd = socket(cur->ai_family, cur->ai_socktype | SOCK_CLOEXEC, cur->ai_protocol);
-		if(fd < 0)
-			continue;
-
-		// Requests are small writes (an h2 POST is HEADERS, then DATA): send
-		// each at once instead of letting Nagle wait for the server's ACK
-		const int one = 1;
-		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-		// Non-blocking connect, then wait for writability within the deadline.
-		const int flags = fcntl(fd, F_GETFL, 0);
-		if(flags < 0)
+		if(cur != NULL)
 		{
-			close(fd);
-			continue;
+			const struct addrinfo *addr = cur;
+			cur = cur->ai_next;
+
+			// SOCK_CLOEXEC so a connected upstream socket is not inherited across
+			// FTL's execvp() self-restart.
+			const int fd = socket(addr->ai_family, addr->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK,
+			                      addr->ai_protocol);
+			if(fd < 0)
+				continue;
+
+			// Requests are small writes (an h2 POST is HEADERS, then DATA): send
+			// each at once instead of letting Nagle wait for the server's ACK
+			const int one = 1;
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+			// Non-blocking connect, then wait for writability within the deadline.
+			if(connect(fd, addr->ai_addr, addr->ai_addrlen) != 0 && errno != EINPROGRESS)
+			{
+				close(fd);
+				continue;
+			}
+			pending[n++] = (struct pollfd){ .fd = fd, .events = POLLOUT };
 		}
-		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-		struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-		int soerr = 0;
-		socklen_t sl = sizeof(soerr);
-		if((connect(fd, cur->ai_addr, cur->ai_addrlen) == 0 || errno == EINPROGRESS) &&
-		   poll(&pfd, 1, ms_left(deadline, timeout_ms)) == 1 && (pfd.revents & POLLOUT) &&
-		   getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0)
-		{
-			// Leave the socket non-blocking: the handshake and exchange are driven
-			// by poll() against a deadline (ssl_io_wait), which a fixed SO_RCVTIMEO
-			// cannot bound against a peer that trickles bytes below the timeout.
-			*out_fd = fd;
-			ret = 0;
+		const uint64_t until = cur != NULL ? min(deadline, now_ms() + TLS_CONNECT_STAGGER_MS) : deadline;
+		const int ready = wait_for_sockets(pending, n, until);
+		if(ready < 0 || (ready == 0 && (cur == NULL || now_ms() >= deadline)))
 			break;
+
+		for(nfds_t i = 0; i < n; )
+		{
+			if(pending[i].revents == 0)
+			{
+				i++;
+				continue;
+			}
+
+			int soerr = 0;
+			socklen_t sl = sizeof(soerr);
+			if((pending[i].revents & POLLOUT) &&
+			   getsockopt(pending[i].fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0)
+			{
+				// Leave the socket non-blocking: the handshake and exchange are driven
+				// by poll() against a deadline (ssl_io_wait), which a fixed SO_RCVTIMEO
+				// cannot bound against a peer that trickles bytes below the timeout.
+				*out_fd = pending[i].fd;
+				pending[i] = pending[--n];
+				ret = 0;
+				goto done;
+			}
+			close(pending[i].fd);
+			pending[i] = pending[--n];
 		}
-		close(fd);
+
+		// The first address stays in the race, the next one takes the other slot
+		if(cur != NULL && n == 2)
+			close(pending[--n].fd);
 	}
 
+done:
+	for(nfds_t i = 0; i < n; i++)
+		close(pending[i].fd);
 	freeaddrinfo(res);
 	return ret;
 }
@@ -302,12 +357,9 @@ static int net_connect_timeout(int *out_fd, const char *host,
 // Returns false on timeout, deadline reached, or poll error (all fail-closed).
 static bool ssl_io_wait(int fd, int ssl_err, uint64_t deadline)
 {
-	const uint64_t now = now_ms();
-	if(now >= deadline)
-		return false;
 	struct pollfd pfd = { .fd = fd,
 	                      .events = (ssl_err == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN };
-	return poll(&pfd, 1, (int)(deadline - now)) == 1;
+	return wait_for_socket(&pfd, deadline);
 }
 
 // Free the OpenSSL/socket objects of a connection that is being discarded. Does
@@ -361,7 +413,8 @@ static bool conn_connect(struct tls_pool *p, struct tls_conn *c,
 	if(net_connect_timeout(&c->fd, u->connect_host, portstr,
 	                       ms_left(deadline, TLS_CONNECT_TIMEOUT_MS)) != 0)
 	{
-		log_warn("dotdoh: connect to %s#%d failed", u->connect_host, u->port);
+		if(!killed)
+			log_warn("dotdoh: connect to %s#%d failed", u->connect_host, u->port);
 		goto fail;
 	}
 
@@ -435,8 +488,9 @@ static bool conn_connect(struct tls_pool *p, struct tls_conn *c,
 		}
 		if(!ssl_io_wait(c->fd, err, deadline))
 		{
-			log_warn("dotdoh: TLS handshake with %s (%s#%d) timed out",
-			         u->verify_name, u->connect_host, u->port);
+			if(!killed)
+				log_warn("dotdoh: TLS handshake with %s (%s#%d) timed out",
+				         u->verify_name, u->connect_host, u->port);
 			goto fail;
 		}
 	}
@@ -916,6 +970,14 @@ static struct tls_conn *borrow(struct tls_pool *p, uint64_t deadline, bool *reus
 	pthread_mutex_lock(&p->lock);
 	for(;;)
 	{
+		if(killed)
+		{
+			// A worker returning a slot wakes just one waiter. Release
+			// any others before leaving the pool on shutdown.
+			pthread_cond_broadcast(&p->cond);
+			pthread_mutex_unlock(&p->lock);
+			return NULL;
+		}
 		int free_slot = -1;
 		const uint64_t now = now_ms();
 		for(int i = 0; i < p->max; i++)
@@ -930,9 +992,15 @@ static struct tls_conn *borrow(struct tls_pool *p, uint64_t deadline, bool *reus
 			if(c->in_use || !c->connected)
 				continue;
 			const uint64_t idle_age = now > c->last_used_ms ? now - c->last_used_ms : 0;
-			if(idle_age > p->idle_est_ms)
+			const bool expired = idle_age > p->idle_est_ms;
+			// Skip sockets the server already closed, so that several of them
+			// cannot use up both exchange attempts. POLLIN may be a TLS ticket
+			struct pollfd pfd = { .fd = c->fd, .events = POLLRDHUP };
+			if(expired || poll(&pfd, 1, 0) > 0)
 			{
 				// Almost certainly closed by the server - reap and resume.
+				if(!expired)
+					adapt_idle(p, idle_age, false);
 				p->stats.conns_reaped_idle++;
 				retire_slot(p, i);
 				if(free_slot < 0)
@@ -1063,7 +1131,7 @@ ssize_t tls_pool_exchange(struct tls_pool *p, const uint8_t *query, size_t qlen,
 	// the upstream closed while idle is rebuilt once; a second failure fails closed.
 	const uint64_t deadline = now_ms() + TLS_EXCHANGE_TIMEOUT_MS;
 
-	for(int attempt = 0; attempt < 2; attempt++)
+	for(int attempt = 0; !killed && attempt < 2; attempt++)
 	{
 		bool reused = false;
 		struct tls_conn *c = borrow(p, deadline, &reused);
