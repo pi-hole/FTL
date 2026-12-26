@@ -862,6 +862,36 @@ first_start_stop() {
   assert_equal "${clients}" '[["fd00::77","new-client-name.ftl"],["fd00::78",""]]'
 }
 
+# Succeeds once client 127.0.0.23 is called $1
+wait_client_name() {
+  for i in $(seq 1 50); do
+    [[ "$(curl -s -m 2 'http://127.0.0.1:8097/api/stats/top_clients?count=100' | jq -r '.clients[] | select(.ip == "127.0.0.23") | .name')" == "$1" ]] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+@test "Refreshing client names is not stuck on an expired PTR in the cache" {
+  python3 test/slow_upstream.py 5559 0 1 rename > /dev/null 2>&1 3>&- &
+  router=$!
+  first_start_ftl "FTLCONF_dns_revServers=true,127.0.0.23/32,127.0.0.1#5559"
+  dig +tries=1 +time=2 -b 127.0.0.23 -p 5397 @127.0.0.1 pi.test A > /dev/null || true
+  first="$(wait_client_name first.home && echo seen || true)"
+  # Let the PTR expire, then do what the hourly refresh does
+  sleep 2.5
+  kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)" || true
+  second="$(wait_client_name second.home && echo seen || true)"
+  first_start_stop
+  kill "$router" || true
+
+  printf "first: %s, second: %s\n" "${first}" "${second}"
+  [[ "${first}" == "seen" ]]
+  [[ "${second}" == "seen" ]]
+  # The refresh itself got the old name
+  run grep -c 'cached-stale 127.0.0.23 is first.home' "${first_start}/pihole.log"
+  assert_output "1"
+}
+
 @test "FTLCONF_ variables apply when FTL starts without pihole.toml" {
   first_start_ftl "FTLCONF_misc_privacylevel=2 FTLCONF_dns_upstreams='127.0.0.1#5555;127.0.0.2' FTLCONF_debug_config=true FTLCONF_debug_database=true"
   dns="$(dig +tries=1 +time=2 -p 5397 CHAOS TXT version.FTL @127.0.0.1 | grep -oE 'status: [A-Z]+' || true)"
