@@ -315,6 +315,21 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			}
 			break;
 		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			const int tls_version = get_tls_version_val(value);
+			if(tls_version != -1)
+				conf_item->v.tls_version = tls_version;
+			else
+			{
+				char *allowed = NULL;
+				CONFIG_ITEM_ARRAY(conf_item->a, allowed);
+				log_err("Config setting %s is invalid, allowed options are: %s", conf_item->k, allowed);
+				free(allowed);
+				return false;
+			}
+			break;
+		}
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 		{
 			const int edns_mode = get_edns_mode_val(value);
