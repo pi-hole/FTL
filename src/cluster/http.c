@@ -12,6 +12,8 @@
 #include "log.h"
 // killed, want_terminate
 #include "signals.h"
+// sleepms()
+#include "timers.h"
 #include "daemon.h"
 #include "config/config.h"
 // get_bound_https_port()
@@ -834,7 +836,20 @@ static bool cluster_get(struct cluster_peer *peer, const char *path,
                         const long timeout, char *signer, const size_t signerlen)
 {
 	long code = 0;
-	if(!request(peer, "GET", path, NULL, buf, &code, err, errlen, timeout, signer, signerlen))
+	bool got = request(peer, "GET", path, NULL, buf, &code, err, errlen, timeout, signer, signerlen);
+
+	// The TLS terminator can answer 502 as the peer shuts down. On the first
+	// poll after that same run announced its stop, give it a moment to finish
+	// and ask once more. A second refusal still holds DHCP back.
+	if(got && code == 502 && signer != NULL && peer->reachable &&
+	   peer->stopped_run[0] != '\0' && strcmp(peer->run, peer->stopped_run) == 0)
+	{
+		free_buffer(buf);
+		sleepms(100);
+		got = request(peer, "GET", path, NULL, buf, &code, err, errlen, timeout, signer, signerlen);
+	}
+
+	if(!got)
 	{
 		// The transfer may well have failed after the first chunk arrived
 		free_buffer(buf);

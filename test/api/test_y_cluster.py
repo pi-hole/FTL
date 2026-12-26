@@ -175,6 +175,7 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
     run = "1" * 32
     # An HTTP status to refuse every poll with, and how far its clock is off
     refuse = 0
+    bad_gateway_once = False
     clock_offset = 0
 
     def log_message(self, *args):
@@ -207,6 +208,10 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
         if _FakePeer.down:
             # No answer at all, as from a node that is not there
             self.close_connection = True
+            return
+        if _FakePeer.bad_gateway_once and self.path.startswith("/api/cluster/status"):
+            _FakePeer.bad_gateway_once = False
+            self.send_error(502)
             return
         if _FakePeer.refuse:
             # FTL's own error document, as from a Pi-hole without clustering
@@ -1141,7 +1146,8 @@ class TestClusterPollIdentity:
 
 class TestClusterStopping:
 
-    def test_a_stopping_member_is_gone_until_it_runs_again(self, signed):
+    @pytest.mark.parametrize("bad_gateway", [False, True])
+    def test_a_stopping_member_is_gone_until_it_runs_again(self, signed, bad_gateway):
         """A member on its way down says so, and is gone at once rather than
         after missed polls - also while its web server still answers under the
         run that said it. It counts again when it answers under a new run, and
@@ -1164,6 +1170,8 @@ class TestClusterStopping:
         assert entry["reachable"], "the stand-in peer is not reachable to begin with"
 
         old_run = _FakePeer.run
+        new_run = "2" * 32 if old_run != "2" * 32 else "3" * 32
+        _FakePeer.bad_gateway_once = bad_gateway
         try:
             _poll(secret, FAKE_NODE, f"?stopping={old_run}")
             # The notice asks for a round straight away, not at the next one
@@ -1176,7 +1184,7 @@ class TestClusterStopping:
             assert not entry["reachable"], "the stopping member still counts"
             assert entry["error"] == "stopping", entry["error"]
 
-            _FakePeer.run = "2" * 32
+            _FakePeer.run = new_run
             deadline = time.time() + 3 * interval + 10
             while time.time() < deadline:
                 status, entry = stand_in()
@@ -1186,7 +1194,8 @@ class TestClusterStopping:
             assert entry["reachable"], "the member never counted again under a new run"
         finally:
             # A new run either way, so a failure here leaves nothing stopped
-            _FakePeer.run = "2" * 32 if old_run != "2" * 32 else "3" * 32
+            _FakePeer.bad_gateway_once = False
+            _FakePeer.run = new_run
 
     def test_a_stopping_member_no_longer_proves_itself_alive(self, signed):
         """In a pair, the other member counts against this node while it polls
