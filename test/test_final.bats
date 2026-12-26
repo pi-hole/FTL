@@ -1888,6 +1888,32 @@ three.rename.ftl|new-rename.ftl"
   done
 }
 
+@test "A new IPv6 client with a local DNS record gets its name before network table correlation" {
+  if ! grep -qs '^00000000000000000000000000000001 ' /proc/net/if_inet6; then
+    skip "No IPv6 loopback address"
+  fi
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  # Exclude the container's /etc/hosts entry for ::1. Use a different
+  # spelling of the address in dns.hosts to exercise address matching.
+  run su pihole -s /bin/sh -c 'FTLCONF_database_DBimport=false FTLCONF_database_DBinterval=60 FTLCONF_resolver_resolveIPv6=true FTLCONF_resolver_networkNames=true FTLCONF_misc_dnsmasq_lines=no-hosts FTLCONF_dns_hosts="0:0:0:0:0:0:0:1 local-v6.ftl" /home/pihole/pihole-FTL'
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  dig -6 +short +tries=1 +time=2 @::1 local-v6.ftl AAAA >/dev/null
+  name=""
+  for i in $(seq 1 10); do
+    name=$(curl -s '127.0.0.1/api/stats/top_clients?count=100' | jq -r '.clients[] | select(.ip == "::1") | .name')
+    [[ "$name" == "local-v6.ftl" ]] && break
+    sleep 1
+  done
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$name" "local-v6.ftl"
+}
+
 @test "Queries keep the client name they were made with, in memory, on disk and after a restart" {
   # The test configuration resolves no client names. This instance resolves
   # 127.0.0.20 through dns.hosts, which names it old-name.ftl after its first
@@ -2440,4 +2466,30 @@ with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
   assert_equal "$reaped" "0"
   run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
   assert_output '1'
+}
+
+@test "A deferred IPv6 client lookup runs even without a second client" {
+  if ! grep -qs '^00000000000000000000000000000001 ' /proc/net/if_inet6; then
+    skip "No IPv6 loopback address"
+  fi
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_database_DBimport=false FTLCONF_database_DBinterval=2 FTLCONF_resolver_resolveIPv6=true FTLCONF_debug_resolver=true /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  # The first four seconds are reserved for address correlation. No
+  # subsequent DNS question or force-refresh signal should be needed.
+  pos=$(stat -c%s "$log")
+  dig -6 +short +tries=1 +time=2 @::1 a.ftl A >/dev/null
+  run ./pihole-FTL wait-for 'Postponing resolution of new client ::1 ' "$log" 10 "$pos"
+  deferred=$status
+  run ./pihole-FTL wait-for 'Trying to resolve ::1' "$log" 10 "$pos"
+  resolved=$status
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$deferred" "0"
+  assert_equal "$resolved" "0"
 }

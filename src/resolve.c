@@ -1192,9 +1192,38 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	return RESOLVE_OK;
 }
 
-// Resolve client host names
-static void resolveClients(const bool onlynew, const bool force_refreshing)
+// A local DNS record answers the PTR, the network table fallback is not
+// needed. Do not wait for a config writer, the lookup is merely postponed
+static bool has_local_ipv6_record(const char *ip)
 {
+	struct in6_addr client;
+	if(inet_pton(AF_INET6, ip, &client) != 1 || !trylock_config())
+		return false;
+
+	bool found = false;
+	const cJSON *entry;
+	cJSON_ArrayForEach(entry, config.dns.hosts.v.json)
+	{
+		const char *line = cJSON_GetStringValue(entry);
+		char addr[INET6_ADDRSTRLEN];
+		struct in6_addr host;
+		if(line != NULL && sscanf(line, "%45s", addr) == 1 &&
+		   inet_pton(AF_INET6, addr, &host) == 1 && IN6_ARE_ADDR_EQUAL(&client, &host))
+		{
+			found = true;
+			break;
+		}
+	}
+	unlock_config();
+	return found;
+}
+
+// Resolve client host names
+// Returns when the earliest postponed IPv6 lookup is due (0 if none) so the
+// resolver thread can retry it without waiting for another new client
+static double resolveClients(const bool onlynew, const bool force_refreshing)
+{
+	double retry = 0.0;
 	const double now = double_time();
 	// Lock counter access here, we use a copy in the following loop
 	lock_shm();
@@ -1277,10 +1306,14 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// slightly to ensure the network table has had time to possibly
 		// correlate the IPv6 address via a related other address (e.g.,
 		// IPv4 address) though an identical MAC address.
-		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now)
+		// There is nothing to wait for without this fallback or with a local DNS record
+		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now &&
+		   config.resolver.networkNames.v.b && !has_local_ipv6_record(ipaddr))
 		{
 			log_debug(DEBUG_RESOLVER, "Postponing resolution of new client %s (IPv6) for at least %.0f more seconds",
-			          ipaddr, now - firstSeen + DELAY_V6_RESOLUTION);
+			          ipaddr, firstSeen + DELAY_V6_RESOLUTION - now);
+			if(retry <= 0.0 || firstSeen + DELAY_V6_RESOLUTION < retry)
+				retry = firstSeen + DELAY_V6_RESOLUTION;
 
 			skipped++;
 			continue;
@@ -1328,7 +1361,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		if(res == RESOLVE_NO_SOCKET)
 		{
 			log_err("Unable to create DNS resolver socket, client host name resolution failed");
-			return;
+			return retry;
 		}
 
 		lock_shm();
@@ -1398,6 +1431,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 	log_debug(DEBUG_RESOLVER, "%u / %u client host names resolved",
 	          clientscount - skipped, clientscount);
+	return retry;
 }
 
 // Resolve upstream destination host names
@@ -1531,24 +1565,29 @@ void *DNSclient_thread(void *val)
 
 	// Initial delay until we first try to resolve anything
 	thread_sleepms(DNSclient, 2000);
+	double retry = 0.0;
 
 	// Run as long as this thread is not canceled
 	while(!killed)
 	{
 		// Run whenever necessary to resolve only new clients and
 		// upstream servers
-		if(resolver_ready && get_and_clear_event(RESOLVE_NEW_HOSTNAMES))
+		const bool new_hosts = resolver_ready && get_and_clear_event(RESOLVE_NEW_HOSTNAMES);
+		if(new_hosts || (retry > 0.0 && double_time() >= retry))
 		{
 			// Try to resolve new client host names
 			// (onlynew=true)
 			// We're not forcing refreshing here
-			resolveClients(true, false);
-			// Try to resolve new upstream destination host names
-			// (onlynew=true)
-			resolveUpstreams(true);
+			retry = resolveClients(true, false);
+			if(new_hosts)
+			{
+				// Try to resolve new upstream destination host names
+				// (onlynew=true)
+				resolveUpstreams(true);
 
-			// Try to resolve regex CNAMEs (if any)
-			resolve_regex_cnames();
+				// Try to resolve regex CNAMEs (if any)
+				resolve_regex_cnames();
+			}
 		}
 
 		// Intermediate cancellation-point
