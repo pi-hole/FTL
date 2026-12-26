@@ -22,7 +22,7 @@
 #include "signals.h"
 // data getter functions
 #include "datastructure.h"
-// delete_old_queries_from_db()
+// get_export_index()
 #include "database/query-table.h"
 // logg_rate_limit_message()
 #include "database/message-table.h"
@@ -38,6 +38,8 @@
 #include "lookup-table.h"
 // get_and_clear_event()
 #include "events.h"
+// name_history_gc()
+#include "name-history.h"
 
 // Resource checking interval
 // default: 300 seconds
@@ -50,6 +52,20 @@
 // Global boolean indicating whether garbage collection is requested at the next
 // opportunity
 bool doGC = false;
+
+// Set when shared memory runs full, the next garbage collection then shortens
+// the history kept in memory and recycles what no query refers to anymore
+static bool shm_pressure = false;
+
+// Queries younger than this [seconds] are kept even under memory pressure, as
+// they may still be waiting for a reply or for being stored in the database
+#define SHM_PRESSURE_MIN_AGE 60
+
+void request_pressure_gc(void)
+{
+	shm_pressure = true;
+	doGC = true;
+}
 
 // The garbage collection interval [seconds]
 // Default: 600 seconds (10 minutes)
@@ -70,7 +86,7 @@ bool db_import_done = false;
 // This has the side-effect of recycling intermediate domains
 // seen during CNAME inspection, too, as they are never referenced
 // by any query (only head and tail of the CNAME chain are)
-static void recycle(void)
+static void recycle(const bool pressure)
 {
 	// Get current time
 	const double now = double_time();
@@ -101,6 +117,16 @@ static void recycle(void)
 		if(client->flags.aliasclient)
 			goto keep_client;
 
+		// Keep the rate limit of a client until reset_rate_limiting()
+		// ends it, rate-limited queries are not counted above
+		if(client->flags.rate_limited || client->rate_limit > 0)
+			goto keep_client;
+
+		// A full recycle table would lose the slot for good, keep the
+		// client for a later run instead
+		if(!set_next_recycled_ID(CLIENTS, clientID))
+			goto keep_client;
+
 		if(config.debug.gc.v.b)
 		{
 			char timestring[TIMESTR_SIZE];
@@ -109,9 +135,6 @@ static void recycle(void)
 			log_debug(DEBUG_GC, "Recycling client %s (ID %u, last query was %s)",
 			          getstr(client->ippos), clientID, timestring);
 		}
-
-		// Add ID of recycled client to recycle table
-		set_next_recycled_ID(CLIENTS, clientID);
 
 		// Wipe client's memory
 		memset(client, 0, sizeof(clientsData));
@@ -129,6 +152,11 @@ keep_client:
 		memset(clients_lookup + cwrite, 0,
 		       (counters->clients_lookup_size - cwrite) * sizeof(*clients_lookup));
 		counters->clients_lookup_size = cwrite;
+
+		// The total counts the clients FTL knows, a client coming back
+		// later is counted again when it is created anew
+		counters->clients_total -= clients_recycled < counters->clients_total ?
+		                           clients_recycled : counters->clients_total;
 	}
 
 	// Recycle domains
@@ -151,8 +179,14 @@ keep_client:
 		// Only recycle domains when their last query was more than 24
 		// hours ago. This ensures that we do not recycle domains that
 		// have recently been seen but which are not part of any query
-		// (e.g., intermediate domains during CNAME inspection)
-		if(domain->lastQuery > twentyfour_hrs_ago)
+		// (e.g., intermediate domains during CNAME inspection), unless
+		// shared memory runs full
+		if(!pressure && domain->lastQuery > twentyfour_hrs_ago)
+			goto keep_domain;
+
+		// A full recycle table would lose the slot for good, keep the
+		// domain for a later run instead
+		if(!set_next_recycled_ID(DOMAINS, domainID))
 			goto keep_domain;
 
 		if(config.debug.gc.v.b)
@@ -163,9 +197,6 @@ keep_client:
 			log_debug(DEBUG_GC, "Recycling domain %s (ID %u, last query was %s)",
 			          getstr(domain->domainpos), domainID, timestring);
 		}
-
-		// Add ID of recycled domain to recycle table
-		set_next_recycled_ID(DOMAINS, domainID);
 
 		// Wipe domain's memory
 		memset(domain, 0, sizeof(domainsData));
@@ -183,6 +214,14 @@ keep_domain:
 		memset(domains_lookup + dwrite, 0,
 		       (counters->domains_lookup_size - dwrite) * sizeof(*domains_lookup));
 		counters->domains_lookup_size = dwrite;
+
+		// Same for the domains
+		counters->domains_total -= domains_recycled < counters->domains_total ?
+		                           domains_recycled : counters->domains_total;
+
+		// Cached CNAME addinfo row IDs are keyed on domain IDs that
+		// may now be handed out to other domains
+		clear_addinfo_id_cache();
 	}
 
 	// Recycle cache records
@@ -202,6 +241,11 @@ keep_domain:
 		if(cache->refcount > 0)
 			goto keep_cache;
 
+		// A full recycle table would lose the slot for good, keep the
+		// entry and its CNAME reference for a later run instead
+		if(!set_next_recycled_ID(DNS_CACHE, cacheID))
+			goto keep_cache;
+
 		// If this cache entry held a CNAME domain reference, decrement
 		// that domain's cname_refcount. CNAME_domainID is initialized
 		// to (unsigned int)-1 in findCacheID() and only set to a valid
@@ -218,9 +262,6 @@ keep_domain:
 		}
 
 		log_debug(DEBUG_GC, "Recycling cache entry with ID %u", cacheID);
-
-		// Add ID of recycled cache entry to recycle table
-		set_next_recycled_ID(DNS_CACHE, cacheID);
 
 		// Wipe cache entry's memory
 		memset(cache, 0, sizeof(DNSCacheData));
@@ -239,6 +280,11 @@ keep_cache:
 		       (counters->dns_cache_lookup_size - kwrite) * sizeof(*dns_cache_lookup));
 		counters->dns_cache_lookup_size = kwrite;
 	}
+
+	// The string pool only grows otherwise, drop the strings of what was
+	// recycled
+	if(pressure)
+		compact_strings();
 
 	// Scan number of recycled clients, domains, and cache entries if in
 	// debug mode
@@ -280,8 +326,6 @@ keep_cache:
 
 		log_debug(DEBUG_GC, "Recycled %u clients, %u domains, and %u cache records (scanned %u queries)",
 		          clients_recycled, domains_recycled, cache_recycled, counters->queries);
-
-		dump_strings();
 	}
 }
 
@@ -363,20 +407,6 @@ static int check_space(const char *file, unsigned int LastUsage)
 	return perc;
 }
 
-static int getloadavg_proc(double loadavg[3])
-{
-	FILE *f = fopen("/proc/loadavg", "r");
-	if(f == NULL)
-		return -1;
-
-	int count = fscanf(f, "%lf %lf %lf", &loadavg[0], &loadavg[1], &loadavg[2]);
-	fclose(f);
-	if (count != 3)
-		return -1;
-
-	return 0;
-}
-
 static void check_load(void)
 {
 	if(!config.misc.check.load.v.b)
@@ -384,17 +414,26 @@ static void check_load(void)
 
 	// Get CPU load averages
 	double load[3];
-	if (getloadavg_proc(load) == -1)
-		if (getloadavg(load, 3) == -1)
-			return;
+	if(get_load_averages(load) == -1)
+		return;
 
 	// Get total number of CPU cores
-	const int nprocs = get_nprocs_conf();
+	const int nprocs = get_present_cpus();
 
 	// Warn if 15 minute average of load exceeds number of available
 	// processors
 	if(load[2] > nprocs)
 		log_resource_shortage(load[2], nprocs, -1, -1, NULL, NULL);
+}
+
+
+// Total number of queries removed from the front of the queries array. Every
+// logical query index shifts down by the same amount, so a thread holding an
+// index across an unlocked section can rebase it. Guarded by the SHM lock
+static unsigned int queries_removed = 0;
+unsigned int __attribute__((pure)) get_queries_removed(void)
+{
+	return queries_removed;
 }
 
 void runGC(const time_t now, time_t *lastGCrun, const bool flush)
@@ -418,14 +457,68 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 
 	// Get minimum timestamp to keep
 	time_t mintime = now;
+	// Start of the over-time window after this run
+	time_t window_start = now;
+	// Index of the first query the export has not stored yet
+	unsigned int keep_from = counters->queries;
 	if(!flush)
 	{
-		// Normal GC run
-		mintime -= - GCdelay + config.webserver.api.maxHistory.v.ui;
+		// Normal GC run. Signed, maxHistory may be smaller than GCdelay
+		mintime += (time_t)GCdelay - (time_t)config.webserver.api.maxHistory.v.ui;
 
-		// Align the start time of this GC run to the GCinterval. This will also align with the
-		// oldest overTime interval after GC is done.
+		// Align the start time of this GC run to the GCinterval. Unless one of
+		// the limits below applies, this also aligns with the oldest overTime
+		// interval after GC is done.
 		mintime -= mintime % GCinterval;
+
+		// Keep the queries that may still receive a reply
+		if(mintime > now - REPLY_TIMEOUT)
+			mintime = now - REPLY_TIMEOUT;
+
+		// The over-time window follows this cutoff. A query kept past it for
+		// the export below may lie before the window when it is removed, no
+		// slot is counted down for it then
+		window_start = mintime;
+
+		// Keep the queries the export has not stored yet, but no longer than
+		// a day past the cutoff. Nothing is stored with a broken database,
+		// database.maxDBdays 0 or a query database that could not be opened,
+		// nor queries recorded at the maximum privacy level
+		if(!FTLDBerror() && config.database.maxDBdays.v.ui > 0)
+		{
+			const time_t drop_until = mintime - (time_t)(MAXLOGAGE*3600);
+			keep_from = get_export_index();
+			for(unsigned int i = keep_from; i < counters->queries; i++)
+			{
+				const queriesData *query = getQuery(i, true);
+				if(query == NULL || query->privacylevel >= PRIVACY_MAXIMUM ||
+				   query->timestamp <= drop_until)
+					continue;
+				if(query->timestamp <= mintime)
+					mintime = (time_t)query->timestamp - 1;
+				break;
+			}
+		}
+	}
+
+	// When shared memory runs full, remove the older half of the queries
+	// in memory, too, but none younger than SHM_PRESSURE_MIN_AGE. The
+	// database keeps them
+	const bool pressure = shm_pressure && !flush;
+	shm_pressure = false;
+	time_t removetime = mintime;
+	const queriesData *oldest = pressure && counters->queries > 0 ? getQuery(0, true) : NULL;
+	if(oldest != NULL)
+	{
+		time_t half = (time_t)oldest->timestamp + (now - (time_t)oldest->timestamp) / 2;
+		if(half > now - SHM_PRESSURE_MIN_AGE)
+			half = now - SHM_PRESSURE_MIN_AGE;
+		if(half > removetime)
+			removetime = half;
+
+		char timestring[TIMESTR_SIZE];
+		get_timestr(timestring, removetime, false, false);
+		log_warn("Shared memory is running full, keeping only queries after %s in memory", timestring);
 	}
 
 	if(config.debug.gc.v.b)
@@ -438,7 +531,8 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 	}
 
 	// Process all queries
-	unsigned int removed = 0;
+	unsigned int removed = 0, dropped = 0;
+	int64_t last_removed_id = -1;
 	for(unsigned int i = 0; i < counters->queries; i++)
 	{
 		queriesData *query = getQuery(i, true);
@@ -446,8 +540,17 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 			continue;
 
 		// Test if this query is too new
-		if(query->timestamp > mintime)
+		if(query->timestamp > removetime)
 			break;
+
+		// Under pressure, remove no more queries than the recycle table
+		// takes the domains and cache entries of in one run
+		if(query->timestamp > mintime && removed >= RECYCLE_ARRAY_LEN)
+			break;
+
+		// Not stored for a day
+		if(i >= keep_from && query->privacylevel < PRIVACY_MAXIMUM)
+			dropped++;
 
 		// Check if this query is blocked
 		const bool blocked = is_blocked(query->status);
@@ -468,12 +571,17 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 		}
 
 		// Adjust upstream counter (no overTime information)
-		if(query->upstreamID > -1)
+		// Only if this query still holds a count. query_blocked() hands
+		// it back when a forwarded query turns out to be blocked, and
+		// the query keeps its upstreamID after that
+		if(query->flags.upstream_counted && query->upstreamID > -1)
 		{
 			upstreamsData *upstream = getUpstream(query->upstreamID, true);
 			if(upstream != NULL)
 				// Adjust upstream counter
 				upstream->count--;
+
+			query->flags.upstream_counted = false;
 		}
 
 		// Adjust cache refcount
@@ -509,17 +617,17 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 		// Set query again to UNKNOWN to reset the counters
 		query_set_status(query, QUERY_UNKNOWN);
 
+		if(query->privacylevel >= PRIVACY_MAXIMUM)
+			counters->queries_maxprivacy--;
+
 		// Count removed queries
 		removed++;
+		last_removed_id = query->db;
 	}
 
-	// Remove query from queries table (temp), we can release the lock for this
-	// action to prevent blocking the DNS service too long
-	if(!flush)
-		unlock_shm();
-	delete_old_queries_from_db(true, mintime);
-	if(!flush)
-		lock_shm();
+	if(dropped > 0)
+		log_warn("Removed %u queries from memory that could not be stored in %s for a day",
+		         dropped, config.files.database.v.s);
 
 	// Only perform memory operations when we actually removed queries
 	if(removed > 0)
@@ -535,16 +643,32 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 		// the physical array actually runs out of room.
 		counters->queries_offset += removed;
 		counters->queries -= removed;
+		queries_removed += removed;
 
 		// Invalidate the query ID cache since all logical indices shifted
 		queryIDMap_clear();
+
+		// The bound of how far query timestamps fall out of order may be
+		// smaller without the query that set it. IDs grow with the
+		// position, so it is gone if its ID is not above the last one
+		// removed
+		if(counters->query_time_disorder > 0.0 &&
+		   counters->query_time_disorder_id <= last_removed_id)
+			retrack_query_times();
 	}
 
 	// Recycle old clients and domains
-	recycle();
+	recycle(pressure);
 
-	// Determine if overTime memory needs to get moved
-	moveOverTimeMemory(mintime);
+	// Client names no query in memory was made with any more
+	oldest = counters->queries > 0 ? getQuery(0, true) : NULL;
+	if(counters->queries == 0 || oldest != NULL)
+		name_history_gc(oldest != NULL ? oldest->db : counters->next_query_id);
+
+	// Determine if overTime memory needs to get moved. A flush keeps the
+	// current window, the removed queries were already subtracted above
+	if(!flush)
+		moveOverTimeMemory(window_start);
 
 	log_debug(DEBUG_GC, "GC removed %u queries (took %.2f ms)", removed, timer_elapsed_msec(GC_TIMER));
 
@@ -552,11 +676,10 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 	if(!flush)
 		unlock_shm();
 
-	// After storing data in the database for the next time,
-	// we should scan for old entries, which will then be deleted
-	// to free up pages in the database and prevent it from growing
-	// ever larger and larger
-	DBdeleteoldqueries = true;
+	// dump_strings() takes the lock only to copy the string table. A log
+	// flush runs with the lock held by its caller and writes no dump
+	if(!flush && config.debug.gc.v.b)
+		dump_strings();
 }
 
 static bool check_files_on_same_device(const char *path1, const char *path2)
@@ -686,8 +809,8 @@ void *GC_thread(void *val)
 		if(killed)
 			break;
 
-		// Check if pihole.toml has been modified
-		if(check_inotify_event())
+		// Check if pihole.toml has been modified or a reread is pending
+		if(check_inotify_event() || reread_config_deferred())
 		{
 			// Reload config
 			reread_config();
@@ -731,6 +854,10 @@ void *GC_thread(void *val)
 		// Intermediate cancellation-point
 		if(killed)
 			break;
+
+		// Check if a configuration change asked for a restart and enough
+		// time has passed for further changes to have arrived
+		check_pending_restart();
 
 		// Check if we need to terminate/restart FTL but this has been
 		// postponed because of an ongoing gravity run

@@ -13,13 +13,16 @@
 #if defined(USE_UNWIND)
 #  include <unwind.h>
 #  include <limits.h>    // PATH_MAX
-#  include <sys/mman.h>  // mmap() - used for the intentional crash test subcommand
 #  include <dlfcn.h>     // dladdr() - dynamic symbol lookup from .dynsym
 #  include <ucontext.h>  // ucontext_t - register snapshot from SA_SIGINFO handlers
 #  include <fcntl.h>     // open() - raw, signal-safe /proc/self/maps reading
-#  include <poll.h>      // poll() - bound the addr2line subprocess wall-clock
 #  include <sys/wait.h>  // waitpid()/WIFEXITED() - reap the addr2line child
 #endif
+#include <poll.h>        // poll() - wait on the shutdown eventfds
+#include <sys/eventfd.h> // eventfd() - wake sleeping threads on shutdown
+#include <sys/mman.h>    // mmap() - alternate signal stack with a guard page
+#include <semaphore.h>   // sem_post() - async-signal-safe wakeup of the crash watchdog
+#include <stdatomic.h>   // atomic_exchange() - crash watchdog progress flag
 #include "signals.h"
 // logging routines
 #include "log.h"
@@ -36,18 +39,34 @@
 // struct config
 #include "config/config.h"
 
-#define BINARY_NAME "pihole-FTL"
-
 volatile sig_atomic_t killed = 0;
+// Created after dnsmasq closes inherited descriptors, before worker threads
+// start. Kept until exit or exec so it cannot be reused under a listener.
+int shutdown_event_fd = -1;
+// SIGTERM requests a stop. The listeners stay up until the housekeeper
+// has checked that gravity is no longer running and shutdown has begun.
+static volatile sig_atomic_t term_event_fd = -1;
 static volatile pid_t mpid = 0;
 static time_t FTLstarttime = 0;
 volatile int exit_code = EXIT_SUCCESS;
+
+// Seconds the shutdown after a crash may go without finishing a step before
+// the watchdog ends the process. The longest single step is the wait for the
+// database thread in main()
+#define CRASH_EXIT_TIMEOUT (DB_THREAD_JOIN_TIMEOUT + 10)
+static sem_t crash_sem;
+static volatile sig_atomic_t crash_watchdog_ready = 0;
+static atomic_bool crash_shutdown_progress = false;
 
 // Saved by the SIGTERM handler for deferred logging in the main loop.
 // Only pid_t and uid_t (both integer types) are safe to write from a
 // signal handler via volatile.
 static volatile pid_t term_sender_pid = 0;
 static volatile uid_t term_sender_uid = 0;
+
+// Set when a SIGTERM comes from another process, i.e., an intentional stop.
+// restart_ftl() sends its SIGTERM from this process
+static volatile sig_atomic_t stop_requested = 0;
 
 // Store the SIGTERM source for re-logging during cleanup so the termination
 // reason is always visible near the final "FTL terminated" message, even if
@@ -285,6 +304,13 @@ static bool is_executable_address(const struct maps_snapshot *snap, const uintpt
 	return false;
 }
 
+// Mappings snapshot of the last signal-context walk on this thread.
+// Thread-local static storage keeps it off the alternate signal stack while
+// giving each thread its own copy, so two threads taking a fatal signal at
+// once do not corrupt each other's snapshot.  TLS in the executable uses the
+// local-exec model, so it stays usable from the crash handler.
+static _Thread_local struct maps_snapshot signal_maps_snap;
+
 // Try to unwind from signal context using frame pointers.
 // This captures caller frames before the signal trampoline on targets where
 // the frame pointer chain is available.
@@ -317,13 +343,9 @@ static int collect_from_signal_context(void **frames, const int max_frames, void
 
 	// Snapshot the mappings once up front.  The frame-pointer walk validates
 	// every candidate address against this snapshot instead of re-parsing
-	// /proc/self/maps per frame (previously O(frames) file opens).  Thread-local
-	// static storage keeps it off the 16 KiB alternate signal stack while giving
-	// each thread its own copy, so two threads taking a fatal signal at once do
-	// not corrupt each other's snapshot.  TLS in the executable uses the
-	// local-exec model, so it stays usable from the crash handler.
-	static _Thread_local struct maps_snapshot snap;
-	capture_maps_snapshot(&snap);
+	// /proc/self/maps per frame (previously O(frames) file opens).
+	struct maps_snapshot *snap = &signal_maps_snap;
+	capture_maps_snapshot(snap);
 
 	int count = 0;
 	// Frame 0 is the faulting instruction pointer straight from the signal
@@ -339,7 +361,7 @@ static int collect_from_signal_context(void **frames, const int max_frames, void
 		if((fp & (sizeof(uintptr_t) - 1u)) != 0)
 			break;
 
-		if(!is_readable_range(&snap, fp, 2u*sizeof(uintptr_t)))
+		if(!is_readable_range(snap, fp, 2u*sizeof(uintptr_t)))
 			break;
 
 		const uintptr_t *frame = (const uintptr_t *)fp;
@@ -353,7 +375,7 @@ static int collect_from_signal_context(void **frames, const int max_frames, void
 			walk_complete = true;
 			break;
 		}
-		if(!is_executable_address(&snap, ret - 1u))
+		if(!is_executable_address(snap, ret - 1u))
 			break;
 
 		frames[count++] = (void *)(ret - 1u);
@@ -497,7 +519,7 @@ static void find_mapping_name(const void *addr, char *buf, const size_t buflen)
 }
 
 // Per-frame resolution state.  Stored in a fixed static array (not on the
-// 16 KiB alternate signal stack) so the symbolization pass cannot overflow it.
+// alternate signal stack) so the symbolization pass cannot overflow it.
 struct frame_info {
 	void *addr;        // absolute return/instruction address
 	const char *obj;   // object file path for "addr2line -e" ("" if unknown)
@@ -611,7 +633,7 @@ enum a2l_run {
 	A2L_RUN_OK = 0,          // addr2line ran (frames may still lack debug info)
 	A2L_RUN_TIMED_OUT = 1,   // exceeded the wall-clock deadline
 	A2L_RUN_MISSING = -1,    // addr2line could not be executed (exit 127)
-	A2L_RUN_SPAWN_FAIL = -2, // pipe2()/fork() failed (resource exhaustion)
+	A2L_RUN_SPAWN_FAIL = -2, // pipe2()/_Fork() failed (resource exhaustion)
 };
 
 // Spawn "addr2line -f -e <obj> <rel...>" for one object and read its output,
@@ -619,14 +641,17 @@ enum a2l_run {
 // SIGALRM/itimer watchdog this keeps no process-wide signal or timer state and
 // performs no cross-thread siglongjmp(), so it is safe in the multi-threaded
 // daemon.  Spawning directly avoids popen()'s /bin/sh and stdio buffering.
-// This is not async-signal-safe (it uses snprintf(), poll() and execvp());
-// symbolization is a best-effort step that runs only after the raw frame
-// addresses have already been collected and can be logged.
+// _Fork() is used instead of fork() because it is explicitly async-signal-safe
+// and does not call the pthread_atfork() handlers, so a thread holding a log
+// mutex cannot stall us here (see the log_atfork_prepare() handlers in log.c).
+// This function itself is not async-signal-safe (it uses snprintf(), poll(),
+// and execvp()); symbolization is a best-effort step that runs only after the
+// raw frame addresses have already been collected and can be logged.
 static enum a2l_run run_addr2line_object(const char *obj, struct frame_info *fi,
                                          const int *order, const int ng)
 {
 	// argv and the per-address strings.  Thread-local static storage keeps the
-	// 16 KiB alternate signal stack free while giving concurrent callers
+	// alternate signal stack free while giving concurrent callers
 	// (e.g. the lock-debug paths) independent, race-free workspaces.  TLS in
 	// the executable uses the local-exec model: a direct thread-pointer offset,
 	// no lazy allocation, so it stays usable from the crash handler.
@@ -648,7 +673,10 @@ static enum a2l_run run_addr2line_object(const char *obj, struct frame_info *fi,
 	if(pipe2(pipefd, O_CLOEXEC) != 0)
 		return A2L_RUN_SPAWN_FAIL;
 
-	const pid_t pid = fork();
+	// _Fork() rather than fork(): _Fork() is async-signal-safe and does not
+	// call the pthread_atfork() handlers registered in log.c, so a thread
+	// parked in write() on a log mutex cannot stall the crash handler here.
+	const pid_t pid = _Fork();
 	if(pid < 0)
 	{
 		close(pipefd[0]);
@@ -859,6 +887,7 @@ const char * const thread_names[THREADS_MAX] = {
 	"webserver",
 	"dotdoh",
 	"dotdoh-dot",
+	"dotdoh-doq",
 };
 
 // Private prototypes
@@ -880,7 +909,7 @@ static char * __attribute__ ((nonnull (1))) getthread_name(char buffer[16])
 // commands for any frame that stayed unresolved.
 static void symbolize_and_render_frames(void **frames, const int frame_count)
 {
-	// Thread-local static storage keeps this off the 16 KiB alternate signal
+	// Thread-local static storage keeps this off the alternate signal
 	// stack while giving concurrent callers (e.g. the lock-debug paths)
 	// independent, race-free workspaces.  TLS in the executable uses the
 	// local-exec model, so it stays usable from the crash handler.
@@ -956,7 +985,11 @@ static void generate_backtrace_internal(void *context)
 	// tends to cause the crash), cross-check it against libgcc's DWARF-CFI
 	// unwinder, which can cross frame-pointer-less boundaries the walk cannot.
 	// Only shown when it actually recovers more frames than the truncated walk.
-	if(source == BT_SOURCE_SIGNAL_CONTEXT && !complete && frame_count > 0)
+	// Skipped when the faulting PC is outside any executable mapping: libgcc
+	// would read the instruction bytes there and fault inside this handler.
+	if(source == BT_SOURCE_SIGNAL_CONTEXT && !complete && frame_count > 0 &&
+	   (signal_maps_snap.count == 0 ||
+	    is_executable_address(&signal_maps_snap, (uintptr_t)frames[0])))
 	{
 		void *cross[128];
 		struct unwind_state state = { cross, 0, 128 };
@@ -1011,6 +1044,11 @@ static void terminate_error(void)
 
 static void __attribute__((noreturn)) signal_handler(int sig, siginfo_t *si, void *context)
 {
+	// Arm the watchdog first, anything below may block on a lock the
+	// crashed thread holds
+	if(crash_watchdog_ready)
+		sem_post(&crash_sem);
+
 	log_info("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
 	log_info("---------------------------->  FTL crashed!  <----------------------------");
 	log_info("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
@@ -1145,9 +1183,16 @@ static void __attribute__((noreturn)) signal_handler(int sig, siginfo_t *si, voi
 	}
 	else if(gettid() != getpid())
 	{
-		// This is a thread, signal to the main process to shut down
+		// This is a thread. Stop the DNS service right here rather than
+		// through want_terminate: the thread polling that flag may be
+		// the one that crashed
 		log_info("Shutting down thread...");
-		terminate_error();
+		exit_code = EXIT_FAILURE;
+		terminate();
+
+		// The report must not stay buffered if the watchdog ends the
+		// process with _exit() later
+		fflush(stdout);
 
 		// Exit the thread here, it failed anyway
 		pthread_exit(NULL);
@@ -1234,8 +1279,9 @@ static void SIGTERM_handler(int signum, siginfo_t *si, void *context)
 {
 	(void)context;
 	(void)signum;
-	// Ignore SIGTERM outside of the main process (TCP forks)
-	if(mpid != getpid())
+	// Ignore SIGTERM outside of the main process (TCP forks). mpid is
+	// still 0 during startup, when this process is the main process
+	if(mpid > 0 && mpid != getpid())
 		return;
 
 	// Save sender info for deferred logging (async-signal-safe: just
@@ -1244,6 +1290,8 @@ static void SIGTERM_handler(int signum, siginfo_t *si, void *context)
 	// called from the main loop after the signal handler returns.
 	term_sender_pid = si->si_pid;
 	term_sender_uid = si->si_uid;
+	if(si->si_pid != getpid())
+		stop_requested = true;
 
 	// Request deferred termination. The actual raise(SIGUSR6)/killed
 	// assignment happens in terminate(), called from check_if_want_terminate()
@@ -1251,6 +1299,17 @@ static void SIGTERM_handler(int signum, siginfo_t *si, void *context)
 	// the signal handler free of non-async-signal-safe calls like
 	// log_info(), time(), and gravity_running checks.
 	want_terminate = true;
+
+	// Wake the housekeeper now instead of at its next tick. Raw write(), as
+	// FTL's wrapper is not async-signal-safe; the flag covers a failed write
+	if(term_event_fd >= 0)
+	{
+		const int saved_errno = errno;
+		const uint64_t one = 1;
+		const ssize_t sent = (write)(term_event_fd, &one, sizeof(one));
+		(void)sent;
+		errno = saved_errno;
+	}
 }
 
 // Log details about who sent the SIGTERM. Called from the main shutdown
@@ -1272,11 +1331,17 @@ void log_sigterm_info(void)
 	if(fp != NULL)
 	{
 		size_t read = 0;
-		if((read = fread(kill_name, sizeof(char), sizeof(kill_name), fp)) > 0)
+		// One byte short of the buffer, and terminated below: every NUL
+		// separator in cmdline is turned into a space further down, so a
+		// read that filled the buffer completely would leave the string
+		// with no terminator at all for the log line to stop at
+		if((read = fread(kill_name, sizeof(char), sizeof(kill_name) - 1, fp)) > 0)
 		{
+			kill_name[read] = '\0';
+
 			// cmdline contains null-separated arguments - replace
 			// null bytes with spaces for display
-			for(unsigned int i = 0; i < min((size_t)read, sizeof(kill_name)); i++)
+			for(size_t i = 0; i < read; i++)
 			{
 				if(kill_name[i] == '\0')
 					kill_name[i] = ' ';
@@ -1323,6 +1388,14 @@ void check_if_want_terminate(void)
 		// We are not asked to terminate
 		return;
 
+	// Drain any pending wakeup here, including when SIGTERM arrived
+	// outside poll(). If gravity is busy, retry on the next normal tick.
+	if(term_event_fd >= 0)
+	{
+		eventfd_t count;
+		eventfd_read(term_event_fd, &count);
+	}
+
 	// Return early if we are not allowed to terminate
 	if(gravity_running)
 	{
@@ -1355,26 +1428,101 @@ static void terminate(void)
 	}
 }
 
+// Ends the process when the shutdown after a crash does not finish, e.g.,
+// because the crashed thread died holding a stdio lock exit() waits for
+static void *crash_watchdog(void *arg)
+{
+	(void)arg;
+	prctl(PR_SET_NAME, "crash-watchdog", 0, 0, 0);
+	while(sem_wait(&crash_sem) != 0 && errno == EINTR);
+
+	// Every finished shutdown step restarts the countdown
+	atomic_store(&crash_shutdown_progress, false);
+	unsigned int left = CRASH_EXIT_TIMEOUT;
+	while(left > 0)
+	{
+		sleep(1);
+		if(atomic_exchange(&crash_shutdown_progress, false))
+			left = CRASH_EXIT_TIMEOUT;
+		else
+			left--;
+	}
+
+	static const char msg[] = "CRIT: FTL did not shut down after the crash, exiting now\n";
+	log_ftl_raw(msg, sizeof(msg) - 1);
+	// libc's write(): FTLwrite() logs a failure, which may wait for a lock
+	// the crashed thread holds. Nothing left to do if this fails
+	const ssize_t ret = (write)(STDERR_FILENO, msg, sizeof(msg) - 1);
+	(void)ret;
+	_exit(EXIT_FAILURE);
+}
+
+// Tell the crash watchdog the shutdown is still moving
+void crash_watchdog_progress(void)
+{
+	atomic_store(&crash_shutdown_progress, true);
+}
+
+// Start the crash watchdog. Threads do not survive fork(), so call this in
+// the process that is to be watched
+void start_crash_watchdog(void)
+{
+	if(sem_init(&crash_sem, 0, 0) != 0)
+	{
+		log_warn("Cannot initialize crash watchdog: %s", strerror(errno));
+		return;
+	}
+
+	// The watchdog inherits this mask, so it never handles process signals
+	sigset_t all, old;
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+
+	pthread_t tid;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	const int ret = pthread_create(&tid, &attr, crash_watchdog, NULL);
+	if(ret == 0)
+		crash_watchdog_ready = 1;
+	else
+		log_warn("Cannot start crash watchdog: %s", strerror(ret));
+	pthread_attr_destroy(&attr);
+
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
 // Register ordinary signals handler
 // Alternate signal stack so the crash handler can run even when the
-// regular stack has overflowed. SIGSTKSZ is not a compile-time constant
-// on glibc >= 2.34, so use a fixed 16 KiB buffer (the minimum required
-// by POSIX is MINSIGSTKSZ which is typically 2-8 KiB; 16 KiB gives
-// ample room for the backtrace/logging calls in our crash handler).
-#define FTL_ALT_STACK_SIZE 16384
-static uint8_t alt_stack_mem[FTL_ALT_STACK_SIZE];
+// regular stack has overflowed. The crash handler runs the backtrace,
+// addr2line and, for the main thread, cleanup() on this stack, so it
+// needs far more than MINSIGSTKSZ. It is mmap()ed with a PROT_NONE guard
+// page below it, so an overrun faults instead of overwriting other data.
+#define FTL_ALT_STACK_SIZE (64u*1024u)
 
 void handle_signals(void)
 {
 	// Install an alternate signal stack for crash handlers. Without
 	// this, a stack overflow fault cannot be diagnosed because the
 	// handler itself would overflow the same stack.
-	stack_t ss = {
-		.ss_sp = alt_stack_mem,
-		.ss_size = FTL_ALT_STACK_SIZE,
-		.ss_flags = 0
-	};
-	sigaltstack(&ss, NULL);
+	const long page = sysconf(_SC_PAGESIZE);
+	const size_t guard = page > 0 ? (size_t)page : 4096u;
+	uint8_t *alt_stack = mmap(NULL, guard + FTL_ALT_STACK_SIZE, PROT_READ | PROT_WRITE,
+	                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if(alt_stack != MAP_FAILED)
+	{
+		// The stack grows downwards, so the guard page goes first
+		if(mprotect(alt_stack, guard, PROT_NONE) != 0)
+			log_warn("Cannot protect alternate signal stack guard page: %s", strerror(errno));
+		stack_t ss = {
+			.ss_sp = alt_stack + guard,
+			.ss_size = FTL_ALT_STACK_SIZE,
+			.ss_flags = 0
+		};
+		sigaltstack(&ss, NULL);
+	}
+	else
+		log_warn("Cannot allocate alternate signal stack: %s", strerror(errno));
 
 	struct sigaction old_action;
 
@@ -1409,6 +1557,13 @@ void handle_signals(void)
 		sigaction(SIGTERM, &SIGaction, NULL);
 	}
 
+	// A restart execs FTL with SIGTERM blocked, so that a stop arriving
+	// meanwhile is still pending here
+	sigset_t term;
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	sigprocmask(SIG_UNBLOCK, &term, NULL);
+
 	// Log start time of FTL
 	FTLstarttime = time(NULL);
 }
@@ -1439,6 +1594,11 @@ void handle_realtime_signals(void)
 	// This function is only called once (after forking), store the PID of
 	// the main process
 	mpid = getpid();
+
+	// If eventfd is unavailable, poll ignores -1 and the normal listener
+	// timeouts still bound the wait for shutdown.
+	shutdown_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	term_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 
 	// Catch all real-time signals
 	for(int signum = SIGRTMIN; signum <= SIGRTMAX; signum++)
@@ -1497,13 +1657,28 @@ const char *get_term_source(void)
 #pragma GCC diagnostic pop
 #endif
 
+// Interrupt idle and retry delays when shutdown starts.
+void wait_for_shutdown(const int milliseconds)
+{
+	struct pollfd wake = { .fd = shutdown_event_fd, .events = POLLIN };
+	poll(&wake, 1, milliseconds);
+}
+
 void thread_sleepms(const enum thread_types thread, const int milliseconds)
 {
 	if(killed)
 		return;
 
 	thread_cancellable[thread] = true;
-	sleepms(milliseconds);
+	if(thread == DB)
+		wait_for_shutdown(milliseconds);
+	else if(thread == GC && term_event_fd >= 0)
+	{
+		struct pollfd wake = { .fd = term_event_fd, .events = POLLIN };
+		poll(&wake, 1, milliseconds);
+	}
+	else
+		sleepms(milliseconds);
 	thread_cancellable[thread] = false;
 }
 
@@ -1551,6 +1726,124 @@ void restart_ftl(const char *reason)
 	exit_code = RESTART_FTL_CODE;
 	// Send SIGTERM to FTL
 	kill(main_pid(), SIGTERM);
+}
+
+// Restart requested by a configuration change, not yet carried out. Written by
+// the webserver worker threads, read by the housekeeping thread, hence the lock.
+// The timestamps are monotonic milliseconds: seconds are too coarse to tell a
+// change that arrived just now from one a full delay ago, and a wall clock can
+// step (we restart on system time updates ourselves) which would either fire
+// the restart at once or defer it until the clock catches up again.
+static pthread_mutex_t restart_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t restart_first_request = 0, restart_last_request = 0;
+static const char *restart_reason = NULL;
+
+// Monotonic milliseconds, or -1 if the clock cannot be read
+static int64_t restart_monotonic_msec(void)
+{
+	struct timespec now;
+	if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return -1;
+
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// Ask for a restart once the configuration has settled. Clients writing many
+// settings one after another do not know which of their requests is the last
+// one, so we collect everything arriving within misc.restart_delay seconds and
+// tear the resolver down once instead of per request.
+void request_restart(const char *reason)
+{
+	const int64_t now = restart_monotonic_msec();
+	if(config.misc.restart_delay.v.ui == 0 || now < 0)
+	{
+		// Collecting is either disabled or impossible without a clock we
+		// can trust, so fall back to restarting right away. That covers a
+		// change still waiting from before, too
+		pthread_mutex_lock(&restart_lock);
+		restart_first_request = restart_last_request = 0;
+		restart_reason = NULL;
+		pthread_mutex_unlock(&restart_lock);
+		restart_ftl(reason);
+		return;
+	}
+
+	pthread_mutex_lock(&restart_lock);
+	restart_last_request = now;
+	if(restart_first_request == 0)
+	{
+		restart_first_request = now;
+		restart_reason = reason;
+	}
+	pthread_mutex_unlock(&restart_lock);
+
+	log_debug(DEBUG_CONFIG, "Restart requested (%s), waiting %u seconds for further changes",
+	          reason, config.misc.restart_delay.v.ui);
+}
+
+// Carry out a delayed restart once the requests have stopped coming in, or
+// after five times the delay so that a client writing continuously cannot
+// postpone the restart forever. Called once a second from the housekeeping
+// thread, so the wait is rounded up to the next full check.
+void check_pending_restart(void)
+{
+	const int64_t delay = (int64_t)config.misc.restart_delay.v.ui * 1000;
+	const char *reason = NULL;
+
+	pthread_mutex_lock(&restart_lock);
+	if(restart_first_request > 0)
+	{
+		const int64_t now = restart_monotonic_msec();
+		// Without a readable clock we cannot tell when the wait is over,
+		// so carry the restart out rather than defer it indefinitely
+		if(now < 0 ||
+		   now - restart_last_request >= delay ||
+		   now - restart_first_request >= 5 * delay)
+		{
+			reason = restart_reason;
+			restart_first_request = restart_last_request = 0;
+			restart_reason = NULL;
+		}
+	}
+	pthread_mutex_unlock(&restart_lock);
+
+	if(reason != NULL)
+		restart_ftl(reason);
+}
+
+// Whether a stop had arrived when decide_exit_code() ran
+static bool stop_seen = false;
+
+// Decide once how FTL exits: an intentional stop takes precedence over a
+// restart FTL asked for itself. From here on, SIGTERM stays pending in this
+// thread, so a later stop reaches the restarted FTL instead of being lost
+int decide_exit_code(void)
+{
+	if(exit_code != RESTART_FTL_CODE)
+		return exit_code;
+
+	sigset_t term;
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	sigprocmask(SIG_BLOCK, &term, NULL);
+
+	stop_seen = stop_requested;
+	if(stop_seen)
+	{
+		log_info("Not restarting as FTL was asked to stop");
+		exit_code = EXIT_SUCCESS;
+	}
+
+	return exit_code;
+}
+
+// A stop that another thread handled after decide_exit_code() is raised again,
+// so it is pending across execvp() and ends the restarted FTL once
+// handle_signals() unblocks it
+void pass_on_late_stop(void)
+{
+	if(stop_requested && !stop_seen)
+		raise(SIGTERM);
 }
 
 /**

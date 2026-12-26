@@ -25,12 +25,12 @@
 #include "gc.h"
 // get_filesystem_details()
 #include "files.h"
-// get_memdb()
-#include "database/query-table.h"
 // escape_html()
 #include "webserver/http-common.h"
 // GIT_HASH, FTL_ARCH
 #include "version.h"
+// forked
+#include "main.h"
 
 // Number of arguments in a variadic macro
 // Credit: https://stackoverflow.com/a/35693080/2087442
@@ -103,6 +103,12 @@ static const char *get_message_type_str(const enum message_type type)
 			return "VERIFY";
 		case GRAVITY_RESTORED_MESSAGE:
 			return "GRAVITY_RESTORED";
+		case TELEPORTER_SKIPPED_MESSAGE:
+			return "TELEPORTER_SKIPPED";
+		case QUERY_DATABASE_MESSAGE:
+			return "QUERY_DATABASE";
+		case CAPABILITY_MESSAGE:
+			return "CAPABILITY";
 		case MAX_MESSAGE:
 		default:
 			return "UNKNOWN";
@@ -143,6 +149,12 @@ static enum message_type get_message_type_from_string(const char *typestr)
 		return VERIFY_MESSAGE;
 	else if (strcmp(typestr, "GRAVITY_RESTORED") == 0)
 		return GRAVITY_RESTORED_MESSAGE;
+	else if (strcmp(typestr, "TELEPORTER_SKIPPED") == 0)
+		return TELEPORTER_SKIPPED_MESSAGE;
+	else if (strcmp(typestr, "QUERY_DATABASE") == 0)
+		return QUERY_DATABASE_MESSAGE;
+	else if (strcmp(typestr, "CAPABILITY") == 0)
+		return CAPABILITY_MESSAGE;
 	else
 		return MAX_MESSAGE;
 }
@@ -266,6 +278,30 @@ static unsigned char message_blob_types[MAX_MESSAGE][5] =
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
 			SQLITE_NULL // not used
+		},
+		{
+			// TELEPORTER_SKIPPED_MESSAGE: The message column contains the config key
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL // not used
+		},
+		{
+			// QUERY_DATABASE_MESSAGE: The message column contains the error
+			SQLITE_TEXT, // database path
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL // not used
+		},
+		{
+			// CAPABILITY_MESSAGE: The message column contains the capability name
+			SQLITE_TEXT, // what it is needed for
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL // not used
 		}
 	};
 // Create message table in the database
@@ -299,13 +335,33 @@ bool create_message_table(sqlite3 *db)
 	return true;
 }
 
-// Flush message table
-bool flush_message_table(sqlite3 *memdb)
+// Split from flush_message_table() so that a failure returns through it and the
+// connection is closed exactly once. SQL_bool() returns on failure
+static bool flush_messages(sqlite3 *db)
 {
-	// Flush message table
-	SQL_bool(memdb, "DELETE FROM disk.message;");
+	// Flush message table, keeping the messages that state a lasting fact
+	// rather than a condition of the run that just ended.
+	//
+	// A Teleporter import that did not carry everything over stays true across
+	// a restart, and it is that very import which triggers the restart - so
+	// flushing it here would delete the message before anyone could see it.
+	// These are dismissed by the user like any other message.
+	SQL_bool(db, "DELETE FROM message WHERE type != 'TELEPORTER_SKIPPED';");
 
 	return true;
+}
+
+// Flush message table
+bool flush_message_table(void)
+{
+	sqlite3 *db = dbopen(false, false);
+	if(db == NULL)
+		return false;
+
+	const bool okay = flush_messages(db);
+	dbclose(&db);
+
+	return okay;
 }
 
 static int _add_message(const enum message_type type,
@@ -482,6 +538,12 @@ static int _add_message(const enum message_type type,
 
 end_of_add_message: // Close database connection
 
+	// Every path that jumps here carries a failing rc, and the duplicate
+	// removing DELETE above is on a hotter path than anything else in this
+	// file - a corrupt database met there has to latch as well
+	if(rc != SQLITE_OK && rc != SQLITE_DONE)
+		checkFTLDBrc(rc);
+
 	// Final database handling
 	if(stmt != NULL)
 		sqlite3_finalize(stmt);
@@ -506,9 +568,11 @@ bool delete_message(cJSON *ids, int *deleted)
 	}
 
 	sqlite3_stmt *res = NULL;
-	if(sqlite3_prepare_v2(db, "DELETE FROM message WHERE id = ?;", -1, &res, 0) != SQLITE_OK)
+	int rc = sqlite3_prepare_v2(db, "DELETE FROM message WHERE id = ?;", -1, &res, 0);
+	if(rc != SQLITE_OK)
 	{
 		log_err("SQL error (%i): %s", sqlite3_errcode(db), sqlite3_errmsg(db));
+		checkFTLDBrc(rc);
 		dbclose(&db);
 		return false;
 	}
@@ -520,7 +584,8 @@ bool delete_message(cJSON *ids, int *deleted)
 	{
 		// Bind id to prepared statement
 		const int idval = cJSON_GetNumberValue(id);
-		if(sqlite3_bind_int(res, 1, idval) != SQLITE_OK)
+		rc = sqlite3_bind_int(res, 1, idval);
+		if(rc != SQLITE_OK)
 		{
 			log_err("delete_message() - Failed to bind id %d: %s", idval, sqlite3_errmsg(db));
 			success = false;
@@ -528,7 +593,8 @@ bool delete_message(cJSON *ids, int *deleted)
 		}
 
 		// Execute and finalize
-		if(sqlite3_step(res) != SQLITE_DONE)
+		rc = sqlite3_step(res);
+		if(rc != SQLITE_DONE)
 		{
 			log_err("SQL error (%i): %s", sqlite3_errcode(db), sqlite3_errmsg(db));
 			success = false;
@@ -542,6 +608,11 @@ bool delete_message(cJSON *ids, int *deleted)
 	}
 	sqlite3_finalize(res);
 
+	// A corrupt database has to be latched here, or the next caller opens it
+	// again and fails the same way
+	if(!success)
+		checkFTLDBrc(rc);
+
 	// Close database connection
 	dbclose(&db);
 
@@ -551,7 +622,7 @@ bool delete_message(cJSON *ids, int *deleted)
 static void format_regex_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html, const char *type, const char *regex, const char *warning, const int dbindex)
 {
 	if(snprintf(plain, sizeof_plain, "Invalid regex %s filter \"%s\": %s",
-	            type, regex, warning) > sizeof_plain)
+	            type, regex, warning) >= sizeof_plain)
 		log_warn("format_regex_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -572,7 +643,7 @@ static void format_regex_message(char *plain, const int sizeof_plain, char *html
 	}
 
 	if(snprintf(html, sizeof_html, "Encountered an error when processing <a href=\"groups-domains.lp?domainid=%d\">regex %s filter with ID %d</a>: <pre>%s</pre>Error message: <pre>%s</pre>",
-	            dbindex, type, dbindex, escaped_regex, escaped_warning) > sizeof_html)
+	            dbindex, type, dbindex, escaped_regex, escaped_warning) >= sizeof_html)
 		log_warn("format_regex_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_regex);
@@ -584,7 +655,7 @@ static void format_subnet_message(char *plain, const int sizeof_plain, char *htm
 	if(snprintf(plain, sizeof_plain, "Client %s is managed by %i groups (IDs %s), all describing the same subnet. "
 	            "FTL chose the most recent entry %s (ID %i) to obtain the group configuration for this client.",
 	            ip, matching_count, matching_ids,
-	            chosen_match_text, chosen_match_id) > sizeof_plain)
+	            chosen_match_text, chosen_match_id) >= sizeof_plain)
 		log_warn("format_subnet_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -609,7 +680,7 @@ static void format_subnet_message(char *plain, const int sizeof_plain, char *htm
 
 	if(snprintf(html, sizeof_html, "Client <code>%s</code> is managed by %i groups (IDs [%s]), all describing the same subnet:<pre>%s</pre>"
 	            "FTL chose the most recent entry (ID %i) to obtain the group configuration for this client.",
-	            escaped_ip, matching_count, escaped_ids, escaped_names, chosen_match_id) > sizeof_html)
+	            escaped_ip, matching_count, escaped_ids, escaped_names, chosen_match_id) >= sizeof_html)
 		log_warn("format_subnet_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_ip);
@@ -622,7 +693,7 @@ static void format_hostname_message(char *plain, const int sizeof_plain, char *h
 	// Format the plain text message (the JSON string is already escaped and
 	// contains "" around the string)
 	if(snprintf(plain, sizeof_plain, "Host name of client \"%s\" => %s contains (at least) one invalid character at position %i",
-			ip, name, pos) > sizeof_plain)
+			ip, name, pos) >= sizeof_plain)
 		log_warn("format_hostname_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -647,7 +718,7 @@ static void format_hostname_message(char *plain, const int sizeof_plain, char *h
 	// an out-of-bounds read.
 	const unsigned char badchar = (pos >= 0 && (size_t)pos < strlen(name)) ? (unsigned char)name[pos] : 0;
 	if(snprintf(html, sizeof_html, "Host name of client <code>%s</code> => <code>%s</code> contains (at least) one invalid character (hex %02x) at position %i",
-			escaped_ip, escaped_name, badchar, pos) > sizeof_html)
+			escaped_ip, escaped_name, badchar, pos) >= sizeof_html)
 		log_warn("format_hostname_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_ip);
@@ -656,7 +727,7 @@ static void format_hostname_message(char *plain, const int sizeof_plain, char *h
 
 static void format_dnsmasq_config_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html, const char *message)
 {
-	if(snprintf(plain, sizeof_plain, "Error in dnsmasq configuration: %s", message) > sizeof_plain)
+	if(snprintf(plain, sizeof_plain, "Error in dnsmasq configuration: %s", message) >= sizeof_plain)
 		log_warn("format_dnsmasq_config_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -669,7 +740,7 @@ static void format_dnsmasq_config_message(char *plain, const int sizeof_plain, c
 	if(escaped_message == NULL)
 		return;
 
-	if(snprintf(html, sizeof_html, "FTL failed to start due to %s.", escaped_message) > sizeof_html)
+	if(snprintf(html, sizeof_html, "FTL failed to start due to %s.", escaped_message) >= sizeof_html)
 		log_warn("format_dnsmasq_config_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_message);
@@ -678,7 +749,7 @@ static void format_dnsmasq_config_message(char *plain, const int sizeof_plain, c
 static void format_rate_limit_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html, const char *clientIP, const int count, const int interval, const int turnaround)
 {
 	if(snprintf(plain, sizeof_plain, "Rate-limiting %s for at least %d second%s",
-	            clientIP, turnaround, turnaround == 1 ? "" : "s") > sizeof_plain)
+	            clientIP, turnaround, turnaround == 1 ? "" : "s") >= sizeof_plain)
 		log_warn("format_rate_limit_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -692,7 +763,7 @@ static void format_rate_limit_message(char *plain, const int sizeof_plain, char 
 		return;
 
 	if(snprintf(html, sizeof_html, "Client <code>%s</code> has been rate-limited for at least %d second%s (current limit: %d queries per %d seconds)",
-	            escaped_clientIP, turnaround, turnaround == 1 ? "" : "s", count, interval) > sizeof_html)
+	            escaped_clientIP, turnaround, turnaround == 1 ? "" : "s", count, interval) >= sizeof_html)
 		log_warn("format_rate_limit_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_clientIP);
@@ -700,7 +771,7 @@ static void format_rate_limit_message(char *plain, const int sizeof_plain, char 
 
 static void format_dnsmasq_warn_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html, const char *message)
 {
-	if(snprintf(plain, sizeof_plain, "dnsmasq: %s", message) > sizeof_plain)
+	if(snprintf(plain, sizeof_plain, "dnsmasq: %s", message) >= sizeof_plain)
 		log_warn("format_dnsmasq_warn_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -714,7 +785,7 @@ static void format_dnsmasq_warn_message(char *plain, const int sizeof_plain, cha
 	if(escaped_message == NULL)
 		return;
 
-	if(snprintf(html, sizeof_html, "<code>dnsmasq</code> warning:<pre>%s</pre>Check out <a href=\"https://docs.pi-hole.net/ftldns/dnsmasq_warn/\" target=\"_blank\">our documentation</a> for further information.", escaped_message) > sizeof_html)
+	if(snprintf(html, sizeof_html, "<code>dnsmasq</code> warning:<pre>%s</pre>Check out <a href=\"https://docs.pi-hole.net/ftldns/dnsmasq_warn/\" target=\"_blank\">our documentation</a> for further information.", escaped_message) >= sizeof_html)
 		log_warn("format_dnsmasq_warn_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_message);
@@ -723,7 +794,7 @@ static void format_dnsmasq_warn_message(char *plain, const int sizeof_plain, cha
 static void format_load_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html, const double load, const int nprocs)
 {
 	if(snprintf(plain, sizeof_plain, "Long-term load (15min avg) larger than number of processors: %.1f > %d",
-	            load, nprocs) > sizeof_plain)
+	            load, nprocs) >= sizeof_plain)
 		log_warn("format_load_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -731,14 +802,14 @@ static void format_load_message(char *plain, const int sizeof_plain, char *html,
 		return;
 
 	if(snprintf(html, sizeof_html, "Long-term load (15min avg) larger than number of processors: <strong>%.1f &gt; %d</strong><br>This may slow down DNS resolution and can cause bottlenecks.",
-	            load, nprocs) > sizeof_html)
+	            load, nprocs) >= sizeof_html)
 		log_warn("format_load_message(): Buffer too small to hold HTML message, warning truncated");
 }
 
 static void format_shmem_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html, const char *path, int shmem, const char *msg)
 {
 	if(snprintf(plain, sizeof_plain, "Shared memory shortage (%s) ahead: %d%% is used (%s)",
-	            path, shmem, msg) > sizeof_plain)
+	            path, shmem, msg) >= sizeof_plain)
 		log_warn("format_messages(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -759,7 +830,7 @@ static void format_shmem_message(char *plain, const int sizeof_plain, char *html
 	}
 
 	if(snprintf(html, sizeof_html, "Shared memory shortage (<code>%s</code>) ahead: <strong>%d%%</strong> is used<br>%s",
-	            escaped_path, shmem, escaped_msg) > sizeof_html)
+	            escaped_path, shmem, escaped_msg) >= sizeof_html)
 		log_warn("log_resource_shortage(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_path);
@@ -770,7 +841,7 @@ static void format_disk_message(char *plain, const int sizeof_plain, char *html,
                                 const char *path, const int disk, const char *msg)
 {
 	if(snprintf(plain, sizeof_plain, "Disk shortage ahead: %d%% is used (%s) on partition containing the file %s",
-	            disk, msg, path) > sizeof_plain)
+	            disk, msg, path) >= sizeof_plain)
 		log_warn("format_disk_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -791,7 +862,7 @@ static void format_disk_message(char *plain, const int sizeof_plain, char *html,
 	}
 
 	if(snprintf(html, sizeof_html, "Disk shortage ahead: <strong>%d%%</strong> is used (%s) on partition containing the file <code>%s</code>",
-	            disk, escaped_msg, escaped_path) > sizeof_html)
+	            disk, escaped_msg, escaped_path) >= sizeof_html)
 		log_warn("format_disk_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_path);
@@ -802,7 +873,7 @@ static void format_disk_message_extended(char *plain, const int sizeof_plain, ch
                                          const int disk, const char *msg, const char *mnt_type, const char *mnt_dir)
 {
 	if(snprintf(plain, sizeof_plain, "Disk shortage ahead: %d%% is used (%s) on %s filesystem mounted at %s",
-	            disk, msg, mnt_type, mnt_dir) > sizeof_plain)
+	            disk, msg, mnt_type, mnt_dir) >= sizeof_plain)
 		log_warn("format_disk_message_extended(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -826,7 +897,7 @@ static void format_disk_message_extended(char *plain, const int sizeof_plain, ch
 	}
 
 	if(snprintf(html, sizeof_html, "Disk shortage ahead: <strong>%d%%</strong> is used (%s) on %s filesystem mounted at <code>%s</code>",
-	            disk, escaped_msg, escaped_mnt_type, escaped_mnt_dir) > sizeof_html)
+	            disk, escaped_msg, escaped_mnt_type, escaped_mnt_dir) >= sizeof_html)
 		log_warn("format_disk_message_extended(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_mnt_type);
@@ -838,7 +909,7 @@ static void format_inaccessible_adlist_message(char *plain, const int sizeof_pla
                                                const char *address, int dbindex)
 {
 	if(snprintf(plain, sizeof_plain, "List with ID %d (%s) was inaccessible during last gravity run",
-	        dbindex, address) > sizeof_plain)
+	        dbindex, address) >= sizeof_plain)
 		log_warn("format_inaccessible_adlist_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -852,7 +923,7 @@ static void format_inaccessible_adlist_message(char *plain, const int sizeof_pla
 		return;
 
 	if(snprintf(html, sizeof_html, "<a href=\"groups/lists?listid=%i\">List with ID <strong>%d</strong> (<code>%s</code>)</a> was inaccessible during last gravity run",
-	            dbindex, dbindex, escaped_address) > sizeof_html)
+	            dbindex, dbindex, escaped_address) >= sizeof_html)
 		log_warn("format_inaccessible_adlist_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_address);
@@ -861,7 +932,7 @@ static void format_inaccessible_adlist_message(char *plain, const int sizeof_pla
 static void format_certificate_domain_mismatch(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
                                                const char *certfile, const char*domain)
 {
-	if(snprintf(plain, sizeof_plain, "SSL/TLS certificate %s does not match domain %s!", certfile, domain) > sizeof_plain)
+	if(snprintf(plain, sizeof_plain, "SSL/TLS certificate %s does not match domain %s!", certfile, domain) >= sizeof_plain)
 		log_warn("format_certificate_domain_mismatch(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -881,7 +952,7 @@ static void format_certificate_domain_mismatch(char *plain, const int sizeof_pla
 		return;
 	}
 
-	if(snprintf(html, sizeof_html, "SSL/TLS certificate %s does not match domain <strong>%s</strong>!", escaped_certfile, escaped_domain) > sizeof_html)
+	if(snprintf(html, sizeof_html, "SSL/TLS certificate %s does not match domain <strong>%s</strong>!", escaped_certfile, escaped_domain) >= sizeof_html)
 		log_warn("format_certificate_domain_mismatch(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_certfile);
@@ -891,7 +962,7 @@ static void format_certificate_domain_mismatch(char *plain, const int sizeof_pla
 static void format_connection_error(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
                                     const char *server, const char *reason, const char *error)
 {
-	if(snprintf(plain, sizeof_plain, "Connection error (%s): %s (%s)", server, reason, error) > sizeof_plain)
+	if(snprintf(plain, sizeof_plain, "Connection error (%s): %s (%s)", server, reason, error) >= sizeof_plain)
 		log_warn("format_connection_error(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -914,7 +985,7 @@ static void format_connection_error(char *plain, const int sizeof_plain, char *h
 		return;
 	}
 
-	if(snprintf(html, sizeof_html, "Connection error (<strong>%s</strong>): %s (<strong>%s</strong>)", escaped_server, escaped_reason, escaped_error) > sizeof_html)
+	if(snprintf(html, sizeof_html, "Connection error (<strong>%s</strong>): %s (<strong>%s</strong>)", escaped_server, escaped_reason, escaped_error) >= sizeof_html)
 		log_warn("format_connection_error(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_reason);
@@ -925,7 +996,7 @@ static void format_connection_error(char *plain, const int sizeof_plain, char *h
 static void format_ntp_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
                                const char *message, const char *level, const char *who)
 {
-	if(snprintf(plain, sizeof_plain, "%s NTP %s: %s", level, who, message) > sizeof_plain)
+	if(snprintf(plain, sizeof_plain, "%s NTP %s: %s", level, who, message) >= sizeof_plain)
 		log_warn("format_ntp_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -948,7 +1019,7 @@ static void format_ntp_message(char *plain, const int sizeof_plain, char *html, 
 		return;
 	}
 
-	if(snprintf(html, sizeof_html, "%s in NTP %s:<pre>%s</pre>", escaped_level, escaped_who, escaped_message) > sizeof_html)
+	if(snprintf(html, sizeof_html, "%s in NTP %s:<pre>%s</pre>", escaped_level, escaped_who, escaped_message) >= sizeof_html)
 		log_warn("format_ntp_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_level);
@@ -961,7 +1032,7 @@ static void format_verify_message(char *plain, const int sizeof_plain, char *htm
                                   const char *commit, const char *arch)
 {
 	if(snprintf(plain, sizeof_plain, "%s - expected \"%s\", but got \"%s\" - FTL commit is %s on %s",
-	            message, expected, actual, commit, arch) > sizeof_plain)
+	            message, expected, actual, commit, arch) >= sizeof_plain)
 		log_warn("format_verify_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -979,7 +1050,7 @@ static void format_verify_message(char *plain, const int sizeof_plain, char *htm
 		return;
 
 	if(snprintf(html, sizeof_html, "%s<br>Expected: <pre>%s</pre><br>Actual: <pre>%s</pre><br>FTL commit is <code>%s</code> on <code>%s</code>",
-	            escaped_message, escaped_expected, escaped_actual, escaped_commit, escaped_arch) > sizeof_html)
+	            escaped_message, escaped_expected, escaped_actual, escaped_commit, escaped_arch) >= sizeof_html)
 		log_warn("format_verify_message(): Buffer too small to hold HTML message, warning truncated");
 
 	free(escaped_message);
@@ -989,12 +1060,75 @@ static void format_verify_message(char *plain, const int sizeof_plain, char *htm
 	free(escaped_arch);
 }
 
+static void format_teleporter_skipped_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
+                                              const char *key)
+{
+	if(snprintf(plain, sizeof_plain,
+	            "Teleporter import skipped %s: this setting can only be changed on the host", key) >= sizeof_plain)
+		log_warn("format_teleporter_skipped_message(): Buffer too small to hold plain message, warning truncated");
+
+	// Return early if HTML text is not required
+	if(sizeof_html < 1 || html == NULL)
+		return;
+
+	char *escaped_key = escape_html(key);
+
+	// Return early if memory allocation failed
+	if(escaped_key == NULL)
+		return;
+
+	if(snprintf(html, sizeof_html,
+	            "The imported Teleporter archive contained a value for <code>%s</code>, which was <strong>not</strong> applied.<br><br>"
+	            "This setting can only be changed on the host itself, not through the web interface or the API. "
+	            "Everything else in the archive was imported as usual and the value configured on this host was kept.<br><br>"
+	            "To change it, edit <code>%s</code>, set the matching environment variable, or use <code>pihole-FTL --config</code>.",
+	            escaped_key, GLOBALTOMLPATH) >= sizeof_html)
+		log_warn("format_teleporter_skipped_message(): Buffer too small to hold HTML message, warning truncated");
+
+	free(escaped_key);
+}
+
+static void format_query_database_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
+                                          const char *error, const char *path)
+{
+	if(snprintf(plain, sizeof_plain,
+	            "Cannot open the query database %s (%s), no queries are stored until FTL is restarted",
+	            path, error) >= sizeof_plain)
+		log_warn("format_query_database_message(): Buffer too small to hold plain message, warning truncated");
+
+	// Return early if HTML text is not required
+	if(sizeof_html < 1 || html == NULL)
+		return;
+
+	char *escaped_error = escape_html(error);
+	char *escaped_path = escape_html(path);
+
+	// Return early if memory allocation failed
+	if(escaped_error == NULL || escaped_path == NULL)
+	{
+		if(escaped_error != NULL)
+			free(escaped_error);
+		if(escaped_path != NULL)
+			free(escaped_path);
+		return;
+	}
+
+	if(snprintf(html, sizeof_html,
+	            "FTL could not open the query database <code>%s</code> when it started: <code>%s</code><br><br>"
+	            "No queries are stored in it until FTL is restarted.",
+	            escaped_path, escaped_error) >= sizeof_html)
+		log_warn("format_query_database_message(): Buffer too small to hold HTML message, warning truncated");
+
+	free(escaped_error);
+	free(escaped_path);
+}
+
 static void format_gravity_restored_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
                                             const char *status)
 {
 	const bool failed = strcmp(status, "failed") == 0;
 
-	if(snprintf(plain, sizeof_plain, "Gravity database restore %s", failed ? "failed" : "successful") > sizeof_plain)
+	if(snprintf(plain, sizeof_plain, "Gravity database restore %s", failed ? "failed" : "successful") >= sizeof_plain)
 		log_warn("format_gravity_restored_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -1003,7 +1137,7 @@ static void format_gravity_restored_message(char *plain, const int sizeof_plain,
 
 	if(failed)
 	{
-		if(snprintf(html, sizeof_html, "Gravity database damaged, restore attempt <strong class=\"log-red\">failed</strong><br><br>Please check your filesystem for corruption, and your disk space for availability.") > sizeof_html)
+		if(snprintf(html, sizeof_html, "Gravity database damaged, restore attempt <strong class=\"log-red\">failed</strong><br><br>Please check your filesystem for corruption, and your disk space for availability.") >= sizeof_html)
 			log_warn("format_gravity_restored_message(): Buffer too small to hold HTML message, warning truncated");
 	}
 	else
@@ -1014,11 +1148,44 @@ static void format_gravity_restored_message(char *plain, const int sizeof_plain,
 		if(escaped_status == NULL)
 			return;
 
-		if(snprintf(html, sizeof_html, "Gravity database damaged, restore attempt <strong class=\"log-green\">successful</strong><br>The gravity database was restored using the automatic backup created on %s<br><br>Please check your filesystem for corruption, and your disk space for availability.", escaped_status) > sizeof_html)
+		if(snprintf(html, sizeof_html, "Gravity database damaged, restore attempt <strong class=\"log-green\">successful</strong><br>The gravity database was restored using the automatic backup created on %s<br><br>Please check your filesystem for corruption, and your disk space for availability.", escaped_status) >= sizeof_html)
 			log_warn("format_gravity_restored_message(): Buffer too small to hold HTML message, warning truncated");
 
 		free(escaped_status);
 	}
+}
+
+static void format_capability_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
+                                      const char *name, const char *what)
+{
+	if(snprintf(plain, sizeof_plain, "Linux capability %s is not available, needed for %s", name, what) >= sizeof_plain)
+		log_warn("format_capability_message(): Buffer too small to hold plain message, warning truncated");
+
+	// Return early if HTML text is not required
+	if(sizeof_html < 1 || html == NULL)
+		return;
+
+	char *escaped_name = escape_html(name);
+	char *escaped_what = escape_html(what);
+
+	// Return early if memory allocation failed
+	if(escaped_name == NULL || escaped_what == NULL)
+	{
+		if(escaped_name != NULL)
+			free(escaped_name);
+		if(escaped_what != NULL)
+			free(escaped_what);
+		return;
+	}
+
+	if(snprintf(html, sizeof_html,
+	            "Linux capability <code>%s</code> is not available, needed for %s.<br><br>"
+	            "Grant it to <code>pihole-FTL</code> and restart FTL.",
+	            escaped_name, escaped_what) >= sizeof_html)
+		log_warn("format_capability_message(): Buffer too small to hold HTML message, warning truncated");
+
+	free(escaped_name);
+	free(escaped_what);
 }
 
 int count_messages(void)
@@ -1067,6 +1234,9 @@ int count_messages(void)
 	count = sqlite3_column_int(stmt, 0);
 
 end_of_count_messages: // Close database connection
+	if(rc != SQLITE_OK && rc != SQLITE_ROW)
+		checkFTLDBrc(rc);
+
 	if(stmt != NULL)
 		sqlite3_finalize(stmt);
 	dbclose(&db);
@@ -1320,6 +1490,38 @@ bool format_messages(cJSON *array)
 				break;
 			}
 
+			case TELEPORTER_SKIPPED_MESSAGE:
+			{
+				const char *key = (const char*)sqlite3_column_text(stmt, 3);
+
+				format_teleporter_skipped_message(plain, sizeof(plain), html, sizeof(html),
+				                                  key);
+
+				break;
+			}
+
+			case QUERY_DATABASE_MESSAGE:
+			{
+				const char *error = (const char*)sqlite3_column_text(stmt, 3);
+				const char *path = (const char*)sqlite3_column_text(stmt, 4);
+
+				format_query_database_message(plain, sizeof(plain), html, sizeof(html),
+				                              error, path);
+
+				break;
+			}
+
+			case CAPABILITY_MESSAGE:
+			{
+				const char *name = (const char*)sqlite3_column_text(stmt, 3);
+				const char *what = (const char*)sqlite3_column_text(stmt, 4);
+
+				format_capability_message(plain, sizeof(plain), html, sizeof(html),
+				                          name, what);
+
+				break;
+			}
+
 			case MAX_MESSAGE: // Fall through
 			default:
 				log_warn("format_messages() - Unknown message type: %s", mtypestr);
@@ -1358,11 +1560,20 @@ bool format_messages(cJSON *array)
 	}
 
 end_of_format_message: // Close database connection
+	// SQLITE_ROW is how the loop above leaves on a failed allocation, not a
+	// database error - the sibling in count_messages() excludes it too
+	if(rc != SQLITE_OK && rc != SQLITE_DONE && rc != SQLITE_ROW)
+		checkFTLDBrc(rc);
+
 	if(stmt != NULL)
 		sqlite3_finalize(stmt);
 	dbclose(&db);
 
-	return true;
+	// Only a result set read to its end is an answer. Returning true after
+	// any of the paths above meant `/api/info/messages` served a truncated
+	// array with a 200 and left its 500 branch unreachable, so the request
+	// that met the corruption never heard about it
+	return rc == SQLITE_DONE;
 }
 
 void logg_regex_warning(const char *type, const char *warning, const int dbindex, const char *regex)
@@ -1426,6 +1637,10 @@ void log_hostname_warning(const char *ip, const char *name, const unsigned int p
 
 }
 
+// A dnsmasq that fails at startup does so before the database is initialized,
+// its error is kept for log_startup_dnsmasq_fatal()
+static char startup_dnsmasq_fatal[256] = "";
+
 void logg_fatal_dnsmasq_message(const char *message)
 {
 	// Create message
@@ -1435,9 +1650,18 @@ void logg_fatal_dnsmasq_message(const char *message)
 	// Log to FTL.log
 	log_crit("%s", buf);
 
-	// Log to database
-	add_message_no_args(DNSMASQ_CONFIG_MESSAGE, message);
+	// Log to database, or keep it until startup has initialized the database
+	if(forked)
+		add_message_no_args(DNSMASQ_CONFIG_MESSAGE, message);
+	else
+		snprintf(startup_dnsmasq_fatal, sizeof(startup_dnsmasq_fatal), "%s", message);
+}
 
+// Called once startup has initialized the database
+void log_startup_dnsmasq_fatal(void)
+{
+	if(startup_dnsmasq_fatal[0] != '\0')
+		add_message_no_args(DNSMASQ_CONFIG_MESSAGE, startup_dnsmasq_fatal);
 }
 
 void logg_rate_limit_message(const char *clientIP, const unsigned int rate_limit_count)
@@ -1458,12 +1682,14 @@ void logg_rate_limit_message(const char *clientIP, const unsigned int rate_limit
 
 void logg_warn_dnsmasq_message(const char *message)
 {
-	// Create message (dnsmasq limits is message length to 1KiB to conform with RFC 3164; See MAX_MESSAGE in dnsmasq/log.c), account for our 'dnsmasq: ' prefix
-	char buf[2048];
-	format_dnsmasq_warn_message(buf, sizeof(buf), NULL, 0, message);
-
-	// Log to FTL.log
-	log_warn("%s", buf);
+	// Log to FTL.log (unless the user asked us to hide these warnings)
+	if(!config.misc.hide_dnsmasq_warn.v.b)
+	{
+		// Create message (dnsmasq limits is message length to 1KiB to conform with RFC 3164; See MAX_MESSAGE in dnsmasq/log.c), account for our 'dnsmasq: ' prefix
+		char buf[2048];
+		format_dnsmasq_warn_message(buf, sizeof(buf), NULL, 0, message);
+		log_warn("%s", buf);
+	}
 
 	// Log to database
 	add_message_no_args(DNSMASQ_WARN_MESSAGE, message);
@@ -1569,12 +1795,13 @@ void log_certificate_domain_mismatch(const char *certfile, const char *domain)
 
 void log_connection_error(const char *server, const char *reason, const char *error)
 {
-	// Create message
-	char buf[2048];
-	format_connection_error(buf, sizeof(buf), NULL, 0, server, reason, error);
-
-	// Log to FTL.log
-	log_warn("%s", buf);
+	// Log to FTL.log (unless the user asked us to hide these warnings)
+	if(!config.misc.hide_connection_error.v.b)
+	{
+		char buf[2048];
+		format_connection_error(buf, sizeof(buf), NULL, 0, server, reason, error);
+		log_warn("%s", buf);
+	}
 
 	// Log to database
 	add_message(CONNECTION_ERROR_MESSAGE, server, reason, error);
@@ -1615,6 +1842,19 @@ void log_verify_message(const char *expected, const char *actual)
 
 }
 
+void log_teleporter_skipped(const char *key)
+{
+	// Create message
+	char buf[2048];
+	format_teleporter_skipped_message(buf, sizeof(buf), NULL, 0, key);
+
+	// Log to FTL.log
+	log_warn("%s", buf);
+
+	// Log to database so it is visible from the web interface
+	add_message_no_args(TELEPORTER_SKIPPED_MESSAGE, key);
+}
+
 void log_gravity_restored(const char *status)
 {
 	// Create message
@@ -1627,4 +1867,36 @@ void log_gravity_restored(const char *status)
 	// Log to database
 	add_message_no_args(GRAVITY_RESTORED_MESSAGE, status);
 
+}
+
+// The query database could not be opened at startup. The message only reaches
+// the message table if pihole-FTL.db can be written to by then, add_message()
+// opens a connection of its own
+void log_query_database_error(const char *path, const char *error)
+{
+	// Create message
+	char buf[2048];
+	format_query_database_message(buf, sizeof(buf), NULL, 0, error, path);
+
+	// Log to FTL.log
+	log_err("%s", buf);
+
+	// Log to database so it is visible from the web interface
+	add_message(QUERY_DATABASE_MESSAGE, error, path);
+}
+
+// The message table is only written to once the database is initialized, an
+// earlier message would be removed by the flush at startup anyway
+void log_capability_warning(const char *name, const char *what, const bool store)
+{
+	// Create message
+	char buf[2048];
+	format_capability_message(buf, sizeof(buf), NULL, 0, name, what);
+
+	// Log to FTL.log
+	log_warn("%s", buf);
+
+	// Log to database so it is visible from the web interface
+	if(store)
+		add_message(CAPABILITY_MESSAGE, name, what);
 }

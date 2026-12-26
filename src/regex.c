@@ -16,6 +16,8 @@
 // data getter functions
 #include "datastructure.h"
 #include "database/gravity-db.h"
+// dbopen()
+#include "database/common.h"
 // add_per_client_regex_client()
 #include "shmem.h"
 #include "database/message-table.h"
@@ -25,6 +27,8 @@
 #include "config/config.h"
 // cli_stuff()
 #include "args.h"
+// set_event()
+#include "events.h"
 
 const char *regextype[REGEX_MAX] = { "deny", "allow", "CLI" };
 // Safety-measure for future extensions
@@ -140,6 +144,129 @@ unsigned int __attribute__((pure)) get_num_regex(const enum regex_type regexid)
 #define FTL_REGEX_SEP ";"
 /* Compile regular expressions into data structures that can be used with
    regexec() to match against a string */
+// Detect a repetition quantifier at p and whether it is unbounded (*, +,
+// {n,}, {,}). Sets *adv to the number of characters the quantifier occupies
+// (0 if there is none).
+static bool regex_quant_unbounded(const char *p, size_t *adv)
+{
+	if(*p == '*' || *p == '+')
+	{
+		*adv = 1;
+		return true;
+	}
+	if(*p == '?')
+	{
+		*adv = 1;
+		return false;
+	}
+	if(*p == '{')
+	{
+		const char *q = p + 1;
+		bool comma = false, upper = false;
+		for(; *q != '\0' && *q != '}'; q++)
+		{
+			if(*q == ',')
+				comma = true;
+			else if(comma && *q >= '0' && *q <= '9')
+				upper = true;
+		}
+		if(*q != '}')
+		{
+			// Malformed; let regcomp report it.
+			*adv = 0;
+			return false;
+		}
+		*adv = (size_t)(q - p) + 1;
+		// A comma without an upper bound makes the repetition unbounded.
+		return comma && !upper;
+	}
+	*adv = 0;
+	return false;
+}
+
+// TRE's backtracking matcher, used whenever a pattern carries a back-reference,
+// can loop without consuming input when a back-reference sits inside an
+// unbounded repetition. In FTL that matcher runs in the DNS path under the SHM
+// lock, so reject such a pattern at compile time rather than risk a stall.
+static bool regex_backref_in_unbounded_repeat(const char *re)
+{
+	size_t ngroups = 0;
+	for(const char *c = re; *c != '\0'; c++)
+		if(*c == '(')
+			ngroups++;
+
+	bool *has_backref = ngroups > 0 ? calloc(ngroups, sizeof(bool)) : NULL;
+	if(ngroups > 0 && has_backref == NULL)
+		return false;
+
+	bool found = false;
+	size_t depth = 0;
+	const char *p = re;
+	while(*p != '\0' && !found)
+	{
+		if(*p == '\\')
+		{
+			if(p[1] == '\0')
+			{
+				p++;
+				continue;
+			}
+			if(p[1] >= '1' && p[1] <= '9')
+			{
+				if(depth > 0 && depth <= ngroups)
+					has_backref[depth - 1] = true;
+				size_t adv = 0;
+				if(regex_quant_unbounded(p + 2, &adv))
+					found = true;
+				p += 2 + adv;
+				continue;
+			}
+			p += 2;
+			continue;
+		}
+		if(*p == '[')
+		{
+			// Skip a bracket expression; its contents are all literal.
+			p++;
+			if(*p == '^')
+				p++;
+			if(*p == ']')
+				p++;
+			while(*p != '\0' && *p != ']')
+				p++;
+			if(*p == ']')
+				p++;
+			continue;
+		}
+		if(*p == '(')
+		{
+			if(depth < ngroups)
+				has_backref[depth] = false;
+			depth++;
+			p++;
+			continue;
+		}
+		if(*p == ')' && depth > 0)
+		{
+			depth--;
+			bool grp = depth < ngroups ? has_backref[depth] : false;
+			size_t adv = 0;
+			bool unb = regex_quant_unbounded(p + 1, &adv);
+			if(grp && unb)
+				found = true;
+			else if(grp && depth > 0)
+				has_backref[depth - 1] = true;
+			p += 1 + adv;
+			continue;
+		}
+		p++;
+	}
+
+	if(has_backref != NULL)
+		free(has_backref);
+	return found;
+}
+
 bool compile_regex(const char *regexin, regexData *regex, char **message)
 {
 	// Extract possible Pi-hole extensions
@@ -169,6 +296,8 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 				if(regex->ext.query_type != 0)
 				{
 					*message = strdup("Overwriting previous querytype setting (multiple \"querytype=...\" found)");
+					if(regex->ext.cname_target != NULL)
+						free(regex->ext.cname_target);
 					free(buf);
 					free(rgxbuf);
 					return false;
@@ -213,6 +342,8 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 				{
 					if(asprintf(message, "Unknown querytype \"%s\"", extra) < 1)
 							log_err("Memory allocation failed in compile_regex()");
+					if(regex->ext.cname_target != NULL)
+						free(regex->ext.cname_target);
 					free(buf);
 					free(rgxbuf);
 					return false;
@@ -299,6 +430,8 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 						comma++;
 
 						// Copy domain name into buffer
+						if(regex->ext.cname_target != NULL)
+							free(regex->ext.cname_target);
 						regex->ext.cname_target = strdup(comma);
 						if(regex->ext.cname_target == NULL)
 						{
@@ -312,6 +445,8 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 					{
 						if(asprintf(message, "Missing domain name for CNAME reply") < 1)
 							log_err("Memory allocation failed in compile_regex()");
+						if(regex->ext.cname_target != NULL)
+							free(regex->ext.cname_target);
 						free(buf);
 						free(rgxbuf);
 						return false;
@@ -321,6 +456,8 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 				{
 					if(asprintf(message, "Unknown reply type \"%s\"", extra) < 1)
 						log_err("Memory allocation failed in compile_regex()");
+					if(regex->ext.cname_target != NULL)
+						free(regex->ext.cname_target);
 					free(buf);
 					free(rgxbuf);
 					return false;
@@ -334,6 +471,8 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 			{
 				if(asprintf(message, "Invalid regex option \"%s\"", part) < 1)
 					log_err("Memory allocation failed in compile_regex()");
+				if(regex->ext.cname_target != NULL)
+					free(regex->ext.cname_target);
 				free(buf);
 				free(rgxbuf);
 				return false;
@@ -347,6 +486,18 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 		strcpy(rgxbuf, regexin);
 	}
 
+	// Reject back-references inside an unbounded repetition before compiling;
+	// such a pattern can hang TRE's backtracking matcher on the DNS path.
+	if(regex_backref_in_unbounded_repeat(rgxbuf))
+	{
+		*message = strdup("Back-reference inside an unbounded repetition is not supported");
+		regex->available = false;
+		if(regex->ext.cname_target != NULL)
+			free(regex->ext.cname_target);
+		free(rgxbuf);
+		return false;
+	}
+
 	// We use the extended RegEx flavor (ERE) and specify that matching should
 	// always be case INsensitive
 	const int errcode = regcomp(&regex->regex, rgxbuf, REG_EXTENDED | REG_ICASE | REG_NOSUB);
@@ -356,6 +507,8 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 		(void) regerror (errcode, &regex->regex, regex_msg, sizeof(regex_msg));
 		*message = strdup(regex_msg);
 		regex->available = false;
+		if(regex->ext.cname_target != NULL)
+			free(regex->ext.cname_target);
 		free(rgxbuf);
 		return false;
 	}
@@ -452,16 +605,16 @@ static int match_regex(const char *input, DNSCacheData *dns_cache, const int cli
 			// Check possible additional regex settings
 			if(dns_cache != NULL)
 			{
-				// Set special reply type if configured for this regex
-				if(regex->ext.reply != REPLY_UNKNOWN)
-					dns_cache->force_reply = regex->ext.reply;
+				// Set the reply type this regex forces (REPLY_UNKNOWN
+				// when it carries no reply option)
+				dns_cache->force_reply = regex->ext.reply;
 
 				// Store CNAME target in the shared string pool so the
 				// position can be shared safely across process boundaries.
 				// A raw heap pointer cannot be stored in SHM since it is
 				// only valid in the process that wrote it.
-				if(regex->ext.cname_target != NULL)
-					dns_cache->cname_strpos = addstr(regex->ext.cname_target);
+				// 0 = this regex has no CNAME target
+				dns_cache->cname_strpos = regex->ext.cname_target != NULL ? addstr(regex->ext.cname_target) : 0;
 			}
 
 			// Match, return true
@@ -565,9 +718,27 @@ bool in_regex(const char *domain, DNSCacheData *dns_cache, const int clientID, c
 	return false;
 }
 
-// Resolve CNAME targets for regex entries
+// A regex CNAME target being resolved outside the lock
+struct cname_job {
+	enum regex_type regexid;
+	unsigned int index;
+	int database_id;
+	char *target;
+	bool resolved4, resolved6;
+	struct in_addr addr4;
+	struct in6_addr addr6;
+};
+
+// Resolve CNAME targets for regex entries. getaddrinfo() can block for long, so
+// the targets are copied under the lock, resolved without it, and only stored if
+// no list reload replaced the regex in between
 void resolve_regex_cnames(void)
 {
+	struct cname_job *jobs = NULL;
+	unsigned int num_jobs = 0, max_jobs = 0;
+
+	lock_shm();
+	const unsigned int generation = counters->regex_change;
 	// Loop over all regex types
 	for(enum regex_type regexid = REGEX_DENY; regexid < REGEX_MAX; regexid++)
 	{
@@ -581,58 +752,123 @@ void resolve_regex_cnames(void)
 		// Loop over entries with this regex type
 		for(unsigned int index = 0; index < num_regex[regexid]; index++)
 		{
-			if(!regex[index].available)
-				continue;
-
 			// Check if this regex has a CNAME target
-			if(regex[index].ext.cname_target == NULL)
+			if(!regex[index].available || regex[index].ext.cname_target == NULL)
 				continue;
 
-			log_debug(DEBUG_REGEX, "Resolving CNAME target \"%s\" for regex filter %i",
-			          regex[index].ext.cname_target, regex[index].database_id);
-
-			// Prepare hints for getaddrinfo()
-			struct addrinfo hints;
-			memset(&hints, 0, sizeof(hints));
-			hints.ai_family = AF_INET;
-			hints.ai_socktype = SOCK_STREAM;
-
-			// Resolve CNAME target to IPv4 address using getaddrinfo()
-			struct addrinfo *result = NULL;
-			if(getaddrinfo(regex[index].ext.cname_target, NULL, &hints, &result) == 0)
+			// Grow geometrically, the lock is held while collecting
+			if(num_jobs == max_jobs)
 			{
-				if(result->ai_family == AF_INET)
+				const unsigned int grow_to = max_jobs > 0 ? 2 * max_jobs : 8;
+				struct cname_job *grown = realloc(jobs, grow_to * sizeof(*jobs));
+				if(grown == NULL)
 				{
-					regex[index].ext.custom_ip4 = true;
-					struct sockaddr_in *addr_in = (void *)result->ai_addr;
-					memcpy(&regex[index].ext.addr4, &addr_in->sin_addr, sizeof(regex[index].ext.addr4));
-					char buffer[INET_ADDRSTRLEN];
-					log_debug(DEBUG_REGEX, "Resolved CNAME target \"%s\" to IPv4 address %s for regex filter %i",
-					          regex[index].ext.cname_target, inet_ntop(AF_INET, &regex[index].ext.addr4, buffer, INET_ADDRSTRLEN), regex[index].database_id);
+					log_err("Memory allocation failed in resolve_regex_cnames()");
+					break;
 				}
-				freeaddrinfo(result);
+				jobs = grown;
+				max_jobs = grow_to;
 			}
-
-			// Prepare hints for getaddrinfo()
-			hints.ai_family = AF_INET6;
-
-			// Resolve CNAME target to IPv6 address using getaddrinfo()
-			result = NULL;
-			if(getaddrinfo(regex[index].ext.cname_target, NULL, &hints, &result) == 0)
+			memset(&jobs[num_jobs], 0, sizeof(jobs[num_jobs]));
+			jobs[num_jobs].target = strdup(regex[index].ext.cname_target);
+			if(jobs[num_jobs].target == NULL)
 			{
-				if(result->ai_family == AF_INET6)
-				{
-					regex[index].ext.custom_ip6 = true;
-					struct sockaddr_in6 *addr_in = (void *)(result->ai_addr);
-					memcpy(&regex[index].ext.addr6, &addr_in->sin6_addr, sizeof(regex[index].ext.addr6));
-					char buffer[INET6_ADDRSTRLEN];
-					log_debug(DEBUG_REGEX, "Resolved CNAME target \"%s\" to IPv6 address %s for regex filter %i",
-					          regex[index].ext.cname_target, inet_ntop(AF_INET6, &regex[index].ext.addr6, buffer, INET6_ADDRSTRLEN), regex[index].database_id);
-				}
-				freeaddrinfo(result);
+				log_err("Memory allocation failed in resolve_regex_cnames()");
+				break;
+			}
+			jobs[num_jobs].regexid = regexid;
+			jobs[num_jobs].index = index;
+			jobs[num_jobs].database_id = regex[index].database_id;
+			num_jobs++;
+		}
+	}
+	unlock_shm();
+
+	// No regex has a CNAME target
+	if(jobs == NULL)
+		return;
+
+	for(unsigned int i = 0; i < num_jobs; i++)
+	{
+		struct cname_job *job = &jobs[i];
+		log_debug(DEBUG_REGEX, "Resolving CNAME target \"%s\" for regex filter %i",
+		          job->target, job->database_id);
+
+		// Prepare hints for getaddrinfo()
+		struct addrinfo hints;
+		memset(&hints, 0, sizeof(hints));
+		hints.ai_family = AF_INET;
+		hints.ai_socktype = SOCK_STREAM;
+
+		// Resolve CNAME target to IPv4 address using getaddrinfo()
+		struct addrinfo *result = NULL;
+		if(getaddrinfo(job->target, NULL, &hints, &result) == 0)
+		{
+			if(result->ai_family == AF_INET)
+			{
+				job->resolved4 = true;
+				struct sockaddr_in *addr_in = (void *)result->ai_addr;
+				memcpy(&job->addr4, &addr_in->sin_addr, sizeof(job->addr4));
+				char buffer[INET_ADDRSTRLEN];
+				log_debug(DEBUG_REGEX, "Resolved CNAME target \"%s\" to IPv4 address %s for regex filter %i",
+				          job->target, inet_ntop(AF_INET, &job->addr4, buffer, INET_ADDRSTRLEN), job->database_id);
+			}
+			freeaddrinfo(result);
+		}
+
+		// Prepare hints for getaddrinfo()
+		hints.ai_family = AF_INET6;
+
+		// Resolve CNAME target to IPv6 address using getaddrinfo()
+		result = NULL;
+		if(getaddrinfo(job->target, NULL, &hints, &result) == 0)
+		{
+			if(result->ai_family == AF_INET6)
+			{
+				job->resolved6 = true;
+				struct sockaddr_in6 *addr_in = (void *)(result->ai_addr);
+				memcpy(&job->addr6, &addr_in->sin6_addr, sizeof(job->addr6));
+				char buffer[INET6_ADDRSTRLEN];
+				log_debug(DEBUG_REGEX, "Resolved CNAME target \"%s\" to IPv6 address %s for regex filter %i",
+				          job->target, inet_ntop(AF_INET6, &job->addr6, buffer, INET6_ADDRSTRLEN), job->database_id);
+			}
+			freeaddrinfo(result);
+		}
+	}
+
+	lock_shm();
+	if(counters->regex_change == generation)
+	{
+		for(unsigned int i = 0; i < num_jobs; i++)
+		{
+			const struct cname_job *job = &jobs[i];
+			regexData *regex = get_regex_ptr(job->regexid);
+			if(regex == NULL || job->index >= num_regex[job->regexid] ||
+			   regex[job->index].database_id != job->database_id)
+				continue;
+
+			if(job->resolved4)
+			{
+				regex[job->index].ext.custom_ip4 = true;
+				memcpy(&regex[job->index].ext.addr4, &job->addr4, sizeof(job->addr4));
+			}
+			if(job->resolved6)
+			{
+				regex[job->index].ext.custom_ip6 = true;
+				memcpy(&regex[job->index].ext.addr6, &job->addr6, sizeof(job->addr6));
 			}
 		}
 	}
+	else
+	{
+		// The regex were reloaded while resolving, resolve the new ones
+		set_event(RESOLVE_NEW_HOSTNAMES);
+	}
+	unlock_shm();
+
+	for(unsigned int i = 0; i < num_jobs; i++)
+		free(jobs[i].target);
+	free(jobs);
 }
 
 void free_regex(void)
@@ -672,10 +908,9 @@ void free_regex(void)
 		// Loop over entries with this regex type
 		for(unsigned int index = 0; index < oldcount; index++)
 		{
-			if(!regex[index].available)
-				continue;
-
-			regfree(&regex[index].regex);
+			// Only a successfully compiled regex has to be freed
+			if(regex[index].available)
+				regfree(&regex[index].regex);
 
 			// Also free buffered regex strings
 			if(regex[index].string != NULL)
@@ -703,7 +938,7 @@ void free_regex(void)
 //   1. Allocate additional memory if required
 //   2. Reset all regex to false for this client
 //   3. Load regex enabled/disabled state
-void reload_per_client_regex(clientsData *client)
+void reload_per_client_regex(clientsData *client, sqlite3 *ftl_db)
 {
 	// Ensure there is enough memory in the shared memory object
 	add_per_client_regex(client->id);
@@ -715,13 +950,13 @@ void reload_per_client_regex(clientsData *client)
 	if(num_regex[REGEX_DENY] > 0)
 		gravityDB_get_regex_client_groups(client, num_regex[REGEX_DENY],
 		                                  deny_regex, REGEX_DENY,
-		                                  "vw_regex_denylist");
+		                                  "vw_regex_denylist", ftl_db);
 
 	// Load regex per-group allow regex for this client
 	if(num_regex[REGEX_ALLOW] > 0)
 		gravityDB_get_regex_client_groups(client, num_regex[REGEX_ALLOW],
 		                                  allow_regex, REGEX_ALLOW,
-		                                  "vw_regex_allowlist");
+		                                  "vw_regex_allowlist", ftl_db);
 }
 
 static void read_regex_table(const enum regex_type regexid)
@@ -806,9 +1041,6 @@ static void read_regex_table(const enum regex_type regexid)
 
 		// Store database ID
 		regex[num_regex[regexid]-1].database_id = rowid;
-
-		// Signal other forks that the regex data has changed and should be updated
-		regex_change = ++counters->regex_change;
 	}
 
 	// Finalize statement and close gravity database handle
@@ -840,6 +1072,9 @@ void read_regex_from_database(void)
 	// per-client regex data, not all of the regex read and compiled above
 	// will also be used by all clients
 	log_debug(DEBUG_DATABASE, "Loading per-client regex data");
+	// One pihole-FTL.db connection for the network table lookups of all
+	// clients rather than one per lookup. NULL lets each lookup open its own
+	sqlite3 *ftl_db = dbopen(false, false);
 	for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
 	{
 		// Get client pointer
@@ -848,8 +1083,13 @@ void read_regex_from_database(void)
 		if(client == NULL || client->flags.aliasclient)
 			continue;
 
-		reload_per_client_regex(client);
+		reload_per_client_regex(client, ftl_db);
 	}
+	if(ftl_db != NULL)
+		dbclose(&ftl_db);
+
+	// This process is now up to date with the shared regex generation
+	regex_change = counters->regex_change;
 
 	// Print message to FTL's log after reloading regex filters
 	log_info("Compiled %u allow and %u deny regex for %u client%s in %.1f msec",

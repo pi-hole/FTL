@@ -31,11 +31,18 @@
 #include "database/common.h"
 // pthread_mutex_t
 #include <pthread.h>
+// strcasecmp()
+#include <strings.h>
+// _Atomic
+#include <stdatomic.h>
 
 static uint16_t max_sessions = 0;
 static struct session *auth_data = NULL;
 // Mutex to protect concurrent access to auth_data from civetweb worker threads
 static pthread_mutex_t auth_lock = PTHREAD_MUTEX_INITIALIZER;
+// Bumped under auth_lock whenever all sessions are deleted, so a login checked
+// against the credentials before that cannot take a session afterwards
+static _Atomic unsigned int sessions_generation = 0;
 
 // RAII-style auto-unlock: the mutex is released when the guard variable goes
 // out of scope or on any return (including hidden returns in JSON macros).
@@ -95,14 +102,105 @@ void free_api(void)
 	auth_data = NULL;
 }
 
+// Explains requests refused without a password
+const char no_password_hint[] = "No password is set, so Pi-hole accepts requests for its own names only "
+                                "(IP address, pi.hole, webserver.domain or its hostname) and none sent by other "
+                                "websites. Open Pi-hole by one of these names, set webserver.domain to the name "
+                                "you use, or set a password.";
+
+// Was this request sent by a browser on behalf of another website?
+static bool cross_site_request(struct ftl_conn *api)
+{
+	const char *origin = mg_get_header(api->conn, "Origin");
+
+	// Browser extensions talk to the API on purpose
+	static const char *extensions[] = { "chrome-extension://", "moz-extension://", "safari-web-extension://" };
+	for(unsigned int i = 0; origin != NULL && i < ArraySize(extensions); i++)
+		if(strncasecmp(origin, extensions[i], strlen(extensions[i])) == 0)
+			return false;
+
+	const char *site = mg_get_header(api->conn, "Sec-Fetch-Site");
+	if(site != NULL)
+	{
+		if(strcasecmp(site, "same-origin") == 0 || strcasecmp(site, "none") == 0)
+			return false;
+
+		// Following a link from elsewhere is fine, that page cannot read the reply
+		const char *mode = mg_get_header(api->conn, "Sec-Fetch-Mode");
+		return api->method != HTTP_GET || mode == NULL || strcasecmp(mode, "navigate") != 0;
+	}
+
+	// Browsers without Fetch Metadata still send Origin on cross-origin requests
+	if(origin != NULL)
+	{
+		const char *host = mg_get_header(api->conn, "Host");
+		const char *sep = strstr(origin, "://");
+		return host == NULL || sep == NULL || strcasecmp(sep + 3, host) != 0;
+	}
+
+	// Not sent by a browser, e.g., curl or a script
+	return false;
+}
+
+// Is this a name the Pi-hole is reached by? DNS rebinding reaches the API
+// under the attacker's own name, which is never one of these
+static bool known_host(const char *host)
+{
+	if(host == NULL)
+		return true;
+
+	// Strip the port and the brackets of an IPv6 address
+	char name[256] = { 0 };
+	if(host[0] == '[')
+	{
+		const char *end = strchr(host, ']');
+		if(end == NULL || (size_t)(end - host - 1) >= sizeof(name))
+			return false;
+		memcpy(name, host + 1, end - host - 1);
+		struct in6_addr addr6;
+		return inet_pton(AF_INET6, name, &addr6) == 1;
+	}
+	size_t len = strcspn(host, ":");
+	if(len >= sizeof(name))
+		return false;
+	memcpy(name, host, len);
+	if(len > 0 && name[len - 1] == '.')
+		name[--len] = '\0';
+
+	struct in_addr addr4;
+	if(inet_pton(AF_INET, name, &addr4) == 1 ||
+	   strcasecmp(name, "localhost") == 0 ||
+	   strcasecmp(name, "pi.hole") == 0 ||
+	   strcasecmp(name, config.webserver.domain.v.s) == 0)
+		return true;
+
+	// The machine's hostname, alone or within the local domain
+	const char *node = hostname();
+	const size_t nodelen = strlen(node);
+	if(nodelen == 0 || strncasecmp(name, node, nodelen) != 0)
+		return false;
+	const char *suffix = name + nodelen;
+	return suffix[0] == '\0' ||
+	       (suffix[0] == '.' && (strcasecmp(suffix + 1, config.dns.domain.name.v.s) == 0 ||
+	                             strcasecmp(suffix + 1, "local") == 0));
+}
+
 // Can we validate this client?
 // Returns -1 if not authenticated or expired
 // Returns >= 0 for any valid authentication
 int check_client_auth(struct ftl_conn *api, const bool is_api)
 {
-	// When the pwhash is unset, authentication is disabled
-	if(config.webserver.api.pwhash.v.s[0] == '\0')
+	// When the pwhash is unset, authentication is disabled, but not for
+	// other websites using the API through a browser on the network
+	if(!password_is_set())
 	{
+		if(cross_site_request(api) || !known_host(mg_get_header(api->conn, "Host")))
+		{
+			api->message = "no password set, but request from another website";
+			log_debug(DEBUG_API, "API Authentication: FAIL (%s)", api->message);
+			return API_AUTH_UNAUTHORIZED;
+		}
+
 		api->message = "no password set";
 		add_request_info(api, NULL);
 		return API_AUTH_EMPTYPASS;
@@ -213,7 +311,7 @@ int check_client_auth(struct ftl_conn *api, const bool is_api)
 	// else: Analyze SID
 	int user_id = API_AUTH_UNAUTHORIZED;
 	const time_t now = time(NULL);
-	log_web_debug(DEBUG_API, "Read sid=\"%s\" from %s", sid, sid_source);
+	log_web_debug(DEBUG_API, "Read sid from %s", sid_source);
 
 	// If the SID has been sent through a cookie, we require a CSRF token in
 	// the header to be sent along with the request for any API requests
@@ -265,8 +363,7 @@ int check_client_auth(struct ftl_conn *api, const bool is_api)
 			     memeql_sec(auth_data[i].csrf, csrf, csrflen)))
 			{
 				api->message = "CSRF token mismatch";
-				log_web_debug(DEBUG_API, "API Authentication: FAIL (%s, received \"%s\", expected \"%s\")",
-				          api->message, csrf, auth_data[i].csrf);
+				log_web_debug(DEBUG_API, "API Authentication: FAIL (%s)", api->message);
 				return API_AUTH_UNAUTHORIZED;
 			}
 			user_id = i;
@@ -423,6 +520,7 @@ void delete_all_sessions(void)
 {
 	AUTOLOCK(&auth_lock);
 	memset(auth_data, 0, max_sessions*sizeof(*auth_data));
+	sessions_generation++;
 }
 
 static int send_api_auth_status(struct ftl_conn *api, const int user_id, const time_t now)
@@ -510,7 +608,9 @@ int api_auth(struct ftl_conn *api)
 	// Check HTTP method
 	char *password = NULL;
 	const time_t now = time(NULL);
-	const bool empty_password = config.webserver.api.pwhash.v.s[0] == '\0';
+	// Taken before any credential is read, see sessions_generation
+	const unsigned int generation = sessions_generation;
+	const bool empty_password = !password_is_set();
 
 	if(api->item != NULL && strlen(api->item) > 0)
 	{
@@ -555,6 +655,10 @@ int api_auth(struct ftl_conn *api)
 
 	// Did the client authenticate before and we can validate this?
 	int user_id = check_client_auth(api, false);
+
+	// Without a password, a refused request must not log in either
+	if(empty_password && user_id == API_AUTH_UNAUTHORIZED)
+		return send_api_auth_status(api, user_id, now);
 
 	// If this is a valid session, we can exit early at this point if no password is supplied
 	if(user_id != API_AUTH_UNAUTHORIZED && (password == NULL || strlen(password) == 0))
@@ -609,7 +713,7 @@ int api_auth(struct ftl_conn *api)
 							NULL);
 			}
 
-			enum totp_status totp = verifyTOTP(json_totp->valueint);
+			enum totp_status totp = verifyTOTP(json_totp->valueint, api->request->remote_addr);
 			if(totp == TOTP_REUSED)
 			{
 				// 2FA token has been reused
@@ -626,6 +730,14 @@ int api_auth(struct ftl_conn *api)
 				                       "Rate-limiting 2FA token requests, try again later",
 				                       NULL);
 			}
+			else if(totp == TOTP_LOCKED)
+			{
+				// Too many invalid 2FA tokens in a row
+				return send_json_error(api, 429,
+				                       "rate_limiting",
+				                       "Too many invalid 2FA tokens, try again later",
+				                       "wait a few minutes");
+			}
 			else if(totp != TOTP_CORRECT)
 			{
 				// 2FA token is invalid
@@ -638,6 +750,16 @@ int api_auth(struct ftl_conn *api)
 
 		// Find unused authentication slot
 		AUTOLOCK(&auth_lock);
+
+		// The credentials changed while this login was checked
+		if(generation != sessions_generation)
+		{
+			AUTOUNLOCK();
+			api->message = "password incorrect";
+			log_debug(DEBUG_API, "API: Credentials changed during login, refusing it");
+			return send_api_auth_status(api, API_AUTH_UNAUTHORIZED, now);
+		}
+
 		for(unsigned int i = 0; i < max_sessions; i++)
 		{
 			// Expired slow, mark as unused
@@ -760,8 +882,22 @@ int api_auth(struct ftl_conn *api)
 	return send_api_auth_status(api, user_id, now);
 }
 
+// App sessions without webserver.api.app_sudo and CLI sessions may end only
+// their own session (DELETE /api/auth), not see or end anyone else's
+static bool is_limited_session(const struct ftl_conn *api)
+{
+	return api->session.used &&
+	       (api->session.cli || (api->session.app && !config.webserver.api.app_sudo.v.b));
+}
+
 int api_auth_sessions(struct ftl_conn *api)
 {
+	if(is_limited_session(api))
+		return send_json_error(api, 403,
+		                       "forbidden",
+		                       "Unable to list sessions",
+		                       "App sessions without webserver.api.app_sudo and CLI sessions cannot list sessions");
+
 	// Get session object
 	cJSON *json = JSON_NEW_OBJECT();
 	get_all_sessions(api, json);
@@ -770,6 +906,12 @@ int api_auth_sessions(struct ftl_conn *api)
 
 int api_auth_session_delete(struct ftl_conn *api)
 {
+	if(is_limited_session(api))
+		return send_json_error(api, 403,
+		                       "forbidden",
+		                       "Unable to delete session",
+		                       "App sessions without webserver.api.app_sudo and CLI sessions cannot delete sessions");
+
 	// Get user ID
 	int uid;
 	if(sscanf(api->item, "%i", &uid) != 1)

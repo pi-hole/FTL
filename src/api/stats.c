@@ -112,18 +112,6 @@ static bool matches_filter(const regex_t *regex, const unsigned int N_regex, con
 	return false;
 }
 
-// Release the regexes compiled by compile_filter_regex()
-static void free_filter_regex(regex_t *regex, const unsigned int N_regex)
-{
-	if(N_regex == 0)
-		return;
-
-	for(unsigned int i = 0; i < N_regex; i++)
-		regfree(&regex[i]);
-
-	free(regex);
-}
-
 static int get_query_types_obj(struct ftl_conn *api, cJSON *types)
 {
 	for(unsigned int i = TYPE_A; i < TYPE_MAX; i++)
@@ -166,8 +154,8 @@ int api_stats_summary(struct ftl_conn *api)
 	const int cached = get_cached_count();
 	const int total = counters->queries;
 	const int num_gravity = counters->database.gravity;
-	const int num_clients = counters->clients;
-	const int num_domains = counters->domains;
+	const int num_clients = counters->clients_total;
+	const int num_domains = counters->domains_total;
 
 	// Count clients that have been active within the most recent 24 hours
 	unsigned int activeclients = get_active_clients();
@@ -246,9 +234,11 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 	// Get domains which the user doesn't want to see
 	regex_t *regex_domains = NULL;
 	unsigned int N_regex_domains = 0;
-	compile_filter_regex(api, "webserver.api.excludeDomains",
-	                     config.webserver.api.excludeDomains.v.json,
-	                     &regex_domains, &N_regex_domains);
+	// NULL: this function returns a cJSON object and cannot carry an HTTP
+	// status, so compile_filter_regex() logs a bad regex rather than
+	// answering the request behind our back
+	compile_filter_regex(api, &config.webserver.api.excludeDomains,
+	                     &regex_domains, &N_regex_domains, NULL);
 
 	// Lock shared memory
 	lock_shm();
@@ -292,17 +282,21 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 		if(strcmp(domain_name, HIDDEN_DOMAIN) == 0)
 			continue;
 
-		// Skip domains the user does not want to see. We filter here,
-		// before the heap, so excluded domains cannot occupy heap capacity
-		// and evict genuine top entries (see issue #2946)
-		if(matches_filter(regex_domains, N_regex_domains, domain_name))
-			continue;
-
 		// Use either blocked or total count based on request string
 		const int entry_count = blocked ? domain->blockedcount : domain->count - domain->blockedcount;
 
 		// Skip zero-count entries early
 		if(entry_count < 1)
+			continue;
+
+		// An entry too small for the full heap needs no filtering
+		if(heap_ready && entry_count <= top_domains[0].count)
+			continue;
+
+		// Skip domains the user does not want to see. We filter here,
+		// before the heap, so excluded domains cannot occupy heap capacity
+		// and evict genuine top entries (see issue #2946)
+		if(matches_filter(regex_domains, N_regex_domains, domain_name))
 			continue;
 
 		if(heap_size < heap_cap)
@@ -331,18 +325,13 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 		}
 	}
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort the small heap array descending
+	// Sort the small heap array descending. The lock stays held, the string
+	// positions in it are only valid until the string pool is compacted
 	if(heap_size > 1)
 		qsort(top_domains, heap_size, sizeof(*top_domains), cmpdesc_te);
 
 	int n = 0;
 	cJSON *jtop_domains = cJSON_CreateArray();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(unsigned int i = 0; i < heap_size; i++)
 	{
@@ -436,9 +425,9 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 	// Get clients which the user doesn't want to see
 	regex_t *regex_clients = NULL;
 	unsigned int N_regex_clients = 0;
-	compile_filter_regex(api, "webserver.api.excludeClients",
-	                     config.webserver.api.excludeClients.v.json,
-	                     &regex_clients, &N_regex_clients);
+	// NULL for the same reason as in get_top_domains() above
+	compile_filter_regex(api, &config.webserver.api.excludeClients,
+	                     &regex_clients, &N_regex_clients, NULL);
 
 	// Lock shared memory
 	lock_shm();
@@ -490,6 +479,17 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 			continue;
 		}
 
+		// Use either blocked or total count based on request string
+		const int entry_count = blocked ? client->blockedcount : client->count;
+
+		// Skip zero-count entries early
+		if(entry_count < 1)
+			continue;
+
+		// An entry too small for the full heap needs no filtering
+		if(heap_ready && entry_count <= top_clients[0].count)
+			continue;
+
 		// Skip clients the user does not want to see. We filter here,
 		// before the heap, so excluded clients cannot occupy heap capacity
 		// and evict genuine top entries (see issue #2946)
@@ -500,13 +500,6 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 			log_debug(DEBUG_API, "Skipping client %u because it matches a filter", clientID);
 			continue;
 		}
-
-		// Use either blocked or total count based on request string
-		const int entry_count = blocked ? client->blockedcount : client->count;
-
-		// Skip zero-count entries early
-		if(entry_count < 1)
-			continue;
 
 		if(heap_size < heap_cap)
 		{
@@ -538,18 +531,13 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 
 	log_web_debug(DEBUG_API, "Found %u clients (heap selected from %u)", heap_size, clients);
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort the small heap array descending
+	// Sort the small heap array descending. The lock stays held, the string
+	// positions in it are only valid until the string pool is compacted
 	if(heap_size > 1)
 		qsort(top_clients, heap_size, sizeof(*top_clients), cmpdesc_te);
 
 	int n = 0;
 	cJSON *jtop_clients = JSON_NEW_ARRAY();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(unsigned int i = 0; i < heap_size; i++)
 	{
@@ -669,17 +657,12 @@ cJSON *get_top_upstreams(struct ftl_conn *api, const bool upstreams_only)
 		added_upstreams++;
 	}
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort temporary array in descending order
+	// Sort temporary array in descending order. The lock stays held, the
+	// string positions in it are only valid until the string pool is compacted
 	qsort(top_upstreams, added_upstreams, sizeof(*top_upstreams), cmpdesc_te);
 
 	// Loop over available forward destinations
 	cJSON *jtop_upstreams = JSON_NEW_ARRAY();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(int i = -2; i < (int)added_upstreams; i++)
 	{

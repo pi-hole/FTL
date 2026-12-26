@@ -24,7 +24,7 @@
 #include "signals.h"
 // logg_fatal_dnsmasq_message()
 #include "database/message-table.h"
-// delete_old_queries_from_db()
+// delete_recent_queries_from_db()
 #include "database/query-table.h"
 // runGC()
 #include "gc.h"
@@ -45,6 +45,9 @@ struct log_fd {
 static struct log_fd ftl_log = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
 static struct log_fd webserver_log = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
 static struct log_fd dnsmasq_log = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
+// files.log.dnsmasq is empty: dnsmasq lines go to syslog instead of pihole.log
+static bool dnsmasq_log_syslog = false;
+static int dnsmasq_syslog_fd = -1;
 
 // dnsmasq forks per TCP query while FTL threads may be mid-write; without
 // atfork handling the child would inherit a locked log mutex and hang on the
@@ -72,7 +75,40 @@ static void log_atfork_child(void)
 // dnsmasq closing it during initialization
 int __attribute__((pure)) is_log_fd(const int fd)
 {
-	return fd == ftl_log.fd || fd == webserver_log.fd || fd == dnsmasq_log.fd;
+	return fd == ftl_log.fd || fd == webserver_log.fd || fd == dnsmasq_log.fd ||
+	       fd == dnsmasq_syslog_fd;
+}
+
+// Reopen the log if requested.  Must be called with log->lock held.
+// Testing reopen_needed before fd == -1 lets SIGUSR2 revive a log whose
+// initial open failed (missing directory, transient EACCES, ...) and makes
+// sure a flush honors a rotation that happened since the last write.
+static void reopen_log_fd(struct log_fd *log)
+{
+	if(!log->reopen_needed)
+		return;
+
+	log->reopen_needed = 0;
+	if(log->fd != -1)
+		close(log->fd);
+	if(log->path != NULL)
+		log->fd = open(log->path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+	else
+		log->fd = -1;
+}
+
+// The logger writes with the raw write(2): FTLwrite() reports its failures
+// through the logger, which would re-enter here under the lock already held
+#undef write
+
+// Append to FTL.log without its lock, for a caller that cannot wait on
+// other threads (the crash watchdog)
+void log_ftl_raw(const char *msg, const size_t len)
+{
+	if(ftl_log.fd == -1)
+		return;
+	const ssize_t ret = write(ftl_log.fd, msg, len);
+	(void)ret;
 }
 
 // Writer-preferenced per-file lock: only the fd for this specific log is
@@ -91,13 +127,7 @@ static bool write_log_line(struct log_fd *log, const char *line, size_t len)
 	// Reopen the log if requested.  This must be tested before the fd == -1
 	// check so that SIGUSR2 can revive a log whose initial open failed (missing
 	// directory, transient EACCES, ...).
-	if(log->reopen_needed)
-	{
-		log->reopen_needed = 0;
-		if(log->fd != -1)
-			close(log->fd);
-		log->fd = open(log->path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC, S_IRUSR|S_IWUSR|S_IRGRP);
-	}
+	reopen_log_fd(log);
 
 	// No usable descriptor: let the caller fall back to another channel
 	if(log->fd == -1)
@@ -148,6 +178,70 @@ static void set_log_path(struct log_fd *log, const char *path)
 	log->path = path != NULL ? strdup(path) : NULL;
 }
 
+// Without pihole.log, send a dnsmasq line to syslog in the format dnsmasq
+// itself sends: at daemon facility, tagged dnsmasq[pid], dnsmasq-dhcp[pid], ...
+// The socket is non-blocking, so a line is dropped rather than waited for when
+// syslog cannot keep up. Returns false if pihole.log is used
+bool FTL_syslog_dnsmasq(const int priority, const char *func, const char *message)
+{
+	if(!dnsmasq_log_syslog)
+		return false;
+
+	// dnsmasq may read errno after logging
+	const int saved_errno = errno;
+
+	time_t now = time(NULL);
+	char ctime_buf[26];
+	const char *ctime_str = ctime_r(&now, ctime_buf);
+	if(ctime_str == NULL)
+		ctime_str = "Thu Jan  1 00:00:00 1970\n";
+
+	// Cut at the length dnsmasq uses for its own syslog lines
+	char line[1024];
+	int len = snprintf(line, sizeof(line), "<%d>%.15s dnsmasq%s[%d]: %s", LOG_DAEMON | priority,
+	                   ctime_str + 4, func ? func : "", getpid(), message ? message : "");
+	if(len < 0)
+	{
+		errno = saved_errno;
+		return true;
+	}
+	if(len >= (int)sizeof(line))
+		len = sizeof(line) - 1;
+
+	// Under the pihole.log lock, which the atfork handlers already cover
+	pthread_mutex_lock(&dnsmasq_log.lock);
+	for(unsigned int attempt = 0; attempt < 2; attempt++)
+	{
+		if(dnsmasq_syslog_fd == -1)
+		{
+			dnsmasq_syslog_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+			const struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "/dev/log" };
+			if(dnsmasq_syslog_fd != -1 &&
+			   connect(dnsmasq_syslog_fd, (const struct sockaddr *)&addr, sizeof(addr)) == -1)
+			{
+				close(dnsmasq_syslog_fd);
+				dnsmasq_syslog_fd = -1;
+			}
+			if(dnsmasq_syslog_fd == -1)
+				break;
+		}
+
+		if(send(dnsmasq_syslog_fd, line, len, MSG_NOSIGNAL) != -1)
+			break;
+
+		// Reconnect once if the syslog daemon was restarted, drop the line
+		// otherwise (EAGAIN: syslog is not keeping up)
+		if(errno != ECONNREFUSED && errno != ENOTCONN && errno != ENOENT)
+			break;
+		close(dnsmasq_syslog_fd);
+		dnsmasq_syslog_fd = -1;
+	}
+	pthread_mutex_unlock(&dnsmasq_log.lock);
+
+	errno = saved_errno;
+	return true;
+}
+
 // Open cached log fds from config paths.
 // open_log_fds(true):  open FTL.log only (called early, before full config)
 // open_log_fds(false): open webserver.log + pihole.log (called after config)
@@ -163,7 +257,7 @@ void open_log_fds(bool ftl)
 		if(config.files.log.ftl.v.s != NULL)
 		{
 			set_log_path(&ftl_log, config.files.log.ftl.v.s);
-			ftl_log.fd = open(ftl_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC, S_IRUSR|S_IWUSR|S_IRGRP);
+			ftl_log.fd = open(ftl_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
 			if(ftl_log.fd == -1)
 			{
 				printf("ERROR: Opening of FTL log (%s) failed: %s\nUsing syslog instead!\n",
@@ -180,7 +274,7 @@ void open_log_fds(bool ftl)
 		set_log_path(&webserver_log, config.files.log.webserver.v.s);
 		if(webserver_log.fd >= 0)
 			close(webserver_log.fd);
-		webserver_log.fd = open(webserver_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC, S_IRUSR|S_IWUSR|S_IRGRP);
+		webserver_log.fd = open(webserver_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
 		if(webserver_log.fd == -1)
 		{
 			log_warn("webserver.log is unavailable (%s); warnings are still relayed to the FTL log",
@@ -188,38 +282,31 @@ void open_log_fds(bool ftl)
 		}
 	}
 
-	// pihole.log (dnsmasq) - FTL owns this file from now on
+	// pihole.log (dnsmasq) - FTL owns this file from now on.  A stray "-"
+	// sentinel (previously selected stderr) is healed by the config migration.
+	// An empty path writes no pihole.log, every dnsmasq line goes to syslog
 	if(config.files.log.dnsmasq.v.s != NULL)
 	{
-		// "-" used to select stderr via dnsmasq's log-facility; since FTL
-		// writes pihole.log itself it is no longer supported.  Fall back to
-		// the default path so no file named "-" is created.
-		const char *path = config.files.log.dnsmasq.v.s;
-		if(strcmp(path, "-") == 0)
-		{
-			log_warn("files.log.dnsmasq = \"-\" (log to stderr) is no longer supported, using %s instead (see https://github.com/pi-hole/FTL/pull/2960)",
-			         config.files.log.dnsmasq.d.s);
-			path = config.files.log.dnsmasq.d.s;
-		}
-		set_log_path(&dnsmasq_log, path);
+		const bool no_file = config.files.log.dnsmasq.v.s[0] == '\0';
+		dnsmasq_log_syslog = no_file;
+		set_log_path(&dnsmasq_log, no_file ? NULL : config.files.log.dnsmasq.v.s);
 		if(dnsmasq_log.fd >= 0)
 			close(dnsmasq_log.fd);
-		dnsmasq_log.fd = open(dnsmasq_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC, S_IRUSR|S_IWUSR|S_IRGRP);
-		if(dnsmasq_log.fd == -1)
+		dnsmasq_log.fd = no_file ? -1 : open(dnsmasq_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+		if(dnsmasq_log.fd == -1 && !no_file)
 		{
-			// Warn regardless - the hide_dnsmasq_warn setting only controls
-			// whether the warnings themselves are shown, not this notice
-			if(config.misc.hide_dnsmasq_warn.v.b)
-				log_warn("pihole.log is unavailable (%s); dnsmasq warnings are hidden (misc.hide_dnsmasq_warn)",
-				         strerror(errno));
-			else
-				log_warn("pihole.log is unavailable (%s); dnsmasq warnings are still relayed to the FTL log",
-				         strerror(errno));
+			// misc.hide_dnsmasq_warn hides dnsmasq warnings from FTL.log and
+			// the web diagnosis, not from pihole.log or syslog
+			log_warn("pihole.log is unavailable (%s); dnsmasq warnings are relayed to syslog",
+			         strerror(errno));
 		}
 	}
 
 	// Register atfork handlers once, before any threads or dnsmasq forks
 	// exist, so a TCP-query fork can never inherit a locked log mutex.
+	// Invariant: fork() is never called from inside a log write, so these
+	// handlers only need to cover the case where a thread holds a log mutex
+	// at the moment of the fork.
 	static bool atfork_registered = false;
 	if(!atfork_registered)
 	{
@@ -249,10 +336,13 @@ double double_time(void)
 }
 
 // Get a human-readable time string
-void get_timestr(char timestring[TIMESTR_SIZE], const time_t timein, const bool millis, const bool uri_compatible)
+// timein is a double epoch-seconds timestamp as produced by double_time() so
+// that the millisecond fraction comes from the timestamp itself
+void get_timestr(char timestring[TIMESTR_SIZE], const double timein, const bool millis, const bool uri_compatible)
 {
+	const time_t seconds = (time_t)timein;
 	struct tm tm;
-	localtime_r(&timein, &tm);
+	localtime_r(&seconds, &tm);
 	char space = ' ';
 	char colon = ':';
 	if(uri_compatible)
@@ -263,13 +353,19 @@ void get_timestr(char timestring[TIMESTR_SIZE], const time_t timein, const bool 
 
 	if(millis)
 	{
-		struct timeval tv;
-		gettimeofday(&tv, NULL);
-		const int millisec = tv.tv_usec/1000;
+		// debug.extra bumps the resolution to microseconds so events
+		// happening within the same millisecond can still be ordered.
+		// Taken from timein rather than a gettimeofday() of its own: the
+		// caller already sampled the clock, and a second sample here
+		// would not describe the event being logged
+		const bool micros = config.debug.extra.v.b;
+		const double frac = timein - seconds;
+		const int subsec = (int)(frac * (micros ? 1000000.0 : 1000.0));
 
-		snprintf(timestring, TIMESTR_SIZE, "%d-%02d-%02d%c%02d%c%02d%c%02d.%03i%c%s",
+		snprintf(timestring, TIMESTR_SIZE, "%d-%02d-%02d%c%02d%c%02d%c%02d.%0*i%c%s",
 		        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, space,
-		        tm.tm_hour, colon, tm.tm_min, colon, tm.tm_sec, millisec, space, tm.tm_zone);
+		        tm.tm_hour, colon, tm.tm_min, colon, tm.tm_sec, micros ? 6 : 3, subsec,
+		        space, tm.tm_zone);
 	}
 	else
 	{
@@ -547,8 +643,6 @@ const char *debugstr(const enum debug_flag flag)
 	}
 }
 
-
-
 // Write a dnsmasq log line to pihole.log in dnsmasq's exact on-disk format.
 // The message is the bare body (no timestamp, no prefix) as handed to
 // FTL_dnsmasq_log() from my_syslog().  We reproduce dnsmasq's format:
@@ -557,31 +651,42 @@ const char *debugstr(const enum debug_flag flag)
 // bits extracted in my_syslog().
 bool FTL_write_dnsmasq_log(const char *message, const char *func)
 {
-	// Locale-independent and thread-safe (unlike ctime()), and keeps the
-	// on-disk format byte-identical to what dnsmasq wrote before.
+	// The prefix changes at most once a second, so format it only then:
+	// ctime_r() costs more than everything else on this path together.
+	// func is always one of my_syslog()'s string literals
+	static _Thread_local char prefix[64];
+	static _Thread_local size_t prefix_len = 0;
+	static _Thread_local time_t prefix_time = 0;
+	static _Thread_local pid_t prefix_pid = 0;
+	static _Thread_local const char *prefix_func = NULL;
 	time_t now = time(NULL);
-	char ctime_buf[26];
-	const char *ctime_str = ctime_r(&now, ctime_buf);
-	if(ctime_str == NULL)
-		ctime_str = "Thu Jan  1 00:00:00 1970\n";
-	char ts_buf[16];
-	snprintf(ts_buf, sizeof(ts_buf), "%.15s", ctime_str + 4);
+	const pid_t pid = getpid();
+	if(func == NULL)
+		func = "";
+	if(prefix_len == 0 || now != prefix_time || pid != prefix_pid || func != prefix_func)
+	{
+		// Locale-independent and thread-safe (unlike ctime()), and keeps the
+		// on-disk format byte-identical to what dnsmasq wrote before.
+		char ctime_buf[26];
+		const char *ctime_str = ctime_r(&now, ctime_buf);
+		if(ctime_str == NULL)
+			ctime_str = "Thu Jan  1 00:00:00 1970\n";
+		const int len = snprintf(prefix, sizeof(prefix), "%.15s dnsmasq%s[%d]: ", ctime_str + 4, func, pid);
+		prefix_len = len > 0 && len < (int)sizeof(prefix) ? (size_t)len : 0;
+		prefix_time = now;
+		prefix_pid = pid;
+		prefix_func = func;
+	}
 
 	char line[2048];
-	int off = snprintf(line, sizeof(line), "%s dnsmasq%s[%d]: ", ts_buf, func ? func : "", getpid());
+	size_t off = prefix_len;
+	memcpy(line, prefix, off);
 
-	// Clamp before using off as an offset - snprintf returns the would-be
-	// length on truncation and sizeof(line) - off would underflow otherwise;
-	// it may also return negative on an encoding error
-	if(off < 0 || off >= (int)sizeof(line))
-		off = sizeof(line) - 1;
-
+	// Truncate so that the newline below still fits
 	const char *msg = message ? message : "";
-	off += snprintf(line + off, sizeof(line) - off, "%s", msg);
-
-	// Clamp to buffer end - snprintf returns would-be length on truncation
-	if(off < 0 || off >= (int)sizeof(line))
-		off = sizeof(line) - 1;
+	const size_t len = strnlen(msg, sizeof(line) - 1 - off);
+	memcpy(line + off, msg, len);
+	off += len;
 
 	if(off > 0 && line[off - 1] != '\n')
 		line[off++] = '\n';
@@ -600,7 +705,7 @@ void __attribute__ ((format (printf, 3, 4))) _FTL_log(const int priority, const 
 		return;
 
 	// Get human-readable time
-	get_timestr(timestring, now, true, false);
+	get_timestr(timestring, double_time(), true, false);
 
 	// Get and log PID of current process to avoid ambiguities when more than one
 	// pihole-FTL instance is logging into the same file
@@ -645,7 +750,10 @@ void __attribute__ ((format (printf, 3, 4))) _FTL_log(const int priority, const 
 		// Write to log file only when file logging is explicitly selected
 		if(config.files.log.destination.v.log_destination == LOG_DEST_FILE)
 		{
-			// Format full line and write to cached fd
+			// Format full line and write to cached fd.  Bounded to one 2048-byte
+			// write per line so O_APPEND guarantees a line never interleaves with
+			// another thread's - lines past the cap are truncated (a deliberate
+			// trade-off of the cached-fd design vs. the old unbounded vfprintf()).
 			char line[2048];
 			int off = snprintf(line, sizeof(line), "%s [%s] %s: ", timestring, idstr, prio);
 
@@ -683,7 +791,7 @@ void __attribute__ ((format (printf, 3, 4))) _log_web(const int priority, const 
 		return;
 
 	char timestring[TIMESTR_SIZE];
-	const time_t now = time(NULL);
+	const double now = double_time();
 	va_list args;
 
 	// Get human-readable time
@@ -696,13 +804,16 @@ void __attribute__ ((format (printf, 3, 4))) _log_web(const int priority, const 
 	const char *prio = priostr(priority, flag);
 
 	// Relay severe messages through _FTL_log() when webserver.log is
-	// unavailable, and skip the stdout print when relaying - _FTL_log()
-	// prints it itself, so it would otherwise appear twice.
-	const bool relay = print_log && priority <= LOG_WARNING && webserver_log.fd == -1;
+	// unavailable or a write fails, and skip the stdout print when a
+	// relay will happen - _FTL_log() prints it itself, so it would
+	// otherwise appear twice.
+	const bool severe = print_log && priority <= LOG_WARNING;
+	bool printed_stdout = false;
 
 	// Print to stdout before writing to file
-	if(!relay && (!daemonmode || cli_mode) && print_stdout)
+	if(!(severe && webserver_log.fd == -1) && (!daemonmode || cli_mode) && print_stdout)
 	{
+		printed_stdout = true;
 		// Only print time/ID string when not in direct user interaction (CLI mode)
 		if(!cli_mode)
 			printf("%s [%s] %s: ", timestring, idstr, prio);
@@ -730,7 +841,7 @@ void __attribute__ ((format (printf, 3, 4))) _log_web(const int priority, const 
 			vsnprintf(json_buffer, sizeof(json_buffer), format, args);
 			va_end(args);
 
-			write_json_log(now, prio, "webserver", json_buffer);
+			write_json_log((time_t)now, prio, "webserver", json_buffer);
 		}
 
 		// Write to log file only when file logging is explicitly selected
@@ -758,9 +869,12 @@ void __attribute__ ((format (printf, 3, 4))) _log_web(const int priority, const 
 
 			if(!write_log_line(&webserver_log, line, off))
 			{
-				// No web log available; relay severe messages so they are not
-				// lost (only when we did not already print to stdout above).
-				if(relay)
+				// Web log write failed (unusable descriptor or a mid-write
+				// error) - keep severe messages durable by relaying them to
+				// FTL.log/syslog, matching _FTL_log()'s own fallback.  Skip
+				// the relay when we already printed to stdout above so the
+				// line does not appear twice on the console.
+				if(severe && !printed_stdout)
 					_FTL_log(priority, flag, "%s", buffer);
 			}
 		}
@@ -880,8 +994,8 @@ void log_counter_info(void)
 	log_info(" -> Forwarded DNS queries: %u", get_forwarded_count());
 	log_info(" -> Blocked DNS queries: %u", get_blocked_count());
 	log_info(" -> Unknown DNS queries: %u", counters->status[QUERY_UNKNOWN]);
-	log_info(" -> Unique domains: %u", counters->domains);
-	log_info(" -> Unique clients: %u", counters->clients);
+	log_info(" -> Unique domains: %u", counters->domains_total);
+	log_info(" -> Unique clients: %u", counters->clients_total);
 	log_info(" -> DNS cache records: %u", counters->dns_cache_size);
 	log_info(" -> Known forward destinations: %u", counters->upstreams);
 }
@@ -959,11 +1073,39 @@ const char __attribute__ ((const)) *get_ordinal_suffix(unsigned int number)
 	// For example: 2nd, 7th, 20th, 23rd, 52nd, 135th, 301st BUT 311th (covered above)
 }
 
+static size_t utf8_seq_len(const char *p, const size_t avail)
+{
+	const unsigned char c = (unsigned char)p[0];
+	const size_t n = c >= 0xC2 && c <= 0xDF ? 1 :
+	                 c >= 0xE0 && c <= 0xEF ? 2 :
+	                 c >= 0xF0 && c <= 0xF4 ? 3 : 0;
+
+	if(n == 0 || avail < n + 1u)
+		return 0;
+
+	const unsigned char lo = c == 0xE0 ? 0xA0u : c == 0xF0 ? 0x90u : 0x80u;
+	const unsigned char hi = c == 0xED ? 0x9Fu : c == 0xF4 ? 0x8Fu : 0xBFu;
+	const unsigned char first = (unsigned char)p[1];
+
+	if(c == 0xC2 && first <= 0x9Fu)
+		return 0;
+
+	if(first < lo || first > hi)
+		return 0;
+
+	for(size_t i = 2; i <= n; i++)
+		if(((unsigned char)p[i] & 0xC0u) != 0x80u)
+			return 0;
+
+	return n + 1u;
+}
+
 // Converts a buffer of specified length to ASCII representation as it was a C
 // string literal. Returns how much bytes from source was processed
 // Inspired by https://stackoverflow.com/a/56123950
 static int binbuf_to_escaped_C_literal(const char *src_buf, size_t src_sz,
-                                       char *dst_str, size_t dst_sz)
+                                       char *dst_str, size_t dst_sz,
+                                       const bool keep_utf8)
 {
 	const char *src = src_buf;
 	char *dst = dst_str;
@@ -984,13 +1126,34 @@ static int binbuf_to_escaped_C_literal(const char *src_buf, size_t src_sz,
 		if (dst > dst_str + dst_sz - 5)
 			break;
 
-		if (isprint(*src))
+		if(keep_utf8 && ((unsigned char)*src & 0x80u) != 0u)
 		{
-			// The printable characters are:
-			// ! " # $ % & ' ( ) * + , - . / 0 1 2 3 4 5 6 7 8 9 : ;
-			// < = > ? @ A B C D E F G H I J K L M N O P Q R S T U V
-			// W X Y Z [ \ ] ^ _ ` a b c d e f g h i j k l m n o p q
-			// r s t u v w x y z { | } ~
+			const size_t seq = utf8_seq_len(src, (src_buf + src_sz) - src);
+			if(seq > 1)
+			{
+				memcpy(dst, src, seq);
+				dst += seq;
+				src += seq;
+			}
+			else
+			{
+				sprintf(dst, "\\x%02X", (unsigned char)*src);
+				dst += 4;
+				src++;
+			}
+			continue;
+		}
+
+		// backslash matches isprint(), but escape it to distinguish a literal \n from a newline
+		if(*src == '\\')
+		{
+			*dst++ = '\\';
+			*dst++ = '\\';
+			src++;
+		}
+		else if(keep_utf8 ? ((unsigned char)*src >= 0x20u && *src != 0x7F)
+		             : isprint((unsigned char)*src))
+		{
 			*dst++ = *src++;
 		}
 		else
@@ -998,10 +1161,6 @@ static int binbuf_to_escaped_C_literal(const char *src_buf, size_t src_sz,
 			// Handle special characters
 			switch(*src)
 			{
-				case '\\':
-					*dst++ = '\\';
-					*dst++ = '\\';
-					break;
 				case '\n':
 					*dst++ = '\\';
 					*dst++ = 'n';
@@ -1034,6 +1193,52 @@ static int binbuf_to_escaped_C_literal(const char *src_buf, size_t src_sz,
 }
 
 /**
+ * @brief Escapes binary data to be printable as a C string literal.
+ *
+ * This function allocates a new string and converts the input buffer into an escaped
+ * C string literal, suitable for safe printing or logging. Each character in the source
+ * buffer may be escaped, so the output buffer is allocated with enough space for the
+ * worst-case scenario (every character is escaped as \xNN).
+ *
+ * @param src_buf Pointer to the source buffer to escape.
+ * @param src_sz  Size of the source buffer in bytes.
+ * @return Pointer to the newly allocated escaped string, or NULL on allocation or conversion failure.
+ *         The returned string must be freed by the caller.
+ */
+static char * __attribute__((malloc)) escape_buf(const char *src_buf, size_t src_sz,
+                                                 const bool keep_utf8)
+{
+	// Allocate memory for the escaped string
+	char *escaped_str = malloc(src_sz * 4 + 1); // Worst case: every char is escaped
+	if(!escaped_str)
+		return NULL;
+
+	// Convert buffer to escaped C literal
+	const int processed = binbuf_to_escaped_C_literal(src_buf, src_sz, escaped_str,
+	                                                  src_sz * 4 + 1, keep_utf8);
+	if(processed < 0)
+	{
+		free(escaped_str);
+		return NULL;
+	}
+
+	return escaped_str;
+}
+
+/**
+ * @brief Escapes binary data to be printable as a C string literal.
+ *
+ * @param src_buf Pointer to the source buffer to escape.
+ * @param src_sz  Size of the source buffer in bytes.
+ * @return Pointer to the newly allocated escaped string, or NULL on allocation or conversion failure.
+ *         The returned string must be freed by the caller.
+ */
+char * __attribute__((malloc)) escape_data(const char *src_buf, size_t src_sz)
+{
+	return escape_buf(src_buf, src_sz, false);
+}
+
+/**
  * @brief Escapes a given input string into a C-style escaped string literal.
  *
  * This function takes an input string and returns a newly allocated string
@@ -1052,35 +1257,13 @@ char * __attribute__ ((malloc)) escape_string(const char *input)
 	return input == NULL ? NULL : escape_data(input, strlen(input));
 }
 
-/**
- * @brief Escapes binary data to be printable as a C string literal.
- *
- * This function allocates a new string and converts the input buffer into an escaped
- * C string literal, suitable for safe printing or logging. Each character in the source
- * buffer may be escaped, so the output buffer is allocated with enough space for the
- * worst-case scenario (every character is escaped as \xNN).
- *
- * @param src_buf Pointer to the source buffer to escape.
- * @param src_sz  Size of the source buffer in bytes.
- * @return Pointer to the newly allocated escaped string, or NULL on allocation or conversion failure.
- *         The returned string must be freed by the caller.
- */
-char * __attribute__((malloc)) escape_data(const char *src_buf, size_t src_sz)
+char * __attribute__ ((malloc)) escape_control_chars(const char *input)
 {
-	// Allocate memory for the escaped string
-	char *escaped_str = malloc(src_sz * 4 + 1); // Worst case: every char is escaped
-	if(!escaped_str)
+	if(input == NULL)
 		return NULL;
-
-	// Convert buffer to escaped C literal
-	const int processed = binbuf_to_escaped_C_literal(src_buf, src_sz, escaped_str, src_sz * 4 + 1);
-	if(processed < 0)
-	{
-		free(escaped_str);
-		return NULL;
-	}
-
-	return escaped_str;
+	if(input[0] == '\0')
+		return strdup("");
+	return escape_buf(input, strlen(input), true);
 }
 
 const char * __attribute__ ((pure)) short_path(const char *full_path)
@@ -1124,16 +1307,9 @@ void add_to_fifo_buffer(const enum fifo_logs which, const char *payload, const c
 	if(payload == NULL || length == 0)
 		return;
 
-	unsigned int idx = fifo_log->logs[which].next_id++;
-	if(idx >= LOG_SIZE)
-	{
-		// Log is full, move everything one slot forward to make space for a new record at the end
-		// This pruges the oldest message from the list (it is overwritten by the second message)
-		memmove(&fifo_log->logs[which].message[0][0], &fifo_log->logs[which].message[1][0], (LOG_SIZE - 1u) * MAX_MSG_FIFO);
-		memmove(&fifo_log->logs[which].prio[0], &fifo_log->logs[which].prio[1], (LOG_SIZE - 1u) * sizeof(fifo_log->logs[which].prio[0]));
-		memmove(&fifo_log->logs[which].timestamp[0], &fifo_log->logs[which].timestamp[1], (LOG_SIZE - 1u) * sizeof(fifo_log->logs[which].timestamp[0]));
-		idx = LOG_SIZE - 1u;
-	}
+	// Ring buffer: message number n goes into slot n % LOG_SIZE, so a full
+	// log overwrites its oldest message without moving the others
+	const unsigned int idx = fifo_log->logs[which].next_id++ % LOG_SIZE;
 
 	// Copy string
 	// We need to use the pre-allocated buffer in shared memory as we share
@@ -1161,7 +1337,7 @@ void add_to_fifo_buffer(const enum fifo_logs which, const char *payload, const c
 	// Set timestamp
 	fifo_log->logs[which].timestamp[idx] = now;
 
-	// Set prio (if available)
+	// Set prio
 	fifo_log->logs[which].prio[idx] = prio;
 }
 
@@ -1176,7 +1352,15 @@ bool flush_dnsmasq_log(void)
 	// Truncate pihole.log via its cached fd; O_APPEND appends future writes
 	// to the empty file.  Lock order stays SHM first, then the per-file lock.
 	pthread_mutex_lock(&dnsmasq_log.lock);
-	if(dnsmasq_log.fd == -1)
+
+	// Reopen first if logrotate's SIGUSR2 fired since the last write, so the
+	// truncation hits the current file instead of the rotated one the cached
+	// fd still points at.
+	reopen_log_fd(&dnsmasq_log);
+
+	if(dnsmasq_log.path == NULL)
+		trunc_err = 0;           // files.log.dnsmasq is empty, no pihole.log
+	else if(dnsmasq_log.fd == -1)
 		trunc_err = -1;          // no log file open
 	else if(ftruncate(dnsmasq_log.fd, 0) == -1)
 		trunc_err = errno;       // the fd stays usable for future writes
@@ -1200,7 +1384,7 @@ bool flush_dnsmasq_log(void)
 		log_err("Could not truncate log file %s: %s", dnsmasq_log.path, strerror(trunc_err));
 
 	// Flush last 24 hours of on-disk database
-	if(!delete_old_queries_from_db(false, mintime))
+	if(!delete_recent_queries_from_db(mintime - 86400.0))
 	{
 		log_err("Could not flush on-disk database");
 		return false;

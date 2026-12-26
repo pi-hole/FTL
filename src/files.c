@@ -42,25 +42,56 @@
 #include <nettle/sha2.h>
 #include <nettle/version.h>
 
-// chmod_file() changes the file mode bits of a given file (relative
-// to the directory file descriptor) according to mode. mode is an
-// octal number representing the bit pattern for the new mode bits
+// Check if a path names an entry directly in /etc/pihole or /var/log/pihole.
+// The path is taken literally, so no symbolic link along it can redirect it
+bool in_pihole_dir(const char *path)
+{
+	const char *slash = strrchr(path, '/');
+	if(slash == NULL || slash[1] == '\0' ||
+	   strcmp(slash + 1, ".") == 0 || strcmp(slash + 1, "..") == 0)
+		return false;
+
+	const size_t dirlen = slash - path;
+	return (dirlen == strlen("/etc/pihole") && strncmp(path, "/etc/pihole", dirlen) == 0) ||
+	       (dirlen == strlen("/var/log/pihole") && strncmp(path, "/var/log/pihole", dirlen) == 0);
+}
+
+// chmod_file() changes the file mode bits of a given regular file according
+// to mode. mode is an octal number representing the bit pattern for the new
+// mode bits. As root, only files in our own directories are touched
 bool chmod_file(const char *filename, const mode_t mode)
 {
-	if(chmod(filename, mode) < 0)
+	if(geteuid() == 0 && !in_pihole_dir(filename))
 	{
-		log_warn("chmod(%s, %u): chmod() failed: %s",
+		log_warn("Not changing mode of %s, it is outside of /etc/pihole and /var/log/pihole", filename);
+		return false;
+	}
+
+	const int fd = open(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if(fd < 0)
+	{
+		log_warn("chmod(%s, %u): open() failed: %s",
 		         filename, mode, strerror(errno));
 		return false;
 	}
 
 	struct stat st;
-	if(stat(filename, &st) < 0)
+	if(fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink > 1)
 	{
-		log_warn("chmod(%s, %u): stat() failed: %s",
-		         filename, mode, strerror(errno));
+		log_warn("chmod(%s, %u): Not a regular file with a single link",
+		         filename, mode);
+		close(fd);
 		return false;
 	}
+
+	if(fchmod(fd, mode) < 0 || fstat(fd, &st) < 0)
+	{
+		log_warn("chmod(%s, %u): fchmod() failed: %s",
+		         filename, mode, strerror(errno));
+		close(fd);
+		return false;
+	}
+	close(fd);
 
 	// We need to apply a bitmask on st.st_mode as the upper bits may contain random data
 	// 0x1FF = 0b111_111_111 corresponding to the three-digit octal mode number
@@ -200,18 +231,19 @@ void ls_dir(const char *path)
 			continue;
 		}
 
-		// Get owner's name
-		struct passwd *pwd;
-		char user[256];
-		if ((pwd = getpwuid(st.st_uid)) != NULL)
+		// Get owner's name. The reentrant lookups do not share state with
+		// getpwuid()/getgrgid(), which a crashed thread may have been in
+		struct passwd pwdbuf, *pwd = NULL;
+		char user[256], buf[1024];
+		if (getpwuid_r(st.st_uid, &pwdbuf, buf, sizeof(buf), &pwd) == 0 && pwd != NULL)
 			snprintf(user, sizeof(user), "%s", pwd->pw_name);
 		else
 			snprintf(user, sizeof(user), "%u", st.st_uid);
 
-		struct group *grp;
+		struct group grpbuf, *grp = NULL;
 		char usergroup[256];
 		// Get out group name
-		if ((grp = getgrgid(st.st_gid)) != NULL)
+		if (getgrgid_r(st.st_gid, &grpbuf, buf, sizeof(buf), &grp) == 0 && grp != NULL)
 			snprintf(usergroup, sizeof(usergroup), "%s:%s", user, grp->gr_name);
 		else
 			snprintf(usergroup, sizeof(usergroup), "%s:%u", user, st.st_gid);
@@ -354,108 +386,131 @@ static char *trim(char *str)
 	return start;
 }
 
-// Credits: https://stackoverflow.com/a/2180157 (modified) for the fallback solution
+// Create path as a new file, replacing whatever is there. The directories under
+// /etc/pihole belong to the pihole user, so a root CLI call must not follow a
+// symlink it finds there
+int create_new_file(const char *path, const mode_t mode)
+{
+	unlink(path);
+	return open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+}
+
+// Credits: https://stackoverflow.com/a/2180157 (modified)
 static int copy_file(const char *source, const char *destination)
 {
-// Check glibc >= 2.27 for copy_file_range()
-#if __GLIBC__ > 2 ||  (__GLIBC__ == 2 && (__GLIBC_MINOR__ >= 27 ))
-	int fd_in, fd_out;
-	struct stat stat;
-	size_t len;
-	ssize_t ret;
-
-	fd_in = open(source, O_RDONLY);
-	if (fd_in == -1)
-	{
-		log_warn("copy_file(): Failed to open \"%s\" read-only: %s", source, strerror(errno));
-		return -1;
-	}
-
-	if (fstat(fd_in, &stat) == -1) {
-		perror("fstat");
-		exit(EXIT_FAILURE);
-	}
-
-	len = stat.st_size;
-
-	fd_out = open(destination, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-	if (fd_out == -1)
-	{
-		log_warn("copy_file(): Failed to open \"%s\" for writing: %s", destination, strerror(errno));
-		close(fd_in);
-		return -1;
-	}
-
-	do {
-		ret = copy_file_range(fd_in, NULL, fd_out, NULL, len, 0);
-		if (ret == -1) {
-			log_warn("copy_file(): Failed to copy file after %zu of %zu bytes: %s", (size_t)stat.st_size - len, (size_t)stat.st_size, strerror(errno));
-			close(fd_in);
-			close(fd_out);
-			return -1;
-		}
-
-		len -= ret;
-	} while (len > 0 && ret > 0);
-
-	close(fd_in);
-	close(fd_out);
-
-	return 0;
-#else
 	int input, output;
 	if ((input = open(source, O_RDONLY)) == -1)
 	{
 			log_warn("copy_file(): Failed to open \"%s\" read-only: %s", source, strerror(errno));
 			return -1;
 	}
-	if ((output = creat(destination, 0660)) == -1)
+	struct stat fileinfo = {0};
+	if (fstat(input, &fileinfo) == -1)
 	{
-			log_warn("copy_file(): Failed to open \"%s\" for writing: %s", destination, strerror(errno));
+			log_warn("copy_file(): Failed to stat \"%s\": %s", source, strerror(errno));
 			close(input);
 			return -1;
 	}
-	// Use sendfile (kernel-space copying as fallback)
+	// The copy gets the permission bits of the original, also when it
+	// exists already or the umask would trim them
+	const mode_t mode = fileinfo.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
+	if ((output = create_new_file(destination, mode)) == -1 ||
+	    fchmod(output, mode) == -1)
+	{
+			log_warn("copy_file(): Failed to open \"%s\" for writing: %s", destination, strerror(errno));
+			if (output != -1)
+				close(output);
+			close(input);
+			return -1;
+	}
+	// Use sendfile (kernel-space copying). It may copy less than asked for,
+	// e.g., when a signal interrupts it, so continue until the end
 	off_t bytesCopied = 0;
-	struct stat fileinfo = {0};
-	fstat(input, &fileinfo);
-	errno = 0;
-	const int result = sendfile(output, input, &bytesCopied, fileinfo.st_size);
-	if(result == -1)
-			log_warn("copy_file(): Failed to copy \"%s\" to \"%s\": %s", source, destination, strerror(errno));
+	int result = 0;
+	while(bytesCopied < fileinfo.st_size)
+	{
+		const ssize_t sent = sendfile(output, input, &bytesCopied, fileinfo.st_size - bytesCopied);
+		if(sent > 0 || (sent == -1 && errno == EINTR))
+			continue;
+
+		log_warn("copy_file(): Failed to copy \"%s\" to \"%s\" after %lld of %lld bytes: %s",
+		         source, destination, (long long)bytesCopied, (long long)fileinfo.st_size,
+		         sent == 0 ? "file got shorter" : strerror(errno));
+		result = -1;
+		break;
+	}
 	close(input);
 	close(output);
 
 	return result;
-#endif
 }
 
 // Change ownership of file to pihole user
 bool chown_pihole(const char *path, struct passwd *pwd)
 {
+	// getpwnam() and getgrgid() hand out pointers into a buffer shared by all
+	// threads and grow it as needed, so two threads in here at the same time
+	// corrupt that buffer. Use the reentrant variants with local storage.
+	char pwbuf[PWBUF_SIZE];
+	struct passwd pwstore;
+
 	// Get pihole user's UID and GID if not provided
 	if(pwd == NULL)
 	{
-		pwd = getpwnam("pihole");
+		const int ret = getpwnam_r("pihole", &pwstore, pwbuf, sizeof(pwbuf), &pwd);
 		if(pwd == NULL)
 		{
-			log_warn("chown_pihole(): Failed to get pihole user's UID/GID: %s", strerror(errno));
+			log_warn("chown_pihole(): Failed to get pihole user's UID/GID: %s",
+			         ret == 0 ? "user not found" : strerror(ret));
 			return false;
 		}
 	}
 
 	// Get group name
-	struct group *grp = getgrgid(pwd->pw_gid);
+	char grbuf[PWBUF_SIZE];
+	struct group grstore, *grp = NULL;
+	getgrgid_r(pwd->pw_gid, &grstore, grbuf, sizeof(grbuf), &grp);
 	const char *grp_name = grp != NULL ? grp->gr_name : "<unknown>";
 
-	// Change ownership of file to pihole user
-	if(chown(path, pwd->pw_uid, pwd->pw_gid) < 0)
+	// Pin the path entry itself, without following a final symbolic link, and
+	// act on this handle from here on: the directories these files live in are
+	// writable by the pihole user, and FTL may be running as root
+	const int fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	if(fd < 0)
 	{
 		if(errno == ENOENT) // ENOENT = No such file or directory
 		{
 			log_debug(DEBUG_CONFIG, "File \"%s\" does not exist, not changing ownership", path);
 			return true;
 		}
+		log_warn("Cannot open \"%s\" to change its ownership: %s", path, strerror(errno));
+		return false;
+	}
+
+	// A link would hand somebody else's file to the pihole user
+	struct stat st = { 0 };
+	if(fstat(fd, &st) != 0 || S_ISLNK(st.st_mode) ||
+	   (!S_ISDIR(st.st_mode) && st.st_nlink > 1))
+	{
+		log_warn("Not changing ownership of \"%s\": it is a symbolic link or has several hard links", path);
+		close(fd);
+		return false;
+	}
+
+	// Nothing to do
+	if(st.st_uid == pwd->pw_uid && st.st_gid == pwd->pw_gid)
+	{
+		close(fd);
+		return true;
+	}
+
+	// Change ownership of file to pihole user
+	const int ret = fchownat(fd, "", pwd->pw_uid, pwd->pw_gid, AT_EMPTY_PATH);
+	const int err = errno;
+	close(fd);
+	errno = err;
+	if(ret < 0)
+	{
 		log_warn("Failed to change ownership of \"%s\" to %s:%s (%u:%u): %s",
 		         path, pwd->pw_name, grp_name, pwd->pw_uid, pwd->pw_gid,
 		         errno == EPERM ? "Insufficient permissions (CAP_CHOWN required)" : strerror(errno));
@@ -648,6 +703,13 @@ char * __attribute__((malloc)) get_hwmon_target(const char *path)
 	return target;
 }
 
+// The lines of pihole.toml holding the password hashes or the TOTP secret are
+// never logged
+static const char * __attribute__((pure)) loggable_line(const char *line)
+{
+	return strstr(line, "pwhash") != NULL || strstr(line, "totp_secret") != NULL ? "(hidden)" : line;
+}
+
 // Returns true if the files have different contents
 // from specifies from which line number the files should be compared
 bool files_different(const char *pathA, const char *pathB, unsigned int from)
@@ -707,8 +769,8 @@ bool files_different(const char *pathA, const char *pathB, unsigned int from)
 			different = true;
 			log_debug(DEBUG_CONFIG, "Files %s and %s differ at line %u",
 			          pathA, pathB, lineno);
-			log_debug(DEBUG_CONFIG, "-> %s:%u = '%s'", pathA, lineno, readA < 0 ? "<EOF>" : lineA);
-			log_debug(DEBUG_CONFIG, "-> %s:%u = '%s'", pathB, lineno, readB < 0 ? "<EOF>" : lineB);
+			log_debug(DEBUG_CONFIG, "-> %s:%u = '%s'", pathA, lineno, readA < 0 ? "<EOF>" : loggable_line(lineA));
+			log_debug(DEBUG_CONFIG, "-> %s:%u = '%s'", pathB, lineno, readB < 0 ? "<EOF>" : loggable_line(lineB));
 			break;
 		}
 	}
@@ -719,8 +781,8 @@ bool files_different(const char *pathA, const char *pathB, unsigned int from)
 		different = true;
 		log_debug(DEBUG_CONFIG, "Files %s and %s differ at the final line %u",
 		          pathA, pathB, lineno);
-		log_debug(DEBUG_CONFIG, "-> %s:%u = '%s'", pathA, lineno, readA < 0 ? "<EOF>" : lineA);
-		log_debug(DEBUG_CONFIG, "-> %s:%u = '%s'", pathB, lineno, readB < 0 ? "<EOF>" : lineB);
+		log_debug(DEBUG_CONFIG, "-> %s:%u = '%s'", pathA, lineno, readA < 0 ? "<EOF>" : loggable_line(lineA));
+		log_debug(DEBUG_CONFIG, "-> %s:%u = '%s'", pathB, lineno, readB < 0 ? "<EOF>" : loggable_line(lineB));
 	}
 
 	// Free memory

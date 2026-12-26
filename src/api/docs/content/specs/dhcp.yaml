@@ -56,8 +56,10 @@ components:
                     - $ref: 'common.yaml#/components/errors/bad_request'
                     - $ref: 'common.yaml#/components/schemas/took'
                 examples:
-                  item_missing:
-                    $ref: 'dhcp.yaml#/components/examples/errors/uri_error/item_missing'
+                  invalid_ip:
+                    $ref: 'dhcp.yaml#/components/examples/errors/bad_request/invalid_ip'
+                  delete_failed:
+                    $ref: 'dhcp.yaml#/components/examples/errors/bad_request/delete_failed'
           '401':
             description: Unauthorized
             content:
@@ -66,6 +68,17 @@ components:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '503':
+            description: The resolver did not remove the lease in time, the request can be repeated
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'common.yaml#/components/errors/service_unavailable'
+                    - $ref: 'common.yaml#/components/schemas/took'
+                examples:
+                  timeout:
+                    $ref: 'dhcp.yaml#/components/examples/errors/service_unavailable/timeout'
   schemas:
     leases:
       type: object
@@ -98,15 +111,32 @@ components:
                 example: "00:00:00:00:00:00"
   examples:
     errors:
-      uri_error:
-        item_missing:
-          summary: DHCP lease to be deleted not specified accurately enough
+      bad_request:
+        invalid_ip:
+          summary: The ip in the URI is missing or not a valid IP address (the hint is the received ip)
           value:
             error:
-              key: "uri_error"
-              message: "No ip in URI"
-              hint: null
+              key: "bad_request"
+              message: "The provided IP address is invalid"
+              hint: "192.168.2"
             took: 0.003
+        delete_failed:
+          summary: The lease could not be deleted
+          value:
+            error:
+              key: "bad_request"
+              message: "Failed to delete DHCP lease"
+              hint: "DHCP is not enabled"
+            took: 0.003
+      service_unavailable:
+        timeout:
+          summary: The resolver did not remove the lease in time
+          value:
+            error:
+              key: "service_unavailable"
+              message: "Failed to delete DHCP lease"
+              hint: "timed out waiting for the resolver to remove the lease"
+            took: 5.002
   parameters:
     ip:
       in: path

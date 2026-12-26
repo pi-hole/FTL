@@ -24,6 +24,9 @@
 #include "daemon.h"
 // NAME_MAX
 #include <limits.h>
+// SYS_futex
+#include <sys/syscall.h>
+#include <linux/futex.h>
 // gettid
 #include "daemon.h"
 // generate_backtrace()
@@ -34,9 +37,48 @@
 #include "database/message-table.h"
 // struct lookup_table
 #include "lookup-table.h"
+// request_pressure_gc()
+#include "gc.h"
 
 /// The version of shared memory used
-#define SHARED_MEMORY_VERSION 17
+#define SHARED_MEMORY_VERSION 22
+
+// Every struct below is stored in shared memory, so a change to any of their
+// layouts makes a segment written by an older build unreadable and needs the
+// version above bumped. These assertions hold the sizes to what they are today
+// so that cannot happen unnoticed.
+//
+// The sizes are not the same everywhere. size_t members make them follow the
+// word size, and a 32-bit target aligns double to either 8 (ARM EABI) or 4
+// (i386), which moves the members after it again - clientsData is 688 bytes on
+// 64-bit, 672 on armhf and 668 on i386. All three are pinned rather than only
+// the one this happens to be compiled for. sizeof and _Alignof are constant
+// expressions, so this needs no per-architecture #ifdef
+#define SHM_STRUCT_SIZE(w64, arm32, x86_32) \
+	(sizeof(size_t) == 8 ? (w64) : (_Alignof(double) == 8 ? (arm32) : (x86_32)))
+
+#define ASSERT_SHM_SIZE(type, w64, arm32, x86_32) \
+	_Static_assert(sizeof(type) == SHM_STRUCT_SIZE(w64, arm32, x86_32), \
+	               #type " changed size - bump SHARED_MEMORY_VERSION")
+
+ASSERT_SHM_SIZE(queriesData,            64,     64,     64);
+ASSERT_SHM_SIZE(domainsData,            48,     40,     40);
+ASSERT_SHM_SIZE(clientsData,           688,    672,    668);
+ASSERT_SHM_SIZE(upstreamsData,          64,     56,     52);
+ASSERT_SHM_SIZE(DNSCacheData,           40,     40,     40);
+// overTimeData is the one of these that ends in a time_t, whose alignment is 8
+// on 64-bit and on ARM EABI but 4 on i386, which moves the timestamp and with
+// it the total: 32, 32 and 28. Derive it from the layout rather than write
+// three numbers, so it stays right on a target none of us measured
+#define ROUND_UP_TO(n, a) ((((n) + (a) - 1u) / (a)) * (a))
+_Static_assert(sizeof(overTimeData) ==
+               ROUND_UP_TO(ROUND_UP_TO(sizeof(unsigned char), _Alignof(int)) + 4u * sizeof(int),
+                           _Alignof(time_t)) + sizeof(time_t),
+               "overTimeData changed size - bump SHARED_MEMORY_VERSION");
+ASSERT_SHM_SIZE(struct lookup_table,     8,      8,      8);
+ASSERT_SHM_SIZE(fifologData,        565280, 557088, 557072);
+ASSERT_SHM_SIZE(ShmSettings,           152,    140,    140);
+ASSERT_SHM_SIZE(countersStruct,        408,    408,    404);
 
 /// The name of the shared memory. Use this when connecting to the shared memory.
 #define SHMEM_PATH "/dev/shm"
@@ -64,6 +106,13 @@
 // the next lock round
 #define STRINGS_ALLOC_STEP (10*pagesize)
 #define INTARRAYS_ALLOC_STEP (2*pagesize)
+
+// Usage of /dev/shm [%] from which the garbage collection makes room
+#define SHM_PRESSURE_PERCENTAGE 90u
+
+// Set once /dev/shm reached the usage above. The objects do not shrink again,
+// so the garbage collection then makes room before they have to grow
+static bool shm_pressure_mode = false;
 
 // Global counters struct
 countersStruct *counters = NULL;
@@ -142,6 +191,10 @@ typedef struct {
 		struct timespec begin;
 		struct timespec end;
 	} time;
+	// DNS-path callers waiting for the lock, and readers sleeping until
+	// none waits, see _lock_shm_reader()
+	int dns_waiting;
+	int readers_sleeping;
 } ShmLock;
 static ShmLock *shmLock = NULL;
 static ShmSettings *shmSettings = NULL;
@@ -478,6 +531,127 @@ const char *_getstr(const size_t pos, const char *func, const int line, const ch
 	}
 }
 
+// Raised by compact_strings(), a string position held across an unlocked
+// section is stale once this changed
+static unsigned int strings_generation = 0;
+unsigned int __attribute__((pure)) get_strings_generation(void)
+{
+	return strings_generation;
+}
+
+// Old -> new string positions of one compact_strings() run
+static struct {
+	size_t *old_pos, *new_pos;
+	size_t cap;
+	char *buf;
+	size_t end, max;
+} cs = { 0 };
+
+// Copy the string at pos into the new pool once, return its new position or 0
+// if it does not fit
+static size_t move_string(const size_t pos)
+{
+	if(pos == 0 || pos >= shmSettings->next_str_pos)
+		return 0;
+
+	size_t idx = (pos * 2654435761u) & (cs.cap - 1);
+	while(cs.old_pos[idx] != 0)
+	{
+		if(cs.old_pos[idx] == pos)
+			return cs.new_pos[idx];
+		idx = (idx + 1) & (cs.cap - 1);
+	}
+
+	const char *str = (const char *)shm_strings.ptr + pos;
+	const size_t len = strlen(str) + 1;
+	if(cs.end + len > cs.max)
+		return 0;
+
+	memcpy(cs.buf + cs.end, str, len);
+	cs.old_pos[idx] = pos;
+	cs.new_pos[idx] = cs.end;
+	cs.end += len;
+	return cs.new_pos[idx];
+}
+
+// Move the strings any record still refers to to the front of the string pool,
+// dropping those of recycled records. Called with the lock held
+void compact_strings(void)
+{
+	// Every string position field, each needs one slot in the map
+	size_t fields = 2*counters->upstreams + 3*counters->clients +
+	                counters->domains + counters->dns_cache_size;
+	cs.cap = 1;
+	while(cs.cap < 2*fields + 2)
+		cs.cap <<= 1;
+
+	cs.max = shmSettings->next_str_pos;
+	cs.end = 1; // position 0 is the empty string
+	cs.old_pos = calloc(cs.cap, sizeof(*cs.old_pos));
+	cs.new_pos = calloc(cs.cap, sizeof(*cs.new_pos));
+	cs.buf = calloc(cs.max, 1);
+
+	// Copy each string once, nothing in shared memory changes before all fit
+	bool fits = cs.old_pos != NULL && cs.new_pos != NULL && cs.buf != NULL;
+	for(unsigned int i = 0; fits && i < counters->upstreams; i++)
+		if(upstreams[i].magic != 0x00)
+			fits = (upstreams[i].ippos == 0 || move_string(upstreams[i].ippos) != 0) &&
+			       (upstreams[i].namepos == 0 || move_string(upstreams[i].namepos) != 0);
+	for(unsigned int i = 0; fits && i < counters->clients; i++)
+		if(clients[i].magic != 0x00)
+			fits = (clients[i].ippos == 0 || move_string(clients[i].ippos) != 0) &&
+			       (clients[i].namepos == 0 || move_string(clients[i].namepos) != 0) &&
+			       (clients[i].ifacepos == 0 || move_string(clients[i].ifacepos) != 0);
+	for(unsigned int i = 0; fits && i < counters->domains; i++)
+		if(domains[i].magic != 0x00)
+			fits = domains[i].domainpos == 0 || move_string(domains[i].domainpos) != 0;
+	for(unsigned int i = 0; fits && i < counters->dns_cache_size; i++)
+		if(dns_cache[i].magic != 0x00)
+			fits = dns_cache[i].cname_strpos == 0 || move_string(dns_cache[i].cname_strpos) != 0;
+
+	// Only worth it if it frees at least a tenth of the pool
+	if(fits && cs.end <= cs.max / 10 * 9)
+	{
+		// All strings are in the map now, so this only looks them up
+		for(unsigned int i = 0; i < counters->upstreams; i++)
+		{
+			if(upstreams[i].magic == 0x00)
+				continue;
+			upstreams[i].ippos = move_string(upstreams[i].ippos);
+			upstreams[i].namepos = move_string(upstreams[i].namepos);
+		}
+		for(unsigned int i = 0; i < counters->clients; i++)
+		{
+			if(clients[i].magic == 0x00)
+				continue;
+			clients[i].ippos = move_string(clients[i].ippos);
+			clients[i].namepos = move_string(clients[i].namepos);
+			clients[i].ifacepos = move_string(clients[i].ifacepos);
+		}
+		for(unsigned int i = 0; i < counters->domains; i++)
+			if(domains[i].magic != 0x00)
+				domains[i].domainpos = move_string(domains[i].domainpos);
+		for(unsigned int i = 0; i < counters->dns_cache_size; i++)
+			if(dns_cache[i].magic != 0x00)
+				dns_cache[i].cname_strpos = (uint32_t)move_string(dns_cache[i].cname_strpos);
+
+		log_info("Compacted the string pool from %zu to %zu bytes", cs.max, cs.end);
+		memcpy(shm_strings.ptr, cs.buf, cs.end);
+		memset((char *)shm_strings.ptr + cs.end, 0, cs.max - cs.end);
+		shmSettings->next_str_pos = cs.end;
+
+		// The process-local deduplication table points into the old
+		// layout, it is built again from the new one when needed
+		str_hash_reset();
+		strings_generation++;
+	}
+
+	free(cs.old_pos);
+	free(cs.new_pos);
+	free(cs.buf);
+	memset(&cs, 0, sizeof(cs));
+}
+
 // Add an integer array to shared memory.
 // Storage format: [count:int32][id0:int32][id1:int32]...
 // Returns the position (in int32 units) of the stored array.
@@ -673,6 +847,11 @@ static void remap_shm(void)
 	local_shm_counter = shmSettings->global_shm_counter;
 }
 
+// Set while the query log reader takes the lock. It only reads, so it leaves
+// growing the shared memory arrays to the callers that add entries, which
+// also keeps a long scan from doing that work under its many short holds
+static _Thread_local bool lock_reader = false;
+
 // Obtain SHMEM lock
 void _lock_shm(const char *func, const int line, const char *file)
 {
@@ -684,15 +863,40 @@ void _lock_shm(const char *func, const int line, const char *file)
 	log_debug(DEBUG_LOCKS, "Waiting for SHM lock in %s() (%s:%i)", func, file, line);
 	log_debug(DEBUG_LOCKS, "SHM lock: %p", shmLock);
 
+	// DNS-path callers, the main threads of FTL and of its forked TCP
+	// workers, are counted while they wait
+	const bool dns_path = cached_gettid() == cached_getpid();
+	if(dns_path)
+		__atomic_add_fetch(&shmLock->dns_waiting, 1, __ATOMIC_SEQ_CST);
+
 	int result = pthread_mutex_lock(&shmLock->lock.outer);
 
-	if(result != 0)
+	// The last of them wakes the sleeping readers. The count stays at zero
+	// if a reader has reset it meanwhile
+	if(dns_path)
+	{
+		int count = __atomic_load_n(&shmLock->dns_waiting, __ATOMIC_SEQ_CST);
+		while(count > 0 && !__atomic_compare_exchange_n(&shmLock->dns_waiting, &count, count - 1, false,
+		                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+			continue;
+		if(count == 1 && __atomic_load_n(&shmLock->readers_sleeping, __ATOMIC_SEQ_CST) > 0)
+			syscall(SYS_futex, &shmLock->dns_waiting, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+	}
+
+	// Who held the lock before us, for the recovery messages below
+	const pid_t previous_pid = shmLock->owner.pid;
+	const pid_t previous_tid = shmLock->owner.tid;
+
+	// EOWNERDEAD is recovered from below, e.g., after a TCP worker ran into
+	// its timeout while it was holding the lock
+	if(result != 0 && result != EOWNERDEAD)
 		log_err("Error when obtaining outer SHM lock: %s", strerror(result));
 
 	if(result == EOWNERDEAD) {
 		// Try to make the lock consistent if the other process died while
 		// holding the lock
-		log_debug(DEBUG_LOCKS, "Owner of outer SHM lock died, making lock consistent");
+		log_info("Owner of outer SHM lock (PID %d, TID %d) died, making lock consistent",
+		         previous_pid, previous_tid);
 
 		result = pthread_mutex_consistent(&shmLock->lock.outer);
 		if(result != 0)
@@ -713,7 +917,8 @@ void _lock_shm(const char *func, const int line, const char *file)
 	}
 
 	// Ensure we have enough shared memory available for new data
-	shm_ensure_size();
+	if(!lock_reader)
+		shm_ensure_size();
 
 	result = pthread_mutex_lock(&shmLock->lock.inner);
 
@@ -723,18 +928,58 @@ void _lock_shm(const char *func, const int line, const char *file)
 		log_debug(DEBUG_LOCKS, "Obtained SHM lock for %s() (%s:%i)", func, file, line);
 	}
 
-	if(result != 0)
+	if(result != 0 && result != EOWNERDEAD)
 		log_err("Error when obtaining inner SHM lock: %s", strerror(result));
 
 	if(result == EOWNERDEAD) {
 		// Try to make the lock consistent if the other process died while
 		// holding the lock
-		log_debug(DEBUG_LOCKS, "Owner of inner SHM lock died, making lock consistent");
+		log_info("Owner of inner SHM lock (PID %d, TID %d) died, making lock consistent",
+		         previous_pid, previous_tid);
 
 		result = pthread_mutex_consistent(&shmLock->lock.inner);
 		if(result != 0)
 			log_err("Failed to make inner SHM lock consistent: %s", strerror(result));
 	}
+}
+
+// Take the lock in a reader that takes it many times (the query log), after
+// the DNS-path callers waiting for it. While one waits, sleep until the last
+// of them wakes us in _lock_shm(), at most 1 ms per round and ten rounds. If
+// all ten rounds time out while nobody holds the lock, the count is reset:
+// the callers counted are gone (a TCP worker that ran into its lifetime or was
+// killed while it waited) or have not run for ten milliseconds (a busy CPU),
+// and the decrement in _lock_shm() stops at zero for those still waiting. One
+// such round is not enough: the caller counted may have been woken by the last
+// unlock without having run yet, and reset away it would lose the lock to the
+// reader at every chunk. On a lock held nearly all the time, a caller that
+// died while counted keeps the readers sleeping for longer, until ten such
+// rounds come in a row
+void _lock_shm_reader(const char *func, const int line, const char *file)
+{
+	// SYS_futex reads two longs, while struct timespec has a 64-bit tv_sec
+	// on 32-bit musl
+	const struct { long tv_sec, tv_nsec; } ms = { 0, 1000000 };
+	unsigned int free_timeouts = 0;
+	for(unsigned int round = 0; shmLock != NULL && round < 10; round++)
+	{
+		int waiting = __atomic_load_n(&shmLock->dns_waiting, __ATOMIC_SEQ_CST);
+		if(waiting <= 0)
+			break;
+		__atomic_add_fetch(&shmLock->readers_sleeping, 1, __ATOMIC_SEQ_CST);
+		if(syscall(SYS_futex, &shmLock->dns_waiting, FUTEX_WAIT, waiting, &ms, NULL, 0) != 0 &&
+		   errno == ETIMEDOUT && shmLock->owner.pid == 0)
+			free_timeouts++;
+		else
+			free_timeouts = 0;
+		if(free_timeouts == 10)
+			__atomic_compare_exchange_n(&shmLock->dns_waiting, &waiting, 0, false,
+			                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+		__atomic_sub_fetch(&shmLock->readers_sleeping, 1, __ATOMIC_SEQ_CST);
+	}
+	lock_reader = true;
+	_lock_shm(func, line, file);
+	lock_reader = false;
 }
 
 // Release SHM lock
@@ -1209,30 +1454,42 @@ static bool realloc_shm(SharedMemory *sharedMemory, const size_t size1, const si
 	if(config.misc.check.shmem.v.ui > 0 && percentage > config.misc.check.shmem.v.ui)
 		log_resource_shortage(-1.0, 0, percentage, -1, SHMEM_PATH, df);
 
+	// Have the garbage collection make room before /dev/shm is full. A
+	// segment grown by a forked process is seen here when it is remapped
+	if(percentage >= SHM_PRESSURE_PERCENTAGE)
+	{
+		shm_pressure_mode = true;
+		request_pressure_gc();
+	}
+
 	// Resize shard memory object if requested
 	// If not, we only remap a shared memory object which might have changed
 	// in another process. This happens when pihole-FTL forks due to incoming
 	// TCP requests.
 	if(resize)
 	{
-		// Allocate shared memory object to specified size
+		// Allocate only the part we are adding, everything below the current
+		// size has already been allocated.
 		// Using f[tl]allocate() will ensure that there's actually space for
 		// this file. Otherwise we end up with a sparse file that can give
 		// SIGBUS if we run out of space while writing to it.
-		const int ret = ftlallocate(sharedMemory->fd, 0U, new_size);
+		int ret = 0;
+		if(new_size > sharedMemory->size)
+			ret = ftlallocate(sharedMemory->fd, sharedMemory->size, new_size - sharedMemory->size);
 		if(ret != 0)
 		{
 			log_crit("realloc_shm(): Failed to resize \"%s\" (%i) to %zu: %s (%i)",
 			         sharedMemory->name, sharedMemory->fd, new_size, strerror(ret), ret);
 			exit(EXIT_FAILURE);
 		}
-
-		// Update shm counters to indicate that at least one shared memory object changed
-		shmSettings->global_shm_counter++;
-		local_shm_counter++;
 	}
 
 	void *new_ptr = mremap(sharedMemory->ptr, sharedMemory->size, new_size, MREMAP_MAYMOVE);
+	// A process forked between another thread's mremap() of this region and
+	// the pointer update below has only the moved mapping, at an address it
+	// does not know, so its remap from the old pointer fails: map it anew
+	if(new_ptr == MAP_FAILED && !resize && errno == EFAULT)
+		new_ptr = mmap(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED, sharedMemory->fd, 0);
 	if(new_ptr == MAP_FAILED)
 	{
 		log_crit("realloc_shm(): mremap(%p, %zu, %zu, MREMAP_MAYMOVE): Failed to reallocate \"%s\": %s",
@@ -1255,8 +1512,34 @@ static bool realloc_shm(SharedMemory *sharedMemory, const size_t size1, const si
 		          sharedMemory->ptr, new_ptr, sharedMemory->size, new_size);
 	}
 
+	// Keep the previous address so the matching global pointer can be moved
+	// from it to the new mapping below
+	void *const old_ptr = sharedMemory->ptr;
 	sharedMemory->ptr = new_ptr;
 	sharedMemory->size = new_size;
+
+	// Raise the counters only once the new mapping, its size and the global
+	// pointer the getters dereference are all in place. Another process, such
+	// as a TCP worker forked from the main thread without the lock held,
+	// compares local_shm_counter with global_shm_counter in _lock_shm() to
+	// decide whether to remap, so it must never see the raised counter next to
+	// a pointer or size that still describe the old mapping
+	if(resize)
+	{
+		for(unsigned int i = 0; i < ArraySize(global_pointers); i++)
+		{
+			if(*global_pointers[i] == old_ptr)
+			{
+				*global_pointers[i] = new_ptr;
+				break;
+			}
+		}
+		// A fork copies this process at any point of this thread: make the
+		// stores above visible before the counters that announce them
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		shmSettings->global_shm_counter++;
+		local_shm_counter++;
+	}
 
 	return true;
 }
@@ -1359,9 +1642,41 @@ static size_t get_optimal_object_size(const size_t objsize, const size_t minsize
 	}
 }
 
+// Enlarge shared memory to be able to hold at least one new client. This is
+// also called with the lock held by code that adds many clients at once
+void shm_ensure_client_size(void)
+{
+	if(counters->clients >= counters->clients_MAX-1)
+	{
+		// Have to reallocate shared memory
+		clients = enlarge_shmem_struct(CLIENTS, 1);
+		if(clients == NULL)
+		{
+			log_crit("Memory allocation failed! Exiting");
+			exit(EXIT_FAILURE);
+		}
+	}
+	if(counters->clients_lookup_size >= counters->clients_lookup_MAX-1)
+	{
+		// Have to reallocate shared memory
+		clients_lookup = enlarge_shmem_struct(CLIENTS_LOOKUP, 1);
+		if(clients_lookup == NULL)
+		{
+			log_crit("Memory allocation failed! Exiting");
+			exit(EXIT_FAILURE);
+		}
+	}
+}
+
 // Enlarge shared memory to be able to hold at least one new record
 static void shm_ensure_size(void)
 {
+	// Make room before the queries or the strings fill what they have
+	if(shm_pressure_mode &&
+	   (counters->queries >= counters->queries_MAX / 10 * 9 ||
+	    shmSettings->next_str_pos >= shm_strings.size / 10 * 9))
+		request_pressure_gc();
+
 	if(counters->queries + counters->queries_offset >= counters->queries_MAX-1)
 	{
 		// Try to compact before growing: reclaim dead space at the front
@@ -1396,16 +1711,7 @@ static void shm_ensure_size(void)
 			exit(EXIT_FAILURE);
 		}
 	}
-	if(counters->clients >= counters->clients_MAX-1)
-	{
-		// Have to reallocate shared memory
-		clients = enlarge_shmem_struct(CLIENTS, 1);
-		if(clients == NULL)
-		{
-			log_crit("Memory allocation failed! Exiting");
-			exit(EXIT_FAILURE);
-		}
-	}
+	shm_ensure_client_size();
 	if(counters->domains >= counters->domains_MAX-1)
 	{
 		// Have to reallocate shared memory
@@ -1439,16 +1745,6 @@ static void shm_ensure_size(void)
 	{
 		// Have to reallocate shared memory
 		if(enlarge_shmem_struct(INTARRAYS, 1) == NULL)
-		{
-			log_crit("Memory allocation failed! Exiting");
-			exit(EXIT_FAILURE);
-		}
-	}
-	if(counters->clients_lookup_size >= counters->clients_lookup_MAX-1)
-	{
-		// Have to reallocate shared memory
-		clients_lookup = enlarge_shmem_struct(CLIENTS_LOOKUP, 1);
-		if(clients_lookup == NULL)
 		{
 			log_crit("Memory allocation failed! Exiting");
 			exit(EXIT_FAILURE);
@@ -1503,9 +1799,9 @@ bool get_per_client_regex(const unsigned int clientID, const unsigned int regexI
 	const unsigned int num_regex_tot = get_num_regex(REGEX_MAX); // total number
 	const unsigned int id = clientID * num_regex_tot + regexID;
 	const size_t maxval = shm_per_client_regex.size / sizeof(bool);
-	if(id > maxval)
+	if(id >= maxval)
 	{
-		log_err("get_per_client_regex(%u, %u): Out of bounds (%u > %u * %u, shm_per_client_regex.size = %zu)!",
+		log_err("get_per_client_regex(%u, %u): Out of bounds (%u >= %u * %u, shm_per_client_regex.size = %zu)!",
 		        clientID, regexID,
 		        id, counters->clients, num_regex_tot, maxval);
 		return false;
@@ -1536,9 +1832,9 @@ void set_per_client_regex(const unsigned int clientID, const unsigned int regexI
 	const unsigned int num_regex_tot = get_num_regex(REGEX_MAX); // total number
 	const unsigned int id = clientID * num_regex_tot + regexID;
 	const size_t maxval = shm_per_client_regex.size / sizeof(bool);
-	if(id > maxval)
+	if(id >= maxval)
 	{
-		log_err("set_per_client_regex(%u, %u, %s): Out of bounds (%u > %u * %u, shm_per_client_regex.size = %zu)!",
+		log_err("set_per_client_regex(%u, %u, %s): Out of bounds (%u >= %u * %u, shm_per_client_regex.size = %zu)!",
 		        clientID, regexID, value ? "true" : "false",
 		        id, counters->clients, num_regex_tot, maxval);
 		return;
@@ -1549,11 +1845,11 @@ void set_per_client_regex(const unsigned int clientID, const unsigned int regexI
 static inline bool check_range(unsigned int ID, unsigned int MAXID, const char *type, const char *func, int line, const char *file)
 {
 	// Check bounds
-	if(ID > MAXID)
+	if(ID >= MAXID)
 	{
 		if(debug_flags[DEBUG_ANY])
 		{
-			log_err("Trying to access %s ID %u, but maximum is %u", type, ID, MAXID);
+			log_err("Trying to access %s ID %u, but maximum is %u", type, ID, MAXID - 1);
 			log_err("found in %s() (%s:%i)", func, short_path(file), line);
 		}
 		return false;
@@ -1753,6 +2049,37 @@ void update_qps(const time_t timestamp)
 	shmSettings->qps[slot]++;
 }
 
+// The queries array is in ID order and its timestamps nearly so: a query is
+// never older than any query before it by more than query_time_disorder
+// seconds, which time range searches rely on. Called with the SHM lock held
+void track_query_time(const queriesData *query)
+{
+	if(query->timestamp > counters->newest_query_time)
+		counters->newest_query_time = query->timestamp;
+	else if(counters->newest_query_time - query->timestamp > counters->query_time_disorder)
+	{
+		counters->query_time_disorder = counters->newest_query_time - query->timestamp;
+		counters->query_time_disorder_id = query->db;
+	}
+}
+
+// Track the timestamps of all queries again, in array order: after the
+// import, which fills its slots while newer queries arrive, and once the
+// garbage collector has removed the query that set the bound. Called with the
+// SHM lock held
+void retrack_query_times(void)
+{
+	counters->newest_query_time = 0.0;
+	counters->query_time_disorder = 0.0;
+	counters->query_time_disorder_id = -1;
+	for(unsigned int i = 0; i < counters->queries; i++)
+	{
+		const queriesData *query = getQuery(i, false);
+		if(query != NULL && query->magic == MAGICBYTE)
+			track_query_time(query);
+	}
+}
+
 // Reset queries per second (qps) value for the timeslot following the current
 // one
 void reset_qps(const time_t timestamp)
@@ -1938,19 +2265,29 @@ void print_recycle_list_fullness(void)
 #define STRING_DUMPFILE "/tmp/stringdump.txt"
 void dump_strings(void)
 {
-	// Dump string table to temporary file
-	FILE *str_dumpfile = fopen(STRING_DUMPFILE, "a");
+	// Copy the string table under the lock and write the copy without it
+	lock_shm();
+	const size_t pool_size = shmSettings->next_str_pos;
+	char *pool = malloc(pool_size);
+	if(pool != NULL)
+		memcpy(pool, shm_strings.ptr, pool_size);
+	unlock_shm();
+	if(pool == NULL)
+		return;
+
+	// Dump string table to temporary file, replacing the previous dump
+	FILE *str_dumpfile = fopen(STRING_DUMPFILE, "w");
 	if(str_dumpfile != NULL)
 	{
 		char timestring[TIMESTR_SIZE] = { 0 };
-		get_timestr(timestring, time(NULL), true, false);
+		get_timestr(timestring, double_time(), true, false);
 		fprintf(str_dumpfile, "String dump starting at %s\n", timestring);
 		log_info("String dump to "STRING_DUMPFILE);
 
 		size_t j = 0, non_print = 0;
-		for(size_t i = 0; i < shmSettings->next_str_pos; i++)
+		for(size_t i = 0; i < pool_size; i++)
 		{
-			char *sstr = (char*)getstr(i);
+			char *sstr = pool + i;
 			const size_t len = strlen(sstr);
 			char *buffer = sstr;
 			i += len;
@@ -1991,4 +2328,6 @@ void dump_strings(void)
 	}
 	else
 		log_err("Cannot open "STRING_DUMPFILE" for writing: %s", strerror(errno));
+
+	free(pool);
 }

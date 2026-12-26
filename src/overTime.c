@@ -3,7 +3,7 @@
 *  Network-wide ad blocking via your own hardware.
 *
 *  FTL Engine
-*  MessagePack serialization
+*  Over Time data routines
 *
 *  This file is copyright under the latest version of the EUPL.
 *  Please see LICENSE file for your rights under this license. */
@@ -99,7 +99,7 @@ void initOverTime(void)
 }
 
 bool warned_about_hwclock = false;
-unsigned int _getOverTimeID(time_t timestamp, const char *file, const int line)
+int _getOverTimeID(time_t timestamp, const char *file, const int line)
 {
 	// Center timestamp in OVERTIME_INTERVAL
 	timestamp -= timestamp % OVERTIME_INTERVAL;
@@ -108,16 +108,21 @@ unsigned int _getOverTimeID(time_t timestamp, const char *file, const int line)
 	// Get timestamp of first interval
 	const time_t firstTimestamp = overTime[0].timestamp;
 
+	// The slot of this timestamp has already been moved out of the window.
+	// Checked before the division below, which rounds towards zero: the slot
+	// timestamps are not always aligned to OVERTIME_INTERVAL
+	if(timestamp < firstTimestamp)
+	{
+		log_debug(DEBUG_OVERTIME, "getOverTimeID(%lu): -1, before the first slot (%lu)",
+		          (unsigned long)timestamp, (unsigned long)firstTimestamp);
+		return -1;
+	}
+
 	// Compute overTime ID
 	const int id = (int) ((timestamp - firstTimestamp) / OVERTIME_INTERVAL);
 
 	// Check bounds manually
-	if(id < 0)
-	{
-		// Return first timestamp in case negative timestamp was determined
-		return 0;
-	}
-	else if((unsigned int)id == OVERTIME_SLOTS)
+	if((unsigned int)id == OVERTIME_SLOTS)
 	{
 		// Possible race-collision (moving of the timeslots is just about to
 		// happen), silently add to the last bin because this is the correct
@@ -150,7 +155,7 @@ unsigned int _getOverTimeID(time_t timestamp, const char *file, const int line)
 	// Debug output
 	log_debug(DEBUG_OVERTIME, "getOverTimeID(%lu): %i", (unsigned long)timestamp, id);
 
-	return (unsigned int) id;
+	return id;
 }
 
 // This routine is called by garbage collection to rearrange the overTime structure for the next hour
@@ -174,11 +179,21 @@ void moveOverTimeMemory(const time_t mintime)
 	log_debug(DEBUG_OVERTIME, "moveOverTimeMemory(): IS: %lu, SHOULD: %lu, MOVING: %u",
 	          (unsigned long)oldestOverTimeIS, (unsigned long)oldestOverTimeSHOULD, moveOverTime);
 
-	// Check if the move over amount is valid. This prevents errors if the
-	// function is called before GC is necessary. Also return if there is
-	// nothing to move (moveOverTime == 0).
-	if(!(moveOverTime > 0 && moveOverTime < OVERTIME_SLOTS))
+	// Nothing to move when the table already starts where it should or
+	// when the clock went backwards
+	if(oldestOverTimeSHOULD <= oldestOverTimeIS)
 		return;
+
+	// The whole table lies behind the window now (the clock has been
+	// stepped forward by more than the window): lay it out afresh from
+	// the oldest slot to keep, as initOverTime() does at startup
+	if(moveOverTime >= OVERTIME_SLOTS)
+	{
+		log_info("The over-time statistics are %u intervals behind, re-initializing them", moveOverTime);
+		for(unsigned int i = 0; i < OVERTIME_SLOTS; i++)
+			initSlot(i, oldestOverTimeSHOULD + OVERTIME_INTERVAL * i);
+		return;
+	}
 
 	// Move overTime memory
 	log_debug(DEBUG_OVERTIME, "moveOverTimeMemory(): Moving overTime %u - %u to 0 - %u",

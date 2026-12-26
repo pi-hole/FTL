@@ -52,6 +52,9 @@ struct ftl_conn {
 	} payload;
 	struct {
 		bool restart :1;
+		// Skip the collecting delay: the request is an explicit action
+		// rather than one of a burst of settings changes
+		bool restart_now :1;
 		const char *restart_reason;
 	} ftl;
 	struct session session;
@@ -75,8 +78,6 @@ int send_json_error_free(struct ftl_conn *api, const int code,
 int send_json_success(struct ftl_conn *api);
 const char *get_http_method_str(const enum http_method method) __attribute__((const));
 
-void http_reread_index_html(void);
-
 // Cookie routines
 bool http_get_cookie_int(struct ftl_conn *api, const char *cookieName, int *i);
 bool http_get_cookie_str(struct ftl_conn *api, const char *cookieName, char *str, size_t str_size);
@@ -91,6 +92,7 @@ bool get_int_var(const char *source, const char *var, int *num);
 bool get_double_var_msg(const char *source, const char *var, double *num, const char **msg);
 bool get_double_var(const char *source, const char *var, double *num);
 int get_string_var(const char *source, const char *var, char *dest, size_t dest_len);
+char *mask_sid(const char *str) __attribute__((malloc));
 
 // HTTP macros
 #define GET_VAR(variable, destination, source) mg_get_var(source, strlen(source), variable, destination, sizeof(destination))
@@ -99,7 +101,7 @@ int get_string_var(const char *source, const char *var, char *dest, size_t dest_
 // Utils
 enum http_method __attribute__((pure)) http_method(struct mg_connection *conn);
 const char* startsWith(const char *path, struct ftl_conn *api);
-void read_and_parse_payload(struct ftl_conn *api);
+bool read_and_parse_payload(struct ftl_conn *api);
 char * __attribute__((malloc)) escape_html(const char *string);
 int check_json_payload(struct ftl_conn *api);
 int parse_groupIDs(struct ftl_conn *api, tablerow *table, cJSON *row);

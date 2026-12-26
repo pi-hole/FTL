@@ -109,25 +109,11 @@ static void log_used_memory(void)
 	double sqlite3_mem_largest_block_formatted = 0.0;
 	format_memory_size(sqlite3_mem_largest_block_prefix, sqlite3_memory->largest_block, &sqlite3_mem_largest_block_formatted);
 
-	size_t memsize = 0;
-	get_memdb_size(&memsize, NULL);
-	char memdb_size_prefix[2] = { 0 };
-	double memdb_size_formatted = 0.0;
-	format_memory_size(memdb_size_prefix, memsize, &memdb_size_formatted);
-
-	log_debug(DEBUG_TIMING, "  SQLite3 (in-memory): %.2f %sB usage, high-water %.2f %sB, max. block %.2f %sB, %zu allocations, PRAGMA size: %.2f %sB",
+	log_debug(DEBUG_TIMING, "  SQLite3 (memory): %.2f %sB usage, high-water %.2f %sB, max. block %.2f %sB, %zu allocations",
 	         sqlite3_mem_formatted, sqlite3_mem_prefix,
 	         sqlite3_mem_highwater_formatted, sqlite3_mem_highwater_prefix,
 	         sqlite3_mem_largest_block_formatted, sqlite3_mem_largest_block_prefix,
-	         sqlite3_memory->current_allocations,
-	         memdb_size_formatted, memdb_size_prefix);
-	log_debug(DEBUG_TIMING, "    Table sizes: "
-	         "domain_by_id=%"PRId64", client_by_id=%"PRId64", forward_by_id=%"PRId64", addinfo_by_id=%"PRId64", query_storage=%"PRId64"",
-	          get_row_count("domain_by_id", true),
-	          get_row_count("client_by_id", true),
-	          get_row_count("forward_by_id", true),
-	          get_row_count("addinfo_by_id", true),
-	          get_row_count("query_storage", true));
+	         sqlite3_memory->current_allocations);
 
 	// Log on-disk database file size
 	struct stat st;
@@ -138,11 +124,11 @@ static void log_used_memory(void)
 	log_debug(DEBUG_TIMING, "  SQLite3 (on-disk): %.2f %sB", db_size_formatted, db_size_prefix);
 	log_debug(DEBUG_TIMING, "    Table sizes: "
 	         "domain_by_id=%"PRId64", client_by_id=%"PRId64", forward_by_id=%"PRId64", addinfo_by_id=%"PRId64", query_storage=%"PRId64"",
-	          get_row_count("domain_by_id", false),
-	          get_row_count("client_by_id", false),
-	          get_row_count("forward_by_id", false),
-	          get_row_count("addinfo_by_id", false),
-	          get_row_count("query_storage", false));
+	          get_row_count("domain_by_id"),
+	          get_row_count("client_by_id"),
+	          get_row_count("forward_by_id"),
+	          get_row_count("addinfo_by_id"),
+	          get_row_count("query_storage"));
 }
 
 #define DBOPEN_OR_AGAIN() { if(!db) db = dbopen(false, false); if(!db) { thread_sleepms(DB, 5000); continue; } }
@@ -157,8 +143,17 @@ void *DB_thread(void *val)
 	if(config.database.DBimport.v.b)
 		DB_read_queries();
 
-	// Signify that the import is done, so garbage collection will run
-	db_import_done = true;
+	// The import has put older queries in front of the ones that arrived
+	// meanwhile
+	lock_shm();
+	retrack_query_times();
+	unlock_shm();
+
+	// Signify that the import is done, so garbage collection will run and
+	// the query log is read from shared memory. An import that was aborted
+	// because FTL terminates is not: main() skips the final export then
+	if(!killed)
+		db_import_done = true;
 
 	// Log some information about the imported queries (if any)
 	log_counter_info();
@@ -170,7 +165,12 @@ void *DB_thread(void *val)
 	// to the database
 	time_t before = time(NULL);
 	time_t lastDBsave = before - before%config.database.DBinterval.v.ui;
-	time_t lastDBdelete = before;
+	// Old queries are deleted in the first nightly window after the start
+	time_t lastDBdelete = 0;
+	// Deletion of old queries in progress: its cutoff and the rows deleted
+	bool deleting = false;
+	double delete_until = 0.0;
+	int64_t deleted = 0;
 
 	// Add some randomness (between one and two hours) to these timestamps
 	// to avoid them running at the same time and immediately after FTL was
@@ -210,20 +210,16 @@ void *DB_thread(void *val)
 			lastGravityStats = now;
 		}
 
-		// If the database is busy, no moving is happening and queries are retained in
-		// here until the next try. This ensures we cannot loose queries.
-		// Do this once per second
-		if(now > before)
-		{
-			TIMED_DB_OP(queries_to_database());
+		const bool new_second = now > before;
+		if(new_second)
 			before = now;
 
-			// Check if we need to reload gravity
-			if(gravity_updated())
-			{
-				// Reload gravity
-				set_event(RELOAD_GRAVITY);
-			}
+		// Check if we need to reload gravity. A swapped database is caught
+		// within one iteration, a changed timestamp once per second
+		if(gravity_updated(new_second))
+		{
+			// Reload gravity
+			set_event(RELOAD_GRAVITY);
 		}
 
 		// Intermediate cancellation-point
@@ -237,9 +233,8 @@ void *DB_thread(void *val)
 			lastDBsave = now - now%config.database.DBinterval.v.ui;
 
 			// Save data to database
-			DBOPEN_OR_AGAIN();
 			TIMED_DB_OP(export_queries_to_disk(false));
-			DBCLOSE_OR_BREAK();
+			BREAK_IF_KILLED();
 
 			// Parse neighbor cache (fill network table)
 			set_event(PARSE_NEIGHBOR_CACHE);
@@ -258,18 +253,36 @@ void *DB_thread(void *val)
 		{
 			// Update lastDBdelete timer to avoid multiple deletions
 			lastDBdelete = now;
-			const double mintime = now - (double)(config.database.maxDBdays.v.ui * 86400);
-			DBOPEN_OR_AGAIN();
-			TIMED_DB_OP(delete_old_queries_from_db(false, mintime));
+			// Widen before multiplying: maxDBdays is an unsigned int, so
+			// the product was computed in 32-bit arithmetic and wrapped
+			// for large values, turning a long retention into a cutoff
+			// that deletes almost everything
+			delete_until = now - (double)config.database.maxDBdays.v.ui * 86400.0;
+			deleted = 0;
+			deleting = true;
+		}
+
+		// One batch per run of this loop, so the other tasks and the
+		// termination are not held up by a large backlog. Only a batch that
+		// left more to delete continues, an unopenable database ends it
+		if(deleting)
+		{
+			// A database.maxDBdays raised meanwhile lowers the cutoff
+			delete_until = min(delete_until, now - (double)config.database.maxDBdays.v.ui * 86400.0);
+			if(!db)
+				db = dbopen(false, false);
+			TIMED_DB_OP_RESULT(deleting, delete_old_queries_batch(db, delete_until, &deleted));
 			DBCLOSE_OR_BREAK();
 		}
 
 		// Optimize database once per week
 		if(now - lastAnalyze >= DATABASE_ANALYZE_INTERVAL)
 		{
+			// Update the timer first so an unopenable database does
+			// not keep the loop from reaching the event handling below
+			lastAnalyze = now;
 			DBOPEN_OR_AGAIN();
 			TIMED_DB_OP(analyze_database(db));
-			lastAnalyze = now;
 			DBCLOSE_OR_BREAK();
 		}
 
@@ -281,9 +294,10 @@ void *DB_thread(void *val)
 		// database is not updated very often)
 		if(now  - lastMACVendor >= DATABASE_MACVENDOR_INTERVAL)
 		{
+			// Update the timer first, see above
+			lastMACVendor = now;
 			DBOPEN_OR_AGAIN();
 			TIMED_DB_OP(updateMACVendorRecords(db));
-			lastMACVendor = now;
 			DBCLOSE_OR_BREAK();
 		}
 
@@ -326,6 +340,10 @@ void *DB_thread(void *val)
 	// Close database handle if still open
 	if(db)
 		dbclose(&db);
+
+	// The termination cut a deletion of old queries short
+	if(deleting)
+		log_deleted_old_queries(deleted, false);
 
 	log_info("Terminating database thread");
 	return NULL;

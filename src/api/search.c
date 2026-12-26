@@ -15,6 +15,8 @@
 #include "database/gravity-db.h"
 // match_regex()
 #include "regex_r.h"
+// lock_shm(), unlock_shm()
+#include "shmem.h"
 // parse_groupIDs()
 #include "webserver/http-common.h"
 #include <idn2.h>
@@ -109,35 +111,35 @@ static int search_gravity(struct ftl_conn *api, sqlite3 *db, const char *punycod
                           const bool partial, const bool antigravity)
 {
 	enum gravity_list_type table = antigravity ? GRAVITY_ANTIGRAVITY : GRAVITY_GRAVITY;
-	if(partial)
+
+	// Search for the term itself, either exactly or as a substring
+	int ret = search_table(api, db, punycode, table, NULL, limit, N, partial, array);
+	if(ret != 200)
+		return ret;
+
+	// ABP-style entries are stored as "||domain^" and do not spell out the
+	// subdomains they cover, so a search for www.example.com finds
+	// ||example.com^ only if we look up the generated patterns ourselves
+	*abp_patterns = gen_abp_patterns(punycode);
+	const int npatterns = cJSON_GetArraySize(*abp_patterns);
+	for(int i = 0; i < npatterns; i++)
 	{
-		// Search for partial matches in (anti/)gravity
-		const int ret = search_table(api, db, punycode, table, NULL, limit, N, partial, array);
+		const char *pattern = cJSON_GetStringValue(cJSON_GetArrayItem(*abp_patterns, i));
+		if(pattern == NULL)
+			continue;
+
+		// Skip leading "@@" for gravity matches
+		const char *this_pattern = antigravity ? pattern : pattern + 2;
+
+		// A pattern containing the search term is a substring hit the
+		// partial search already returned, looking it up again would
+		// duplicate the row
+		if(partial && strstr(this_pattern, punycode) != NULL)
+			continue;
+
+		ret = search_table(api, db, this_pattern, table, NULL, limit, N, false, array);
 		if(ret != 200)
 			return ret;
-	}
-	else
-	{
-		// Search for exact matches in (anti/)gravity
-		int ret = search_table(api, db, punycode, table, NULL, limit, N, false, array);
-		if(ret != 200)
-			return ret;
-
-		// Search for ABP matches in (anti/)gravity
-		*abp_patterns = gen_abp_patterns(punycode);
-		cJSON *abp_pattern = NULL;
-		cJSON_ArrayForEach(abp_pattern, *abp_patterns)
-		{
-			const char *pattern = cJSON_GetStringValue(abp_pattern);
-			if(pattern == NULL)
-				continue;
-
-			// Skip leading "@@" for gravity matches
-			const char *this_pattern = antigravity ? pattern : pattern + 2;
-			ret = search_table(api, db, this_pattern, table, NULL, limit, N, partial, array);
-			if(ret != 200)
-				return ret;
-		}
 	}
 
 	return 200;
@@ -247,14 +249,18 @@ int api_search(struct ftl_conn *api)
 		                       "Could not open gravity database", NULL);
 	}
 
+	// Everything below is ours until the response takes it, and the failures
+	// leave through search_fail to give it back
 	cJSON *domains = JSON_NEW_ARRAY();
+	cJSON *gravity = NULL;
+	cJSON *gravity_patterns = NULL;
+	cJSON *antigravity_patterns = NULL;
+	cJSON *regex_ids = NULL;
 	unsigned int Nexact = 0u;
 	ret = search_table(api, db, punycode, GRAVITY_DOMAINLIST_ALL_EXACT, NULL, limit, &Nexact, partial, domains);
 	if(ret != 200)
 	{
-		gravityDB_close_RO(db);
-		free(punycode);
-		return ret;
+		goto search_fail;
 	}
 
 	// Match partially against regex filters using LIKE '%term%' matching
@@ -265,38 +271,35 @@ int api_search(struct ftl_conn *api)
 		ret = search_table(api, db, punycode, GRAVITY_DOMAINLIST_ALL_REGEX, NULL, limit, &Nregex, partial, domains);
 		if(ret != 200)
 		{
-			gravityDB_close_RO(db);
-			free(punycode);
-			return ret;
+			goto search_fail;
 		}
 	}
 
 	// Search through gravity
-	cJSON *gravity = JSON_NEW_ARRAY();
-	cJSON *gravity_patterns = NULL;
+	gravity = JSON_NEW_ARRAY();
 	unsigned int Ngravity = 0u;
 	ret = search_gravity(api, db, punycode, gravity, &gravity_patterns, limit, &Ngravity, partial, false);
 	if(ret != 200)
 	{
-		gravityDB_close_RO(db);
-		free(punycode);
-		return ret;
+		goto search_fail;
 	}
 
 	// Search through antigravity
-	cJSON *antigravity_patterns = NULL;
 	unsigned int Nantigravity = 0u;
 	ret = search_gravity(api, db, punycode, gravity, &antigravity_patterns, limit, &Nantigravity, partial, true);
 	if(ret != 200)
 	{
-		gravityDB_close_RO(db);
-		free(punycode);
-		return ret;
+		goto search_fail;
 	}
 
-	// Search through all regex filters
-	cJSON *regex_ids = JSON_NEW_OBJECT();
+	// Search through all regex filters. The compiled regex live in this
+	// process and are freed and rebuilt under the SHM lock on every list
+	// reload, so the match runs under it as well (it is short, unlike the
+	// LIKE searches above)
+	regex_ids = JSON_NEW_OBJECT();
+	lock_shm();
 	check_all_regex(punycode, regex_ids);
+	unlock_shm();
 	cJSON *deny_ids = cJSON_GetObjectItem(regex_ids, "deny");
 	cJSON *allow_ids = cJSON_GetObjectItem(regex_ids, "allow");
 
@@ -308,9 +311,7 @@ int api_search(struct ftl_conn *api)
 		free(allow_list);
 		if(ret != 200)
 		{
-			gravityDB_close_RO(db);
-			free(punycode);
-			return ret;
+			goto search_fail;
 		}
 	}
 
@@ -321,9 +322,7 @@ int api_search(struct ftl_conn *api)
 		free(deny_list);
 		if(ret != 200)
 		{
-			gravityDB_close_RO(db);
-			free(punycode);
-			return ret;
+			goto search_fail;
 		}
 	}
 
@@ -392,4 +391,14 @@ int api_search(struct ftl_conn *api)
 	cJSON *json = JSON_NEW_OBJECT();
 	JSON_ADD_ITEM_TO_OBJECT(json, "search", search);
 	JSON_SEND_OBJECT(json);
+
+search_fail:
+	gravityDB_close_RO(db);
+	JSON_DELETE(domains);
+	JSON_DELETE(gravity);
+	JSON_DELETE(gravity_patterns);
+	JSON_DELETE(antigravity_patterns);
+	JSON_DELETE(regex_ids);
+	free(punycode);
+	return ret;
 }

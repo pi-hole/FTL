@@ -9,6 +9,14 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+// isalnum(), isdigit()
+#include <ctype.h>
+// inet_pton()
+#include <arpa/inet.h>
+// LONG_MAX
+#include <limits.h>
+// errno, ERANGE
+#include <errno.h>
 #include "zip/teleporter.h"
 #include "config/config.h"
 // hostname()
@@ -79,6 +87,20 @@ static void set_hint(char *hint, const char *src)
 	hint[ERRBUF_SIZE - 1] = '\0';
 }
 
+// ATTACH the database file at path as "disk". The path is bound, not spliced
+// into the SQL, so SQLite never parses it, whatever characters it contains
+static bool attach_disk(sqlite3 *db, const char *path)
+{
+	sqlite3_stmt *stmt = NULL;
+	if(sqlite3_prepare_v2(db, "ATTACH DATABASE ? AS disk;", -1, &stmt, NULL) != SQLITE_OK)
+		return false;
+
+	const bool ok = sqlite3_bind_text(stmt, 1, path, -1, SQLITE_STATIC) == SQLITE_OK &&
+	                sqlite3_step(stmt) == SQLITE_DONE;
+	sqlite3_finalize(stmt);
+	return ok;
+}
+
 // Create database in memory, copy selected tables to it, serialize and return a memory pointer to it
 static bool create_teleporter_database(const char *filename, const char **tables, const unsigned int num_tables,
                                        void **buffer, size_t *size)
@@ -91,21 +113,17 @@ static bool create_teleporter_database(const char *filename, const char **tables
 		log_warn("Failed to open in-memory database: %s", sqlite3_errmsg(db));
 		return false;
 	}
-	// Attach the FTL database to the in-memory database
 	char *err = NULL;
-	char attach_stmt[128] = "";
-
-	snprintf(attach_stmt, sizeof(attach_stmt), "ATTACH DATABASE '%s' AS \"disk\";", filename);
 
 	// Set busy timeout to access the database in a
 	// multi-threaded environment
 	if(sqlite3_busy_handler(db, sqliteBusyCallback, NULL) != SQLITE_OK)
 		log_warn("Failed to set busy timeout during creation of in-memory Teleporter database: %s", sqlite3_errmsg(db));
 
-	if(sqlite3_exec(db, attach_stmt, NULL, NULL, &err) != SQLITE_OK)
+	// Attach the FTL database to the in-memory database
+	if(!attach_disk(db, filename))
 	{
-		log_warn("Failed to attach database \"%s\" to in-memory database: %s", filename, err);
-		sqlite3_free(err);
+		log_warn("Failed to attach database \"%s\" to in-memory database: %s", filename, sqlite3_errmsg(db));
 		sqlite3_close(db);
 		return false;
 	}
@@ -323,19 +341,37 @@ static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * co
 	// Check if the file contains a valid configuration for Pi-hole by parsing it into
 	// a temporary config struct (teleporter_config)
 	struct config teleporter_config = { 0 };
+	lock_config();
 	duplicate_config(&teleporter_config, &config);
-	if(!readFTLtoml(NULL, &teleporter_config, toml.toptab, true, NULL, 0, true))
+	// readFTLtoml() holds every value in the archive to the validator its config
+	// item declares. An import is not a lesser path than PATCH /api/config: it
+	// is reachable by anyone holding an admin session and installs a complete
+	// configuration, so a value the API refuses must not get in this way either.
+	char valerr[VALIDATOR_ERRBUF_LEN] = { 0 };
+	if(!readFTLtoml(NULL, &teleporter_config, toml.toptab, true, NULL, 0, true, valerr))
 	{
+		report_teleporter_skipped(false);
 		free_config(&teleporter_config, false);
+		unlock_config();
 		toml_free(toml);
-		return "File etc/pihole/pihole.toml in ZIP archive contains invalid TOML configuration";
+
+		// The buffer names the offending item when a value was refused, and
+		// stays empty when the file could not be read at all
+		if(valerr[0] == '\0')
+			return "File etc/pihole/pihole.toml in ZIP archive contains invalid TOML configuration";
+
+		log_err("Teleporter: %s", valerr);
+		set_hint(hint, valerr);
+		return "File etc/pihole/pihole.toml in ZIP archive contains an invalid value";
 	}
 
 	// Test dnsmasq config in the imported configuration
 	// The dnsmasq configuration will be overwritten if the test succeeds
 	if(!write_dnsmasq_config(&teleporter_config, DNSMASQ_TEST_INSTALL, hint))
 	{
+		report_teleporter_skipped(false);
 		free_config(&teleporter_config, false);
+		unlock_config();
 		toml_free(toml);
 		return "File etc/pihole/pihole.toml in ZIP archive contains invalid dnsmasq configuration";
 	}
@@ -347,23 +383,159 @@ static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * co
 	// Install new configuration (takes ownership of teleporter_config)
 	replace_config(&teleporter_config);
 
+	// Only now is there an import the skipped settings belong to
+	report_teleporter_skipped(true);
+
 	// Write new pihole.toml to disk, the dnsmaq config was already written above
 	// Also write the custom list to disk
 	rotate_files(GLOBALTOMLPATH, NULL);
 	writeFTLtoml(true, NULL);
 	write_custom_list();
+	unlock_config();
 
 	toml_free(toml);
 	return NULL;
+}
+
+// Check one token of a lease record: not empty, not longer than dnsmasq reads
+// and made of alphanumeric and the given characters only
+static bool valid_lease_token(const char *tok, const size_t len, const size_t maxlen, const char *allowed)
+{
+	if(len == 0 || len > maxlen)
+		return false;
+
+	// strchr() would find a NUL byte in the terminator of allowed
+	for(size_t i = 0; i < len; i++)
+		if(tok[i] == '\0' ||
+		   (!isalnum((unsigned char)tok[i]) && strchr(allowed, tok[i]) == NULL))
+			return false;
+
+	return true;
+}
+
+// Check a token dnsmasq runs through parse_hex(): hex digits separated by
+// colons, with an optional "<type>-" in front, or "*" for "not set"
+static bool valid_lease_hex(const char *tok, const size_t len, const size_t maxlen)
+{
+	if(len == 1 && tok[0] == '*')
+		return true;
+	if(len == 0 || len > maxlen)
+		return false;
+
+	for(size_t i = 0; i < len; i++)
+		if(!isxdigit((unsigned char)tok[i]) && tok[i] != ':' && tok[i] != '-')
+			return false;
+
+	return true;
+}
+
+// Check that an imported DHCP lease database is one.
+//
+// The archive member is written verbatim to a well-known path dnsmasq parses,
+// so every record has to be one dnsmasq writes itself: "duid <hex>",
+// "vendorclass|agent-info <address> <data>" or
+// "<expiry> <hwaddr|iaid> <address> <hostname|*> <clientid|*>"
+bool valid_dhcp_leases(const char *data, const size_t size)
+{
+	size_t pos = 0;
+	while(pos < size)
+	{
+		// Determine the extent of this line
+		size_t eol = pos;
+		while(eol < size && data[eol] != '\n')
+			eol++;
+
+		// Split the line into its tokens
+		const char *tok[6] = { NULL };
+		size_t toklen[6] = { 0 };
+		unsigned int tokens = 0;
+		size_t i = pos;
+		while(i < eol)
+		{
+			while(i < eol && (data[i] == ' ' || data[i] == '\t'))
+				i++;
+			if(i == eol)
+				break;
+
+			// More tokens than any record has
+			if(tokens == ArraySize(tok))
+				return false;
+
+			tok[tokens] = data + i;
+			while(i < eol && data[i] != ' ' && data[i] != '\t')
+				i++;
+			toklen[tokens] = (size_t)(data + i - tok[tokens]);
+			tokens++;
+		}
+		pos = eol + 1;
+
+		// Accept empty lines
+		if(tokens == 0)
+			continue;
+
+		if(toklen[0] == 4 && strncmp(tok[0], "duid", 4) == 0)
+		{
+			if(tokens != 2 || !valid_lease_hex(tok[1], toklen[1], 764))
+				return false;
+			continue;
+		}
+
+		if((toklen[0] == 11 && strncmp(tok[0], "vendorclass", 11) == 0) ||
+		   (toklen[0] == 10 && strncmp(tok[0], "agent-info", 10) == 0))
+		{
+			if(tokens != 3 ||
+			   !valid_lease_token(tok[1], toklen[1], 64, ".:") ||
+			   !valid_lease_hex(tok[2], toklen[2], 764))
+				return false;
+			continue;
+		}
+
+		// A lease: the expiry is a number dnsmasq reads with atol(), the
+		// address is one
+		char addr[65] = { 0 }, expiry[24] = { 0 };
+		struct in6_addr parsed;
+		if(tokens != 5 || toklen[2] >= sizeof(addr) || toklen[0] >= sizeof(expiry))
+			return false;
+		for(size_t k = 0; k < toklen[0]; k++)
+			if(!isdigit((unsigned char)tok[0][k]))
+				return false;
+		memcpy(expiry, tok[0], toklen[0]);
+		errno = 0;
+		const unsigned long long expires = strtoull(expiry, NULL, 10);
+		if(errno == ERANGE || expires > LONG_MAX)
+			return false;
+		memcpy(addr, tok[2], toklen[2]);
+		if(inet_pton(AF_INET, addr, &parsed) != 1 && inet_pton(AF_INET6, addr, &parsed) != 1)
+			return false;
+		// dnsmasq marks the IAID of a temporary DHCPv6 address with a "T"
+		const bool temporary = toklen[1] > 1 && tok[1][0] == 'T' && strchr(addr, ':') != NULL;
+		if(!valid_lease_hex(tok[1] + (temporary ? 1 : 0), toklen[1] - (temporary ? 1 : 0), 255) ||
+		   !valid_lease_token(tok[3], toklen[3], 255, ".-_*") ||
+		   !valid_lease_hex(tok[4], toklen[4], 764))
+			return false;
+	}
+
+	return true;
 }
 
 static const char *import_dhcp_leases(const void *ptr, size_t size, char * const hint)
 {
 	// We do not check if the file is empty here, as an empty dhcp.leases file is valid
 
-	// When we reach this point, we know that the file is a valid dhcp.leases file.
-	// We can now safely overwrite the current dhcp.leases file with the one from the ZIP archive
-	// Nevertheless, we rotate the current dhcp.leases file to keep a backup of the previous version
+	// Check the content really is a lease database before overwriting the
+	// current one - the bytes come straight from the uploaded archive.
+	//
+	// Skip the file rather than failing the import: pihole.toml is installed
+	// earlier in the same archive, so returning an error here would report
+	// failure for an import that has already changed the configuration. The
+	// TAR.GZ importer skips the same file for the same reason.
+	if(!valid_dhcp_leases(ptr, size))
+	{
+		log_warn("Not importing etc/pihole/dhcp.leases: not a DHCP lease database");
+		return NULL;
+	}
+
+	// Rotate the current dhcp.leases file to keep a backup of the previous version
 
 	// Rotate current dhcp.leases file
 	rotate_files(DHCPLEASESFILE, NULL);
@@ -461,16 +633,14 @@ static const char *test_and_import_database(void *ptr, size_t size, const char *
 	// When we reach this point, we know that the file is a valid SQLite3 database
 
 	// ATTACH the database file to the in-memory database
-	char *err = NULL;
-	char attach_stmt[128] = "";
-	snprintf(attach_stmt, sizeof(attach_stmt), "ATTACH DATABASE '%s' AS disk;", destination);
-	if(sqlite3_exec(database, attach_stmt, NULL, NULL, &err) != SQLITE_OK)
+	if(!attach_disk(database, destination))
 	{
-		set_hint(hint, err);
-		sqlite3_free(err);
+		set_hint(hint, sqlite3_errmsg(database));
 		sqlite3_close(database);
 		return "Failed to attach database file to in-memory SQLite3 database";
 	}
+
+	char *err = NULL;
 
 	// Disable foreign key checks for import
 	if(sqlite3_exec(database, "PRAGMA foreign_keys = 0;", NULL, NULL, &err) != SQLITE_OK)
@@ -648,6 +818,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 			if(err != NULL)
 			{
 				free(ptr);
+				mz_zip_reader_end(&zip);
 				return err;
 			}
 			log_debug(DEBUG_CONFIG, "Imported Pi-hole configuration: %s", file_stat.m_filename);
@@ -669,6 +840,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 			if(err != NULL)
 			{
 				free(ptr);
+				mz_zip_reader_end(&zip);
 				return err;
 			}
 			log_debug(DEBUG_CONFIG, "Imported DHCP leases: %s", file_stat.m_filename);
@@ -720,6 +892,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 			if(err != NULL)
 			{
 				free(ptr);
+				mz_zip_reader_end(&zip);
 				return err;
 			}
 			log_debug(DEBUG_CONFIG, "Imported database: %s", file_stat.m_filename);
@@ -799,19 +972,23 @@ bool write_teleporter_zip_to_disk(void)
 	{
 		log_err("Failed to open %s for writing: %s", filename, strerror(errno));
 		free_teleporter_zip(&zip);
+		free(ptr);
 		return false;
 	}
 	if(fwrite(ptr, 1, size, fp) != size)
 	{
 		log_err("Failed to write %zu bytes to %s: %s", size, filename, strerror(errno));
 		free_teleporter_zip(&zip);
+		free(ptr);
 		fclose(fp);
 		return false;
 	}
 	fclose(fp);
 
-	// Free allocated ZIP memory
+	// Free allocated ZIP memory, including the archive buffer that
+	// mz_zip_writer_finalize_heap_archive() handed over to us
 	free_teleporter_zip(&zip);
+	free(ptr);
 
 	/* Output filename on successful creation */
 	log_info("%s", filename);
@@ -823,6 +1000,13 @@ bool write_teleporter_zip_to_disk(void)
 
 bool read_teleporter_zip_from_disk(const char *filename)
 {
+	// Refused like pihole-FTL --config, the archive replaces the configuration
+	if(config.misc.readOnly.v.b)
+	{
+		log_err("Config is in read-only mode, changes are not allowed (misc.readOnly = true)");
+		return false;
+	}
+
 	// Open ZIP archive
 	FILE *fp = fopen(filename, "r");
 	if(fp == NULL)
@@ -884,7 +1068,11 @@ bool read_teleporter_zip_from_disk(const char *filename)
 
 	// Output imported files
 	for(cJSON *file = imported_files->child; file != NULL; file = file->next)
-		log_info("Imported %s", file->valuestring);
+	{
+		char *escaped = escape_control_chars(file->valuestring);
+		log_info("Imported %s", escaped != NULL ? escaped : "(unable to display)");
+		free(escaped);
+	}
 
 	return true;
 }

@@ -9,6 +9,8 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "validator.h"
+#include <errno.h>
+#include <limits.h>
 #include "log.h"
 // valid_domain()
 #include "tools/gravity-parseList.h"
@@ -16,12 +18,31 @@
 #include "regex_r.h"
 // parse_upstream_uri()
 #include "dotdoh/upstream_uri.h"
+// PATH_MAX
+#include <limits.h>
 
 // Stub validator for config types that need to dedicated validation as they can
 // be tested by their type only (e.g., integers, strings, booleans, enums, etc.)
 bool __attribute__((const)) validate_stub(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
 	return true;
+}
+
+static void set_error(char err[VALIDATOR_ERRBUF_LEN], const char *key, const int i,
+                      const char *reason, const char *value, const char *detail)
+{
+	char *escaped = escape_control_chars(value);
+
+	if(i >= 0)
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: %s (\"%s\")%s%s", key, i,
+		         reason, escaped != NULL ? escaped : "(unable to display)",
+		         detail != NULL ? ": " : "", detail != NULL ? detail : "");
+	else
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: %s (\"%s\")%s%s", key, reason,
+		         escaped != NULL ? escaped : "(unable to display)",
+		         detail != NULL ? ": " : "", detail != NULL ? detail : "");
+
+	free(escaped);
 }
 
 // Validate the dns.hosts array
@@ -67,11 +88,11 @@ bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDAT
 		// Check if it's in the form "IP[ \t]HOSTNAME"
 		char *str = strdup(item->valuestring);
 		char *tmp = str;
-		
+
 		// Strip leading spaces/tabs
 		while(isspace((unsigned char)*tmp))
 			tmp++;
-		
+
 		char *ip = strsep(&tmp, " \t");
 
 		// Skip any extra whitespace/tabs after the IP
@@ -80,8 +101,7 @@ bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDAT
 
 		if(!ip || !*ip)
 		{
-			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: found no first element (\"%s\")",
-			         key, i, item->valuestring);
+			set_error(err, key, i, "found no first element", item->valuestring, NULL);
 			free(str);
 			return false;
 		}
@@ -91,8 +111,7 @@ bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDAT
 		struct in6_addr addr6;
 		if(inet_pton(AF_INET, ip, &addr) != 1 && inet_pton(AF_INET6, ip, &addr6) != 1)
 		{
-			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: neither a valid IPv4 nor IPv6 address (\"%s\")",
-			         key, i, ip);
+			set_error(err, key, i, "neither a valid IPv4 nor IPv6 address", ip, NULL);
 			free(str);
 			return false;
 		}
@@ -121,8 +140,7 @@ bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDAT
 
 			if(!valid_domain(host, strlen(host), false))
 			{
-				snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: invalid hostname (\"%s\")",
-				         key, i, host);
+				set_error(err, key, i, "invalid hostname", host, NULL);
 				free(str);
 				return false;
 			}
@@ -132,8 +150,7 @@ bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDAT
 		// Check if there is at least one hostname in this record
 		if(hosts < 1)
 		{
-			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: entry does not have at least one hostname (\"%s\")",
-			         key, i, item->valuestring);
+			set_error(err, key, i, "entry does not have at least one hostname", item->valuestring, NULL);
 			free(str);
 			return false;
 		}
@@ -142,6 +159,51 @@ bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDAT
 	}
 
 	return true;
+}
+
+// dnsmasq ends a line at a # that starts it or follows whitespace
+static void cut_comment(char *s)
+{
+	for(char *c = s; *c != '\0'; c++)
+	{
+		if(*c == '#' && (c == s || isspace((unsigned char)c[-1])))
+		{
+			*c = '\0';
+			return;
+		}
+	}
+}
+
+// Reduce a dns.cnameRecords entry in place to what dnsmasq needs to see: no
+// comment and no whitespace around the commas. dnsmasq turns whitespace in front
+// of a comma into an additional CNAME for the root name.
+void normalize_cname(char *s)
+{
+	cut_comment(s);
+
+	size_t w = 0;
+	for(char *p = s; ; )
+	{
+		char *comma = strchr(p, ',');
+		size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+		while(len > 0 && isspace((unsigned char)*p))
+		{
+			p++;
+			len--;
+		}
+		while(len > 0 && isspace((unsigned char)p[len - 1]))
+			len--;
+
+		if(w > 0)
+			s[w++] = ',';
+		memmove(s + w, p, len);
+		w += len;
+
+		if(comma == NULL)
+			break;
+		p = comma + 1;
+	}
+	s[w] = '\0';
 }
 
 // Validate the dns.cnames array
@@ -172,6 +234,12 @@ bool validate_dns_cnames(union conf_value *val, const char *key, char err[VALIDA
 		// Check if it's in the form "<cname>,[<cnameX>,]<target>[,<TTL>]"
 		// <cnameX> is optional and may be repeated
 		char *str = strdup(item->valuestring);
+		if(str == NULL)
+		{
+			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: out of memory", key, i);
+			return false;
+		}
+		cut_comment(str);
 		char *tmp = str, *s = NULL;
 		unsigned int j = 0;
 
@@ -208,6 +276,48 @@ bool validate_dns_cnames(union conf_value *val, const char *key, char err[VALIDA
 				return false;
 			}
 		}
+
+		// Every alias and the target have to be valid domains. As in dnsmasq,
+		// spaces around the commas are ignored, and the last of at least
+		// three elements is the TTL if it is a number
+		str = strdup(item->valuestring);
+		if(str == NULL)
+		{
+			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: out of memory", key, i);
+			return false;
+		}
+		cut_comment(str);
+		tmp = str;
+		for(unsigned int k = 0; (s = strsep(&tmp, ",")) != NULL; k++)
+		{
+			while(isspace((unsigned char)*s))
+				s++;
+			size_t slen = strlen(s);
+			while(slen > 0 && isspace((unsigned char)s[slen - 1]))
+				s[--slen] = '\0';
+
+			if(k == j - 1 && j > 2 && slen > 0 && strspn(s, "0123456789") == slen)
+			{
+				// The TTL has to fit into an int
+				errno = 0;
+				const unsigned long ttl = strtoul(s, NULL, 10);
+				if(errno != 0 || ttl > INT_MAX)
+				{
+					set_error(err, key, i, "invalid TTL", s, NULL);
+					free(str);
+					return false;
+				}
+				break;
+			}
+
+			if(!valid_domain(s, slen, false))
+			{
+				set_error(err, key, i, "invalid domain", s, NULL);
+				free(str);
+				return false;
+			}
+		}
+		free(str);
 	}
 
 	return true;
@@ -220,7 +330,7 @@ bool validate_dns_domain(union conf_value *val, const char *key, char err[VALIDA
 	// Check if domain is valid
 	if(strlen(val->s)!=0 && !valid_domain(val->s, strlen(val->s), false))
 	{
-		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid domain (\"%s\")", key, val->s);
+		set_error(err, key, -1, "not a valid domain", val->s, NULL);
 		return false;
 	}
 
@@ -240,7 +350,7 @@ bool validate_cidr(union conf_value *val, const char *key, char err[VALIDATOR_ER
 	// Check if there is an IP and no tail
 	if(!ip || !*ip || tail)
 	{
-		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid IP in CIDR notation (\"%s\")", key, val->s);
+		set_error(err, key, -1, "not a valid IP in CIDR notation", val->s, NULL);
 		free(str);
 		return false;
 	}
@@ -251,7 +361,7 @@ bool validate_cidr(union conf_value *val, const char *key, char err[VALIDATOR_ER
 	int ip4 = 0, ip6 = 0;
 	if(((ip4 = inet_pton(AF_INET, ip, &addr)) != 1) && ((ip6 = inet_pton(AF_INET6, ip, &addr6)) != 1))
 	{
-		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid IPv4 nor IPv6 address (\"%s\")", key, ip);
+		set_error(err, key, -1, "not a valid IPv4 nor IPv6 address", ip, NULL);
 		free(str);
 		return false;
 	}
@@ -265,22 +375,50 @@ bool validate_cidr(union conf_value *val, const char *key, char err[VALIDATOR_ER
 			free(str);
 			return false;
 		}
-		int cidr_int = atoi(cidr);
+		// Digits only, anything else is rejected by the range checks below
+		const size_t cidr_len = strlen(cidr);
+		const int cidr_int = (cidr_len <= 3 && strspn(cidr, "0123456789") == cidr_len) ? atoi(cidr) : -1;
 		if(ip4 && (cidr_int < 0 || cidr_int > 32))
 		{
-			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid IPv4 CIDR (\"%s\")", key, cidr);
+			set_error(err, key, -1, "not a valid IPv4 CIDR", cidr, NULL);
 			free(str);
 			return false;
 		}
 		else if(ip6 && (cidr_int < 0 || cidr_int > 128))
 		{
-			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid IPv6 CIDR (\"%s\")", key, cidr);
+			set_error(err, key, -1, "not a valid IPv6 CIDR", cidr, NULL);
 			free(str);
 			return false;
 		}
 	}
 
 	free(str);
+	return true;
+}
+
+bool validate_cidr_array(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(!cJSON_IsArray(val->json))
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not an array", key);
+		return false;
+	}
+
+	int i = 0;
+	for(cJSON *item = val->json->child; item != NULL; item = item->next, i++)
+	{
+		char ikey[128];
+		snprintf(ikey, sizeof(ikey), "%s[%d]", key, i);
+		if(!cJSON_IsString(item) || item->valuestring == NULL)
+		{
+			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a string", ikey);
+			return false;
+		}
+		union conf_value v = { .s = item->valuestring };
+		if(!validate_cidr(&v, ikey, err))
+			return false;
+	}
+
 	return true;
 }
 
@@ -308,22 +446,37 @@ bool validate_domain(union conf_value *val, const char *key, char err[VALIDATOR_
 	// Check if domain is valid
 	if(!valid_domain(val->s, strlen(val->s), false))
 	{
-		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid domain (\"%s\")", key, val->s);
+		set_error(err, key, -1, "not a valid domain", val->s, NULL);
 		return false;
 	}
 
 	return true;
 }
 
-// Validate file path
+// Validate file path (empty rejected)
 bool validate_filepath(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
-	// Check if the path contains only valid characters
+	// An empty path does not name a file. SQLite would even open it as a
+	// private temporary database and lose everything written to it
+	if(strlen(val->s) == 0)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: must not be empty", key);
+		return false;
+	}
+
+	// Accept every printable ASCII character. The range is not widened beyond
+	// it because these paths are handed out as JSON, which has to be UTF-8, and
+	// are written into the generated dnsmasq config, where a control character
+	// would start a second directive. The comparison is explicit rather than
+	// isprint(), which follows the locale FTL picks up from the environment
 	for(unsigned int i = 0; i < strlen(val->s); i++)
 	{
-		if(!isalnum(val->s[i]) && val->s[i] != '/' && val->s[i] != '.' && val->s[i] != '-' && val->s[i] != '_' && val->s[i] != ' ')
+		const unsigned char c = val->s[i];
+		if(c < 0x20 || c > 0x7E)
 		{
-			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid file path (\"%s\")", key, val->s);
+			// The byte is reported as hex rather than echoed, which
+			// would break the very line reporting it
+			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid file path (invalid character 0x%02x at position %u)", key, c, i);
 			return false;
 		}
 	}
@@ -331,19 +484,47 @@ bool validate_filepath(union conf_value *val, const char *key, char err[VALIDATO
 	return true;
 }
 
-// Validate a file path that needs to have both a slash at the beginning and at
+// A URL path the webserver matches requests against. Some checks see the raw
+// and some the percent-decoded request URI, so allow only characters that read
+// the same in both
+static bool validate_urlpath(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	for(unsigned int i = 0; i < strlen(val->s); i++)
+	{
+		const unsigned char c = val->s[i];
+		if(!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') &&
+		   c != '/' && c != '.' && c != '-' && c != '_' && c != ' ')
+		{
+			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a valid URL path (invalid character 0x%02x at position %u)", key, c, i);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+// Validate a URL path that needs to have both a slash at the beginning and at
 // the end
-bool validate_filepath_two_slash(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+bool validate_urlpath_two_slash(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
 	// Check if the path starts and ends with a slash
 	if(strlen(val->s) < 1 || val->s[0] != '/' || val->s[strlen(val->s) - 1] != '/')
 	{
-		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: file path does not start and end with a slash (\"%s\")", key, val->s);
+		set_error(err, key, -1, "file path does not start and end with a slash", val->s, NULL);
 		return false;
 	}
 
 	// Check if the path contains only valid characters
-	return validate_filepath(val, key, err);
+	return validate_urlpath(val, key, err);
+}
+
+// Validate URL path (empty allowed)
+bool validate_urlpath_empty(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(strlen(val->s) == 0)
+		return true;
+
+	return validate_urlpath(val, key, err);
 }
 
 // Validate file path (empty allowed)
@@ -357,38 +538,295 @@ bool validate_filepath_empty(union conf_value *val, const char *key, char err[VA
 	return validate_filepath(val, key, err);
 }
 
-// Validate the web server log file path. In addition to the regular file-path
-// checks, reject a path inside webserver.paths.webroot: a log file served from
-// the web server's document root can be read - and, if the path matches the
-// Lua server-page pattern, executed - by the web server itself, turning
-// attacker-controlled request data written into the access log into code
-// execution.
-bool validate_webserver_logfile(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+// Validate the TOTP secret: empty (2FA off) or a base32 string of at most 32
+// characters (the 20 byte secret), which is what verifyTOTP() can decode
+bool validate_totp_secret(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->s == NULL)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: null string", key);
+		return false;
+	}
+
+	const size_t len = strlen(val->s);
+	if(len > 32)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: longer than 32 characters", key);
+		return false;
+	}
+
+	for(size_t i = 0; i < len; i++)
+	{
+		if(strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", toupper((unsigned char)val->s[i])) == NULL)
+		{
+			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a base32 string", key);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+// Whether two absolute paths are the same or one contains the other. Comparing
+// at component boundaries keeps a sibling sharing a prefix ("/etc-backup")
+// apart from a real parent ("/etc").
+static bool paths_overlap(const char *a, const size_t alen, const char *b)
+{
+	const size_t blen = strlen(b);
+	const size_t shorter = alen < blen ? alen : blen;
+
+	if(strncmp(a, b, shorter) != 0)
+		return false;
+
+	return alen == blen ||
+	       (alen > blen && a[blen] == '/') ||
+	       (blen > alen && b[alen] == '/');
+}
+
+// Rewrite an absolute path into the one spelling of it we compare against:
+// repeated slashes collapsed, "." segments dropped and ".." resolved, clamping
+// at the root. Without this the comparisons below are defeated by writing the
+// same directory differently - "/." and "//etc/pihole" name the root and the
+// configuration directory just as well as "/" and "/etc/pihole" do.
+//
+// Resolution is lexical, so a symbolic link still points where it points: a
+// directory has to be configurable before it exists. Where it does exist,
+// resolve_path() below follows the links as well.
+//
+// Returns the length written, or 0 if the path is not absolute or does not fit,
+// which callers treat as "reject" rather than "skip the check".
+#define NORMALIZED_PATH_LEN 4096
+static size_t normalize_path(const char *path, char *out, const size_t outlen)
+{
+	if(path == NULL || path[0] != '/' || outlen < 2)
+		return 0;
+
+	size_t o = 0;
+	out[o++] = '/';
+
+	for(const char *p = path; *p != '\0';)
+	{
+		// Skip over the separator(s) before this segment
+		while(*p == '/')
+			p++;
+		if(*p == '\0')
+			break;
+
+		const char *seg = p;
+		while(*p != '\0' && *p != '/')
+			p++;
+		const size_t seglen = (size_t)(p - seg);
+
+		// "." is the directory we are already in
+		if(seglen == 1 && seg[0] == '.')
+			continue;
+
+		// ".." drops the segment before it, and does nothing at the root
+		if(seglen == 2 && seg[0] == '.' && seg[1] == '.')
+		{
+			while(o > 1 && out[o - 1] != '/')
+				o--;
+			if(o > 1)
+				o--;
+			continue;
+		}
+
+		// Separator, unless we are still at the leading slash
+		if(o > 1)
+		{
+			if(o + 1 >= outlen)
+				return 0;
+			out[o++] = '/';
+		}
+
+		if(o + seglen >= outlen)
+			return 0;
+		memcpy(out + o, seg, seglen);
+		o += seglen;
+	}
+
+	out[o] = '\0';
+
+	return o;
+}
+
+// Follow the symbolic links of a path and return the target in the same
+// normalized spelling, so a comparison can be repeated on what the name
+// actually leads to. Not every link needs access to the host to plant it: the
+// kernel provides /proc/self/root, which leads to "/" for any process.
+//
+// Components that do not exist yet are appended to where the existing part
+// leads, as that is where a file created later ends up.
+//
+// Returns 0 if the path is not absolute or the target does not fit.
+static size_t resolve_path(const char *path, char *out, const size_t outlen)
+{
+	char head[PATH_MAX], resolved[PATH_MAX];
+	const size_t len = strlen(path);
+	if(path[0] != '/' || len >= sizeof(head))
+		return 0;
+	memcpy(head, path, len + 1);
+
+	// Cut components off the end until the rest resolves, "/" always does
+	size_t keep = len;
+	while(realpath(head, resolved) == NULL)
+	{
+		if(keep <= 1)
+			return 0;
+		const char *slash = strrchr(head, '/');
+		keep = slash > head ? (size_t)(slash - head) : 1;
+		head[keep] = '\0';
+	}
+
+	// normalize_path() collapses the extra slash
+	if((size_t)snprintf(head, sizeof(head), "%s/%s", resolved, path + keep) >= sizeof(head))
+		return 0;
+
+	return normalize_path(head, out, outlen);
+}
+
+// Whether the document root stays clear of "/" and of Pi-hole's configuration
+// directory, both as written and where its links lead. On success, norm and
+// real hold the two spellings (rlen is 0 if the path cannot be resolved) for
+// the caller's further checks.
+static bool webroot_confined(const char *key, const char *webroot,
+                             char norm[NORMALIZED_PATH_LEN], size_t *nlen,
+                             char real[NORMALIZED_PATH_LEN], size_t *rlen,
+                             char err[VALIDATOR_ERRBUF_LEN])
+{
+	*nlen = normalize_path(webroot, norm, NORMALIZED_PATH_LEN);
+	if(*nlen == 0 || *nlen == 1 || paths_overlap(norm, *nlen, CONFIG_DIR))
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN,
+		         "%s: must not be \"/\" or overlap Pi-hole's configuration directory (\"%s\")",
+		         key, CONFIG_DIR);
+		return false;
+	}
+
+	// The configuration directory may be reached through a link as well
+	char confdir[NORMALIZED_PATH_LEN];
+	if(resolve_path(CONFIG_DIR, confdir, sizeof(confdir)) == 0)
+		strcpy(confdir, CONFIG_DIR);
+
+	*rlen = resolve_path(webroot, real, NORMALIZED_PATH_LEN);
+	if(*rlen == 1 || (*rlen > 0 && paths_overlap(real, *rlen, confdir)))
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN,
+		         "%s: \"%s\" resolves to \"%s\", which must not be \"/\" or overlap Pi-hole's configuration directory (\"%s\")",
+		         key, webroot, real, CONFIG_DIR);
+		return false;
+	}
+
+	return true;
+}
+
+// The files Pi-hole writes and therefore must keep out of the document root.
+// Their content follows from what clients send - logged requests, resolved
+// names, imported settings - so serving them hands that straight back out, and a
+// name matching the Lua server-page pattern makes the web server evaluate them
+// rather than serve them. The TLS certificate is generated with its private key
+// in the same file.
+#define WRITTEN_FILES(conf) { \
+	&(conf).files.log.ftl, &(conf).files.log.dnsmasq, &(conf).files.log.webserver, \
+	&(conf).files.database, &(conf).files.gravity, \
+	&(conf).files.gravity_tmp, &(conf).files.pcap, &(conf).webserver.tls.cert }
+
+// Check the path relationships of a complete configuration.
+//
+// The per-item validators can only compare a new value against the values
+// currently in effect, which is not enough when several of them change together:
+// a request moving the document root and a log file below it in one go passes
+// both individual checks. Config also reaches FTL through the Teleporter, which
+// parses a whole file at once and never ran the per-item validators at all. This
+// runs over the resulting configuration instead and is the authoritative check -
+// call it before putting a new configuration in place.
+bool validate_config_paths(struct config *conf, char err[VALIDATOR_ERRBUF_LEN],
+                           struct conf_item **offender)
+{
+	if(offender != NULL)
+		*offender = &conf->webserver.paths.webroot;
+
+	const char *webroot = conf->webserver.paths.webroot.v.s;
+	if(webroot == NULL || webroot[0] != '/')
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: must be an absolute path",
+		         conf->webserver.paths.webroot.k);
+		return false;
+	}
+
+	char wnorm[NORMALIZED_PATH_LEN], wreal[NORMALIZED_PATH_LEN];
+	size_t wlen, wrlen;
+	if(!webroot_confined(conf->webserver.paths.webroot.k, webroot,
+	                     wnorm, &wlen, wreal, &wrlen, err))
+		return false;
+
+	// Compare where the names lead once they exist, not only how they are
+	// written: a document root linked to the log directory spans the log
+	const char *weff = wrlen > 0 ? wreal : wnorm;
+
+	struct conf_item *written[] = WRITTEN_FILES(*conf);
+	for(size_t i = 0; i < ArraySize(written); i++)
+	{
+		const char *path = written[i]->v.s;
+		if(path == NULL || path[0] == '\0')
+			continue;
+
+		// A relative path is resolved from the working directory and cannot
+		// be compared with the document root
+		if(path[0] != '/')
+		{
+			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s (\"%s\") must be an absolute path",
+			         written[i]->k, path);
+			if(offender != NULL)
+				*offender = written[i];
+			return false;
+		}
+
+		char pnorm[NORMALIZED_PATH_LEN], preal[NORMALIZED_PATH_LEN];
+		const size_t plen = normalize_path(path, pnorm, sizeof(pnorm));
+		const size_t prlen = resolve_path(path, preal, sizeof(preal));
+		if(plen == 0 || prlen == 0 ||
+		   paths_overlap(wnorm, wlen, pnorm) ||
+		   paths_overlap(weff, strlen(weff), preal))
+		{
+			snprintf(err, VALIDATOR_ERRBUF_LEN,
+			         "%s (\"%s\") must not be inside %s (\"%s\")",
+			         written[i]->k, path, conf->webserver.paths.webroot.k, webroot);
+			if(offender != NULL)
+				*offender = written[i];
+			return false;
+		}
+	}
+
+	return true;
+}
+
+
+// Validate the web server's document root.
+//
+// Every file below this directory can be requested over the network once
+// webserver.serve_all is enabled, and files outside the web home are served
+// without authentication. A document root spanning Pi-hole's own configuration
+// would therefore hand out the API password hash, the TLS private key and the
+// databases; "/" would hand out everything the pihole user can open.
+//
+// Whether it comes to span a file Pi-hole writes depends on a second item, so
+// that half is checked in validate_config_paths() on the assembled config.
+bool validate_webroot(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
 	// Regular file-path validation first
 	if(!validate_filepath(val, key, err))
 		return false;
 
-	const char *webroot = config.webserver.paths.webroot.v.s;
-	if(webroot == NULL || webroot[0] == '\0')
-		return true;
-
-	// Compare against the webroot with trailing slashes stripped so that
-	// "<webroot>" and "<webroot>/..." are both rejected, but a sibling
-	// path sharing the prefix (e.g. "<webroot>-backup") is not.
-	size_t wlen = strlen(webroot);
-	while(wlen > 1 && webroot[wlen - 1] == '/')
-		wlen--;
-	if(strncmp(val->s, webroot, wlen) == 0 &&
-	   (val->s[wlen] == '\0' || val->s[wlen] == '/'))
+	if(val->s[0] != '/')
 	{
-		snprintf(err, VALIDATOR_ERRBUF_LEN,
-		         "%s: must not be inside the web server document root (webserver.paths.webroot = \"%s\")",
-		         key, webroot);
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: must be an absolute path (\"%s\")", key, val->s);
 		return false;
 	}
 
-	return true;
+	char norm[NORMALIZED_PATH_LEN], real[NORMALIZED_PATH_LEN];
+	size_t nlen, rlen;
+	return webroot_confined(key, val->s, norm, &nlen, real, &rlen, err);
 }
 
 // Validate a single regular expression
@@ -438,8 +876,10 @@ bool validate_regex_array(union conf_value *val, const char *key, char err[VALID
 		char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
 		if(!validate_regex(item->valuestring, errbuf))
 		{
-			snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: not a valid regex (\"%s\"): %s",
-			         key, i, item->valuestring, errbuf);
+			char *escaped_errbuf = escape_control_chars(errbuf);
+			set_error(err, key, i, "not a valid regex", item->valuestring,
+			          escaped_errbuf != NULL ? escaped_errbuf : errbuf);
+			free(escaped_errbuf);
 			return false;
 		}
 	}
@@ -495,7 +935,7 @@ bool validate_dns_revServers(union conf_value *val, const char *key, char err[VA
 			{
 				if(strcmp(s, "true") != 0 && strcmp(s, "false") != 0)
 				{
-					snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: <enabled> not a boolean (\"%s\")", key, i, s);
+					set_error(err, key, i, "<enabled> not a boolean", s, NULL);
 					free(str);
 					return false;
 				}
@@ -520,7 +960,7 @@ bool validate_dns_revServers(union conf_value *val, const char *key, char err[VA
 				const bool ipv6 = inet_pton(AF_INET6, ip, &addr6) == 1;
 				if(!ipv4 && !ipv6)
 				{
-					snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: <ip-address> neither a valid IPv4 nor IPv6 address (\"%s\")", key, i, ip);
+					set_error(err, key, i, "<ip-address> neither a valid IPv4 nor IPv6 address", ip, NULL);
 					free(str);
 					return false;
 				}
@@ -537,8 +977,11 @@ bool validate_dns_revServers(union conf_value *val, const char *key, char err[VA
 					const int prefix_int = atoi(prefix);
 					if(prefix_int < 0 || (ipv4 && prefix_int > 32) || (ipv6 && prefix_int > 128))
 					{
-						snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: <prefix-len> not a valid %sprefix length (\"%s\")",
-						         key, i, ipv4 ? "IPv4 " : ipv6 ? "IPv6 " : "", prefix);
+						char reason[64] = { 0 };
+						snprintf(reason, sizeof(reason),
+						         "<prefix-len> not a valid %sprefix length",
+						         ipv4 ? "IPv4 " : ipv6 ? "IPv6 " : "");
+						set_error(err, key, i, reason, prefix, NULL);
 						free(str);
 						return false;
 					}
@@ -566,7 +1009,7 @@ bool validate_dns_revServers(union conf_value *val, const char *key, char err[VA
 				// Check if server is valid
 				if(!server_ipv4 && !server_ipv6 && !server_domain)
 				{
-					snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: <server> neither a valid domain nor an IPv4 or IPv6 address (\"%s\")", key, i, server);
+					set_error(err, key, i, "<server> neither a valid domain nor an IPv4 or IPv6 address", server, NULL);
 					free(str);
 					return false;
 				}
@@ -583,7 +1026,7 @@ bool validate_dns_revServers(union conf_value *val, const char *key, char err[VA
 					const int port_int = atoi(port);
 					if(port_int < 0 || port_int > 65535)
 					{
-						snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: server <port> not a valid port (\"%s\")", key, i, port);
+						set_error(err, key, i, "server <port> not a valid port", port, NULL);
 						free(str);
 						return false;
 					}
@@ -594,7 +1037,7 @@ bool validate_dns_revServers(union conf_value *val, const char *key, char err[VA
 			{
 				if(!valid_domain(s, strlen(s), false))
 				{
-					snprintf(err, VALIDATOR_ERRBUF_LEN, "%s[%d]: specified <domain> not a valid domain (\"%s\")", key, i, s);
+					set_error(err, key, i, "specified <domain> not a valid domain", s, NULL);
 					free(str);
 					return false;
 				}
@@ -637,11 +1080,67 @@ bool validate_dns_revServers(union conf_value *val, const char *key, char err[VA
 	return true;
 }
 
+bool validate_ui_min_1(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->ui < 1)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be lower than 1", key);
+		return false;
+	}
+
+	return true;
+}
+
+bool validate_dns_fastRetry(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	// dnsmasq rejects intervals below 50 ms outright, and an interval
+	// beyond the forwarding timeout would never fire a retransmission
+	if(val->ui != 0 && (val->ui < 50 || val->ui > 10000))
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: must be 0 (disabled) or between 50 and 10000", key);
+		return false;
+	}
+
+	return true;
+}
+
 bool validate_ui_min_7_or_0(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
 	if(val->ui < 7 && val->ui != 0)
 	{
 		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be lower than 7", key);
+		return false;
+	}
+
+	// The value is a day count handed to OpenSSL as an int, keep it within
+	// a range that stays meaningful as a certificate lifetime (100 years)
+	if(val->ui > 36500)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than 36500", key);
+		return false;
+	}
+
+	return true;
+}
+
+bool validate_max_history(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	// The overTime array spans MAXLOGAGE hours, the garbage collector
+	// cannot move it forward when asked to keep a longer history
+	if(val->ui > MAXLOGAGE*3600)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than %u", key, MAXLOGAGE*3600);
+		return false;
+	}
+
+	return true;
+}
+
+bool validate_restart_delay(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->ui > 60)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than 60", key);
 		return false;
 	}
 
@@ -669,18 +1168,18 @@ void sanitize_dns_hosts(union conf_value *val)
 		// Parse and sanitize the entry
 		char *str = strdup(item->valuestring);
 		char *tmp = str;
-		
+
 		// Strip leading spaces/tabs
 		while(isspace((unsigned char)*tmp))
 			tmp++;
-		
+
 		// If the string is empty or starts with a comment, skip it
 		if(strlen(tmp) == 0 || tmp[0] == '#')
 		{
 			free(str);
 			continue;
 		}
-		
+
 		char *ip = strsep(&tmp, " \t");
 
 		// Skip any extra whitespace/tabs after the IP
@@ -704,7 +1203,7 @@ void sanitize_dns_hosts(union conf_value *val)
 		}
 		strcpy(sanitized, ip);
 		size_t current_len = strlen(ip);
-		
+
 		// Process hostnames
 		char *host = NULL;
 		while(tmp && (host = strsep(&tmp, " \t")) != NULL)
@@ -731,7 +1230,7 @@ void sanitize_dns_hosts(union conf_value *val)
 					strcpy(sanitized + current_len, host);
 					current_len += host_len;
 				}
-				
+
 				// Add any remaining content after this comment token
 				if(tmp && strlen(tmp) > 0)
 				{
@@ -817,8 +1316,9 @@ bool validate_str_no_newline(union conf_value *val, const char *key, char err[VA
 
 // Validator for dns.upstreams. Enforces the same array/string/newline rules as
 // validate_array_no_newline() and, in addition, requires every encrypted entry
-// (tls:// or https://) to parse as a valid encrypted-upstream URI. Plaintext
-// entries are left untouched - dnsmasq validates those itself.
+// (tls://, https://, h3://, doq:// or quic://) to parse as a valid encrypted-
+// upstream URI. Plaintext entries are left untouched - dnsmasq validates those
+// itself.
 bool validate_upstreams(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
 	if(!validate_array_no_newline(val, key, err))
@@ -832,11 +1332,12 @@ bool validate_upstreams(union conf_value *val, const char *key, char err[VALIDAT
 			continue;
 
 		// Anything carrying a URI scheme ("://") must be a supported encrypted
-		// upstream (tls:// or https://) that parses cleanly. A plaintext server
-		// specification handled downstream by dnsmasq never contains "://", so
-		// an entry that does but is not a valid encrypted URI (e.g. http://,
-		// ftp:// or a malformed tls://) is rejected here rather than being
-		// written into dnsmasq.conf and breaking DNS startup.
+		// upstream (tls://, https://, h3://, doq:// or quic://) that parses
+		// cleanly. A plaintext server specification handled downstream by
+		// dnsmasq never contains "://", so an entry that does but is not a valid
+		// encrypted URI (e.g. http://, ftp:// or a malformed tls://) is rejected
+		// here rather than being written into dnsmasq.conf and breaking DNS
+		// startup.
 		if(strstr(s, "://") != NULL)
 		{
 			struct upstream_uri u;
@@ -896,4 +1397,31 @@ bool validate_array_no_newline(union conf_value *val, const char *key, char err[
 	}
 
 	return true;
+}
+
+// Reset offending items until the path rules hold.
+//
+// Resetting one item can expose a conflict with another, so a single pass is
+// not enough. Each pass returns the item the check names to its default, and
+// the defaults do not conflict, so every item is reset at most once.
+void resolve_config_paths(struct config *conf)
+{
+	struct conf_item *written[] = WRITTEN_FILES(*conf);
+	for(size_t pass = 0; pass <= ArraySize(written); pass++)
+	{
+		struct conf_item *offender = NULL;
+		char err[VALIDATOR_ERRBUF_LEN] = { 0 };
+		if(validate_config_paths(conf, err, &offender))
+			return;
+
+		log_err("Inconsistent configuration: %s", err);
+
+		// Resetting a file that is at its default already changes
+		// nothing, the document root has to give way then
+		if(compare_config_item(offender->t, &offender->v, &offender->d))
+			offender = &conf->webserver.paths.webroot;
+
+		log_err("----> %s has been reset to its default value", offender->k);
+		reset_config_default(offender);
+	}
 }

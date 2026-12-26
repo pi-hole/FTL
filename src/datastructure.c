@@ -14,7 +14,7 @@
 #include "log.h"
 // enum REGEX
 #include "regex_r.h"
-// reload_per_client_regex()
+// gravityDB_reopen()
 #include "database/gravity-db.h"
 // bool startup
 #include "main.h"
@@ -32,6 +32,8 @@
 #include "files.h"
 // lookup_insert
 #include "lookup-table.h"
+// client_name_at()
+#include "name-history.h"
 
 // converts upper to lower case, and leaves other characters unchanged
 // Optimized version using pointer arithmetic for better performance
@@ -157,6 +159,10 @@ void queryIDMap_clear(void)
 
 int findQueryID(const int id)
 {
+	// Queries imported from the database carry no dnsmasq ID (-1)
+	if(id < 0)
+		return -1;
+
 	// Try O(1) direct-mapped cache lookup
 	const unsigned int slot = (unsigned int)id & QUERY_ID_MAP_MASK;
 	if(query_id_map[slot].dnsmasq_id == id)
@@ -285,6 +291,17 @@ static bool cmp_domain(const struct lookup_table *entry, const struct lookup_dat
 	return strcmp(getstr(domain->domainpos), lookup_data->domain) == 0;
 }
 
+// Get the ID of a known domain without creating a record, -1 if unknown
+int lookupDomainID(const char *domainString)
+{
+	const struct lookup_data lookup_data = { .domain = domainString };
+	unsigned int domainID = 0;
+	if(lookup_find_id(DOMAINS_LOOKUP, hashStr(domainString), &lookup_data, &domainID, cmp_domain))
+		return domainID;
+
+	return -1;
+}
+
 int _findDomainID(const char *domainString, const bool count, int line, const char *func, const char *file)
 {
 	// Get domain hash
@@ -340,8 +357,11 @@ int _findDomainID(const char *domainString, const bool count, int line, const ch
 	// Store pre-computed hash for faster lookups later on
 	domain->hash = hash;
 	domain->lastQuery = 0.0;
-	// Increase counter by one
-	counters->domains++;
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)domainID == counters->domains)
+		counters->domains++;
+	counters->domains_total++;
 
 	return domainID;
 }
@@ -437,6 +457,7 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	client->numQueriesARP = client->count;
 	// Configured groups are yet unknown
 	client->flags.found_group = false;
+	client->flags.groups_looked_up = false;
 	client->groupspos = 0u;
 	client->firstSeen = now;
 	// Interface is not yet known
@@ -444,6 +465,7 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	// Set all MAC address bytes to zero
 	client->hwlen = -1;
 	memset(client->hwaddr, 0, sizeof(client->hwaddr));
+	client->lastMACLookup = 0;
 	// This may be an alias-client, the ID is set elsewhere
 	client->flags.aliasclient = aliasclient;
 	client->aliasclient_id = -1;
@@ -454,19 +476,19 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	// Store client ID
 	client->id = clientID;
 
-	// Increase counter by one
-	counters->clients++;
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)clientID == counters->clients)
+		counters->clients++;
+	counters->clients_total++;
 
-	// Get groups for this client and set enabled regex filters
-	// Note 1: We do this only after increasing the clients counter to
-	//         ensure sufficient shared memory is available in the
-	//         pre_client_regex object.
-	// Note 2: We don't do this before starting up is done as the gravity
-	//         database may not be available. All clients initialized
-	//         during history reading get their enabled regexs reloaded
-	//         in the initial call to FTL_reload_all_domainlists()
+	// Give the client a cleared regex row now, sized by the counter above, so
+	// no regex applies before its first query resolves its groups
 	if(!startup && !aliasclient)
-		reload_per_client_regex(client);
+	{
+		add_per_client_regex(clientID);
+		reset_per_client_regex(clientID);
+	}
 
 	// Check if this client is managed by a alias-client
 	if(!aliasclient)
@@ -603,8 +625,10 @@ int _findCacheID(const unsigned int domainID, const unsigned int clientID, const
 	dns_cache->CNAME_domainID = (unsigned int)-1; // not set
 	dns_cache->list_id = -1; // -1 = not set
 
-	// Increase counter by one
-	counters->dns_cache_size++;
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)cacheID == counters->dns_cache_size)
+		counters->dns_cache_size++;
 
 	return cacheID;
 }
@@ -710,11 +734,38 @@ const char *getClientNameString(const queriesData *query)
 		if(client == NULL)
 			return "";
 
-		// Return string
-		return getstr(client->namepos);
+		// The name the client had when the query was made
+		return getstr(client_name_at(query->clientID, client->namepos, query->db));
 	}
 	else
 		return HIDDEN_CLIENT;
+}
+
+// Extended DNS error code (0 - 65535) of a query, -1 (EDE_UNSET) if it has none
+int __attribute__((pure)) query_get_ede(const queriesData *query)
+{
+	return query->flags.has_ede ? query->ede : -1;
+}
+
+void query_set_ede(queriesData *query, const int ede)
+{
+	query->flags.has_ede = ede >= 0;
+	query->ede = (uint16_t)(ede >= 0 ? ede : 0);
+}
+
+// Forget the blocking decision cached in one per-client DNS cache entry
+static void reset_dns_cache_entry(DNSCacheData *dns_cache)
+{
+	// Reset blocking status
+	dns_cache->blocking_status = QUERY_UNKNOWN;
+	dns_cache->flags.allowed = false;
+	// Reset expiry
+	dns_cache->expires = 0;
+	// Reset domainlist ID
+	dns_cache->list_id = -1;
+	// Reset forced reply and CNAME target of a former regex match
+	dns_cache->force_reply = REPLY_UNKNOWN;
+	dns_cache->cname_strpos = 0;
 }
 
 void FTL_reset_per_client_domain_data(void)
@@ -730,12 +781,21 @@ void FTL_reset_per_client_domain_data(void)
 		if(dns_cache == NULL)
 			continue;
 
-		// Reset blocking status
-		dns_cache->blocking_status = QUERY_UNKNOWN;
-		// Reset expiry
-		dns_cache->expires = 0;
-		// Reset domainlist ID
-		dns_cache->list_id = -1;
+		reset_dns_cache_entry(dns_cache);
+	}
+}
+
+// Forget the blocking decisions cached for one client, they were taken with
+// groups the client is no longer in
+void FTL_reset_client_domain_data(const unsigned int clientID)
+{
+	log_debug(DEBUG_DATABASE, "Resetting per-client DNS cache for client ID %u", clientID);
+
+	for(unsigned int cacheID = 0; cacheID < counters->dns_cache_size; cacheID++)
+	{
+		DNSCacheData *dns_cache = getDNSCache(cacheID, true);
+		if(dns_cache != NULL && dns_cache->clientID == clientID)
+			reset_dns_cache_entry(dns_cache);
 	}
 }
 
@@ -746,8 +806,11 @@ void FTL_reload_all_domainlists(void)
 {
 	lock_shm();
 
-	// (Re-)open gravity database connection
-	gravityDB_reopen();
+	// (Re-)open gravity database connection. A warning rather than an error:
+	// gravityDB_open() has already said its piece, and before the first
+	// pihole -g the file is simply not there yet
+	if(!gravityDB_reopen())
+		log_warn("Reloading the domainlists failed: gravity database could not be reopened");
 
 	// Get size of gravity, number of domains, groups, clients, and lists
 	counters->database.gravity = gravityDB_count(GRAVITY_TABLE, false);
@@ -768,8 +831,10 @@ void FTL_reload_all_domainlists(void)
 	counters->database.domains.denied.regex.total = gravityDB_count(REGEX_DENY_TABLE, true);
 	counters->database.domains.denied.regex.enabled = gravityDB_count(REGEX_DENY_TABLE, false);
 
-	// Read and compile possible regex filters
-	// only after having called gravityDB_reopen()
+	// Advance the shared regex generation so that other forks reload
+	// their regex on their next lookup, then read and compile possible
+	// regex filters (only after having called gravityDB_reopen())
+	counters->regex_change++;
 	read_regex_from_database();
 
 	// Check for inaccessible adlist URLs
@@ -1374,41 +1439,43 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 	counters->status[new_status]++;
 	log_debug(DEBUG_STATUS, "status %d set, ID = %d, new count = %u", new_status, query->id, counters->status[new_status]);
 
-	// ... update overTime counters, ...
+	// ... update overTime counters unless the query lies before the over-time
+	// window, ...
 	const int timeidx = getOverTimeID(query->timestamp);
-	if(is_blocked(old_status) && !init)
+	const bool in_window = timeidx > -1;
+	if(in_window && is_blocked(old_status) && !init)
 	{
 		overTime[timeidx].blocked--;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].blocked-- = %d (old_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].blocked, get_query_status_str(old_status), query->id);
 	}
-	if(is_blocked(new_status))
+	if(in_window && is_blocked(new_status))
 	{
 		overTime[timeidx].blocked++;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].blocked++ = %d (new_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].blocked, get_query_status_str(new_status), query->id);
 	}
 
-	if((old_status == QUERY_CACHE || old_status == QUERY_CACHE_STALE) && !init)
+	if(in_window && (old_status == QUERY_CACHE || old_status == QUERY_CACHE_STALE) && !init)
 	{
 		overTime[timeidx].cached--;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].cached-- = %d (old_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].cached, get_query_status_str(old_status), query->id);
 	}
-	if(new_status == QUERY_CACHE || new_status == QUERY_CACHE_STALE)
+	if(in_window && (new_status == QUERY_CACHE || new_status == QUERY_CACHE_STALE))
 	{
 		overTime[timeidx].cached++;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].cached++ = %d (new_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].cached, get_query_status_str(new_status), query->id);
 	}
 
-	if(old_status == QUERY_FORWARDED && !init)
+	if(in_window && old_status == QUERY_FORWARDED && !init)
 	{
 		overTime[timeidx].forwarded--;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].forwarded-- = %d (old_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].forwarded, get_query_status_str(old_status), query->id);
 	}
-	if(new_status == QUERY_FORWARDED)
+	if(in_window && new_status == QUERY_FORWARDED)
 	{
 		overTime[timeidx].forwarded++;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].forwarded++ = %d (new_status = %s), ID = %d",

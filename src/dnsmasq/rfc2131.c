@@ -784,9 +784,12 @@ size_t dhcp_reply(struct dhcp_context *context, char *iface_name, int int_index,
 	      save = client_hostname[ml];
 	      client_hostname[ml] = 0;
 	    }
-	  
+
+	  /* The name is registered in the DNS after strip_hostname(), which drops
+	     everything from the first '.'. A name which matches up to a label
+	     boundary ("wpad.", "wpad.lan", "wpad.x") must therefore match too. */
 	  if (hostname_isequal(client_hostname, m->name) &&
-	      (save == 0 || m->wildcard))
+	      (save == 0 || save == '.' || m->wildcard))
 	    {
 	      m->netid->next = netid;
 	      netid = m->netid;
@@ -1611,7 +1614,8 @@ size_t dhcp_reply(struct dhcp_context *context, char *iface_name, int int_index,
 		  lease->extradata_size = lease->extradata_len = 0;
 		  
 		  add_extradata_opt(lease, option_find(mess, sz, OPTION_VENDOR_ID, 1));
-		  add_extradata_opt(lease, option_find(mess, sz, OPTION_HOSTNAME, 1));
+		  lease_add_extradata(lease, (unsigned char *)client_hostname, 
+			      client_hostname ? strlen(client_hostname) : 0, 0);
 		  add_extradata_opt(lease, oui);
 		  add_extradata_opt(lease, serial);
 		  add_extradata_opt(lease, class);
@@ -3148,7 +3152,10 @@ void relay_upstream4(struct in_addr iface_addr, int iface_index, struct dhcp_pac
 		  
 		  if (!(endopt = option_find1((&mess->options[0] + sizeof(u32)), ((unsigned char *)mess) + sz, OPTION_END, 0)) ||
 		      (endopt + 24 > (unsigned char *)(mess + 1)))
-		    continue;
+		    {
+		      endopt = NULL;
+		      continue;
+		    }
 		  
 		  endopt[1] = 21; /* length */
 		  endopt[2] = SUBOPT_SUBNET_SELECT;
