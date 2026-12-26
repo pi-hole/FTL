@@ -1129,6 +1129,7 @@ with open(sys.argv[1], "ab", buffering=0) as f:
   assert_output "0|0|1|1"
 
   # On disk they are what the query log showed before the stop
+  totals=$(./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db "SELECT COUNT(*), CAST(MIN(timestamp) AS INTEGER) FROM query_storage;")
   logsize_import=$(stat -c%s /var/log/pihole/FTL.log)
   run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
   assert_success
@@ -1136,6 +1137,9 @@ with open(sys.argv[1], "ab", buffering=0) as f:
   assert_success
   run bash -c "./pihole-FTL wait-for 'Web server ports:' /var/log/pihole/FTL.log 30 $logsize_import"
   assert_success
+  # The import completion message covers the disk totals as well
+  run jq -r '[.queries_disk, (.earliest_timestamp_disk | floor)] | join("|")' <<< "$(curl -s 127.0.0.1/api/info/database)"
+  assert_output "${totals}"
   disk=$(rows "&disk=true")
   printf "in memory before the stop: %s\non disk: %s\n" "${memory}" "${disk}"
   assert_equal "${disk}" "${memory}"

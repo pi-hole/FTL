@@ -1067,29 +1067,24 @@ void DB_read_queries(void)
 		return;
 	}
 
-	// The rows on disk, for disk=true and /api/info/database, also when the
-	// import below fails
-	diskdb_queries_count = get_number_of_queries_in_DB(querydb, &diskdb_earliest_timestamp);
+	size_t imported_queries = 0, read_rows = 0;
+	sqlite3_stmt *stmt = NULL;
+	int rc = SQLITE_DONE;
 
 	// Nothing to read when no query on disk is in the history window. The
 	// lowest ID of the window would be 0 then, the whole table
 	if(counted_queries == 0)
-	{
-		log_info("Imported 0 queries from the long-term database (0 rows read, it has %"PRIu64")",
-		         diskdb_queries_count);
-		return;
-	}
+		goto count_disk;
 
 	log_info("Parsing queries in database");
 
 	// Prepare SQLite3 statement
-	sqlite3_stmt *stmt = NULL;
-	int rc = sqlite3_prepare_v2(querydb, querystr, -1, &stmt, NULL);
+	rc = sqlite3_prepare_v2(querydb, querystr, -1, &stmt, NULL);
 	if( rc != SQLITE_OK )
 	{
 		log_err("DB_read_queries() - SQL error prepare: %s", sqlite3_errstr(rc));
 		release_import_slots(0);
-		return;
+		goto count_disk;
 	}
 	if((rc = sqlite3_bind_int64(stmt, 1, import_min_id)) != SQLITE_OK ||
 	   (rc = sqlite3_bind_double(stmt, 2, import_from)) != SQLITE_OK ||
@@ -1098,11 +1093,10 @@ void DB_read_queries(void)
 		log_err("DB_read_queries() - Failed to bind the window: %s", sqlite3_errstr(rc));
 		sqlite3_finalize(stmt);
 		release_import_slots(0);
-		return;
+		goto count_disk;
 	}
 
 	// Loop through returned database rows
-	size_t imported_queries = 0, read_rows = 0;
 	while((rc = sqlite3_step(stmt)) == SQLITE_ROW)
 	{
 		// Cancellation-point before the shared memory is locked: the
@@ -1388,12 +1382,7 @@ void DB_read_queries(void)
 		unlock_shm();
 	}
 
-	if(killed)
-		log_info("Aborted import after %zu queries, FTL is shutting down", imported_queries);
-	else if( rc == SQLITE_DONE )
-		log_info("Imported %zu queries from the long-term database (%zu rows read, it has %"PRIu64")",
-		         imported_queries, read_rows, diskdb_queries_count);
-	else
+	if(!killed && rc != SQLITE_DONE)
 		log_err("DB_read_queries() - SQL error step: %s", sqlite3_errstr(rc));
 
 	if(!killed && (int)imported_queries < counted_queries)
@@ -1407,6 +1396,18 @@ void DB_read_queries(void)
 
 	// Finalize SQLite3 statement
 	sqlite3_finalize(stmt);
+
+count_disk:
+	// The rows on disk, for disk=true and /api/info/database, also when the
+	// import failed. Counted last as this can read the whole timestamp index
+	if(!killed)
+		diskdb_queries_count = get_number_of_queries_in_DB(querydb, &diskdb_earliest_timestamp);
+
+	if(killed)
+		log_info("Aborted import after %zu queries, FTL is shutting down", imported_queries);
+	else if(rc == SQLITE_DONE)
+		log_info("Imported %zu queries from the long-term database (%zu rows read, it has %"PRIu64")",
+		         imported_queries, read_rows, diskdb_queries_count);
 }
 
 // The highest query ID on disk, -1 if there is none. New queries continue
