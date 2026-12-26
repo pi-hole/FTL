@@ -22,10 +22,13 @@
 // dotdoh_source_allowed(), dotdoh_doh_enabled(), and DNS_MSG_MAX
 #include "dotdoh/server.h"
 #include "dotdoh/framing.h"
+#include "dotdoh/edns_pad.h"
 // log_err(), log_info(), log_warn()
 #include "log.h"
 // webserver_acl_allows()
 #include "webserver/webserver.h"
+// tls_apply_server_policy()
+#include "webserver/x509.h"
 
 // The terminator is entirely OpenSSL-based; without TLS it does not exist. Guard
 // the whole body (like tls_client.c) so a no-TLS build still compiles. webserver.c
@@ -343,7 +346,11 @@ static SSL_CTX *create_server_ctx(const char *cert_path)
 		log_ssl_errors("SSL_CTX_new() failed");
 		return NULL;
 	}
-	SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+	if(!tls_apply_server_policy(c, false, "Terminator"))
+	{
+		SSL_CTX_free(c);
+		return NULL;
+	}
 	// The PEM carries both the certificate (chain) and the private key.
 	if(SSL_CTX_use_certificate_chain_file(c, cert_path) != 1 ||
 	   SSL_CTX_use_PrivateKey_file(c, cert_path, SSL_FILETYPE_PEM) != 1 ||
@@ -395,7 +402,7 @@ static bool fill_bind_addr(struct sockaddr_in6 *sa, const char *addr, int port)
 
 // Whether addr is an explicit IPv6 literal. Such an entry is bound IPv6-only, so
 // "0.0.0.0:443" and "[::]:443" can coexist as the two halves of one port, while a
-// bare port (empty addr) stays dual-stack and covers both. This matches the
+// "+port" entry (empty addr) is dual-stack and covers both. This matches the
 // webserver.port semantics documented for CivetWeb, where "[::]:80" is IPv6 only.
 static bool addr_is_v6_literal(const char *addr)
 {
@@ -414,8 +421,8 @@ static int set_nonblocking(int fd)
 	return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-// Bind a TCP listener for the given address and port: dual-stack for a bare
-// port, IPv6-only for an explicit IPv6 literal. Returns the fd or -1.
+// Bind a TCP listener for the given address and port: dual-stack for a "+port"
+// entry (empty addr), IPv6-only for an explicit IPv6 literal. Returns the fd or -1.
 static int bind_listener(const char *addr, int port, bool optional)
 {
 	// SOCK_CLOEXEC so the fd is not inherited across FTL's execvp() self-restart,
@@ -429,8 +436,8 @@ static int bind_listener(const char *addr, int port, bool optional)
 
 	const int on = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-	// A bare port accepts both IPv4 (as v4-mapped) and IPv6 on this one socket;
-	// an explicit IPv6 literal is bound IPv6-only.
+	// A "+port" entry accepts both IPv4 (as v4-mapped) and IPv6 on this one
+	// socket; an explicit IPv6 literal is bound IPv6-only.
 	const int v6only = addr_is_v6_literal(addr) ? 1 : 0;
 	setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
 
@@ -1554,8 +1561,11 @@ struct h2_stream {
 	// Inbound DoH served natively in the terminator (no backend). The POST body /
 	// GET dns= query accrues in be.req_out; the DNS answer is pushed to be.body_buf.
 	bool is_doh;
+	bool doh_padded;
+	uint8_t doh_id[2];
+	int64_t doh_resend, doh_deadline; // monotonic ms, resend cleared after one retry
 
-	// Backend connection (non-blocking)
+	// Backend connection or a pending DoH loopback UDP query
 	int be_fd;
 	bool be_connecting;
 
@@ -1625,12 +1635,23 @@ static size_t __attribute__((pure)) h2_conn_buffered(const struct h2_conn *c)
 	return total;
 }
 
+// An abandoned UDP socket can still receive a late answer. Never pool it.
+static void h2_close_fd(struct h2_stream *s)
+{
+	if(s->be_fd < 0)
+		return;
+	if(s->is_doh)
+		dotdoh_fd_close(s->be_fd);
+	else
+		close(s->be_fd);
+	s->be_fd = -1;
+}
+
 static void h2_stream_free(struct h2_stream *s)
 {
 	if(s == NULL)
 		return;
-	if(s->be_fd >= 0)
-		close(s->be_fd);
+	h2_close_fd(s);
 	be_free(&s->be);
 	free(s);
 }
@@ -1641,11 +1662,7 @@ static void h2_stream_free(struct h2_stream *s)
 // so failing to do this would slowly shrink the shared connection window.
 static void h2_be_close(struct h2_stream *s)
 {
-	if(s->be_fd >= 0)
-	{
-		close(s->be_fd);
-		s->be_fd = -1;
-	}
+	h2_close_fd(s);
 	s->be_connecting = false;
 	if(s->body_uncredited > 0)
 	{
@@ -1677,9 +1694,6 @@ static void h2_gateway_error(struct h2_stream *s, const char *status3)
 	}
 }
 
-// Serve one native DoH request; defined after the h2 data provider it feeds.
-static void h2_doh_serve(struct h2_stream *s);
-
 // Once the request headers are complete, decide the request body framing, open
 // the backend connection, and queue the PROXY header and HTTP/1.1 request head.
 static void h2_start_backend(struct h2_stream *s, bool has_body)
@@ -1698,9 +1712,7 @@ static void h2_start_backend(struct h2_stream *s, bool has_body)
 	if(dotdoh_doh_enabled() && path_is_doh(s->path))
 	{
 		s->is_doh = true;
-		if(!has_body)          // GET: END_STREAM already arrived on the HEADERS frame
-			h2_doh_serve(s);
-		return;                // POST: body accrues in h2_on_data_chunk, served at END_STREAM
+		return; // Both GET and POST start resolving at END_STREAM
 	}
 
 	if(!has_body)
@@ -1773,20 +1785,21 @@ static nghttp2_ssize h2_body_read(nghttp2_session *session, int32_t stream_id,
 	return (nghttp2_ssize)n;
 }
 
-// Resolve a native DoH request and submit the h2 response. Called for GET at
-// header time and for POST once the body is complete. The DNS answer flows out
-// through the same be.body_buf -> h2_body_read path a proxied response uses, so
-// no backend socket is ever opened for this stream. Runs on the connection's own
-// handler thread, so the blocking resolve only stalls this one connection.
+static void h2_doh_reply(struct h2_stream *s, const uint8_t *answer, ssize_t alen);
+
+// One scratch buffer per connection. Only the attributed query must outlive
+// the callback, so each stream keeps that in its existing request buffer.
+static uint8_t *h2_doh_buf(void)
+{
+	static _Thread_local uint8_t *bufs = NULL;
+	return dotdoh_thread_buf(&bufs, 2 * DNS_MSG_MAX + 2);
+}
+
 static void h2_doh_serve(struct h2_stream *s)
 {
-	// Off the small handler-thread stack and out of static TLS, like the
-	// CivetWeb DoH path's buffers
-	static _Thread_local uint8_t *bufs = NULL;
-	uint8_t *query = dotdoh_thread_buf(&bufs, 2 * DNS_MSG_MAX);
+	uint8_t *query = h2_doh_buf();
 	if(query == NULL)
 	{ h2_gateway_error(s, "500"); return; }
-	uint8_t *answer = query + DNS_MSG_MAX;
 	size_t qlen = 0;
 
 	if(strcmp(s->method, "POST") == 0)
@@ -1846,10 +1859,86 @@ static void h2_doh_serve(struct h2_stream *s)
 	if(!dotdoh_source_allowed(client))
 	{ h2_gateway_error(s, "403"); return; }
 
+	// Send now and let the connection poll for this answer alongside all
+	// other streams. A cache miss must not hold up an unrelated cache hit.
+	uint8_t *framed = query + DNS_MSG_MAX;
+	const ssize_t flen = dotdoh_prepare_query(query, qlen, client, dest[0] != '\0' ? dest : NULL,
+	                                         framed, DNS_MSG_MAX + 2);
+	if(flen < 0)
+	{ h2_gateway_error(s, flen == DOTDOH_MALFORMED ? "400" : "500"); return; }
+
+	if((size_t)flen - 2 > FTL_dnsmasq_query_max())
+	{ h2_gateway_error(s, "500"); return; }
+	if((size_t)flen - 2 <= FTL_dnsmasq_udp_query_max())
+	{
+		s->be.req_out_len = s->be.req_out_off = 0;
+		if(be_req_push(&s->be, (const char *)framed, (size_t)flen) != 0)
+		{ h2_gateway_error(s, "500"); return; }
+		s->be_fd = dotdoh_udp_take();
+		if(s->be_fd >= 0 && dotdoh_udp_send(s->be_fd, (uint8_t *)s->be.req_out + 2,
+		                                    (size_t)flen - 2, s->doh_id))
+		{
+			s->doh_padded = edns_has_padding_option(query, qlen);
+			const int64_t now = dotdoh_msec();
+			s->doh_resend = now + LOOPBACK_UDP_RESEND_MS;
+			s->doh_deadline = now + LOOPBACK_IO_TIMEOUT_S * 1000;
+			return;
+		}
+		h2_close_fd(s);
+	}
+
+	// Oversized query or no UDP socket. Keep the existing blocking fallback.
 	const ssize_t alen = dotdoh_server_resolve(client, dest[0] != '\0' ? dest : NULL,
-	                                           query, qlen, answer, DNS_MSG_MAX);
-	if(alen == DOTDOH_MALFORMED)
-	{ h2_gateway_error(s, "400"); return; }
+	                                           query, qlen, framed, DNS_MSG_MAX);
+	h2_doh_reply(s, framed, alen);
+}
+
+static void h2_doh_step(struct h2_stream *s, short events)
+{
+	uint8_t *framed = (uint8_t *)s->be.req_out;
+	const size_t flen = s->be.req_out_len;
+	uint8_t *answer = h2_doh_buf();
+	if(answer == NULL)
+	{ h2_gateway_error(s, "500"); return; }
+	ssize_t alen = DOTDOH_UDP_PENDING;
+	if(events)
+		alen = dotdoh_udp_recv(s->be_fd, framed + 2, flen - 2, s->doh_id, answer, DNS_MSG_MAX);
+	if(alen == DOTDOH_UDP_PENDING)
+	{
+		const int64_t now = dotdoh_msec();
+		if(now >= s->doh_deadline)
+		{ h2_gateway_error(s, "500"); return; }
+		if(s->doh_resend && now >= s->doh_resend)
+		{
+			dotdoh_udp_send(s->be_fd, framed + 2, flen - 2, NULL);
+			s->doh_resend = 0;
+		}
+		return;
+	}
+
+	if(alen >= 0)
+	{
+		dotdoh_udp_give(s->be_fd);
+		s->be_fd = -1;
+	}
+	else
+		h2_close_fd(s);
+
+	// A truncated answer or a UDP read error needs the TCP handoff.
+	if(alen <= 0)
+	{
+		alen = dotdoh_tcp_exchange(framed, flen, answer, DNS_MSG_MAX);
+		if(alen < 2)
+		{ h2_gateway_error(s, "500"); return; }
+		memcpy(answer, s->doh_id, 2);
+	}
+	if(s->doh_padded)
+		alen = (ssize_t)edns_pad_response(answer, (size_t)alen, DNS_MSG_MAX);
+	h2_doh_reply(s, answer, alen);
+}
+
+static void h2_doh_reply(struct h2_stream *s, const uint8_t *answer, ssize_t alen)
+{
 	if(alen <= 0)
 	{ h2_gateway_error(s, "500"); return; }
 
@@ -2294,10 +2383,7 @@ static int h2_on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame
 		if(s != NULL && !s->error)
 		{
 			if(s->is_doh)
-			{
-				if(!s->resp_headers_sent)  // POST body complete (a GET is served earlier)
-					h2_doh_serve(s);
-			}
+				h2_doh_serve(s);
 			else if(s->be.req_mode == REQ_CHUNKED && s->be_fd >= 0)
 				be_req_push(&s->be, "0\r\n\r\n", 5);
 		}
@@ -2491,13 +2577,22 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 
 		// Aggregate body buffered across the connection, for the per-connection cap.
 		const size_t conn_buffered = h2_conn_buffered(&conn);
+		int timeout = IO_TIMEOUT_SEC * 1000;
 		nfds_t nfds = 1;
 		for(struct h2_stream *s = conn.streams; s != NULL; s = s->next)
 		{
 			if(s->be_fd < 0)
 				continue;
 			short ev = 0;
-			if(s->be_connecting)
+			if(s->is_doh)
+			{
+				ev = POLLIN;
+				const int64_t next = s->doh_resend ? s->doh_resend : s->doh_deadline;
+				const int64_t left = next - dotdoh_msec();
+				if(left < timeout)
+					timeout = left > 0 ? (int)left : 0;
+			}
+			else if(s->be_connecting)
 				ev |= POLLOUT; // wait for connect() to complete
 			else
 			{
@@ -2524,14 +2619,14 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 		// drained the pollfds carry POLLOUT and we wait for the client.
 		const bool more_to_pump = conn.wlen == conn.woff && !conn.ssl_want_write &&
 		                          nghttp2_session_want_write(conn.session);
-		const int pr = poll(conn.pfds, nfds, more_to_pump ? 0 : (IO_TIMEOUT_SEC * 1000));
+		const int pr = poll(conn.pfds, nfds, more_to_pump ? 0 : timeout);
 		if(pr < 0)
 		{
 			if(errno == EINTR)
 				continue;
 			break;
 		}
-		if(pr == 0)
+		if(pr == 0 && timeout == IO_TIMEOUT_SEC * 1000 && !more_to_pump)
 			break; // idle timeout
 
 		// Service backend fds first. These never free stream state, so the pmap
@@ -2541,6 +2636,11 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 			struct h2_stream *s = conn.pmap[i];
 			if(s == NULL || s->be_fd < 0)
 				continue;
+			if(s->is_doh)
+			{
+				h2_doh_step(s, conn.pfds[i].revents);
+				continue;
+			}
 			if(conn.pfds[i].revents & POLLOUT)
 				h2_be_writable(s);
 			if(conn.pfds[i].revents & (POLLIN | POLLHUP | POLLERR))
@@ -2563,6 +2663,7 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 		conn.streams = s->next;
 		h2_stream_free(s);
 	}
+	dotdoh_udp_release();
 	free(conn.wbuf);
 	free(conn.pfds);
 	free(conn.pmap);
@@ -4327,6 +4428,11 @@ static SSL_CTX *create_quic_server_ctx(const char *cert_path)
 	if(c == NULL)
 	{
 		log_ssl_errors("QUIC SSL_CTX_new() failed");
+		return NULL;
+	}
+	if(!tls_apply_server_policy(c, true, "Terminator (HTTP/3)"))
+	{
+		SSL_CTX_free(c);
 		return NULL;
 	}
 	if(SSL_CTX_use_certificate_chain_file(c, cert_path) != 1 ||

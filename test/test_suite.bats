@@ -1260,6 +1260,23 @@ setup() {
   assert_success
 }
 
+@test "Regex Test 65: Useful hint for invalid regular expression \"[[:alpha:\": Missing ']'" {
+  run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:alpha:"'
+  assert_line --index 1 "Invalid regex CLI filter \"[[:alpha:\": Missing ']'"
+  assert_failure 1
+}
+
+@test "Regex Test 66: Useful hint for invalid regular expression \"[[:digit:x]\": Missing ']'" {
+  run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:digit:x]"'
+  assert_line --index 1 "Invalid regex CLI filter \"[[:digit:x]\": Missing ']'"
+  assert_failure 1
+}
+
+@test "Regex Test 67: Back-reference followed by an assertion: MATCH" {
+  run bash -c './pihole-FTL regex-test "x-a-a" "(-a)\1\>"'
+  assert_success
+}
+
 @test "API addresses reported correctly by CHAOS TXT domain.api.ftl" {
   run bash -c 'dig CHAOS TXT domain.api.ftl +short @127.0.0.1'
   assert_line --index 0 '"http://pi.hole:80/api/" "https://pi.hole:443/api/" "https://pi.hole:9443/api/"'
@@ -1267,7 +1284,7 @@ setup() {
 
 @test "API addresses reported correctly by CHAOS TXT local.api.ftl" {
   run bash -c 'dig CHAOS TXT local.api.ftl +short @127.0.0.1'
-  assert_line --index 0 '"http://127.0.0.1:80/api/" "https://127.0.0.1:443/api/" "http://[::1]:80/api/" "https://[::1]:443/api/" "https://[::1]:9443/api/"'
+  assert_line --index 0 '"http://127.0.0.1:80/api/" "https://127.0.0.1:443/api/" "http://[::1]:80/api/" "https://[::1]:443/api/" "https://127.0.0.1:9443/api/"'
 }
 
 @test "API addresses reported by CHAOS TXT api.ftl identical to domain.api.ftl" {
@@ -1899,6 +1916,14 @@ except socket.timeout:
   run bash -c './pihole-FTL --config dns.revServers "abc"'
   assert_line --index 0 'Config setting dns.revServers is invalid: not valid JSON, error at: abc'
   assert_failure 2
+
+  # Only the TLS versions listed are accepted, there is no TLS 1.1 to fall back to
+  run bash -c './pihole-FTL --config webserver.tls.minVersion 1.1'
+  assert_line --partial --index 0 'Config setting webserver.tls.minVersion is invalid, allowed options are:'
+  assert_failure 2
+
+  run bash -c './pihole-FTL --config -t webserver.tls.minVersion 1.3'
+  assert_success
 }
 
 @test "CLI UINT16 validation accepts valid decimal values" {
@@ -2289,6 +2314,18 @@ except socket.timeout:
   run bash -c './pihole-FTL --config -t webserver.tls.cert /var/www/html/tls.pem'
   assert_line --index 0 'Invalid value: webserver.tls.cert ("/var/www/html/tls.pem") must not be inside webserver.paths.webroot ("/var/www/html")'
   assert_failure 3
+
+  # The group list is checked by OpenSSL when it is set, not when a server starts
+  run bash -c './pihole-FTL --config -t webserver.tls.groups "X25519:no-such-group"'
+  assert_line --index 0 'Invalid value: webserver.tls.groups: not a list of key exchange groups this OpenSSL supports (separate names with colons, e.g. "X25519MLKEM768:secp384r1")'
+  assert_failure 3
+
+  run bash -c './pihole-FTL --config -t webserver.tls.groups "X25519MLKEM768:X448:secp384r1:secp521r1"'
+  assert_success
+
+  # Empty means the OpenSSL defaults
+  run bash -c './pihole-FTL --config -t webserver.tls.groups ""'
+  assert_success
 }
 
 @test "A root config change does not write through a symlink in /etc/pihole" {
