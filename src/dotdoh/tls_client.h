@@ -31,6 +31,11 @@ struct tls_pool; // opaque
 // to assess keep-alive effectiveness and how often the session-resumption edge
 // case (a full handshake despite an available ticket) actually happens.
 struct dotdoh_stats {
+	unsigned long long queries_reused; // successful exchanges after the first
+	unsigned long long failed;         // exhausted exchanges, including timeouts
+	unsigned long long timeouts;       // budget expired on a failed exchange
+	unsigned long long setup_failed;   // attempts, possibly more than one per exchange
+	unsigned long long setup_ms;       // connection through verified handshake, successes only
 	unsigned long long queries_total;             // exchanges that succeeded
 	unsigned long long sessions_closed;           // connections torn down
 	unsigned long long queries_per_session_sum;   // sum of per-conn served counts

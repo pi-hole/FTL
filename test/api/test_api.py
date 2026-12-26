@@ -955,6 +955,30 @@ class TestStatsTopClients:
 
 class TestStatsUpstreams:
 
+    def test_dns_statistics(self, api_session):
+        data = _j(api_session.get(f"{FTL_URL}/api/stats/dns", timeout=5))
+        assert data["uptime"] > 0
+        assert 0 <= data["recent"]["optimized"] <= data["recent"]["cached"]
+        assert data["recent"]["forwarded"] > 0
+        assert data["resolver"]["optimizer"] == 3600
+        assert data["resolver"]["cache_size"] > 0
+        assert data["upstreams"]
+        assert sum(sum(row["ttl"]) for row in data["upstreams"]) > 0
+        for row in data["upstreams"]:
+            assert len(row["latency"]) == len(data["latency_limits"]) + 1
+            assert len(row["ttl"]) == len(data["ttl_limits"]) + 1
+            assert sum(row["latency"]) == row["replies"]
+            assert sum(row["ttl"]) <= row["replies"]
+            outcomes = ("positive", "zero", "expired", "nxdomain", "errors", "bogus")
+            assert sum(row["refresh_" + k] for k in outcomes) <= row["refresh_replies"] <= row["replies"]
+            assert row["refresh_short"] <= row["refresh_positive"]
+            assert row["refresh_slow"] <= row["slow"]
+            assert row["refresh_ms"] <= row["total_ms"]
+            assert row["slow"] == sum(row["latency"][data["latency_limits"].index(100) + 1:])
+            assert sum(h["replies"] for h in row["history"]) == row["replies"]
+            assert 0 <= row["last_success"] <= row["last_at"] <= data["now"]
+        assert any(row["last_at"] % 1 for row in data["upstreams"])
+
     def test_upstreams(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/upstreams", timeout=5), dump="upstreams")
         upstreams = data["upstreams"]

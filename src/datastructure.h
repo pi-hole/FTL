@@ -62,13 +62,35 @@ typedef struct {
 	} flags;
 } queriesData;
 
+// Per-run observations. No per-query history or domain names are retained.
+// Keep the row a multiple of 64 bytes on 64-bit platforms.
+#define DNS_LATENCY_BUCKETS 20
+#define DNS_TTL_BUCKETS 6
+#define DNS_HISTORY_HOURS 24
+extern const double dns_latency_limits[DNS_LATENCY_BUCKETS - 1];
+extern const unsigned int dns_ttl_limits[DNS_TTL_BUCKETS - 1];
+
+struct dns_hour {
+	uint64_t hour, replies;
+	double total_ms;
+};
+
+struct dns_stats {
+	uint64_t sent, replies;
+	double last_at, last_success;
+	uint64_t slow;
+	double total_ms, max_ms, last_ms;
+	uint64_t servfail, refused, nxdomain, other_error, bogus, truncated;
+	uint64_t retries, connection_errors, consecutive, recoveries;
+	uint64_t refresh_sent, refresh_replies, refresh_positive, stale;
+	uint64_t refresh_zero, refresh_expired, refresh_errors, refresh_bogus, refresh_nxdomain;
+	uint64_t refresh_short, refresh_slow;
+	double refresh_ms;
+	uint64_t latency[DNS_LATENCY_BUCKETS], ttl[DNS_TTL_BUCKETS];
+	struct dns_hour history[DNS_HISTORY_HOURS];
+};
+
 typedef struct {
-	// Contains size_t and double fields -> size differs by architecture
-	// (64-bit: 64 bytes with 4 bytes internal padding before ippos; 32-bit:
-	// ~52 bytes, no padding). The whole struct fits in exactly one 64-byte
-	// cache line, so internal padding has no cache impact. Total size
-	// cannot be reduced below 64 bytes (struct alignment requires a
-	// multiple of 8).
 	unsigned char magic;
 	struct upstream_flags {
 		bool new:1;
@@ -84,6 +106,7 @@ typedef struct {
 	double rtime;
 	double rtuncertainty;
 	double lastQuery;
+	struct dns_stats stats;
 } upstreamsData;
 
 typedef struct {
