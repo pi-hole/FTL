@@ -837,17 +837,17 @@ void FTL_reload_all_domainlists(void)
 	counters->regex_change++;
 	read_regex_from_database();
 
-	// Check for inaccessible adlist URLs
-	check_inaccessible_adlists();
-
-	// Check for restored gravity database
-	check_restored_gravity();
+	struct gravity_warning *warnings = gravityDB_collect_warnings();
 
 	// Reset FTL's internal DNS cache storing whether a specific domain
 	// has already been validated for a specific user
 	FTL_reset_per_client_domain_data();
 
 	unlock_shm();
+
+	// Writing a warning to the message table may have to wait for another
+	// writer on pihole-FTL.db. DNS lookups can already use the new lists.
+	gravityDB_log_warnings(warnings);
 }
 
 const char *get_query_type_str(const enum query_type type, const queriesData *query, char buffer[20])

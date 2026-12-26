@@ -2441,3 +2441,29 @@ with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
   run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
   assert_output '1'
 }
+
+@test "A list reload records unavailable adlists and a restored gravity database together" {
+  # Use a private copy so the test cannot change the status of the fixture lists
+  gravity=/etc/pihole/reload-warnings.db
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".backup ${gravity}"
+  ./pihole-FTL sqlite3 "${gravity}" "INSERT INTO adlist(address,status,enabled) VALUES ('https://first.invalid',3,1),('https://second.invalid',4,1),('https://disabled.invalid',4,0); INSERT OR REPLACE INTO info(property,value) VALUES ('gravity_restored','failed');"
+  chown pihole:pihole "${gravity}"
+
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run su pihole -s /bin/sh -c "FTLCONF_files_gravity=${gravity} /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' /var/log/pihole/FTL.log 30 "${logsize_before}"
+  assert_success
+  logsize_reload=$(stat -c%s /var/log/pihole/FTL.log)
+  kill -SIGRTMIN "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for 'Gravity database restore failed' /var/log/pihole/FTL.log 10 "${logsize_reload}"
+  reloaded=$status
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_reload}"
+  assert_success
+
+  # Each warning appears once, including after a repeated reload
+  run ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db "SELECT message FROM message WHERE (type='LIST' AND message LIKE 'https://%.invalid') OR (type='GRAVITY_RESTORED' AND message='failed') ORDER BY message;"
+  assert_equal "${reloaded}" "0"
+  assert_output $'failed\nhttps://first.invalid\nhttps://second.invalid'
+}
