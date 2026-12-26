@@ -478,7 +478,7 @@ static bool validate_udp_ptr_response(uint8_t *buf, const size_t response_len,
 	return true;
 }
 
-// Set when a name came from an expired record in dnsmasq's cache, cleared by
+// Set when a reply came from an expired record in dnsmasq's cache, cleared by
 // the caller. Only used by the resolver thread
 static bool stale_reply = false;
 
@@ -724,7 +724,9 @@ static bool ngethostbyname(const int sock, const bool tcp,
 	bool have_name = false;
 	struct RES_RECORD answers[20] = { 0 };
 	const unsigned char *bufend = buf + (size_t)response_len;
-	for(uint16_t i = 0; i < min(ntohs(dns.ans_count), ArraySize(answers)); i++)
+	// Negative replies only have an SOA record, in the authority section
+	const unsigned int records = ntohs(dns.ans_count) + ntohs(dns.auth_count);
+	for(uint16_t i = 0; i < min(records, ArraySize(answers)); i++)
 	{
 		// Ensure the read pointer still points within the receive
 		// buffer before parsing the next answer's name
@@ -757,6 +759,11 @@ static bool ngethostbyname(const int sock, const bool tcp,
 		}
 		unsigned char *rdata = reader;
 		reader = reader + rdlen;
+
+		// Expired records are served with a TTL of zero and, unlike
+		// local ones, not as authoritative. Leave out addresses with
+		// several names, their order may change with every lookup
+		stale_reply = !dns.aa && records == 1 && answers[i].resource->ttl == 0;
 
 		// We only care about PTR answers and ignore all others
 		const uint16_t rtype = ntohs(answers[i].resource->type);
@@ -796,10 +803,6 @@ static bool ngethostbyname(const int sock, const bool tcp,
 			free(answers[i].name);
 			free(answers[i].rdata);
 			have_name = true;
-			// Expired records are served with a TTL of zero and, unlike
-			// local ones, not as authoritative. Leave out addresses with
-			// several names, their order may change with every lookup
-			stale_reply = !dns.aa && ntohs(dns.ans_count) == 1 && answers[i].resource->ttl == 0;
 			break;
 		}
 		else
@@ -1205,8 +1208,9 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	return RESOLVE_OK;
 }
 
-// Resolve client host names
-static void resolveClients(const bool onlynew, const bool force_refreshing)
+// Resolve client host names. Returns true if some of them came from expired
+// records and should be looked up once more
+static bool resolveClients(const bool onlynew, const bool force_refreshing)
 {
 	const double now = double_time();
 	// Lock counter access here, we use a copy in the following loop
@@ -1214,6 +1218,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 	const unsigned int clientscount = counters->clients;
 	unlock_shm();
 
+	bool recheck = false;
 	unsigned int skipped = 0;
 	for(unsigned int clientID = 0; clientID < clientscount; clientID++)
 	{
@@ -1342,7 +1347,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		if(res == RESOLVE_NO_SOCKET)
 		{
 			log_err("Unable to create DNS resolver socket, client host name resolution failed");
-			return;
+			return recheck;
 		}
 
 		lock_shm();
@@ -1371,12 +1376,16 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			continue;
 		}
 
+		// Mark entry as not new. If the refresh got an expired reply, dnsmasq
+		// is updating it right now: look once more in the next pass
+		client->flags.new = !onlynew && stale_reply;
+		if(client->flags.new)
+			recheck = true;
+
 		if(res != RESOLVE_OK)
 		{
-			// We could not resolve the hostname, so we keep the old one
-			// and mark the entry as not new - it will be retried later
-			client->flags.new = false;
-
+			// We could not resolve the hostname, so we keep the old
+			// one - it will be retried later
 			log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" could not be resolved, retrying later",
 			          getstr(ippos), getstr(oldnamepos));
 
@@ -1402,11 +1411,6 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			// get_client_groupids()).
 			client->flags.found_group = false;
 		}
-		// Mark entry as not new. If the refresh got an expired name, dnsmasq
-		// is updating it right now: look once more in the next pass
-		client->flags.new = !onlynew && stale_reply;
-		if(client->flags.new)
-			set_event(RESOLVE_NEW_HOSTNAMES);
 
 		log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" is new", getstr(ippos), getstr(newnamepos));
 
@@ -1415,6 +1419,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 	log_debug(DEBUG_RESOLVER, "%u / %u client host names resolved",
 	          clientscount - skipped, clientscount);
+	return recheck;
 }
 
 // Resolve upstream destination host names
@@ -1586,11 +1591,12 @@ void *DNSclient_thread(void *val)
 		}
 
 		// Process resolver related event queue elements
+		bool recheck = false;
 		if(get_and_clear_event(RERESOLVE_HOSTNAMES))
 		{
 			// Try to resolve all client host names
 			// (onlynew=false)
-			resolveClients(false, force_refreshing);
+			recheck = resolveClients(false, force_refreshing);
 
 			// Intermediate cancellation-point
 			if(killed)
@@ -1601,8 +1607,11 @@ void *DNSclient_thread(void *val)
 			resolveUpstreams(false);
 		}
 
-		// Idle for 1 sec
-		thread_sleepms(DNSclient, 1000);
+		// Idle for 1 sec, or longer to give a slow router the time to
+		// update expired names
+		if(recheck)
+			set_event(RESOLVE_NEW_HOSTNAMES);
+		thread_sleepms(DNSclient, recheck ? 5000 : 1000);
 	}
 
 	log_info("Terminating resolver thread");
