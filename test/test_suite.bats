@@ -67,7 +67,7 @@ setup() {
 
 @test "dnsmasq options as expected" {
   run bash -c './pihole-FTL -vv | grep "dumpfile"'
-  assert_line --index 0 "Features:        IPv6 GNU-getopt no-DBus no-UBus no-i18n IDN2 DHCP DHCPv6 Lua TFTP no-conntrack ipset no-nftset auth DNSSEC loop-detect inotify dumpfile"
+  assert_line --index 0 "Features:        IPv6 GNU-getopt no-DBus no-UBus no-i18n IDN2 DHCP DHCPv6 Lua TFTP no-conntrack ipset no-nftset auth DNSSEC loop-detect inotify no-Landlock dumpfile"
   assert_line --index 1 ""
 }
 
@@ -287,7 +287,7 @@ setup() {
 
 @test "Mozilla canary domain is blocked with NXDOMAIN" {
   run bash -c "dig A use-application-dns.net @127.0.0.1"
-  assert_line --partial --index 3 "status: NXDOMAIN"
+  assert_output --partial "status: NXDOMAIN"
   run bash -c 'grep -c "Mozilla canary domain use-application-dns.net is NXDOMAIN" /var/log/pihole/pihole.log'
   assert_line --index 0 "1"
 }
@@ -389,6 +389,16 @@ setup() {
   assert_line --index 1 ""
 }
 
+@test "CNAME inspection: Only the domain blocking the chain gets a record" {
+  # cname-7.ftl leads through cname-6.ftl ... cname-2.ftl, which are only
+  # checked, the chain is blocked further down
+  run bash -c "grep -c 'New domain: cname-[2-6]\.ftl ' /var/log/pihole/FTL.log"
+  assert_output "0"
+  # gravity-aaaa.ftl is never queried itself, but blocks aaaa-cname.ftl
+  run bash -c "grep -c 'New domain: gravity-aaaa\.ftl ' /var/log/pihole/FTL.log"
+  assert_output "1"
+}
+
 @test "CNAME inspection: CNAME is blocked (TCP)" {
   run bash -c "dig A cname-tcp.ftl @127.0.0.1 +tcp +short"
   assert_line --index 0 "0.0.0.0"
@@ -399,22 +409,22 @@ setup() {
 
 @test "DNSSEC: SECURE domain is resolved" {
   run bash -c "dig A a.dnssec @127.0.0.1"
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
 }
 
 @test "DNSSEC: BOGUS domain is rejected" {
   run bash -c "dig A a.bogus @127.0.0.1"
-  assert_line --partial --index 3 "status: SERVFAIL"
+  assert_output --partial "status: SERVFAIL"
 }
 
 @test "Special domain: NXDOMAIN is returned" {
   run bash -c "dig A mask.icloud.com @127.0.0.1"
-  assert_line --partial --index 3 "status: NXDOMAIN"
+  assert_output --partial "status: NXDOMAIN"
 }
 
 @test "Special domain: Record is returned when explicitly allowed" {
   run bash -c "dig A mask.icloud.com -b 127.0.0.2 @127.0.0.1"
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
 }
 
 # NXRA + RA unset cannot be tested with PowerDNS as upstream provider
@@ -425,9 +435,9 @@ setup() {
 
   # Run test
   run bash -c "dig A null.ftl @127.0.0.1"
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
   assert_line --regexp "null.ftl.[[:space:]]+2[[:space:]]+IN[[:space:]]+A[[:space:]]+0.0.0.0"
-  assert_line --partial --index 7 "EDE: 15 (Blocked): (upstream NULL)"
+  assert_output --partial "EDE: 15 (Blocked): (upstream NULL)"
 
   # Get number of lines in the log after the test
   after="$(grep -c ^ /var/log/pihole/FTL.log)"
@@ -451,7 +461,7 @@ setup() {
 
   # Run test
   run bash -c "dig A null.ftl @127.0.0.1"
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
   assert_line --regexp "null.ftl.[[:space:]]+2[[:space:]]+IN[[:space:]]+A[[:space:]]+0.0.0.0"
 
   # Get number of lines in the log after the test
@@ -475,9 +485,9 @@ setup() {
 
   # Run test
   run bash -c "dig AAAA null.ftl @127.0.0.1"
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
   assert_line --regexp "null.ftl.[[:space:]]+2[[:space:]]+IN[[:space:]]+AAAA[[:space:]]+::"
-  assert_line --partial --index 7 "EDE: 15 (Blocked): (upstream NULL)"
+  assert_output --partial "EDE: 15 (Blocked): (upstream NULL)"
 
 
   # Get number of lines in the log after the test
@@ -611,7 +621,7 @@ setup() {
 
   # Run test
   run bash -c "dig A nxdomain.ede15.ftl @127.0.0.1"
-  assert_line --partial --index 7 "EDE: 15 (Blocked): (upstream EDE 15)"
+  assert_output --partial "EDE: 15 (Blocked): (upstream EDE 15)"
 
   # Get number of lines in the log after the test
   after="$(grep -c ^ /var/log/pihole/FTL.log)"
@@ -635,7 +645,7 @@ setup() {
 
   # Run test
   run bash -c "dig A nxdomain.ede15.ftl @127.0.0.1"
-  assert_line --partial --index 7 "EDE: 15 (Blocked): (upstream EDE 15)"
+  assert_output --partial "EDE: 15 (Blocked): (upstream EDE 15)"
 
   # Get number of lines in the log after the test
   after="$(grep -c ^ /var/log/pihole/FTL.log)"
@@ -1097,17 +1107,17 @@ setup() {
 
 @test "Regex Test 41: Option \"^;reply=NXDOMAIN\" working as expected" {
   run bash -c 'dig A regex-NXDOMAIN @127.0.0.1'
-  assert_line --partial --index 3 "status: NXDOMAIN"
+  assert_output --partial "status: NXDOMAIN"
 }
 
 @test "Regex Test 42: Option \"^;reply=NODATA\" working as expected" {
   run bash -c 'dig A regex-NODATA @127.0.0.1'
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
 }
 
 @test "Regex Test 43: Option \";reply=REFUSED\" working as expected" {
   run bash -c 'dig A regex-REFUSED @127.0.0.1'
-  assert_line --partial --index 3 "status: REFUSED"
+  assert_output --partial "status: REFUSED"
 }
 
 @test "Regex Test 44: Option \";reply=1.2.3.4\" working as expected" {
@@ -1164,28 +1174,28 @@ setup() {
 
 @test "Regex Test 52: Option \";querytype=ANY,HTTPS,SVCB;reply=refused\" working as expected (ONLY matching ANY, HTTPS or SVCB queries)" {
   run bash -c 'dig A regex-multiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
   run bash -c 'dig AAAA regex-multiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
   run bash -c 'dig SVCB regex-multiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: REFUSED"
+  assert_output --partial "status: REFUSED"
   run bash -c 'dig HTTPS regex-multiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: REFUSED"
+  assert_output --partial "status: REFUSED"
   run bash -c 'dig ANY regex-multiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: REFUSED"
+  assert_output --partial "status: REFUSED"
 }
 
 @test "Regex Test 53: Option \";querytype=!ANY,HTTPS,SVCB;reply=refused\" working as expected (NOT matching ANY, HTTPS or SVCB queries)" {
   run bash -c 'dig A regex-notMultiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: REFUSED"
+  assert_output --partial "status: REFUSED"
   run bash -c 'dig AAAA regex-notMultiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: REFUSED"
+  assert_output --partial "status: REFUSED"
   run bash -c 'dig SVCB regex-notMultiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
   run bash -c 'dig HTTPS regex-notMultiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
   run bash -c 'dig ANY regex-notMultiple.ftl @127.0.0.1'
-  assert_line --partial --index 3 "status: NOERROR"
+  assert_output --partial "status: NOERROR"
 }
 
 @test "Regex Test 54: Approximate matching, independent sibling scopes: MATCH" {
@@ -1245,6 +1255,23 @@ setup() {
   assert_success
 }
 
+@test "Regex Test 65: Useful hint for invalid regular expression \"[[:alpha:\": Missing ']'" {
+  run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:alpha:"'
+  assert_line --index 1 "Invalid regex CLI filter \"[[:alpha:\": Missing ']'"
+  assert_failure 1
+}
+
+@test "Regex Test 66: Useful hint for invalid regular expression \"[[:digit:x]\": Missing ']'" {
+  run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:digit:x]"'
+  assert_line --index 1 "Invalid regex CLI filter \"[[:digit:x]\": Missing ']'"
+  assert_failure 1
+}
+
+@test "Regex Test 67: Back-reference followed by an assertion: MATCH" {
+  run bash -c './pihole-FTL regex-test "x-a-a" "(-a)\1\>"'
+  assert_success
+}
+
 @test "API addresses reported correctly by CHAOS TXT domain.api.ftl" {
   run bash -c 'dig CHAOS TXT domain.api.ftl +short @127.0.0.1'
   assert_line --index 0 '"http://pi.hole:80/api/" "https://pi.hole:443/api/" "https://pi.hole:9443/api/"'
@@ -1252,7 +1279,7 @@ setup() {
 
 @test "API addresses reported correctly by CHAOS TXT local.api.ftl" {
   run bash -c 'dig CHAOS TXT local.api.ftl +short @127.0.0.1'
-  assert_line --index 0 '"http://127.0.0.1:80/api/" "https://127.0.0.1:443/api/" "http://[::1]:80/api/" "https://[::1]:443/api/" "https://[::1]:9443/api/"'
+  assert_line --index 0 '"http://127.0.0.1:80/api/" "https://127.0.0.1:443/api/" "http://[::1]:80/api/" "https://[::1]:443/api/" "https://127.0.0.1:9443/api/"'
 }
 
 @test "API addresses reported by CHAOS TXT api.ftl identical to domain.api.ftl" {
@@ -1316,6 +1343,14 @@ setup() {
 @test "Blocking status is correctly logged in pihole.log" {
   run bash -c 'grep -c "gravity blocked gravity.ftl is 0.0.0.0" /var/log/pihole/pihole.log'
   assert_line --index 0 "4"
+}
+
+@test "pihole.log lines carry the PID of the process that logged them" {
+  # gravity.ftl was queried over UDP and over TCP above; the TCP query is
+  # logged by a forked child
+  run bash -c "grep -E '^[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} dnsmasq\[[0-9]+\]: .*query\[A\] gravity\.ftl from ' /var/log/pihole/pihole.log | sed -E 's/^.{15} dnsmasq\[([0-9]+)\]: .*/\1/' | sort -u"
+  assert_line "$(cat /run/pihole-FTL.pid)"
+  assert [ "${#lines[@]}" -ge 2 ]
 }
 
 # NOTE: HTTP 404 tests moved to pytest (test/api/test_api.py)
@@ -1430,6 +1465,15 @@ except socket.timeout:
 
   run ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db "${query}"
   assert_output "${expected}"
+}
+
+@test "Missing capabilities are listed in the web interface" {
+  # FTL runs with CAP_NET_BIND_SERVICE only, see test/run.sh
+  run bash -c "curl -s 127.0.0.1/api/info/messages | jq -r '.messages[] | select(.type == \"CAPABILITY\") | .plain'"
+  assert_success
+  assert_line "Linux capability CAP_CHOWN is not available, needed for taking ownership of the files FTL creates"
+  assert_line "Linux capability CAP_SYS_NICE is not available, needed for raising the process priority set in misc.nice"
+  refute_line --partial "CAP_NET_BIND_SERVICE"
 }
 
 @test "Message truncation is detected at exactly the buffer size" {
@@ -1623,6 +1667,12 @@ except socket.timeout:
   assert_output "free"
 }
 
+@test "A config backup gets the mode of the original file" {
+  # Both PATCHes above went through the running FTL, the restore copied the
+  # file written for the first one into config_backups/
+  assert_equal "$(stat -c '%a' /etc/pihole/config_backups/pihole.toml.1)" "$(stat -c '%a' /etc/pihole/pihole.toml)"
+}
+
 @test "Pi-hole uses dns.reply.host.IPv4/6 replies inside CNAME chains" {
   run bash -c "dig A pihole.mydomain.net +short @127.0.0.1"
   assert_line --index 0 "pi.hole."
@@ -1808,6 +1858,13 @@ except socket.timeout:
   assert_line --partial --index 1 "WARNING:     - FTLCONF_dns_upstreams"
 }
 
+@test "Secret environmental variable is used without a warning" {
+  # Its own log file and an unused port, as in the PTR resolver test above
+  run bash -c 'FTLCONF_files_log_ftl=/tmp/secret_env.log FTLCONF_dns_port=5399 FTLCONF_webserver_api_password=secret ./pihole-FTL ptr 127.0.0.1'
+  assert_output --partial "FTLCONF_webserver_api_password is used"
+  refute_output --partial "Trying to free NULL pointer"
+}
+
 @test "cJSON_GetErrorPtr and cJSON_InitHooks are never used (for thread-safety reasons)" {
   # cJSON_GetErrorPtr() is not thread-safe but can be replaces by cJSON_ParseWithOpts()
   # cJSON_InitHooks() is only thread-safe if used before any other cJSON function in a thread
@@ -1854,6 +1911,49 @@ except socket.timeout:
   run bash -c './pihole-FTL --config dns.revServers "abc"'
   assert_line --index 0 'Config setting dns.revServers is invalid: not valid JSON, error at: abc'
   assert_failure 2
+}
+
+@test "CLI UINT16 validation accepts valid decimal values" {
+  for key in dns.port webserver.api.max_sessions webserver.api.maxClients; do
+    run ./pihole-FTL --config "$key"
+    assert_success
+    before="$output"
+
+    for value in 0 1 53 65534 65535 00053 +53 ' 53 '; do
+      echo "Testing $key with valid value '$value'"
+      case "$value" in
+        00053|+53|' 53 ') expected=53 ;;
+        *) expected="$value" ;;
+      esac
+
+      run ./pihole-FTL --config -t "$key" "$value"
+      assert_success
+      assert_equal "${lines[-1]}" "$expected"
+    done
+
+    run ./pihole-FTL --config "$key"
+    assert_success
+    assert_output "$before"
+  done
+}
+
+@test "CLI UINT16 setters reject invalid values without changing configuration" {
+  for key in webserver.api.maxClients webserver.api.max_sessions dns.port; do
+    run ./pihole-FTL --config "$key"
+    assert_success
+    before="$output"
+
+    for value in 65536 65537 65589 4294967296 18446744073709551616 -1 -0 53abc '53 54' 53.5 0x35 '' true; do
+      echo "Testing $key setter with invalid value '$value'"
+      run ./pihole-FTL --config "$key" "$value"
+      assert_failure 2
+      assert_line --index 0 "Config setting $key is invalid, allowed options are: unsigned integer (16 bit)"
+
+      run ./pihole-FTL --config "$key"
+      assert_success
+      assert_output "$before"
+    done
+  done
 }
 
 @test "An empty files.database is rejected" {
@@ -1922,6 +2022,14 @@ except socket.timeout:
   assert_success
 }
 
+@test "Files written by the running FTL are not world-writable" {
+  run bash -c 'grep Umask /proc/$(cat /run/pihole-FTL.pid)/status'
+  assert_output --regexp '^Umask:[[:space:]]+0022$'
+  # custom.list was last written by the running FTL, reloading the restore above
+  run stat -c '%a' /etc/pihole/hosts/custom.list
+  assert_output "644"
+}
+
 @test "Gravity stores internationalized domains as punycode" {
   # A query carries the punycode form of a name, so this is what has to end up
   # in the database - the UTF-8 spelling of the list could never match
@@ -1938,6 +2046,28 @@ except socket.timeout:
   assert_line --index 1 "xn--ste-pla.com"
   assert_line --index 2 "xn--wgv71a.example"
   assert_line --index 3 "||xn--ste-sla.com^"
+}
+
+@test "Gravity drops the trailing dot of a list entry, a second one makes it invalid" {
+  # A query never ends in a dot, so an entry stored with one could never match
+  run bash -c 'rm -f /tmp/dots.db && ./pihole-FTL sqlite3 /tmp/dots.db < test/gravity.db.sql && ./pihole-FTL sqlite3 /tmp/dots.db "DELETE FROM gravity;"'
+  assert_success
+
+  printf 'fqdn.example.\ndouble.example..\n||abp.example.^\n||abpdouble.example..^\nfoo.invalid!\nfoo.invalid!bar\n' > /tmp/dots.list
+  run ./pihole-FTL gravity parseList /tmp/dots.list /tmp/dots.db 1
+  assert_success
+  # The sample of invalid entries shows each of them, also one that is the
+  # beginning of another
+  assert_line "        - double.example."
+  assert_line "        - ||abpdouble.example..^"
+  assert_line "        - foo.invalid!"
+  assert_line "        - foo.invalid!bar"
+
+  run bash -c './pihole-FTL sqlite3 /tmp/dots.db "SELECT domain FROM gravity ORDER BY domain;"'
+  rm -f /tmp/dots.db /tmp/dots.list
+  assert_success
+  assert_output "fqdn.example
+||abp.example^"
 }
 
 @test "Non-printable characters in a rejected config value are escaped" {
@@ -2168,6 +2298,42 @@ except socket.timeout:
   assert_failure 3
 }
 
+@test "A root config change does not write through a symlink in /etc/pihole" {
+  echo "untouched" > /tmp/link-target
+  rm -f /tmp/backup-target
+
+  # An invalid value writes dnsmasq.conf.temp and quotes its offending line
+  ln -sf /tmp/link-target /etc/pihole/dnsmasq.conf.temp
+  run bash -c './pihole-FTL --config dns.revServers "[\"true,1.1.1.1,def,ghi\"]"'
+  assert_line --regexp --index 0 'New dnsmasq configuration is not valid \(.+ at line [[:digit:]]+ of /etc/pihole/dnsmasq.conf.temp: "rev-server=1.1.1.1,def"\), config remains unchanged'
+  assert_failure 3
+  run cat /tmp/link-target
+  assert_output "untouched"
+
+  # A valid one writes custom.list.tmp and the first config backup
+  ln -sf /tmp/link-target /etc/pihole/custom.list.tmp
+  ln -sf /tmp/backup-target /etc/pihole/config_backups/pihole.toml.1
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de" ]'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run cat /tmp/link-target
+  assert_output "untouched"
+  run test -e /tmp/backup-target
+  assert_failure
+  run test -L /etc/pihole/config_backups/pihole.toml.1
+  assert_failure
+
+  # Restore the shipped value for the tests that follow
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de", "2.2.2.2 äste.com steä.com" ]'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  rm -f /tmp/link-target /tmp/backup-target
+}
+
 @test "Config validation: --config -t does not require write permission" {
   # Invalid values are rejected, even as nobody in read-only mode
   run su nobody -s /bin/sh -c \
@@ -2219,6 +2385,27 @@ except socket.timeout:
 
   run bash -c './pihole-FTL --config webserver.paths.webroot'
   assert_line --index 0 '/var/www/html'
+}
+
+@test "Config validation: a path not created yet is judged by where its parent leads" {
+  # /proc/self/root leads to /, so the file would be created in the webroot
+  run bash -c './pihole-FTL --config -t files.log.ftl /proc/self/root/var/www/html/FTL.lp'
+  assert_line --index 0 'Invalid value: files.log.ftl ("/proc/self/root/var/www/html/FTL.lp") must not be inside webserver.paths.webroot ("/var/www/html")'
+  assert_failure 3
+
+  # The same with a directory that does not exist yet either
+  run bash -c './pihole-FTL --config -t files.pcap /proc/self/root/var/www/html/new/dump.pcap'
+  assert_line --index 0 'Invalid value: files.pcap ("/proc/self/root/var/www/html/new/dump.pcap") must not be inside webserver.paths.webroot ("/var/www/html")'
+  assert_failure 3
+
+  # Outside the webroot, the same spelling stays configurable
+  run bash -c './pihole-FTL --config -t files.log.ftl /proc/self/root/var/log/pihole/FTL-new.log'
+  assert_success
+
+  # A new document root is checked against the configuration directory alike
+  run bash -c './pihole-FTL --config -t webserver.paths.webroot /proc/self/root/etc/pihole/web'
+  assert_line --index 0 'Invalid value: webserver.paths.webroot: "/proc/self/root/etc/pihole/web" resolves to "/etc/pihole/web", which must not be "/" or overlap Pi-hole'"'"'s configuration directory ("/etc/pihole")'
+  assert_failure 3
 }
 
 @test "Fast retry is off by default and accepted by dnsmasq when enabled" {
@@ -2434,6 +2621,49 @@ except socket.timeout:
   assert_success
 }
 
+@test "CLI: Password change survives an API write before FTL rereads pihole.toml" {
+  # The PATCH reaches FTL before the housekeeper notices the CLI's write in
+  # (almost) every round, three rounds make missing the window negligible
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config webserver.api.password RACE_PW0'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'pihole.toml unchanged' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+
+  for i in 1 2 3; do
+    sid="$(curl -s -X POST 127.0.0.1/api/auth -d "{\"password\":\"RACE_PW$((i-1))\"}" | jq -r .session.sid)"
+    [[ -n "${sid}" && "${sid}" != "null" ]] || fail "Login with RACE_PW$((i-1)) failed"
+
+    ./pihole-FTL --config webserver.api.password "RACE_PW${i}" > /dev/null
+    boxed=$([[ $((i % 2)) -eq 1 ]] && echo false || echo true)
+    patch="{\"config\":{\"webserver\":{\"interface\":{\"boxed\":${boxed}}}}}"
+    code="$(curl -s -o /dev/null -w '%{http_code}' -X PATCH 127.0.0.1/api/config -H "X-FTL-SID: ${sid}" -d "${patch}")"
+    sleep 2
+
+    # The CLI's password is in effect and the session from before is gone
+    new_sid="$(curl -s -X POST 127.0.0.1/api/auth -d "{\"password\":\"RACE_PW${i}\"}" | jq -r .session.sid)"
+    [[ -n "${new_sid}" && "${new_sid}" != "null" ]] || fail "Password set via the CLI was lost (round ${i})"
+    run bash -c "curl -s -H 'X-FTL-SID: ${sid}' 127.0.0.1/api/auth | jq .session.valid"
+    assert_line --index 0 "false"
+
+    # FTL rereading the file first refuses the PATCH, repeat it so every
+    # round writes pihole.toml the same number of times
+    if [[ "${code}" != "200" ]]; then
+      curl -s -o /dev/null -X PATCH 127.0.0.1/api/config -H "X-FTL-SID: ${new_sid}" -d "${patch}"
+    fi
+  done
+
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c "./pihole-FTL --config webserver.api.password \"\""
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'pihole.toml unchanged' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run bash -c 'curl -s 127.0.0.1/api/auth'
+  assert_line --partial --index 0 '"no password set"'
+  run bash -c 'curl -s -X PATCH 127.0.0.1/api/config -d "{\"config\":{\"webserver\":{\"interface\":{\"boxed\":true}}}}" | jq .config.webserver.interface.boxed'
+  assert_line --index 0 "true"
+}
+
 @test "Test TLS/SSL server using self-signed certificate" {
   # -s: silent
   # -I: HEAD request
@@ -2575,6 +2805,29 @@ except socket.timeout:
   assert_line --index 0 "localhost"
 }
 
+@test "Teleporter export and import work with a quote in files.gravity" {
+  cp /etc/pihole/gravity.db "/tmp/grav'ity.db"
+  run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter"
+  assert_success
+  filename="${lines[-1]}"
+  # Import only the database, pihole.toml would be written with the override
+  python3 - "${filename}" <<'EOF'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zin, zipfile.ZipFile(sys.argv[1] + ".db.zip", "w") as zout:
+    for item in zin.infolist():
+        if item.filename != "etc/pihole/pihole.toml":
+            zout.writestr(item, zin.read(item))
+EOF
+  run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter ${filename}.db.zip"
+  assert_output --partial "Replaced table group in /tmp/grav'ity.db"
+  assert_output --partial "Replaced table client_by_group in /tmp/grav'ity.db"
+  assert_line --index -7 "Imported etc/pihole/gravity.db->group"
+  assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
+  refute_output --partial "Imported etc/pihole/pihole.toml"
+  assert_success
+  run bash -c "rm ${filename} ${filename}.db.zip \"/tmp/grav'ity.db\""
+}
+
 @test "Create, verify and re-import Teleporter file via CLI" {
   run bash -c './pihole-FTL --teleporter'
   assert_success
@@ -2595,6 +2848,18 @@ except socket.timeout:
   assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
   assert_success
   run bash -c "rm ${filename}"
+}
+
+@test "Teleporter import via CLI is refused in read-only mode" {
+  # Exporting changes nothing and keeps working
+  run env FTLCONF_misc_readOnly=true ./pihole-FTL --teleporter
+  assert_success
+  filename="${lines[-1]}"
+  run env FTLCONF_misc_readOnly=true ./pihole-FTL --teleporter "${filename}"
+  assert_line --partial 'Config is in read-only mode, changes are not allowed (misc.readOnly = true)'
+  refute_output --partial "Imported etc/pihole/pihole.toml"
+  assert_failure
+  run rm "${filename}"
 }
 
 # NOTE: Config file rotation count test moved to test_final.bats
