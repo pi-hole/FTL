@@ -2314,60 +2314,6 @@ void http_terminate(void)
 }
 
 #ifdef HAVE_TLS
-static bool restart_terminator(void)
-{
-	if(backend_port <= 0 || n_tls_listeners == 0)
-		return false;
-
-	terminator_stop();
-	terminator_bound = false;
-	for(unsigned i = 0; i < n_tls_listeners; i++)
-		tls_listeners[i].bound = false;
-
-	char *cert = tls_cert_path();
-	const bool started = cert != NULL && terminator_start(tls_listeners, n_tls_listeners, backend_port, cert);
-	free(cert);
-
-	if(!started)
-	{
-		bool mandatory = false;
-		for(unsigned i = 0; i < n_tls_listeners; i++)
-			mandatory |= !tls_listeners[i].optional;
-		if(mandatory)
-			log_err("Failed to restart the TLS terminator on port %d", terminator_port);
-		else
-			log_info("None of the optional TLS ports could be bound, TLS is not available");
-		// Total start failure: nothing is running, so retry on the next check.
-		get_server_ports();
-		return false;
-	}
-
-	// Advertise the first TLS port that actually came up
-	for(unsigned i = 0; i < n_tls_listeners; i++)
-	{
-		if(!tls_listeners[i].bound)
-			continue;
-		tls_primary = i;
-		terminator_port = tls_listeners[i].port;
-		strncpy(terminator_addr, tls_listeners[i].addr, sizeof(terminator_addr) - 1);
-		terminator_addr[sizeof(terminator_addr) - 1] = '\0';
-		terminator_bound = true;
-		break;
-	}
-
-	// Only now does the port table reflect what the terminator really serves
-	get_server_ports();
-
-	// A mandatory bind/load failure is retried on the next check.
-	if(terminator_bound)
-		return true;
-	if(n_tls_listeners == 0)
-		return false;
-	for(unsigned i = 0; i < n_tls_listeners; i++)
-		if(!tls_listeners[i].optional)
-			return false;
-	return true;
-}
 #endif /* HAVE_TLS */
 
 /**
@@ -2423,13 +2369,10 @@ static bool tls_cert_in_use(const char *cert)
 	       ((config.dns.dot.v.b || config.dns.doq.v.b) && file_readable(cert));
 }
 
-static void cert_remember(struct stat *base, bool *known, const struct stat *st, const time_t now)
+static void cert_remember(struct stat *base, bool *known, const struct stat *st)
 {
 	*base = *st;
 	*known = true;
-	// A fresh mtime is not yet trustworthy as a skip gate
-	if(st->st_mtim.tv_sec >= now - 2)
-		base->st_size = -1;
 }
 
 void *webserver_thread(void *val)
@@ -2448,17 +2391,19 @@ void *webserver_thread(void *val)
 	{
 		struct stat cert_st = { 0 };
 		if(stat(cert_init, &cert_st) == 0)
-			cert_remember(&cert_base, &cert_base_known, &cert_st, time(NULL));
+			cert_remember(&cert_base, &cert_base_known, &cert_st);
 		free(cert_init);
 	}
 
 	// Initial delay until we check the certificate for the first time
 	thread_sleepms(WEBSERVER, 2000);
 
-	time_t last_expiry_action = 0;
+	time_t last_expiry_check = 0;
 	while(!killed)
 	{
-		// Check if the certificate is about to expire soon
+		// Check if the certificate changed on disk (e.g. renewed by certbot).
+		// DoT and DoQ watch the file themselves; the web terminator needs a
+		// reload to pick up the new certificate.
 		char *cert = tls_cert_path();
 		struct stat cert_st = { 0 };
 		const time_t now = time(NULL);
@@ -2466,101 +2411,86 @@ void *webserver_thread(void *val)
 		bool replaced = false;
 		bool stamp_changed = false;
 		if(cert_exists && !cert_base_known)
-			cert_remember(&cert_base, &cert_base_known, &cert_st, now);
+			cert_remember(&cert_base, &cert_base_known, &cert_st);
 		else if(cert_exists)
 		{
 			replaced = cert_st.st_dev != cert_base.st_dev || cert_st.st_ino != cert_base.st_ino;
-			if(cert_base.st_size == -1)
-			{
-				if(!replaced && cert_st.st_mtim.tv_sec < now - 2)
-					cert_remember(&cert_base, &cert_base_known, &cert_st, now);
-			}
-			else
-				stamp_changed = cert_st.st_size != cert_base.st_size ||
-				                cert_st.st_mtim.tv_sec != cert_base.st_mtim.tv_sec ||
-				                cert_st.st_mtim.tv_nsec != cert_base.st_mtim.tv_nsec;
+			stamp_changed = cert_st.st_size != cert_base.st_size ||
+			                cert_st.st_mtim.tv_sec != cert_base.st_mtim.tv_sec ||
+			                cert_st.st_mtim.tv_nsec != cert_base.st_mtim.tv_nsec;
 		}
-		const bool cert_changed = cert_exists && (replaced || stamp_changed);
-		const enum cert_check status = !tls_cert_in_use(cert) ?
-			CERT_NOT_IN_USE :
-			cert_currently_valid(cert, 2);
+		const bool cert_changed = cert_exists && cert_base_known && (replaced || stamp_changed);
 
-		bool restarted = false;
-		bool restarted_for_change = false;
-		bool restart_failed = false;
-		if(status == CERT_EXPIRES_SOON &&
-		   config.webserver.tls.validity.v.ui > 0 &&
-		   (last_expiry_action == 0 || now - last_expiry_action >= 24 * 3600))
+		if(cert_changed && terminator_port > 0)
 		{
-			last_expiry_action = now;
-			if(is_pihole_certificate(cert))
-			{
-				log_web(LOG_INFO, "TLS certificate at %s is about to expire soon, generating new one",
-				         cert);
-				if(generate_certificate(cert, false,
-				             config.webserver.domain.v.s,
-				             config.webserver.tls.validity.v.ui))
-				{
-					// Only the terminator needs a restart to serve the new
-					// certificate, DoT and DoQ reload the file on their own
-					if(terminator_port > 0)
-					{
-						log_web(LOG_INFO, "Restarting TLS terminator");
-						restarted = true;
-						restart_failed = !restart_terminator();
-					}
+			log_web(LOG_INFO, "TLS certificate %s changed on disk, reloading TLS terminator",
+			         cert);
+			if(terminator_reload_cert(cert))
+				log_web(LOG_INFO, "Reloaded TLS certificate");
+			else
+				log_err("Failed to reload TLS certificate %s, keeping the existing one",
+				        cert);
+			// Remember the stamp even on failure so we retry only when the
+			// file changes again.
+			cert_remember(&cert_base, &cert_base_known, &cert_st);
+		}
 
-					log_web(LOG_INFO, "Done. The new certificate is valid for %u days",
-					         config.webserver.tls.validity.v.ui);
+		// Expiry check is expensive/noisy (reads and parses the cert), so run
+		// it on the daily schedule only. File change detection above runs every
+		// minute.
+		if(last_expiry_check == 0 || now - last_expiry_check >= 24 * 3600)
+		{
+			last_expiry_check = now;
+			const enum cert_check status = !tls_cert_in_use(cert) ?
+				CERT_NOT_IN_USE :
+				cert_currently_valid(cert, 2);
+
+			if(status == CERT_EXPIRES_SOON &&
+			   config.webserver.tls.validity.v.ui > 0)
+			{
+				if(is_pihole_certificate(cert))
+				{
+					log_web(LOG_INFO, "TLS certificate at %s is about to expire soon, generating new one",
+					         cert);
+					if(generate_certificate(cert, false,
+					             config.webserver.domain.v.s,
+					             config.webserver.tls.validity.v.ui))
+					{
+						// Only the terminator needs a reload to serve the new
+						// certificate, DoT and DoQ reload the file on their own
+						if(terminator_port > 0)
+						{
+							log_web(LOG_INFO, "Reloading TLS certificate");
+							if(!terminator_reload_cert(cert))
+								log_err("Failed to reload renewed TLS certificate %s, keeping the existing one",
+								        cert);
+						}
+
+						log_web(LOG_INFO, "Done. The new certificate is valid for %u days",
+						         config.webserver.tls.validity.v.ui);
+
+						// Remember the generated file so change detection does
+						// not reload it again on the next iteration.
+						struct stat cert_st_after = { 0 };
+						if(stat(cert, &cert_st_after) == 0)
+							cert_remember(&cert_base, &cert_base_known, &cert_st_after);
+					}
+					else
+					{
+						// Certificate generation failed. Thanks to the atomic
+						// write in write_to_file() the existing certificate file
+						// is untouched, so keep serving with it instead of
+						// restarting into a broken/missing certificate.
+						log_err("Failed to renew TLS certificate at %s, keeping the existing one",
+						        cert);
+					}
 				}
 				else
 				{
-					// Certificate generation failed. Thanks to the atomic
-					// write in write_to_file() the existing certificate file
-					// is untouched, so keep serving with it instead of
-					// restarting into a broken/missing certificate.
-					log_err("Failed to renew TLS certificate at %s, keeping the existing one",
+					log_err("TLS certificate at %s is about to expire soon, but it is not a Pi-hole certificate. Please renew it manually!",
 					        cert);
 				}
 			}
-			else
-			{
-				log_err("TLS certificate at %s is about to expire soon, but it is not a Pi-hole certificate. Please renew it manually!",
-				        cert);
-			}
-		}
-
-		// Reload certificate when the file changed on disk (e.g. renewed by
-		// certbot). DoT and DoQ watch the file mtime themselves; the web
-		// terminator needs a restart to pick up the new certificate.
-		if(!restarted && cert_changed && terminator_port > 0)
-		{
-			log_web(LOG_INFO, "TLS certificate %s changed on disk, restarting TLS terminator to reload it",
-			         cert);
-			restarted = true;
-			restarted_for_change = true;
-			restart_failed = !restart_terminator();
-		}
-
-		// Remember the file the terminator is now serving. If a restart was
-		// attempted but did not succeed, keep the old identity so the next
-		// check retries.
-		if(cert != NULL && !(restarted && restart_failed))
-		{
-			if(restarted && !restarted_for_change)
-			{
-				struct stat cert_st_after = { 0 };
-				if(stat(cert, &cert_st_after) == 0)
-					cert_remember(&cert_base, &cert_base_known, &cert_st_after, now);
-			}
-			else if(restarted && restarted_for_change)
-			{
-				// Record the file we loaded, not one replaced during the
-				// restart window (the next check will catch that one).
-				cert_remember(&cert_base, &cert_base_known, &cert_st, now);
-			}
-			else if(cert_exists)
-				cert_remember(&cert_base, &cert_base_known, &cert_st, now);
 		}
 
 		if(cert != NULL)
