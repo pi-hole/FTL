@@ -955,6 +955,81 @@ class TestStatsTopClients:
 
 class TestStatsUpstreams:
 
+    def test_dns_impact(self, api_session):
+        url = f"{FTL_URL}/api/stats/dns/impact"
+        end = int(time.time()) - 1
+        data = _j(api_session.get(url, params={"until": end}, timeout=5))
+        assert (data["from"], data["until"]) == (end - 3600, end)
+        assert _j(api_session.get(url, timeout=5))["from"] >= end - 3600
+        bounds = {"from": end - 3600, "until": end}
+        rows = _j(api_session.get(f"{FTL_URL}/api/queries",
+                  params={**bounds, "length": 1000}, timeout=5))["queries"]
+        assert data["records"] == len(rows) > 0
+        eligible = [q for q in rows if q["type"] in ("A", "AAAA", "HTTPS")
+                    and q["status"] in ("FORWARDED", "CACHE", "CACHE_STALE")
+                    and q["client"]["ip"] not in ("::", "::1", "0.0.0.0")
+                    and not q["client"]["ip"].startswith("127.")]
+        measured = [q for q in eligible if q["reply"]["time"] > 0
+                    and q["reply"]["type"] not in ("UNKNOWN", "NONE")]
+        times = sorted(q["reply"]["time"] for q in measured)
+        assert data["count"] == len(times)
+        assert data["slow"] == sum(t > .1 for t in times)
+        assert data["cached"] == sum(q["status"] != "FORWARDED" for q in measured)
+        assert data["optimized"] == sum(q["status"] == "CACHE_STALE" for q in measured)
+        assert data["failed"] == sum(q["dnssec"] == "BOGUS" or q["reply"]["type"]
+                                     in ("REFUSED", "SERVFAIL") for q in eligible)
+        assert data["pending"] == sum(q["reply"]["type"] in ("UNKNOWN", "NONE") for q in eligible)
+        if times:
+            assert data["p95"] == pytest.approx(times[-1 - len(times) // 20] * 1000)
+        else:
+            assert data["p95"] is None
+        assert "clients" not in data
+        grouped = _j(api_session.get(url, params={**bounds, "clients": "true"}, timeout=5))
+        for key in ("count", "cached", "slow", "pending", "failed", "blocked"):
+            assert sum(c[key] for c in grouped["clients"]) == data[key]
+        for field, cached in [("cached_p95", True), ("forwarded_p95", False)]:
+            subset = sorted(q["reply"]["time"] for q in measured
+                            if (q["status"] != "FORWARDED") == cached)
+            if subset:
+                assert data[field] == pytest.approx(subset[-1 - len(subset) // 20] * 1000)
+            else:
+                assert data[field] is None
+        client, domain = rows[0]["client"]["ip"], rows[0]["domain"]
+        filtered = _j(api_session.get(url, params={**bounds, "client_ip": client,
+                      "domain": domain}, timeout=5))
+        assert filtered["records"] == sum(q["client"]["ip"] == client
+                                          and q["domain"] == domain for q in rows)
+        for invalid in [{"domain": "*"}, {"domain": "x"*254}, {"client_ip": "not-an-address"},
+                        {"clients": "maybe"}]:
+            assert api_session.get(url, params=invalid, timeout=5).status_code == 400
+        for start in [end, end + 1, end - 86401, "1.5", "bad"]:
+            assert api_session.get(url, params={"from": start, "until": end},
+                                   timeout=5).status_code == 400
+
+    def test_dns_statistics(self, api_session):
+        data = _j(api_session.get(f"{FTL_URL}/api/stats/dns", timeout=5))
+        assert data["uptime"] > 0
+        assert 0 <= data["recent"]["optimized"] <= data["recent"]["cached"]
+        assert data["recent"]["forwarded"] > 0
+        assert data["resolver"]["optimizer"] == 3600
+        assert data["resolver"]["cache_size"] > 0
+        assert data["upstreams"]
+        assert sum(sum(row["ttl"]) for row in data["upstreams"]) > 0
+        for row in data["upstreams"]:
+            assert len(row["latency"]) == len(data["latency_limits"]) + 1
+            assert len(row["ttl"]) == len(data["ttl_limits"]) + 1
+            assert sum(row["latency"]) == row["replies"]
+            assert sum(row["ttl"]) <= row["replies"]
+            outcomes = ("positive", "zero", "expired", "nxdomain", "errors", "bogus")
+            assert sum(row["refresh_" + k] for k in outcomes) <= row["refresh_replies"] <= row["replies"]
+            assert row["refresh_short"] <= row["refresh_positive"]
+            assert row["refresh_slow"] <= row["slow"]
+            assert row["refresh_ms"] <= row["total_ms"]
+            assert row["slow"] == sum(row["latency"][data["latency_limits"].index(100) + 1:])
+            assert sum(h["replies"] for h in row["history"]) == row["replies"]
+            assert 0 <= row["last_success"] <= row["last_at"] <= data["now"]
+        assert any(row["last_at"] % 1 for row in data["upstreams"])
+
     def test_upstreams(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/upstreams", timeout=5), dump="upstreams")
         upstreams = data["upstreams"]

@@ -1,6 +1,95 @@
 openapi: 3.0.2
 components:
   paths:
+    dns_impact:
+      get:
+        summary: Measure client DNS performance over a rolling interval
+        tags:
+          - Metrics
+        operationId: "get_metrics_dns_impact"
+        description: |
+          Analyze all retained Query Log entries from remote clients with A,
+          AAAA or HTTPS questions answered from cache or forwarded. Uses the
+          same privacy masking and exclusions as the recent Query Log.
+          Defaults to the preceding 3600 seconds. The maximum span is 86400
+          seconds. The end must not be in the future. No individual queries
+          are returned. Client summaries require an explicit request.
+        parameters:
+          - name: client_ip
+            in: query
+            required: false
+            description: Exact client address as displayed in the Query Log
+            schema: {type: string}
+          - name: domain
+            in: query
+            required: false
+            description: Exact name as displayed in the Query Log without a trailing dot
+            schema: {type: string, maxLength: 253}
+          - name: clients
+            in: query
+            required: false
+            description: Include per-client totals and the busiest 60 seconds with slow replies for at least three distinct names
+            schema: {type: boolean, default: false}
+          - name: from
+            in: query
+            required: false
+            description: Inclusive Unix second, defaults to one hour before until
+            schema: {type: integer, minimum: 0}
+          - name: until
+            in: query
+            required: false
+            description: Exclusive Unix second, defaults to the current second
+            schema: {type: integer, minimum: 1}
+        responses:
+          '200':
+            description: OK
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'stats.yaml#/components/schemas/dns_impact'
+                    - $ref: 'common.yaml#/components/schemas/took'
+          '400':
+            description: Invalid measurement period
+          '401':
+            description: Unauthorized
+          '503':
+            description: Query Log import in progress
+
+    dns:
+      get:
+        summary: Get DNS performance statistics
+        tags:
+          - Metrics
+        operationId: "get_metrics_dns"
+        description: |
+          Passive counters since FTL started, except for recent query statuses
+          and cache insertion and eviction counts that reset on cache reload. Each upstream row covers tracked
+          forwards, excluding internal validation fetches. Several sends may
+          produce one selected reply. Missing replies do not imply timeouts.
+          Timing starts at the first forward to any server for a log ID and
+          includes local validation through reply processing. A bounded tracker
+          drops overwritten samples. Encrypted pools count all exchanges
+          independently, including validation fetches and unselected replies.
+          No historical data is imported from the query database.
+        responses:
+          '200':
+            description: OK
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'stats.yaml#/components/schemas/dns'
+                    - $ref: 'common.yaml#/components/schemas/took'
+          '401':
+            description: Unauthorized
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'common.yaml#/components/errors/unauthorized'
+                    - $ref: 'common.yaml#/components/schemas/took'
+
     summary:
       get:
         summary: Get overview of Pi-hole activity
@@ -308,6 +397,157 @@ components:
                     - $ref: 'common.yaml#/components/schemas/took'
 
   schemas:
+    dns_impact:
+      type: object
+      properties:
+        from: {type: integer, description: Inclusive Unix second}
+        until: {type: integer, description: Exclusive Unix second}
+        records: {type: integer, description: Query Log entries scanned after exclusions}
+        partial: {type: boolean, description: History or privacy settings may prevent full coverage}
+        count: {type: integer, description: Eligible lookups with a measured reply}
+        slow: {type: integer, description: Measured replies over 100 milliseconds}
+        cached: {type: integer, description: Measured replies served from cache}
+        optimized: {type: integer, description: Cached replies served by the cache optimizer}
+        failed: {type: integer, description: Eligible SERVFAIL or REFUSED replies or DNSSEC failures counted once}
+        pending: {type: integer, description: Eligible lookups without a recorded reply}
+        blocked: {type: integer, description: Blocked remote A or AAAA or HTTPS questions excluded from timings}
+        negative: {type: integer, description: Eligible NXDOMAIN replies}
+        addresses: {type: integer, description: Eligible A or AAAA replies recorded as IP}
+        cached_slow: {type: integer, description: Cached replies over 100 milliseconds}
+        cached_p95: {type: number, nullable: true, description: Cache 95th percentile in milliseconds}
+        forwarded_p95: {type: number, nullable: true, description: Forwarded 95th percentile in milliseconds}
+        clients:
+          type: array
+          items:
+            type: object
+            properties:
+              ip: {type: string}
+              name: {type: string}
+              count: {type: integer}
+              cached: {type: integer}
+              slow: {type: integer}
+              failed: {type: integer}
+              pending: {type: integer}
+              blocked: {type: integer}
+              burst: {type: integer, description: Slow lookups in the busiest qualifying rolling minute or zero}
+              names: {type: integer, description: Distinct visible names with slow lookups in that minute}
+              start: {type: number, description: Timestamp of the first slow lookup in that minute or zero}
+        p95: {type: number, nullable: true, description: Nearest-rank 95th percentile in milliseconds or null if no timings}
+
+    dns:
+      type: object
+      properties:
+        now: {type: number, description: Snapshot time in fractional Unix seconds}
+        uptime: {type: number, description: FTL uptime in seconds}
+        all_servers: {type: boolean, description: Parallel forwarding enabled}
+        latency_limits:
+          type: array
+          description: Inclusive upper bounds in milliseconds followed by an implicit overflow bucket
+          items: {type: number}
+        ttl_limits:
+          type: array
+          description: Inclusive upper bounds in seconds followed by an implicit overflow bucket
+          items: {type: integer}
+        recent:
+          type: object
+          description: In-memory query statuses including imported history. Other statuses are excluded.
+          properties:
+            cached: {type: integer, description: Queries classified as cached including optimizer answers}
+            optimized: {type: integer, description: Subset of cached queries answered by the cache optimizer}
+            forwarded: {type: integer, description: Forwarded and retried queries}
+            window: {type: integer, description: Configured maximum history in seconds}
+        resolver:
+          type: object
+          description: Resolver-wide dnsmasq counters including background work
+          properties:
+            cache_size: {type: integer, description: Effective cache capacity in entries}
+            optimizer: {type: integer, description: Effective optimizer window in seconds. Negative disables it and zero means unlimited.}
+            forwarded: {type: integer}
+            local: {type: integer, description: Includes cached and locally configured answers}
+            stale: {type: integer, description: Answers served from expired cache entries}
+            unanswered: {type: integer}
+            inserted: {type: integer}
+            evicted: {type: integer, description: Entries removed before expiry}
+        upstreams:
+          type: array
+          items:
+            type: object
+            properties:
+              endpoint: {type: string, description: Server address or encrypted URI without path and query}
+              port: {type: integer}
+              sent: {type: integer, description: Forward events including retries and parallel sends}
+              replies: {type: integer, description: Selected replies with matched timing samples}
+              last_at: {type: number, description: Fractional Unix timestamp of last sample or zero}
+              last_success: {type: number, description: Fractional Unix timestamp of last complete NOERROR or NXDOMAIN or zero}
+              slow: {type: integer, description: Samples over 100 milliseconds}
+              total_ms: {type: number}
+              max_ms: {type: number}
+              last_ms: {type: number}
+              servfail: {type: integer}
+              refused: {type: integer}
+              nxdomain: {type: integer}
+              other_error: {type: integer, description: Other nonzero header response codes}
+              bogus: {type: integer, description: Local DNSSEC BOGUS results may overlap response codes}
+              truncated: {type: integer}
+              retries: {type: integer, description: Retry events with a single previous destination}
+              connection_errors: {type: integer, description: Upstream socket errors}
+              consecutive: {type: integer, description: Current sequence of error response codes}
+              recoveries: {type: integer, description: Error sequences ended by a complete NOERROR or NXDOMAIN}
+              refresh_sent: {type: integer, description: Forward events after serving stale data}
+              refresh_replies: {type: integer, description: Selected replies to stale refreshes}
+              refresh_positive: {type: integer, description: Refresh address replies with positive minimum TTL and no stale EDE}
+              refresh_short: {type: integer, description: Subset of refresh_positive with at most 30 seconds remaining}
+              refresh_zero: {type: integer, description: Address refreshes with zero minimum TTL and no expiry signal}
+              refresh_expired: {type: integer, description: Non-error refreshes with an upstream expiry signal}
+              refresh_errors: {type: integer, description: Refresh DNS errors excluding NXDOMAIN and local BOGUS}
+              refresh_bogus: {type: integer, description: Refresh replies rejected as BOGUS}
+              refresh_nxdomain: {type: integer, description: Complete NXDOMAIN refreshes without BOGUS or expiry signal}
+              refresh_slow: {type: integer, description: Refresh replies taking over 100 milliseconds}
+              refresh_ms: {type: number, description: Total elapsed milliseconds for selected refresh replies}
+              stale: {type: integer, description: Upstream expiry signals via EDE 3 or 19}
+              latency:
+                type: array
+                description: Counts by latency_limits including overflow
+                items: {type: integer}
+              ttl:
+                type: array
+                description: Minimum address and CNAME TTL per complete non-bogus positive address reply by ttl_limits
+                items: {type: integer}
+              history:
+                type: array
+                description: Occupied UTC hours among the last 24 including the current partial hour
+                items:
+                  type: object
+                  properties:
+                    timestamp: {type: integer, description: Hour start in Unix seconds}
+                    replies: {type: integer}
+                    total_ms: {type: number}
+        encryption:
+          type: array
+          items:
+            type: object
+            properties:
+              transport: {type: string, enum: [DoT, DoH, DoH3, DoQ]}
+              name: {type: string, description: Certificate verification name}
+              host: {type: string}
+              port: {type: integer}
+              active: {type: boolean}
+              queries_total: {type: integer, description: Successful transport exchanges irrespective of DNS response code}
+              queries_reused: {type: integer, description: Successful exchanges on previously used connections}
+              failed: {type: integer, description: Failed exchanges after internal retries}
+              timeouts: {type: integer, description: Failed exchanges that exhausted the time budget}
+              setup_failed: {type: integer, description: Failed connection attempts including handshake failures}
+              setup_ms: {type: integer, description: Total setup time through verified handshake on successful opens}
+              sessions_closed: {type: integer}
+              queries_per_session_sum: {type: integer, description: Successful exchanges on closed connections}
+              queries_per_session_max: {type: integer}
+              handshakes_resumed: {type: integer}
+              handshakes_fresh_cold: {type: integer}
+              handshakes_full_fallback: {type: integer, description: Full handshakes despite a ticket}
+              conns_opened: {type: integer}
+              conns_reaped_idle: {type: integer}
+              conns_dead_on_reuse: {type: integer}
+
     queries:
       type: object
       properties:

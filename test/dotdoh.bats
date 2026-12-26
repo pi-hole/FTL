@@ -265,6 +265,21 @@ teardown_file() {
   assert_output --partial "192.168.1.1"
 }
 
+@test "dotdoh-client: DNS statistics expose independent transport counters" {
+  run curl -fsS "${FTL_URL}/api/stats/dns"
+  assert_success
+  python3 -c '
+import json, sys
+pools = json.load(sys.stdin)["encryption"]
+for transport, port in [("DoT", 8853), ("DoH", 8443)]:
+    p = next(p for p in pools if p["port"] == port)
+    assert p["active"] and p["transport"] == transport
+    assert p["queries_total"] >= 1 and p["queries_reused"] < p["queries_total"]
+    assert p["conns_opened"] == sum(v for k, v in p.items() if k.startswith("handshakes_"))
+    assert p["setup_ms"] >= 0
+' <<< "$output"
+}
+
 @test "dotdoh-client: the DoT-forwarded query is padded (RFC 8467)" {
   run bash -c "dig +short +tries=1 +time=5 $(proxy_at 1) a.ftl"
   assert_output --partial "192.168.1.1"

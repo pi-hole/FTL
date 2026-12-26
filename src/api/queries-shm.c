@@ -111,7 +111,24 @@ struct qlog_block {
 	char buf[];
 };
 
+struct impact_client {
+	const char *ip, *name;
+	unsigned int count, slow, failed, pending, blocked, cached;
+	unsigned int burst, names;
+	double start;
+};
+
+struct slow_lookup {
+	unsigned int client, domain;
+	double time;
+};
+
 struct qlog_scan {
+	double *timings;
+	unsigned int capacity;
+	struct impact_client *impact_clients;
+	struct slow_lookup *events;
+	size_t n_events, cap_events;
 	const struct qlog_request *req;
 	bool heap_mode;  // keep the first rows in a heap instead of reading in order
 	bool count_only; // only count the matching queries
@@ -807,6 +824,158 @@ static void scan_bounds(const struct qlog_request *req, unsigned int *lo, unsign
 	}
 }
 
+// Keep the same population as the interactive client drill-down. Exclusions
+// and privacy masking are applied by the same code as for the Query Log.
+static void measure_lookup(struct qlog_scan *s, const queriesData *q)
+{
+	if(q->type != TYPE_A && q->type != TYPE_AAAA && q->type != TYPE_HTTPS)
+		return;
+
+	size_t pos;
+	const char *ip = query_client_ip(q, &pos);
+	if(!*ip || strcmp(ip, HIDDEN_CLIENT) == 0 || strcmp(ip, "::") == 0 ||
+	   strcmp(ip, "::1") == 0 || strncmp(ip, "127.", 4) == 0)
+		return;
+
+	struct dns_impact *m = s->req->impact;
+	const bool blocked = is_blocked(q->status);
+	if(!blocked && q->status != QUERY_FORWARDED && q->status != QUERY_CACHE && q->status != QUERY_CACHE_STALE)
+		return;
+
+	struct impact_client *client = NULL;
+	if(s->impact_clients != NULL && q->clientID < s->clients.n)
+	{
+		client = &s->impact_clients[q->clientID];
+		if(client->ip == NULL)
+		{
+			client->ip = pool_str(s, pos);
+			query_client_name(q, &pos);
+			client->name = pool_str(s, pos);
+		}
+	}
+
+	if(blocked)
+	{
+		m->blocked++;
+		if(client != NULL)
+			client->blocked++;
+		return;
+	}
+
+	const bool failed = q->dnssec == DNSSEC_BOGUS || q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED;
+	const bool pending = q->reply == REPLY_UNKNOWN || q->reply == REPLY_NONE;
+	m->failed += failed;
+	m->pending += pending;
+	m->negative += q->reply == REPLY_NXDOMAIN;
+	m->addresses += q->reply == REPLY_IP && (q->type == TYPE_A || q->type == TYPE_AAAA);
+	if(client != NULL)
+	{
+		client->failed += failed;
+		client->pending += pending;
+	}
+	if(pending || !q->flags.response_calculated || !(q->response > 0.0))
+		return;
+
+	// Fill the buffer from both ends so the two populations need no extra allocation.
+	const bool cached = q->status != QUERY_FORWARDED;
+	const bool slow = q->response > 0.1;
+	const unsigned int slot = cached ? m->cached : s->capacity - 1 - (m->count - m->cached);
+	s->timings[slot] = q->response;
+	m->count++;
+	m->slow += slow;
+	m->cached_slow += slow && cached;
+	m->cached += cached;
+	m->optimized += q->status == QUERY_CACHE_STALE;
+	if(client != NULL)
+	{
+		client->count++;
+		client->slow += slow;
+		client->cached += cached;
+		if(slow && q->privacylevel < PRIVACY_HIDE_DOMAINS && q->domainID < s->domains.n)
+			s->events[s->n_events++] = (struct slow_lookup){ q->clientID, q->domainID, q->timestamp };
+	}
+}
+
+static int event_order(const void *a, const void *b)
+{
+	const struct slow_lookup *x = a, *y = b;
+	if(x->client != y->client)
+		return x->client > y->client ? 1 : -1;
+	return (x->time > y->time) - (x->time < y->time);
+}
+
+// Find the strongest rolling minute per client, counting different names.
+// A, AAAA and HTTPS for one page alone cannot trigger a cross-domain incident.
+static void client_bursts(struct qlog_scan *s)
+{
+	if(s->n_events < 3)
+		return;
+	unsigned int *seen = calloc(s->domains.n, sizeof(*seen));
+	if(seen == NULL)
+	{
+		s->oom = true;
+		return;
+	}
+	qsort(s->events, s->n_events, sizeof(*s->events), event_order);
+	size_t first = 0;
+	unsigned int names = 0;
+	for(size_t i = 0; i < s->n_events; i++)
+	{
+		const struct slow_lookup *e = &s->events[i];
+		while(first < i && (s->events[first].client != e->client || s->events[first].time <= e->time - 60))
+			if(--seen[s->events[first++].domain] == 0)
+				names--;
+		if(seen[e->domain]++ == 0)
+			names++;
+		struct impact_client *c = &s->impact_clients[e->client];
+		if(names >= 3 && i + 1 - first > c->burst)
+		{
+			c->burst = i + 1 - first;
+			c->names = names;
+			c->start = s->events[first].time;
+		}
+	}
+	free(seen);
+}
+
+static void client_results(struct qlog_scan *s)
+{
+	for(unsigned int i = 0; i < s->clients.n; i++)
+	{
+		const struct impact_client *c = &s->impact_clients[i];
+		if(c->ip == NULL)
+			continue;
+		cJSON *row = cJSON_CreateObject();
+		cJSON_AddStringToObject(row, "ip", c->ip);
+		cJSON_AddStringToObject(row, "name", c->name);
+#define ADD(field) cJSON_AddNumberToObject(row, #field, c->field)
+		ADD(count);
+		ADD(cached);
+		ADD(slow);
+		ADD(failed);
+		ADD(pending);
+		ADD(blocked);
+		ADD(burst);
+		ADD(names);
+		ADD(start);
+#undef ADD
+		cJSON_AddItemToArray(s->req->impact->clients, row);
+	}
+}
+
+static int timing_order(const void *a, const void *b)
+{
+	const double x = *(const double *)a, y = *(const double *)b;
+	return (x > y) - (x < y);
+}
+
+static double percentile95(double *times, const unsigned int n)
+{
+	qsort(times, n, sizeof(*times), timing_order);
+	// Nearest rank: ceil(0.95 * n) == n - floor(n / 20).
+	return times[n - n / 20 - 1] * 1000.0;
+}
+
 // One position of the scan. Called with the SHM lock held
 static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsigned int pos)
 {
@@ -815,6 +984,11 @@ static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsign
 		return;
 	s->counted++;
 
+	if(s->req->impact != NULL)
+	{
+		measure_lookup(s, query);
+		return;
+	}
 	if(s->count_only)
 		return;
 	if(s->heap_mode)
@@ -845,6 +1019,18 @@ static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsign
 // chunk ends early once it has less
 static bool scan_reserve(struct qlog_scan *s)
 {
+	// Reserve a whole chunk outside the lock, even if every query is slow.
+	if(s->impact_clients != NULL && s->cap_events - s->n_events < QLOG_CHUNK)
+	{
+		const size_t cap = s->cap_events + s->cap_events / 2 + QLOG_CHUNK;
+		if(cap > SIZE_MAX / sizeof(*s->events))
+			return false;
+		struct slow_lookup *events = realloc(s->events, cap * sizeof(*events));
+		if(events == NULL)
+			return false;
+		s->events = events;
+		s->cap_events = cap;
+	}
 	if(s->heap_mode && !s->count_only && s->cap_heap < s->k && s->cap_heap < s->n_heap + QLOG_CHUNK)
 	{
 		uint64_t cap = s->cap_heap > 0 ? 2 * (uint64_t)s->cap_heap : 4096;
@@ -982,6 +1168,22 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 	                   n_upstreams = counters->upstreams;
 	unlock_shm();
 
+	// Each absolute position is visited at most once. Allocate outside the
+	// resolver lock, inside the query log gate, only for aggregate requests.
+	if(req->impact != NULL && hi != lo)
+	{
+		s.capacity = hi - lo;
+		s.timings = calloc(s.capacity, sizeof(*s.timings));
+		if(req->impact->clients != NULL && n_clients > 0)
+		{
+			s.impact_clients = calloc(n_clients, sizeof(*s.impact_clients));
+			if(s.impact_clients == NULL)
+				s.oom = true;
+		}
+		if(s.timings == NULL)
+			s.oom = true;
+	}
+
 	// Caches for the IDs that exist now, newer ones are evaluated each time
 	if(!cache_init(&s.domains, n_domains, false) || !cache_init(&s.clients, n_clients, true) ||
 	   !cache_init(&s.upstreams, n_upstreams, false) ||
@@ -1042,7 +1244,41 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 		}
 	}
 	unlock_shm();
+	if(s.timings != NULL)
+	{
+		const unsigned int n = req->impact->count;
+		if(n > 0 && !s.oom)
+		{
+			struct dns_impact *m = req->impact;
+			const unsigned int cached = m->cached, forwarded = n - cached;
+			double *upstream = s.timings + s.capacity - forwarded;
+			if(cached > 0)
+				m->cached_p95 = percentile95(s.timings, cached);
+			if(forwarded > 0)
+				m->forwarded_p95 = percentile95(upstream, forwarded);
+			if(cached && forwarded)
+			{
+				memmove(s.timings + cached, upstream, forwarded * sizeof(*upstream));
+				m->p95 = percentile95(s.timings, n);
+			}
+			else
+				m->p95 = cached ? m->cached_p95 : m->forwarded_p95;
+		}
+		free(s.timings);
+	}
+	if(s.events != NULL)
+	{
+		if(!s.oom)
+			client_bursts(&s);
+		free(s.events);
+	}
 	pthread_mutex_unlock(&qlog_gate);
+	if(s.impact_clients != NULL)
+	{
+		if(!s.oom)
+			client_results(&s);
+		free(s.impact_clients);
+	}
 
 	// Build the reply without the lock
 	int ret = 0;
