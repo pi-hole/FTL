@@ -310,8 +310,8 @@ int gravity_parseList(const char *infile, const char *outfile, const char *adlis
 
 	// Prepare SQL statement
 	const char *sql = antigravity ?
-        "INSERT OR IGNORE INTO antigravity (domain, adlist_id) VALUES (?, ?);" :
-        "INSERT OR IGNORE INTO gravity (domain, adlist_id) VALUES (?, ?);";
+		"INSERT OR IGNORE INTO antigravity (domain, adlist_id) VALUES (?, ?);" :
+		"INSERT OR IGNORE INTO gravity (domain, adlist_id) VALUES (?, ?);";
 	if(!checkOnly && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
 	{
 		printf("%s  %s Unable to prepare SQL statement to insert domains into database file %s\n",
@@ -511,8 +511,10 @@ int gravity_parseList(const char *infile, const char *outfile, const char *adlis
 					return EXIT_FAILURE;
 				}
 				sqlite3_reset(stmt);
-				// Increment counter
-				exact_domains++;
+				// Increment counter, unless INSERT OR IGNORE skipped a domain
+				// this list already holds
+				if(sqlite3_changes(db) > 0)
+					exact_domains++;
 			}
 			else if(token[0] == (antigravity ? '@' : '|') &&                   // <- ABP-style match
 			        valid_abp_domain(token, token_len, antigravity, &punycode)) // <- Valid ABP domain
@@ -550,7 +552,9 @@ int gravity_parseList(const char *infile, const char *outfile, const char *adlis
 					return EXIT_FAILURE;
 				}
 				sqlite3_reset(stmt);
-				abp_domains++;
+				// Same for a pattern this list already holds
+				if(sqlite3_changes(db) > 0)
+					abp_domains++;
 			}
 			else
 			{
