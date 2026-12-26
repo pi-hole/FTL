@@ -255,10 +255,9 @@ load 'bats_helper.bash'
 
 @test "An answer from the cache does not look up a known CNAME target again until the lists change" {
   # The upstream answer checks memo-target-1.ftl, the answer from the cache
-  # (one check per address record) reuses that result. Only a target with a
-  # domain record is remembered, so it is queried directly first
+  # (one check per address record) reuses that result. The target is never
+  # queried directly, so it has no domain record
   blocked="$(dig +short +tries=1 +time=2 gravity.ftl @127.0.0.1)"
-  dig +short +tries=1 +time=2 -b 127.0.0.42 memo-target-1.ftl @127.0.0.1 > /dev/null
   first="$(dig +short +tries=1 +time=2 -b 127.0.0.42 cname-memo-1.ftl @127.0.0.1)"
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
   cached="$(dig +short +tries=1 +time=2 -b 127.0.0.42 cname-memo-1.ftl @127.0.0.1)"

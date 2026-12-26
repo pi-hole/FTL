@@ -2060,67 +2060,48 @@ static bool special_domain(const queriesData *query, const char *domain)
 }
 
 // CNAME targets found neither blocked nor allowed, for one list generation, group
-// set and query type. Target and groups are identified by their positions in the
-// shared pools, which are never reused. Two-way set-associative, fork-private
-#define CNAME_MEMO_BITS 11
+// set and query type. Most targets have no domain record, so the entry holds the
+// name itself. Direct-mapped, fork-private, 128 bytes per entry
+#define CNAME_MEMO_BITS 9
 static struct cname_memo_entry {
-	uint32_t domainpos; // the pools are sized by unsigned int counters
 	uint32_t groupspos;
 	unsigned int generation;
 	enum query_type type;
-} cname_memo[1u << CNAME_MEMO_BITS][2];
+	char name[116];
+} cname_memo[1u << CNAME_MEMO_BITS];
 
-// The set a target may be remembered in, or NULL if it is not remembered at all:
-// without resolved groups, and while the per-client cache is disabled
-static struct cname_memo_entry *cname_memo_set(const domainsData *domain, const clientsData *client,
+// The slot a target may be remembered in, or NULL if it is not remembered at all:
+// without resolved groups, while the per-client cache is disabled, or if too long
+static struct cname_memo_entry *cname_memo_slot(const char *name, const clientsData *client,
                                                const enum query_type type)
 {
-	if(!client->flags.found_group || domain->domainpos == 0 ||
-	   config.dns.cache.upstreamBlockedTTL.v.ui == 0)
+	if(!client->flags.found_group || config.dns.cache.upstreamBlockedTTL.v.ui == 0 ||
+	   strlen(name) >= sizeof(cname_memo[0].name))
 		return NULL;
 
-	const uint32_t key = domain->hash ^ ((uint32_t)client->groupspos * 2654435761u) ^ type;
-	return cname_memo[(key * 2654435761u) >> (32 - CNAME_MEMO_BITS)];
+	const uint32_t key = hashStr(name) ^ ((uint32_t)client->groupspos * 2654435761u) ^ type;
+	return &cname_memo[(key * 2654435761u) >> (32 - CNAME_MEMO_BITS)];
 }
 
 // Whether the check found this CNAME target neither blocked nor allowed before
-static bool cname_memo_find(const domainsData *domain, const clientsData *client, const enum query_type type)
+static bool cname_memo_find(const char *name, const clientsData *client, const enum query_type type)
 {
-	struct cname_memo_entry *set = cname_memo_set(domain, client, type);
-	if(set == NULL)
-		return false;
-
-	for(unsigned int way = 0; way < 2; way++)
-	{
-		if(set[way].domainpos != domain->domainpos || set[way].groupspos != client->groupspos ||
-		   set[way].type != type || set[way].generation != counters->regex_change)
-			continue;
-
-		// The entry used last stays in front, the other one is replaced first
-		if(way > 0)
-		{
-			const struct cname_memo_entry hit = set[way];
-			set[way] = set[0];
-			set[0] = hit;
-		}
-		return true;
-	}
-
-	return false;
+	const struct cname_memo_entry *entry = cname_memo_slot(name, client, type);
+	return entry != NULL && entry->generation == counters->regex_change &&
+	       entry->groupspos == client->groupspos && entry->type == type && strcmp(entry->name, name) == 0;
 }
 
 // Remember a CNAME target the check found neither blocked nor allowed
-static void cname_memo_add(const domainsData *domain, const clientsData *client, const enum query_type type)
+static void cname_memo_add(const char *name, const clientsData *client, const enum query_type type)
 {
-	struct cname_memo_entry *set = cname_memo_set(domain, client, type);
-	if(set == NULL)
+	struct cname_memo_entry *entry = cname_memo_slot(name, client, type);
+	if(entry == NULL)
 		return;
 
-	// Keep the entry in front unless it is from an older generation
-	if(set[0].generation == counters->regex_change)
-		set[1] = set[0];
-	set[0] = (struct cname_memo_entry){ (uint32_t)domain->domainpos, (uint32_t)client->groupspos,
-	                                    counters->regex_change, type };
+	entry->groupspos = client->groupspos;
+	entry->generation = counters->regex_change;
+	entry->type = type;
+	memcpy(entry->name, name, strlen(name) + 1);
 }
 
 static bool FTL_check_blocking(const char *domainstr, queriesData *query, clientsData *client, domainsData *domain, DNSCacheData *dns_cache)
@@ -2365,7 +2346,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 	}
 
 	// A CNAME target has no cache record of its own, the memo stands in for it
-	if(cname_check && cname_memo_find(domain, client, query->type))
+	if(cname_check && cname_memo_find(domainstr, client, query->type))
 	{
 		log_debug(DEBUG_QUERIES, "%s is known as not to be blocked (CNAME target)", domainstr);
 		return false;
@@ -2437,7 +2418,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 
 		// Remember a CNAME target neither blocked nor allowed if every list could be read
 		if(cname_check && !query->flags.allowed && allowlist != LIST_NOT_AVAILABLE)
-			cname_memo_add(domain, client, query->type);
+			cname_memo_add(domainstr, client, query->type);
 
 		// Debug output
 		// client is guaranteed to be non-NULL above
