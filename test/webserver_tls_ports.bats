@@ -175,6 +175,52 @@ teardown_file() {
   done
 }
 
+@test "HTTP/2 delivers parallel dashboard files beyond one output batch" {
+  mkdir -p /var/www/html/admin
+  run env PYTHONPATH=test python3 - <<'PY'
+import os, socket, ssl, struct, tempfile
+from dotdoh_shim import (H2_PREFACE, H2_SETTINGS, H2_ACK, H2_HEADERS, H2_DATA,
+                         H2_END_HEADERS, H2_END_STREAM, h2_frame, h2_literal_header, recvall)
+
+ctx = ssl.create_default_context(cafile="/etc/pihole/test.crt")
+ctx.set_alpn_protocols(["h2"])
+with tempfile.NamedTemporaryFile(dir="/var/www/html/admin") as asset, \
+     socket.create_connection(("127.0.0.1", 443), timeout=5) as raw, \
+     ctx.wrap_socket(raw, server_hostname="pi.hole") as conn:
+    assert conn.selected_alpn_protocol() == "h2"
+    content = b"x" * (192 * 1024)
+    asset.write(content)
+    asset.flush()
+    os.chmod(asset.name, 0o644)
+    path = "/admin/" + os.path.basename(asset.name)
+    headers = b"\x82\x87" + h2_literal_header(":authority", "pi.hole") + h2_literal_header(":path", path)
+    bodies = {i: bytearray() for i in (1, 3, 5, 7)}
+    # Let the backend fill all four streams before opening their windows.
+    initial_window, window_update = 4, 8
+    conn.sendall(H2_PREFACE + h2_frame(H2_SETTINGS, 0, 0, struct.pack("!HI", initial_window, 0)) +
+                 b"".join(h2_frame(H2_HEADERS, H2_END_HEADERS | H2_END_STREAM, i, headers) for i in bodies))
+    started = set()
+    while bodies:
+        header = recvall(conn, 9)
+        assert header, "connection closed with incomplete responses"
+        size, kind, flags, stream = struct.unpack("!3sBBI", header)
+        data = recvall(conn, int.from_bytes(size, "big"))
+        if kind == H2_SETTINGS and not flags & H2_ACK:
+            conn.sendall(h2_frame(H2_SETTINGS, H2_ACK, 0))
+        elif kind == H2_HEADERS:
+            started.add(stream)
+            if len(started) == len(bodies):
+                # Grant enough connection and stream credit for more than 512 KiB at once.
+                conn.sendall(h2_frame(window_update, 0, 0, struct.pack("!I", 1024 * 1024)) +
+                             h2_frame(H2_SETTINGS, 0, 0, struct.pack("!HI", initial_window, len(content))))
+        elif kind == H2_DATA:
+            bodies[stream].extend(data)
+            if flags & H2_END_STREAM:
+                assert bodies.pop(stream) == content
+PY
+  assert_success
+}
+
 @test "webserver.port: every secure entry is served, not only the first" {
   set_ports "$PORTS,4443s,127.0.0.2:9443s"
   for proto in --http1.1 --http2; do

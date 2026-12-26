@@ -384,6 +384,11 @@ void SQLite3LogCallback(void *pArg, int iErrCode, const char *zMsg)
 		// and this will be handled over there.
 		log_debug(DEBUG_ANY, "SQLite3: %s (%d)", zMsg, iErrCode);
 	}
+	else if(primary == SQLITE_INTERRUPT && killed)
+	{
+		// terminate_threads() aborts the initial import on purpose
+		log_debug(DEBUG_DATABASE, "SQLite3: %s (%d)", zMsg, iErrCode);
+	}
 	else
 		log_err("SQLite3: %s (%d)", zMsg, iErrCode);
 }
