@@ -12,6 +12,7 @@
 #include "api/api.h"
 #include "api/queries.h"
 #include "database/query-table.h"
+#include "database/dns-insights.h"
 #include "gc.h"
 #include "webserver/json_macros.h"
 #include "datastructure.h"
@@ -184,6 +185,7 @@ int api_stats_dns(struct ftl_conn *api)
 		cJSON_AddItemToArray(servers, row);
 	}
 	cJSON_AddItemToObject(json, "encryption", encrypted_stats());
+	cJSON_AddItemToObject(json, "insights", dns_insights_history(now / 3600));
 	// Sample the clock after reading the rows so a concurrent reply
 	// cannot appear newer than the snapshot.
 	cJSON_AddNumberToObject(json, "now", double_time());

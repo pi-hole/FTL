@@ -114,6 +114,14 @@ wait_for_blocking() {
   assert_success
 }
 
+@test "DNS Insights keeps hourly measurements separate from the new process" {
+  run curl -fsS "${FTL_URL}/api/stats/dns"
+  assert_success
+  jq -e '.insights | .enabled and .restored and (.partial | not) and
+         ([.upstreams[].replies] | add > 0) and
+         all(.upstreams[]; .replies == ([.history[].replies] | add))' <<< "$output"
+}
+
 @test "A permanent blocking status survives an FTL restart" {
   run set_blocking '{"blocking":false}'
   assert_output --partial '"blocking":"disabled","timer":null'

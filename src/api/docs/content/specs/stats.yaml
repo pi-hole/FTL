@@ -80,7 +80,11 @@ components:
           includes local validation through reply processing. A bounded tracker
           drops overwritten samples. Encrypted pools count all exchanges
           independently, including validation fetches and unselected replies.
-          No historical data is imported from the query database.
+          The insights object combines the current UTC hour and up to 23
+          preceding hourly buckets with saved measurements from earlier
+          runs. The current hour is incomplete. Older rows expire on export.
+          Recent query statuses use the retained Query Log. All other
+          counters remain scoped to this process or the current cache.
         responses:
           '200':
             description: OK
@@ -496,6 +500,57 @@ components:
     dns:
       type: object
       properties:
+        insights:
+          type: object
+          description: Hourly summaries by public endpoint. Pools differing only by private paths are grouped.
+          properties:
+            enabled: {type: boolean, description: History storage and import enabled}
+            restored: {type: boolean, description: Includes observations from an earlier FTL process}
+            partial: {type: boolean, description: A checkpoint failed or some rows were omitted}
+            hours: {type: integer, description: Maximum number of clock hours including the current hour}
+            upstreams:
+              type: array
+              items:
+                type: object
+                properties:
+                  endpoint: {type: string}
+                  port: {type: integer}
+                  replies: {type: integer}
+                  total_ms: {type: number}
+                  max_ms: {type: number}
+                  slow: {type: integer}
+                  errors: {type: integer, description: DNS errors excluding NXDOMAIN}
+                  bogus: {type: integer}
+                  refresh_replies: {type: integer}
+                  refresh_compared: {type: integer}
+                  refresh_changed: {type: integer}
+                  latency:
+                    type: array
+                    items: {type: integer}
+                  ttl:
+                    type: array
+                    items: {type: integer}
+                  history:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        timestamp: {type: integer, description: Hour start in Unix seconds}
+                        replies: {type: integer}
+                        total_ms: {type: number}
+            encryption:
+              type: array
+              items:
+                type: object
+                properties:
+                  transport: {type: string}
+                  host: {type: string}
+                  name: {type: string}
+                  port: {type: integer}
+                  queries_total: {type: integer}
+                  queries_reused: {type: integer}
+                  failed: {type: integer}
+                  timeouts: {type: integer}
         now: {type: number, description: Snapshot time in fractional Unix seconds}
         uptime: {type: number, description: FTL uptime in seconds}
         all_servers: {type: boolean, description: Parallel forwarding enabled}

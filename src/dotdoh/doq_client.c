@@ -303,13 +303,7 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 	}
 	else
 		p->stats.setup_failed++;
-	if(rv >= 0)
-		p->stats.queries_total++;
-	else
-	{
-		p->stats.failed++;
-		p->stats.timeouts += quic_now_ms() >= deadline;
-	}
+	record_exchange(&p->stats, rv >= 0, false, rv < 0 && quic_now_ms() >= deadline);
 	pthread_mutex_unlock(&p->lock);
 
 	// Best-effort immediate close so the upstream does not wait on us; do not
@@ -327,8 +321,7 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 setup_failed:
 	pthread_mutex_lock(&p->lock);
 	p->stats.setup_failed++;
-	p->stats.failed++;
-	p->stats.timeouts += quic_now_ms() >= deadline;
+	record_exchange(&p->stats, false, false, quic_now_ms() >= deadline);
 	pthread_mutex_unlock(&p->lock);
 	return -1;
 }

@@ -23,6 +23,7 @@
 // CREATE_QUERIES_TABLE
 // add_additional_info_column()
 #include "database/query-table.h"
+#include "database/dns-insights.h"
 // set_event()
 #include "events.h"
 // generate_backtrace()
@@ -790,6 +791,19 @@ void db_init(void)
 			return;
 		}
 		// Get updated version
+		dbversion = db_get_int(db, DB_VERSION);
+	}
+
+	if(dbversion == 22)
+	{
+		log_info("Updating long-term database to version 23");
+		if(!create_dns_insights(db))
+		{
+			log_err("Could not create DNS Insights history");
+			dbclose(&db);
+			DBerror = true;
+			return;
+		}
 		dbversion = db_get_int(db, DB_VERSION);
 	}
 

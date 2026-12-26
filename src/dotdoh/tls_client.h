@@ -18,6 +18,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -26,6 +27,11 @@
 // Per-upstream connection pool. Opaque: all the connection, session and
 // concurrency state lives inside the implementation.
 struct tls_pool; // opaque
+
+// Exchange outcomes by UTC hour, independent of the DNS reply selected by FTL.
+struct exchange_hour {
+	uint64_t hour, successful, failed, reused, timeouts;
+};
 
 // Diagnostic counters, one set per upstream pool. Snapshotted under debug.dotdoh
 // to assess keep-alive effectiveness and how often the session-resumption edge
@@ -46,7 +52,26 @@ struct dotdoh_stats {
 	unsigned long long conns_opened;               // fresh connections established
 	unsigned long long conns_reaped_idle;          // closed as (likely) idle-dead
 	unsigned long long conns_dead_on_reuse;        // reuse hit a dead connection
+	struct exchange_hour history[24];
 };
+
+// Called with the pool locked, once per exchange, after any internal retries.
+static inline void record_exchange(struct dotdoh_stats *stats, const bool success,
+                                   const bool reused, const bool timeout)
+{
+	const uint64_t hour = (uint64_t)time(NULL) / 3600;
+	struct exchange_hour *h = &stats->history[hour % (sizeof(stats->history) / sizeof(*stats->history))];
+	if(h->hour != hour)
+		*h = (struct exchange_hour){ .hour = hour };
+	stats->queries_total += success;
+	stats->queries_reused += reused;
+	stats->failed += !success;
+	stats->timeouts += timeout;
+	h->successful += success;
+	h->reused += reused;
+	h->failed += !success;
+	h->timeouts += timeout;
+}
 
 // Build the shared, read-only-after-init SSL_CTX: trust store (ca_file NULL
 // selects the system bundle), fail-closed verification and the client session

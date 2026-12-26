@@ -10,6 +10,7 @@
 
 #include "FTL.h"
 #include "database/query-table.h"
+#include "database/dns-insights.h"
 #include "database/sqlite3.h"
 #include "log.h"
 #include "config/config.h"
@@ -275,6 +276,8 @@ void init_query_database(void)
 
 	if(opened)
 	{
+		load_dns_insights(querydb);
+
 		// Compensate for possible jumps in time
 		runGC(time(NULL), NULL, false);
 
@@ -2040,6 +2043,9 @@ bool export_queries_to_disk(const bool final)
 {
 	pthread_mutex_lock(&export_lock);
 	const bool okay = store_ready_queries(final);
+	// A failed statistics checkpoint must never roll back the Query Log.
+	if(okay && !save_dns_insights(querydb))
+		log_warn("Could not save DNS Insights: %s", sqlite3_errmsg(querydb));
 	pthread_mutex_unlock(&export_lock);
 	return okay;
 }

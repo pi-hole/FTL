@@ -1026,9 +1026,8 @@ static void return_ok(struct tls_pool *p, struct tls_conn *c)
 	pthread_mutex_lock(&p->lock);
 	c->in_use = false;
 	c->last_used_ms = now_ms();
-	p->stats.queries_reused += c->queries_served > 0;
+	record_exchange(&p->stats, true, c->queries_served > 0, false);
 	c->queries_served++;
-	p->stats.queries_total++;
 	if(c->borrowed_idle_ms > 0)
 		adapt_idle(p, c->borrowed_idle_ms, true);
 	pthread_cond_signal(&p->cond);
@@ -1084,8 +1083,7 @@ ssize_t tls_pool_exchange(struct tls_pool *p, const uint8_t *query, size_t qlen,
 		return_dead(p, c, reused);
 	}
 	pthread_mutex_lock(&p->lock);
-	p->stats.failed++;
-	p->stats.timeouts += now_ms() >= deadline;
+	record_exchange(&p->stats, false, false, now_ms() >= deadline);
 	pthread_mutex_unlock(&p->lock);
 	return -1;
 }

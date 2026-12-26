@@ -31,6 +31,8 @@ endif()
 set(database_sources
         common.c
         common.h
+        dns-insights.c
+        dns-insights.h
         database-thread.c
         database-thread.h
         gravity-db.c

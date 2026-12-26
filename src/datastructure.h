@@ -64,7 +64,6 @@ typedef struct {
 } queriesData;
 
 // Per-run observations. No per-query history or domain names are retained.
-// Keep the row a multiple of 64 bytes on 64-bit platforms.
 #define DNS_LATENCY_BUCKETS 20
 #define DNS_TTL_BUCKETS 6
 #define DNS_HISTORY_HOURS 24
@@ -73,7 +72,9 @@ extern const unsigned int dns_ttl_limits[DNS_TTL_BUCKETS - 1];
 
 struct dns_hour {
 	uint64_t hour, replies;
-	double total_ms;
+	double total_ms, max_ms;
+	uint32_t slow, errors, bogus, refresh, compared, changed;
+	uint32_t latency[DNS_LATENCY_BUCKETS], ttl[DNS_TTL_BUCKETS];
 };
 
 struct dns_stats {
@@ -92,7 +93,9 @@ struct dns_stats {
 };
 
 typedef struct {
-	unsigned char magic;
+	// Keep the SHM allocation step small. It is the least common multiple
+	// of the page and row sizes, so a four-byte tail can cost megabytes.
+	_Alignas(64) unsigned char magic;
 	struct upstream_flags {
 		bool new:1;
 		bool in_database:1;

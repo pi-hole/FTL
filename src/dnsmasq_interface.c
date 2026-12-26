@@ -2875,6 +2875,15 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 			*h = (struct dns_hour){ .hour = hour };
 		h->replies++;
 		h->total_ms += ms;
+		if(ms > h->max_ms)
+			h->max_ms = ms;
+		h->latency[bin]++;
+		h->slow += ms > 100;
+		h->bogus += slot->bogus;
+		h->errors += rcode != NOERROR && rcode != NXDOMAIN;
+		h->refresh += slot->refresh;
+		h->compared += compared;
+		h->changed += changed;
 		s->stale += stale;
 		s->bogus += slot->bogus;
 		s->truncated += truncated;
@@ -2910,6 +2919,7 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 			while(bin < ArraySize(dns_ttl_limits) && ttl > dns_ttl_limits[bin])
 				bin++;
 			s->ttl[bin]++;
+			h->ttl[bin]++;
 		}
 		switch(rcode)
 		{

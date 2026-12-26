@@ -1030,6 +1030,18 @@ class TestStatsUpstreams:
         assert data["uptime"] > 0
         assert 0 <= data["recent"]["optimized"] <= data["recent"]["cached"]
         assert data["recent"]["forwarded"] > 0
+        history = data["insights"]
+        assert history["enabled"] and not history["partial"]
+        assert 0 < history["hours"] <= 24
+        assert history["upstreams"]
+        for row in history["upstreams"]:
+            assert sum(h["replies"] for h in row["history"]) == row["replies"] == sum(row["latency"])
+            assert sum(row["ttl"]) <= row["replies"]
+            assert row["refresh_changed"] <= row["refresh_compared"] <= row["refresh_replies"]
+            assert all(0 <= data["now"] - h["timestamp"] <= 86400 for h in row["history"])
+        for pool in history["encryption"]:
+            assert pool["queries_reused"] <= pool["queries_total"]
+            assert pool["timeouts"] <= pool["failed"]
         assert data["resolver"]["optimizer"] == 3600
         assert data["resolver"]["cache_size"] > 0
         assert data["upstreams"]
