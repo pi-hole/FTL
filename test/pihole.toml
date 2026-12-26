@@ -1305,6 +1305,26 @@
     # roughly 30 years for the certificate.
     validity = 47
 
+    # Lowest TLS version accepted for HTTPS and DNS-over-TLS.
+    #
+    # HTTP/3 and DNS-over-QUIC always use TLS 1.3.
+    #
+    # Allowed values are:
+    #   - "1.2"
+    #       Accept TLS 1.2 and TLS 1.3.
+    #   - "1.3"
+    #       Accept TLS 1.3 only, older clients cannot connect.
+    minVersion = "1.2"
+
+    # Key exchange groups offered for HTTPS, HTTP/3, DNS-over-TLS and DNS-over-QUIC.
+    #
+    # Separate names with colons, e.g., "X25519MLKEM768:secp384r1". Post-quantum groups
+    # such as X25519MLKEM768 work with TLS 1.3 clients only.
+    #
+    # Allowed values are:
+    #     An OpenSSL group list, or empty for the OpenSSL defaults
+    groups = ""
+
   [webserver.paths]
     # Server root on the host.
     #
@@ -2032,7 +2052,7 @@
   all = true ### CHANGED, default = false
 
 # Configuration statistics:
-# 183 total entries out of which 121 entries are default
+# 185 total entries out of which 123 entries are default
 # --> 62 entries are modified
 # 3 entries are forced through environment:
 #   - misc.nice

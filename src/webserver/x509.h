@@ -26,4 +26,9 @@ bool is_pihole_certificate(const char *certfile);
 // SHA-256 of the public key - what curl calls "sha256//..."
 bool certificate_pin(const char *certfile, char *out, const size_t outlen);
 
+// Apply webserver.tls.minVersion and webserver.tls.groups to a server SSL_CTX.
+// Returns false if OpenSSL refuses either, so the caller fails closed.
+struct ssl_ctx_st;
+bool tls_apply_server_policy(struct ssl_ctx_st *ctx, const bool quic, const char *what);
+
 #endif // X509_H
