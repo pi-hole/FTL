@@ -4650,6 +4650,11 @@ void FTL_query_in_progress(const int id)
 	// Query (possibly from new source), but the same query may be in
 	// progress from another source.
 
+	// dnsmasq clears the source address before it forwards the refresh of a
+	// stale cache reply. That client has its answer already and is not waiting
+	if(daemon->log_source_addr == NULL)
+		return;
+
 	// Lock shared memory
 	lock_shm();
 
@@ -4737,6 +4742,14 @@ void FTL_multiple_replies(const int id, int *firstID)
 	if(duplicated_query == NULL || source_query == NULL)
 	{
 		// Memory error, skip this duplicate
+		unlock_shm();
+		return;
+	}
+
+	// A client answered from cache before the refresh did not wait for
+	// this reply and keeps its own
+	if(duplicated_query->status == QUERY_CACHE_STALE || duplicated_query->status == QUERY_CACHE)
+	{
 		unlock_shm();
 		return;
 	}
