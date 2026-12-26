@@ -1953,10 +1953,43 @@ bool validate_config(struct config *conf, const bool reset, char err[VALIDATOR_E
 	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 	{
 		struct conf_item *conf_item = get_conf_item(conf, i);
+
+		char valerr[VALIDATOR_ERRBUF_LEN] = { 0 };
+
+		// Enforce the vendored tomlc17 parser's hard array size limit before
+		// validating the contents. Oversized arrays cannot be parsed back from
+		// pihole.toml and would break the next config reload.
+		if(config_array_too_large(conf_item, valerr))
+		{
+			if(!reset)
+			{
+				if(err != NULL)
+					snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", valerr);
+				return false;
+			}
+
+			const int total = cJSON_GetArraySize(conf_item->v.json);
+			cJSON *item = cJSON_GetArrayItem(conf_item->v.json, CONF_ARRAY_MAX);
+			unsigned int dropped = 0u;
+			while(item != NULL)
+			{
+				cJSON *next = item->next;
+				cJSON_Delete(cJSON_DetachItemViaPointer(conf_item->v.json, item));
+				item = next;
+				dropped++;
+			}
+			log_err("Invalid value: %s: array too large (%d entries, limit %d)",
+			        conf_item->k, total, CONF_ARRAY_MAX);
+			log_err("----> %s has been truncated to the first %d entries (dropped %u)",
+			        conf_item->k, CONF_ARRAY_MAX, dropped);
+
+			// Fall through to validate the remaining entries below
+			valerr[0] = '\0';
+		}
+
 		if(conf_item->c == NULL)
 			continue;
 
-		char valerr[VALIDATOR_ERRBUF_LEN] = { 0 };
 		if(conf_item->c(&conf_item->v, conf_item->k, valerr))
 			continue;
 

@@ -528,11 +528,16 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	{
 		// Config item changed
 
-		// Validate new value(if validation function is defined)
-		if(new_item->c != NULL)
+		// Validate new value (if validation function is defined)
 		{
 			char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-			if(!new_item->c(&new_item->v, new_item->k, errbuf))
+			if(config_array_too_large(new_item, errbuf))
+			{
+				free_config(&newconf, false);
+				log_err("Invalid value: %s", errbuf);
+				return 3;
+			}
+			if(new_item->c != NULL && !new_item->c(&new_item->v, new_item->k, errbuf))
 			{
 				free_config(&newconf, false);
 				log_err("Invalid value: %s", errbuf);
