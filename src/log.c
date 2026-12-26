@@ -247,6 +247,10 @@ bool FTL_syslog_dnsmasq(const int priority, const char *func, const char *messag
 // open_log_fds(false): open webserver.log + pihole.log (called after config)
 void open_log_fds(bool ftl)
 {
+	// Only open log files when file logging is explicitly selected
+	if(config.files.log.destination.v.log_destination != LOG_DEST_FILE)
+		return;
+
 	if(ftl)
 	{
 		// FTL.log - path is known from getLogFilePath()
@@ -380,6 +384,132 @@ unsigned int get_year(const time_t timein)
 	struct tm tm;
 	localtime_r(&timein, &tm);
 	return tm.tm_year + 1900;
+}
+
+static void get_timestr_iso8601(char timestring[TIMESTR_SIZE], const time_t timein)
+{
+	// Everything up to the seconds changes once a second, format it only then
+	static _Thread_local char prefix[32];
+	static _Thread_local time_t prefix_time = -1;
+	if(timein != prefix_time)
+	{
+		struct tm tm;
+		gmtime_r(&timein, &tm);
+		snprintf(prefix, sizeof(prefix), "%04d-%02d-%02dT%02d:%02d:%02d",
+		         tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+		         tm.tm_hour, tm.tm_min, tm.tm_sec);
+		prefix_time = timein;
+	}
+
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+
+	int millisec = 0;
+	if(tv.tv_sec == timein)
+		millisec = tv.tv_usec / 1000;
+
+	memcpy(timestring, prefix, 19);
+	timestring[19] = '.';
+	timestring[20] = '0' + millisec / 100;
+	timestring[21] = '0' + millisec / 10 % 10;
+	timestring[22] = '0' + millisec % 10;
+	timestring[23] = 'Z';
+	timestring[24] = '\0';
+}
+
+// Escape a string into a caller-supplied buffer for JSON output.
+// Never splits an escape sequence, so a short buffer truncates to valid JSON.
+static size_t json_escape(char *out, const size_t outlen, const char *in)
+{
+	static const char hex[] = "0123456789abcdef";
+	size_t o = 0;
+
+	for(const unsigned char *p = (const unsigned char *)in; *p != '\0'; p++)
+	{
+		// Widest form is \u00XX, and every escape starts with a backslash
+		char esc[6] = { '\\' };
+		size_t len = 2;
+
+		switch(*p)
+		{
+			case '"':  esc[1] = '"';  break;
+			case '\\': esc[1] = '\\'; break;
+			case '\b': esc[1] = 'b';  break;
+			case '\f': esc[1] = 'f';  break;
+			case '\n': esc[1] = 'n';  break;
+			case '\r': esc[1] = 'r';  break;
+			case '\t': esc[1] = 't';  break;
+
+			default:
+				// Printable and UTF-8 bytes pass through
+				if(*p >= 0x20)
+				{
+					esc[0] = (char)*p;
+					len = 1;
+					break;
+				}
+
+				// Other control characters have no short form
+				esc[1] = 'u';
+				esc[2] = '0';
+				esc[3] = '0';
+				esc[4] = hex[*p >> 4];
+				esc[5] = hex[*p & 0x0f];
+				len = 6;
+				break;
+		}
+
+		// Stop on the last character that fits, keeping room for the NUL
+		if(o + len >= outlen)
+			break;
+
+		memcpy(out + o, esc, len);
+		o += len;
+	}
+
+	out[o] = '\0';
+	return o;
+}
+
+// Emit a structured JSON log line directly into a stack buffer and
+// write it to stdout.  Only the message field needs escaping; the
+// other four are controlled by the caller.  Uses write() instead of
+// printf() to avoid stdio buffering.
+void write_json_log(const time_t now, const char *log_level, const char *component, const char *msg)
+{
+	char timestring_iso8601[TIMESTR_SIZE];
+	get_timestr_iso8601(timestring_iso8601, now);
+
+	// Escape the message into a temporary buffer - only msg needs escaping
+	// as the other fields are controlled by the code
+	char escaped_msg[8192];
+	json_escape(escaped_msg, sizeof(escaped_msg), msg ? msg : "");
+
+	// Build JSON directly into a stack buffer - zero allocation.
+	// line must hold escaped_msg plus the JSON framing overhead (key
+	// names, punctuation, timestamp, level, component, pid, tid,
+	// trailing brace and newline - roughly 100 bytes).  Using the same
+	// size as escaped_msg would truncate a near-maximum message
+	// mid-JSON-string.  sizeof(escaped_msg) + 128 leaves ample headroom
+	// for any field length.
+	char line[sizeof(escaped_msg) + 128];
+	int off = snprintf(line, sizeof(line),
+		"{\"timestamp\":\"%s\",\"log_level\":\"%s\",\"service\":\"pihole-FTL\","
+		"\"component\":\"%s\",\"pid\":%d,\"tid\":%d,\"message\":\"%s\"}\n",
+		timestring_iso8601, log_level, component, getpid(), gettid(), escaped_msg);
+
+	if(off < 0 || off >= (int)sizeof(line))
+		off = sizeof(line) - 1;
+
+	// Use write() to avoid stdio buffering, a line lost to a failed write
+	// to stdout cannot be reported anywhere
+	const ssize_t ret = write(STDOUT_FILENO, line, off);
+	(void)ret;
+}
+
+bool __attribute__((pure)) FTL_want_stdout(void)
+{
+	return !daemonmode && config.files.log.destination.v.log_destination != LOG_DEST_JSON;
 }
 
 static void get_idstr(char *idstr, size_t size)
@@ -569,6 +699,7 @@ bool FTL_write_dnsmasq_log(const char *message, const char *func)
 void __attribute__ ((format (printf, 3, 4))) _FTL_log(const int priority, const enum debug_flag flag, const char *format, ...)
 {
 	char timestring[TIMESTR_SIZE];
+	const time_t now = time(NULL);
 	va_list args;
 
 	// We have been explicitly asked to not print anything to the log
@@ -585,7 +716,8 @@ void __attribute__ ((format (printf, 3, 4))) _FTL_log(const int priority, const 
 	const char *prio = priostr(priority, flag);
 
 	// Print to stdout before writing to file
-	if((!daemonmode || cli_mode) && print_stdout)
+	// Skip human-readable output when structured logging (JSON) is active
+	if((!daemonmode || cli_mode) && print_stdout && config.files.log.destination.v.log_destination != LOG_DEST_JSON)
 	{
 		// Only print time/ID string when not in direct user interaction (CLI mode)
 		if(!cli_mode)
@@ -606,35 +738,50 @@ void __attribute__ ((format (printf, 3, 4))) _FTL_log(const int priority, const 
 		va_end(args);
 		add_to_fifo_buffer(FIFO_FTL, buffer, prio, len > MAX_MSG_FIFO ? MAX_MSG_FIFO : len);
 
-		// Format full line and write to cached fd.  Bounded to one 2048-byte
-		// write per line so O_APPEND guarantees a line never interleaves with
-		// another thread's - lines past the cap are truncated (a deliberate
-		// trade-off of the cached-fd design vs. the old unbounded vfprintf()).
-		char line[2048];
-		int off = snprintf(line, sizeof(line), "%s [%s] %s: ", timestring, idstr, prio);
-
-		// Clamp before using off as an offset - snprintf returns the would-be
-		// length on truncation and sizeof(line) - off would underflow otherwise;
-		// it may also return negative on an encoding error
-		if(off < 0 || off >= (int)sizeof(line))
-			off = sizeof(line) - 1;
-
-		va_start(args, format);
-		off += vsnprintf(line + off, sizeof(line) - off, format, args);
-		va_end(args);
-
-		// Clamp to buffer end - snprintf returns would-be length on truncation
-		if(off < 0 || off >= (int)sizeof(line))
-			off = sizeof(line) - 1;
-
-		line[off++] = '\n';
-
-		if(!write_log_line(&ftl_log, line, off))
+		// Route to JSON output (in addition to file logging)
+		if(config.files.log.destination.v.log_destination == LOG_DEST_JSON && !daemonmode)
 		{
-			// Fallback: syslog if fd is unavailable or write failed
+			char json_buffer[8192];
 			va_start(args, format);
-			vsyslog(priority, format, args);
+			vsnprintf(json_buffer, sizeof(json_buffer), format, args);
 			va_end(args);
+
+			write_json_log(now, prio, "FTL", json_buffer);
+		}
+
+		// Write to log file only when file logging is explicitly selected
+		if(config.files.log.destination.v.log_destination == LOG_DEST_FILE)
+		{
+			// Format full line and write to cached fd.  Bounded to one 2048-byte
+			// write per line so O_APPEND guarantees a line never interleaves with
+			// another thread's - lines past the cap are truncated (a deliberate
+			// trade-off of the cached-fd design vs. the old unbounded vfprintf()).
+			char line[2048];
+			int off = snprintf(line, sizeof(line), "%s [%s] %s: ", timestring, idstr, prio);
+
+			// Clamp before using off as an offset - snprintf returns the would-be
+			// length on truncation and sizeof(line) - off would underflow otherwise;
+			// it may also return negative on an encoding error
+			if(off < 0 || off >= (int)sizeof(line))
+				off = sizeof(line) - 1;
+
+			va_start(args, format);
+			off += vsnprintf(line + off, sizeof(line) - off, format, args);
+			va_end(args);
+
+			// Clamp to buffer end - snprintf returns would-be length on truncation
+			if(off < 0 || off >= (int)sizeof(line))
+				off = sizeof(line) - 1;
+
+			line[off++] = '\n';
+
+			if(!write_log_line(&ftl_log, line, off))
+			{
+				// Fallback: syslog if fd is unavailable or write failed
+				va_start(args, format);
+				vsyslog(priority, format, args);
+				va_end(args);
+			}
 		}
 	}
 }
@@ -688,35 +835,50 @@ void __attribute__ ((format (printf, 3, 4))) _log_web(const int priority, const 
 		va_end(args);
 		add_to_fifo_buffer(FIFO_WEBSERVER, buffer, prio, len > MAX_MSG_FIFO ? MAX_MSG_FIFO : len);
 
-		// Format full line and write to cached fd
-		char line[2048];
-		int off = snprintf(line, sizeof(line), "%s [%s] %s: ", timestring, idstr, prio);
-
-		// Clamp before using off as an offset - snprintf returns the would-be
-		// length on truncation and sizeof(line) - off would underflow otherwise;
-		// it may also return negative on an encoding error
-		if(off < 0 || off >= (int)sizeof(line))
-			off = sizeof(line) - 1;
-
-		va_start(args, format);
-		off += vsnprintf(line + off, sizeof(line) - off, format, args);
-		va_end(args);
-
-		// Clamp to buffer end - snprintf returns would-be length on truncation
-		if(off < 0 || off >= (int)sizeof(line))
-			off = sizeof(line) - 1;
-
-		line[off++] = '\n';
-
-		if(!write_log_line(&webserver_log, line, off))
+		// Route to JSON output (in addition to file logging)
+		if(config.files.log.destination.v.log_destination == LOG_DEST_JSON && !daemonmode)
 		{
-			// Web log write failed (unusable descriptor or a mid-write
-			// error) - keep severe messages durable by relaying them to
-			// FTL.log/syslog, matching _FTL_log()'s own fallback.  Skip
-			// the relay when we already printed to stdout above so the
-			// line does not appear twice on the console.
-			if(severe && !printed_stdout)
-				_FTL_log(priority, flag, "%s", buffer);
+			char json_buffer[8192];
+			va_start(args, format);
+			vsnprintf(json_buffer, sizeof(json_buffer), format, args);
+			va_end(args);
+
+			write_json_log((time_t)now, prio, "webserver", json_buffer);
+		}
+
+		// Write to log file only when file logging is explicitly selected
+		if(config.files.log.destination.v.log_destination == LOG_DEST_FILE)
+		{
+			// Format full line and write to cached fd
+			char line[2048];
+			int off = snprintf(line, sizeof(line), "%s [%s] %s: ", timestring, idstr, prio);
+
+			// Clamp before using off as an offset - snprintf returns the would-be
+			// length on truncation and sizeof(line) - off would underflow otherwise;
+			// it may also return negative on an encoding error
+			if(off < 0 || off >= (int)sizeof(line))
+				off = sizeof(line) - 1;
+
+			va_start(args, format);
+			off += vsnprintf(line + off, sizeof(line) - off, format, args);
+			va_end(args);
+
+			// Clamp to buffer end - snprintf returns would-be length on truncation
+			if(off < 0 || off >= (int)sizeof(line))
+				off = sizeof(line) - 1;
+
+			line[off++] = '\n';
+
+			if(!write_log_line(&webserver_log, line, off))
+			{
+				// Web log write failed (unusable descriptor or a mid-write
+				// error) - keep severe messages durable by relaying them to
+				// FTL.log/syslog, matching _FTL_log()'s own fallback.  Skip
+				// the relay when we already printed to stdout above so the
+				// line does not appear twice on the console.
+				if(severe && !printed_stdout)
+					_FTL_log(priority, flag, "%s", buffer);
+			}
 		}
 	}
 }

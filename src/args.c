@@ -1890,6 +1890,16 @@ void suggest_complete(const int argc, char *argv[])
 							}
 							break;
 
+						case CONF_ENUM_LOG_DESTINATION:
+							// Provide matching suggestions
+							for(size_t j = 0; j < LOG_DEST_MAX; j++)
+							{
+								const char *dest = get_log_destination_str(j);
+								if(strStartsWithIgnoreCase(dest, last_word) || strlen(last_word) == 0)
+									puts(dest);
+							}
+							break;
+
 						case CONF_ENUM_TLS_VERSION:
 							// Provide matching suggestions
 							for(size_t j = 0; j < TLS_VERSION_MAX; j++)
