@@ -228,6 +228,13 @@ print(len(q), q[0]["reply"]["type"] if q else "-")' "$out"
   assert_output "1 IP"
 }
 
+@test "dotdoh-server: a pending HTTP/2 lookup does not hold up the next stream" {
+  start_dropping_upstream
+  run python3 test/dotdoh_query.py doh2order 127.0.0.1 443 "$CLIENT" "$(pwd)/test/test_ca.crt" "$EXPECT_IP"
+  assert_success
+  assert_output "3 1"
+}
+
 @test "dotdoh-server: a DoH3 query whose upstream query is lost is answered once" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   local name="drop-doh3.slow.ftl"

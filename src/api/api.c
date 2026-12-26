@@ -9,6 +9,8 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+// atomic_uint
+#include <stdatomic.h>
 // struct mg_connection
 #include "webserver/civetweb/civetweb.h"
 #include "webserver/http-common.h"
@@ -141,13 +143,15 @@ static void format_allowed_methods(char *buffer, const size_t size, const enum h
 	}
 }
 
-int api_handler(struct mg_connection *conn, void *ignored)
-{
-	// Unused, but required by CivetWeb
-	// This is a no-op but suppresses the warning "unused parameter
-	// 'ignored'" on modern compilers
-	(void)ignored;
+static atomic_uint active_requests = 0;
 
+bool api_requests_active(void)
+{
+	return atomic_load(&active_requests) != 0;
+}
+
+static int handle_request(struct mg_connection *conn)
+{
 	// Prepare API info struct
 	struct ftl_conn api = {
 		conn,
@@ -354,6 +358,17 @@ int api_handler(struct mg_connection *conn, void *ignored)
 			request_restart(api.ftl.restart_reason);
 	}
 
+	return ret;
+}
+
+// Include all return paths, including a restart action that asks FTL to
+// stop before it has sent its HTTP response.
+int api_handler(struct mg_connection *conn, void *ignored)
+{
+	(void)ignored;
+	atomic_fetch_add(&active_requests, 1);
+	const int ret = handle_request(conn);
+	atomic_fetch_sub(&active_requests, 1);
 	return ret;
 }
 

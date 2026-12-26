@@ -31,6 +31,8 @@
 #include <errno.h>
 // getprio(), setprio()
 #include <sys/resource.h>
+// eventfd_write()
+#include <sys/eventfd.h>
 // free_regex()
 #include "regex_r.h"
 // close_query_database()
@@ -333,6 +335,17 @@ static bool join_thread(const int i, const time_t timeout)
 	return pthread_timedjoin_np(threads[i], NULL, &ts) == 0;
 }
 
+// The database thread and encrypted DNS listeners poll this descriptor.
+// Leave it readable so they all wake even if they enter poll() later.
+static void wake_shutdown_waiters(void)
+{
+	if(shutdown_event_fd >= 0)
+	{
+		while(eventfd_write(shutdown_event_fd, 1) < 0 && errno == EINTR)
+			;
+	}
+}
+
 // Wait for the database thread to return, at most timeout seconds. main()
 // calls this once killed is set and before the final export, so the export
 // does not run alongside an operation the thread still has in flight
@@ -341,6 +354,9 @@ bool join_db_thread(const time_t timeout)
 	if(threads[DB] == 0)
 		return true;
 
+	// This join precedes terminate_threads(). Wake the idle database
+	// worker now so its polling interval does not delay the final export.
+	wake_shutdown_waiters();
 	if(!join_thread(DB, timeout))
 		return false;
 
@@ -353,6 +369,8 @@ static void terminate_threads(void)
 {
 	// Terminate threads before closing database connections and finishing shared memory
 	killed = true;
+
+	wake_shutdown_waiters();
 
 	// Abort a long-running statement on the query database (the initial
 	// query import) so its thread can see the flag above and return
