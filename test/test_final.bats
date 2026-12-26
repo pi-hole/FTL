@@ -130,11 +130,12 @@ load 'bats_helper.bash'
   printf "custom.list write count: %s\n" "${lines[0]}"
   # On RISCV64, pytest is skipped, so only BATS writes occur (9x)
   # Otherwise, pytest dns/hosts config array PUT + DELETE add 2 more, and
-  # the config restore after the first v5 Teleporter import clears dns.hosts (12x)
+  # the config restore after the first v5 Teleporter import clears dns.hosts,
+  # and the oversized v5 custom.list import adds one more (13x)
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "9"
   else
-    assert_line --index 0 "12"
+    assert_line --index 0 "13"
   fi
 }
 
