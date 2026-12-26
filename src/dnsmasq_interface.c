@@ -360,13 +360,8 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 	else if(flags & F_IPSET)
 		; // Ignored
 	else if(flags == F_UPSTREAM && strcmp(arg, "truncated") == 0)
-		; // Ignored - truncated reply
-		//
-		// flags will by (F_UPSTREAM | F_NOEXTRA) with type being
-		// T_DNSKEY or T_DS when this is a truncated DNSSEC reply
-		//
-		// otherwise, flags will be F_UPSTREAM and the type is not set
-		// (== 0)
+		; // Ignored - truncated reply. With DNSSEC, F_NOEXTRA is set as
+		// well and FTL_reply() handles it
 	else if(flags == F_UPSTREAM && strcmp(arg, "duplicate") == 0)
 		; // Ignored - reply to a query attached to an identical one in
 		// flight (FTL_query_in_progress()), logged only with misc.extraLogging
@@ -2993,6 +2988,19 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 		return;
 	}
 
+	// dnsmasq repeats a truncated query over TCP. The answer to a client's
+	// query follows under the same ID, only internal queries get a new one
+	const bool truncated = flags == (F_UPSTREAM | F_NOEXTRA) && strcmp(arg, "truncated") == 0;
+	if(truncated)
+	{
+		const clientsData *client = getClient(query->clientID, true);
+		if(client == NULL || strcmp(getstr(client->ippos), "::") != 0)
+		{
+			unlock_shm();
+			return;
+		}
+	}
+
 	// Check if this reply came from our local cache (query->type == TYPE_NONE is non-query but has F_UPSTREAM)
 	bool cached = false;
 	if(!(flags & F_UPSTREAM) || query->type == TYPE_NONE)
@@ -3255,7 +3263,7 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 		}
 
 		// DNSSEC query handling
-		unsigned int reply_flags = flags;
+		enum reply_type reply = REPLY_UNKNOWN;
 		if(flags & F_NOEXTRA && (query->type == TYPE_DNSKEY || query->type == TYPE_DS))
 		{
 			if(flags & F_KEYTAG)
@@ -3270,17 +3278,21 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 				// BOGUS DS
 				query_set_dnssec(query, DNSSEC_BOGUS);
 			}
+			else if(truncated)
+			{
+				query_set_dnssec(query, DNSSEC_TRUNCATED);
+				reply = REPLY_NONE;
+			}
 			else
 			{
-				// If is a negative reply to a DNSSEC query
-				// (reply <domain> is no DS), we overwrite flags
-				// to store NODATA for this query
-				reply_flags = F_NEG;
+				// Negative reply to a DNSSEC query
+				// (reply <domain> is no DS)
+				reply = REPLY_NODATA;
 			}
 		}
 
 		// Save reply type and update individual reply counters
-		query_set_reply(reply_flags, 0, addr, query, now);
+		query_set_reply(flags, reply, addr, query, now);
 	}
 	else if(flags & F_REVERSE || query->type == TYPE_PTR)
 	{

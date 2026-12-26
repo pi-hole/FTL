@@ -223,7 +223,10 @@ components:
                     nullable: true
               dnssec:
                 type: string
-                description: DNSSEC status
+                description: >-
+                  DNSSEC status. For an internal DS or DNSKEY lookup retried over TCP,
+                  the truncated UDP attempt has status `TRUNCATED` and reply type `NONE`.
+                  The TCP retry is logged separately.
                 nullable: true
               reply:
                 type: object

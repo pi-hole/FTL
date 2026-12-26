@@ -170,6 +170,9 @@ pdnsutil rrset add apple-dns.net. mask.apple-dns.net. A 172.224.181.14
 # Create valid internal DNSSEC zone
 pdnsutil zone create dnssec ns1.ftl
 pdnsutil rrset add dnssec. a.dnssec. A 192.168.4.1
+# Fits into a 1232-byte UDP reply only without its signature
+mapfile -t addresses < <(printf '192.168.4.%d\n' {1..72})
+pdnsutil rrset add dnssec. big.dnssec. A "${addresses[@]}"
 pdnsutil rrset add dnssec. aaaa.dnssec. AAAA fe80::4c01
 pdnsutil zone secure dnssec
 # Export zone DS records and convert to dnsmasq trust-anchor format
