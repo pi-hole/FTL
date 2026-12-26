@@ -2267,19 +2267,20 @@ sessions_stop_ftl() {
   db=/etc/pihole/query-page.db
   ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".backup ${db}"
   now=$(date +%s)
+  # The name order is the reverse of the ID order, with a large gap.
   # The first and last stored rows have missing lookups. A gap inside
   # either ID range and an old text domain must also stay off the page.
   ./pihole-FTL sqlite3 "${db}" "
     DELETE FROM query_storage;
     DELETE FROM domain_by_id;
     DELETE FROM client_by_id;
-    INSERT INTO domain_by_id (id,domain) VALUES (0,'first.ftl'),(262143,'last.ftl');
+    INSERT INTO domain_by_id (id,domain) VALUES (262143,'first.ftl'),(0,'last.ftl');
     INSERT INTO client_by_id (id,ip,name) VALUES (1,'192.0.2.1','old'),(16383,'192.0.2.1','new');
     INSERT INTO query_storage (timestamp,type,status,domain,client) VALUES
-      (${now},1,1,-1,1),(${now},1,3,0,1),(${now},1,1,1,1),
+      (${now},1,1,-1,1),(${now},1,3,262143,1),(${now},1,1,1,1),
       (${now},1,1,'legacy.ftl',1),(${now},1,3,0,2),
-      (${now},1,1,262143,16383),(${now},1,1,262144,1);
-    UPDATE query_storage SET forward=-23 WHERE domain=262143;"
+      (${now},1,1,0,16383),(${now},1,1,262144,1);
+    UPDATE query_storage SET forward=-23 WHERE domain=0;"
   chown pihole:pihole "${db}"
   logsize=$(stat -c%s /var/log/pihole/FTL.log)
   run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_database_DBimport=false FTLCONF_webserver_api_excludeClients='' FTLCONF_webserver_api_excludeDomains='' /home/pihole/pihole-FTL"
@@ -2299,8 +2300,31 @@ sessions_stop_ftl() {
   upstream=$(curl -fsS "${url}&start=1&${by_text}=upstream" | jq -c '[.recordsFiltered,(.queries | length)]')
   # No time bounds means the page can supply the first WHERE.
   all_rows="127.0.0.1/api/queries?disk=true&length=1"
+  by_domain="columns%5B0%5D%5Bdata%5D=domain&order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D=desc"
+  descending=$(curl -fsS "${all_rows}&${by_domain}" | jq -c '[.queries[].domain]')
+  next_page=$(curl -fsS "${all_rows}&${by_domain}&start=1" | jq -c '[.queries[].domain]')
+  blocked=$(curl -fsS "${url}&${by_domain}&upstream=blocklist" | jq -c '[.recordsFiltered,.queries[].domain]')
   all_sorted=$(curl -fsS "${all_rows}&start=1&${by_status}" | jq -c '[.queries[].domain]')
   all_blocked=$(curl -fsS "${all_rows}&upstream=blocklist" | jq -c '[.recordsFiltered,.queries[].domain]')
+  # Both historical names of this IP match. A column search narrows
+  # the result to one ID, without admitting orphaned queries.
+  one_ip="${all_rows}&client_ip=192.0.2.1"
+  previous=$(curl -fsS "${one_ip}&start=1" | jq -c '[.recordsFiltered,.queries[].client.name]')
+  search="columns%5B4%5D%5Bdata%5D=client&columns%5B4%5D%5Bsearch%5D%5Bvalue%5D"
+  renamed=$(curl -fsS "${one_ip}&${search}=NEW&domain=last.*" | jq -c '[.recordsFiltered,.queries[].domain]')
+  absent=$(curl -fsS "${url}&${search}=absent" | jq -c '[.recordsFiltered,.queries]')
+  conflict=$(curl -fsS "${url}&client_name=old&domain=last.*" | jq -c '[.recordsFiltered,.queries]')
+  sorted_ip=$(curl -fsS "${one_ip}&${by_status}" | jq -c '[.recordsFiltered,.queries[].domain]')
+  absent_domain=$(curl -fsS "${url}&domain=absent.*" | jq -c '[.recordsFiltered,.queries]')
+  # Both upstreams also have orphaned queries. Count only the valid rows,
+  # also when sorting and paging a wildcard search.
+  ./pihole-FTL sqlite3 "${db}" ".timeout 5000" "
+    INSERT INTO forward_by_id VALUES (-23,'192.0.2.53#53'),(-24,'192.0.2.54#53');
+    UPDATE query_storage SET forward=-24 WHERE domain IN (262143,262144);"
+  server=$(curl -fsS "${url}&upstream=192.0.2.53%2353" | jq -c '[.recordsFiltered,.queries[].domain]')
+  servers=$(curl -fsS "${all_rows}&upstream=192.0.2.*&${by_text}=upstream&start=1" | jq -c '[.recordsFiltered,.queries[].upstream]')
+  pair=$(curl -fsS "${one_ip}&upstream=*54%2353&domain=first.*" | jq -c '[.recordsFiltered,.queries[].client.name]')
+  no_server=$(curl -fsS "${url}&upstream=missing*" | jq -c '[.recordsFiltered,.queries]')
   kill "$(cat /run/pihole-FTL.pid)"
   run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
   assert_success
@@ -2311,8 +2335,21 @@ sessions_stop_ftl() {
   assert_equal "${domain}" '[2,"last.ftl"]'
   assert_equal "${client}" '[2,"new"]'
   assert_equal "${upstream}" '[2,1]'
+  assert_equal "${descending}" '["last.ftl"]'
+  assert_equal "${next_page}" '["first.ftl"]'
+  assert_equal "${blocked}" '[1,"last.ftl"]'
   assert_equal "${all_sorted}" '["last.ftl"]'
   assert_equal "${all_blocked}" '[1,"last.ftl"]'
+  assert_equal "${previous}" '[2,"old"]'
+  assert_equal "${renamed}" '[1,"last.ftl"]'
+  assert_equal "${absent}" '[0,[]]'
+  assert_equal "${conflict}" '[0,[]]'
+  assert_equal "${sorted_ip}" '[2,"first.ftl"]'
+  assert_equal "${absent_domain}" '[0,[]]'
+  assert_equal "${server}" '[1,"last.ftl"]'
+  assert_equal "${servers}" '[2,"192.0.2.54#53"]'
+  assert_equal "${pair}" '[1,"old"]'
+  assert_equal "${no_server}" '[0,[]]'
 }
 
 @test "Query log exclusions apply to the count and the page of wide ranges" {
