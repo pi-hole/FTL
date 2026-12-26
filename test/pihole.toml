@@ -1140,16 +1140,15 @@
     # roughly 30 years for the certificate.
     validity = 47
 
-    # Lowest TLS version Pi-hole accepts on its TLS-over-TCP servers.
+    # Lowest TLS version accepted for HTTPS and DNS-over-TLS.
     #
-    # This applies to HTTPS (and DoH over it) and to DNS-over-TLS. HTTP/3 and
-    # DNS-over-QUIC always use TLS 1.3.
+    # HTTP/3 and DNS-over-QUIC always use TLS 1.3.
     #
     # Allowed values are:
     #   - "1.2"
     #       Accept TLS 1.2 and TLS 1.3.
     #   - "1.3"
-    #       Accept TLS 1.3 only. Clients that support only TLS 1.2 can no longer connect.
+    #       Accept TLS 1.3 only, older clients cannot connect.
     minVersion = "1.2"
 
     # Key exchange groups offered for HTTPS, HTTP/3, DNS-over-TLS and DNS-over-QUIC.

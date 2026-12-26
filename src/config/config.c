@@ -1221,12 +1221,12 @@ void initConfig(struct config *conf)
 	conf->webserver.tls.cert.c = validate_filepath_empty;
 
 	conf->webserver.tls.minVersion.k = "webserver.tls.minVersion";
-	conf->webserver.tls.minVersion.h = "Lowest TLS version Pi-hole accepts on its TLS-over-TCP servers.\n\n This applies to HTTPS (and DoH over it) and to DNS-over-TLS. HTTP/3 and DNS-over-QUIC always use TLS 1.3.";
+	conf->webserver.tls.minVersion.h = "Lowest TLS version accepted for HTTPS and DNS-over-TLS.\n\n HTTP/3 and DNS-over-QUIC always use TLS 1.3.";
 	{
 		struct enum_options tls_version[] =
 		{
 			{ "1.2", "Accept TLS 1.2 and TLS 1.3." },
-			{ "1.3", "Accept TLS 1.3 only. Clients that support only TLS 1.2 can no longer connect." },
+			{ "1.3", "Accept TLS 1.3 only, older clients cannot connect." },
 		};
 		CONFIG_ADD_ENUM_OPTIONS(conf->webserver.tls.minVersion.a, tls_version);
 	}
