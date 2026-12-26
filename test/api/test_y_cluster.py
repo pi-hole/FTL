@@ -45,6 +45,7 @@ FTL_URL = "http://127.0.0.1"
 FTL_URL_TLS = "https://127.0.0.1"
 
 SECRET_FILE = "/etc/pihole/cluster_secret"
+FTL_LOG = "/var/log/pihole/FTL.log"
 TLS_PEM = "/etc/pihole/test.pem"
 
 # Mirrors src/cluster/auth.{c,h}. Kept here rather than derived, so that a
@@ -88,19 +89,25 @@ def _wait_for_ftl(session, timeout=90):
     return False
 
 
-def _wait_for_restart(session, timeout=90):
+def _starts():
+    """How often FTL has started so far. Taken before a restart is asked for."""
+    with open(FTL_LOG, "rb") as handle:
+        return handle.read().count(b"########## FTL started")
+
+
+def _wait_for_restart(session, starts, timeout=90):
     """Waits for a restart to have happened, which is not the same as waiting
     for an answer.
 
     `FLAG_RESTART_FTL` sends the signal only after the response has been
-    written, so the daemon goes on answering for about a second. Watching for
-    the first 200 reads the process that is about to die, and everything after
-    it - the cluster secret, this node's identity - is then read too early and
-    found missing. Wait for it to go away, then for it to come back."""
+    written, so the first 200 may come from the process that is about to die,
+    and the cluster secret and this node's identity are then read too early.
+    The gap between the two is too short to be seen from outside, so the log
+    says when the new one is there."""
     deadline = time.time() + timeout
-    while time.time() < deadline:
-        if not _answering(session):
-            break
+    while _starts() <= starts:
+        if time.time() >= deadline:
+            return False
         time.sleep(0.2)
 
     return _wait_for_ftl(session, timeout)
@@ -285,6 +292,7 @@ def _patch(api_session, body, expect_restart=False):
     Nothing here is allowed to fail quietly: a fixture that swallows a refused
     PATCH leaves the tests skipping over a node that was never set up, and
     reports it as a pass."""
+    starts = _starts()
     try:
         r = api_session.patch(f"{FTL_URL}/api/config", json={"config": body}, timeout=25)
         status = r.status_code
@@ -293,7 +301,7 @@ def _patch(api_session, body, expect_restart=False):
         status = None
 
     if expect_restart:
-        assert _wait_for_restart(api_session), "FTL did not come back"
+        assert _wait_for_restart(api_session, starts), "FTL did not come back"
     assert status in (None, 200), f"PATCH {body} answered {status}"
 
 
@@ -1040,9 +1048,10 @@ class TestClusterLeases:
         _FakePeer.down = True
         try:
             _FakePeer.leases = kept
+            starts = _starts()
             r = api_session.post(f"{FTL_URL}/api/action/restartdns", timeout=25)
             assert r.status_code == 200, r.text[:200]
-            assert _wait_for_restart(api_session), "FTL did not come back"
+            assert _wait_for_restart(api_session, starts), "FTL did not come back"
             assert _relogin(api_session), "could not log in after the restart"
         finally:
             _FakePeer.down = False
