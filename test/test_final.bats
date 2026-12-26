@@ -2441,3 +2441,53 @@ with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
   run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
   assert_output '1'
 }
+
+@test "DNS keeps answering while a list edit waits for another gravity writer" {
+  db=/etc/pihole/writer-gravity.db
+  log=/var/log/pihole/FTL.log
+  ./pihole-FTL sqlite3 "$db" < test/gravity.db.sql
+  chown pihole:pihole "$db"
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_files_gravity=${db} FTLCONF_files_database=/etc/pihole/writer-queries.db FTLCONF_debug_database=true FTLCONF_dns_blocking_active=true FTLCONF_dns_blocking_mode=NULL /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  # The other writer can coexist with readers. Wait for the API request to
+  # enter its busy handler, then require a DNS reply before releasing it.
+  run python3 -c 'import concurrent.futures, sqlite3, subprocess, sys, time, urllib.request
+def edit(method):
+    url = "http://127.0.0.1/api/domains/deny/exact/writer-wait.ftl"
+    body = b"{\"enabled\":true}" if method == "PUT" else None
+    with urllib.request.urlopen(urllib.request.Request(url, body, method=method), timeout=5) as r:
+        return r.status
+
+def check_dns():
+    answer = subprocess.check_output(["dig", "+short", "+tries=1", "+time=1",
+                                      "@127.0.0.1", "gravity.ftl", "A"], text=True)
+    assert answer.strip() == "0.0.0.0", repr(answer)
+
+check_dns()
+with sqlite3.connect(sys.argv[1]) as db, open(sys.argv[2]) as log, concurrent.futures.ThreadPoolExecutor(1) as pool:
+    for method, code in (("PUT", 200), ("DELETE", 204)):
+        log.seek(0, 2)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            job = pool.submit(edit, method)
+            deadline = time.monotonic() + 3
+            while "Database busy - waiting" not in log.read():
+                assert time.monotonic() < deadline and not job.done()
+                time.sleep(0.005)
+            check_dns()
+            assert not job.done(), (method, job.result())
+        finally:
+            db.rollback()
+        assert job.result() == code' "$db" "$log"
+  result=$status
+  printf "%s\n" "$output"
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$result" "0"
+}
