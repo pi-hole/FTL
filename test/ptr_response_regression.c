@@ -585,6 +585,19 @@ static bool check_wire_format(const int client_sock, const int server_sock)
 	ok &= check_raw_answer(client_sock, server_sock, "NUL in label", "192.0.2.27",
 	                       an, len, 1, "", "malformed");
 
+	// The name has to fill RDLENGTH exactly, without bytes left over
+	// and without running on past the end of the record
+	static const uint8_t trailing[] = { 6, 'h', 'o', 's', 't', '-', 'd', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0xff };
+	len = add_rr(an, 0, DNS_TYPE_PTR, trailing, sizeof(trailing));
+	ok &= check_raw_answer(client_sock, server_sock, "RDLENGTH past name", "192.0.2.28",
+	                       an, len, 1, "", "malformed");
+
+	len = add_rr(an, 0, DNS_TYPE_PTR, ptr, 7);
+	memcpy(an + len, ptr + 7, sizeof(ptr) - 7);
+	len += sizeof(ptr) - 7;
+	ok &= check_raw_answer(client_sock, server_sock, "name past RDLENGTH", "192.0.2.29",
+	                       an, len, 1, "", "malformed");
+
 	return ok;
 }
 
