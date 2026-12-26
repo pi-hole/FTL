@@ -3043,7 +3043,8 @@ static void sync_round(void)
 
 	if(!a_member())
 	{
-		if(!left_cluster)
+		// Switching clustering off empties the list while this thread still runs
+		if(!left_cluster && config.cluster.enabled.v.b)
 			log_warn("cluster: this node is not in the member list, not synchronizing - add the address the others reach it at to cluster.members");
 		left_cluster = true;
 		return;
