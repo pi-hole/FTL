@@ -972,46 +972,81 @@ class TestClusterPush:
             assert r.status_code == 200, r.text[:200]
 
 
+LEASES_FILE = "/etc/pihole/dhcp.leases"
+
+
+def _lease(address, name):
+    mac = f"00:11:22:33:44:{int(address.rsplit('.', 1)[1]):02x}"
+    return f"{int(time.time()) + 3600} {mac} {address} {name} *\n".encode()
+
+
+def _wait_for_answer(read, expected, timeout=60):
+    answer = None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        answer = read()
+        if answer == expected:
+            return
+        time.sleep(1)
+    pytest.fail(f"got {answer!r}, not {expected!r}")
+
+
 class TestClusterLeases:
 
-    def test_standby_answers_lease_names(self, signed, api_session):
+    @pytest.fixture(scope="class")
+    def standby(self, cluster, api_session):
+        """This node on standby for the stand-in peer, which serves DHCP."""
+        if cluster["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        _FakePeer.leases = b""
+        try:
+            _patch(api_session, {"cluster": {"dhcp": {"failover": True}}}, expect_restart=True)
+            assert _relogin(api_session), "could not log in after the restart"
+            yield
+        finally:
+            _patch(api_session, {"cluster": {"dhcp": {"failover": False}}}, expect_restart=True)
+            _FakePeer.leases = None
+            assert _relogin(api_session), "could not log in after the restart"
+
+    def test_standby_answers_lease_names(self, standby):
         """Every node is advertised as a DNS server, so one that does not serve
         DHCP answers the names of the clients as well - until the serving node
         released the lease."""
-        if signed["fake"] is None:
-            pytest.skip("clustering was already on, so there is no stand-in peer")
-
         def dig(*args):
             r = subprocess.run(["dig", "+short", "+time=2", "+tries=1", "@127.0.0.1", *args],
                                capture_output=True, text=True, check=False)
             return r.stdout.strip()
 
-        def wait_for(name, expected):
-            answer = None
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                answer = dig(name)
-                if answer == expected:
-                    return
-                time.sleep(1)
-            pytest.fail(f"{name} answered {answer!r}, not {expected!r}")
+        _FakePeer.leases = _lease("192.168.0.124", "lease-laptop")
+        _wait_for_answer(lambda: dig("lease-laptop"), "192.168.0.124")
+        assert dig("-x", "192.168.0.124").startswith("lease-laptop.")
 
-        expires = int(time.time()) + 3600
-        lease = f"{expires} 00:11:22:33:44:66 192.168.0.124 lease-laptop *\n".encode()
+        _FakePeer.leases = b""
+        _wait_for_answer(lambda: dig("lease-laptop"), "")
+
+    def test_release_missed_during_a_restart(self, standby, api_session):
+        """A lease the serving node released while this one was away must not
+        stay in the copy a takeover starts from."""
+        def leases():
+            with open(LEASES_FILE, "rb") as handle:
+                return handle.read()
+
+        released = _lease("192.168.0.125", "lease-phone")
+        kept = _lease("192.168.0.126", "lease-tablet")
+        _FakePeer.leases = released + kept
+        _wait_for_answer(leases, released + kept)
+
+        _FakePeer.down = True
         try:
-            _FakePeer.leases = lease
-            _patch(api_session, {"cluster": {"dhcp": {"failover": True}}}, expect_restart=True)
+            _FakePeer.leases = kept
+            r = api_session.post(f"{FTL_URL}/api/action/restartdns", timeout=25)
+            assert r.status_code == 200, r.text[:200]
+            assert _wait_for_restart(api_session), "FTL did not come back"
             assert _relogin(api_session), "could not log in after the restart"
-
-            wait_for("lease-laptop", "192.168.0.124")
-            assert dig("-x", "192.168.0.124").startswith("lease-laptop.")
-
-            _FakePeer.leases = b""
-            wait_for("lease-laptop", "")
         finally:
-            _patch(api_session, {"cluster": {"dhcp": {"failover": False}}}, expect_restart=True)
-            _FakePeer.leases = None
-            assert _relogin(api_session), "could not log in after the restart"
+            _FakePeer.down = False
+        _wait_for_answer(leases, kept)
 
 
 # ---------------------------------------------------------------------------

@@ -60,6 +60,7 @@
 #include "timers.h"
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 // opendir()
 #include <dirent.h>
 #include <poll.h>
@@ -612,10 +613,60 @@ bool cluster_leases_hash(char out[CLUSTER_HASHLEN])
 	return true;
 }
 
+// The merge writes the DUID and independent grants first, then the serving
+// node's leases. Remember that boundary on the file itself so a restart does
+// not turn a release missed while offline into a grant of our own.
+#define LEASE_SOURCE "user.ftl.lease-source"
+static char last_source[CLUSTER_HASHLEN] = "";
+
+static void lease_source(const uint8_t *data, const size_t size, const size_t local,
+                         const char *from, const struct stat *st, char out[CLUSTER_HASHLEN])
+{
+	// dnsmasq can rewrite the same inode when we serve DHCP. Trust the
+	// boundary only for this exact copy and the same serving node.
+	char content[CLUSTER_HASHLEN], stamp[CLUSTER_HASHLEN];
+	cluster_leases_hash_bytes(data, size, content);
+	snprintf(stamp, sizeof(stamp), "%zu:%lld:%ld", local,
+	         (long long)st->st_mtim.tv_sec, (long)st->st_mtim.tv_nsec);
+	uint64_t hash = 0xcbf29ce484222325ULL;
+	hash_add(&hash, stamp);
+	hash_add(&hash, content);
+	hash_add(&hash, from);
+	snprintf(out, CLUSTER_HASHLEN, "%zu:%016llx", local, (unsigned long long)hash);
+}
+
+// An unmarked, changed or foreign file may contain leases we handed out
+// ourselves. Keep all of it in the merge when we cannot tell.
+static size_t local_lease_bytes(const uint8_t *data, const size_t size, const char *from)
+{
+	if(data == NULL || from == NULL || from[0] == '\0')
+		return size;
+
+	char saved[CLUSTER_HASHLEN] = "", expected[CLUSTER_HASHLEN];
+	struct stat st;
+	if(last_source[0] != '\0')
+		memcpy(saved, last_source, sizeof(saved));
+	else
+	{
+		const ssize_t len = lgetxattr(DHCPLEASESFILE, LEASE_SOURCE, saved, sizeof(saved) - 1);
+		if(len <= 0 || strlen(saved) != (size_t)len)
+			return size;
+	}
+
+	unsigned int local;
+	if(sscanf(saved, "%8u", &local) != 1 || local >= size ||
+	   (local > 0 && data[local - 1] != '\n') || lstat(DHCPLEASESFILE, &st) != 0)
+		return size;
+
+	lease_source(data, size, local, from, &st, expected);
+	return strcmp(saved, expected) == 0 ? local : size;
+}
+
 // Replace this node's copy with the serving node's. Written through a temporary
 // file and renamed: a node that takes DHCP over reads this file at startup, and
 // half of it is worse than none of it
-static bool cluster_leases_write(const uint8_t *data, const size_t size)
+static bool cluster_leases_write(const uint8_t *data, const size_t size,
+                                 const size_t local, const char *from)
 {
 	char tmp[PATH_MAX] = "";
 	snprintf(tmp, sizeof(tmp), "%s.cluster", DHCPLEASESFILE);
@@ -640,9 +691,25 @@ static bool cluster_leases_write(const uint8_t *data, const size_t size)
 	chown_pihole(tmp, NULL);
 
 	const bool written = size == 0 || fwrite(data, 1, size, fp) == size;
+	char source[CLUSTER_HASHLEN] = "";
+	const bool ready = written && fflush(fp) == 0;
+	struct stat st;
+	if(ready && local < size && from != NULL && from[0] != '\0' && fstat(fd, &st) == 0)
+	{
+		lease_source(data, size, local, from, &st, source);
+		// If user attributes are unavailable, the in-memory copy still
+		// tracks releases for as long as this process runs.
+		static bool warned = false;
+		if(fsetxattr(fd, LEASE_SOURCE, source, strlen(source), 0) != 0 && !warned)
+		{
+			log_warn("cluster: cannot set extended file attributes in %s (%s), released DHCP leases may come back after a restart",
+			         PIHOLE_INSTALL_DIR, strerror(errno));
+			warned = true;
+		}
+	}
 	// Flushed and on the disk before the rename: the point of writing it
 	// here is that it survives to the restart that reads it
-	const bool flushed = written && fflush(fp) == 0 && fsync(fileno(fp)) == 0;
+	const bool flushed = ready && fsync(fd) == 0;
 	fclose(fp);
 
 	if(!flushed)
@@ -659,6 +726,8 @@ static bool cluster_leases_write(const uint8_t *data, const size_t size)
 		return false;
 	}
 
+	// A failed replacement must leave the previous source available for retry.
+	memcpy(last_source, source, sizeof(last_source));
 	return true;
 }
 
@@ -799,16 +868,6 @@ static bool lease_parse(const uint8_t *data, const size_t size, struct lease_mer
 	return true;
 }
 
-static const struct lease_line *lease_for_addr(const struct lease_merge_set *set, const struct lease_line *l)
-{
-	for(unsigned int i = 0; i < set->num; i++)
-		if(set->leases[i].addrlen == l->addrlen &&
-		   memcmp(set->leases[i].addr, l->addr, l->addrlen) == 0)
-			return &set->leases[i];
-
-	return NULL;
-}
-
 static bool same_client(const struct lease_line *a, const struct lease_line *b)
 {
 	if(a->hwlen == 0 || (a->hwlen == 1 && a->hw[0] == '*'))
@@ -871,12 +930,6 @@ static void publish_lease_names(const struct lease_merge_set *set)
 	cluster_publish_lease_names(names);
 }
 
-// The serving node's file as it was last merged, and whose it was. A lease of
-// that file which the server has since dropped was released there
-static uint8_t *merged_from = NULL;
-static size_t merged_from_size = 0;
-static char merged_from_id[CLUSTER_HASHLEN] = "";
-
 bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const char *from)
 {
 	// Our own copy, if any. Its absence is the first pull, which leaves the
@@ -889,27 +942,24 @@ bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const cha
 		oursize = 0;
 	}
 
-	struct lease_merge_set theirs = { 0 }, mine = { 0 }, before = { 0 };
+	struct lease_merge_set theirs = { 0 }, mine = { 0 };
 	struct chosen { const struct lease_line *lease; bool from_theirs; } *chosen = NULL;
-	uint8_t *buf = NULL, *keep = NULL;
+	uint8_t *buf = NULL;
 	bool ok = false;
 
 	theirs.leases = calloc(CLUSTER_LEASE_MERGE_MAX, sizeof(*theirs.leases));
 	theirs.extras = calloc(CLUSTER_LEASE_MERGE_MAX, sizeof(*theirs.extras));
 	mine.leases = calloc(CLUSTER_LEASE_MERGE_MAX, sizeof(*mine.leases));
 	mine.extras = calloc(CLUSTER_LEASE_MERGE_MAX, sizeof(*mine.extras));
-	before.leases = calloc(CLUSTER_LEASE_MERGE_MAX, sizeof(*before.leases));
-	before.extras = calloc(CLUSTER_LEASE_MERGE_MAX, sizeof(*before.extras));
 	chosen = calloc(2u * CLUSTER_LEASE_MERGE_MAX, sizeof(*chosen));
-	keep = malloc(insize + 1);
 	if(theirs.leases == NULL || theirs.extras == NULL || mine.leases == NULL ||
-	   mine.extras == NULL || before.leases == NULL || before.extras == NULL ||
-	   chosen == NULL || keep == NULL)
+	   mine.extras == NULL || chosen == NULL)
 		goto fallback;
 
-	const bool same_server = from != NULL && strcmp(from, merged_from_id) == 0;
-	if(!lease_parse(incoming, insize, &theirs) || !lease_parse(ours, oursize, &mine) ||
-	   !lease_parse(same_server ? merged_from : NULL, merged_from_size, &before))
+	// Replace the same owner's records as a set, including when its
+	// new file is empty. Preserve our own grants and their extra lines.
+	const size_t previous_local = local_lease_bytes(ours, oursize, from);
+	if(!lease_parse(incoming, insize, &theirs) || !lease_parse(ours, previous_local, &mine))
 		goto fallback;
 
 	// The serving node's lease for an address is the one its clients hold,
@@ -936,10 +986,6 @@ bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const cha
 				// Expired, which the server pruned and our copy never is
 				if(!l->infinite && l->expiry <= now)
 					continue;
-				// ...released on the server since the last merge
-				const struct lease_line *was = lease_for_addr(&before, l);
-				if(was != NULL && same_client(was, l))
-					continue;
 				// ...or a client the server gave another address since
 				if(client_in(&theirs, l))
 					continue;
@@ -951,7 +997,7 @@ bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const cha
 		}
 	}
 
-	buf = malloc(oursize + insize + 2);
+	buf = malloc(previous_local + insize + 2);
 	if(buf == NULL)
 		goto fallback;
 
@@ -963,10 +1009,13 @@ bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const cha
 	if(duid != NULL)
 		lease_append(buf, &used, duid, duidlen);
 
+	size_t local = 0;
 	// dnsmasq gives a name shared by two IPv4 leases to the last one
 	// it reads. Keep local grants, but let the serving node own the name.
 	for(unsigned int pass = 0; pass < 2; pass++)
 	{
+		if(pass == 1)
+			local = used;
 		for(unsigned int i = 0; i < nchosen; i++)
 		{
 			if(chosen[i].from_theirs != (pass == 1))
@@ -978,27 +1027,19 @@ bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const cha
 		}
 	}
 
-	// Remembered for the next merge only once it is saved, so that a retry
-	// still recognizes the leases the server released
-	ok = cluster_leases_write(buf, used);
-	if(!ok)
-		goto done;
-
-	publish_lease_names(&theirs);
-	if(insize > 0)
-		memcpy(keep, incoming, insize);
-	if(merged_from != NULL)
-		free(merged_from);
-	merged_from = keep;
-	merged_from_size = insize;
-	keep = NULL;
-	strncpy(merged_from_id, from != NULL ? from : "", sizeof(merged_from_id) - 1);
-	merged_from_id[sizeof(merged_from_id) - 1] = '\0';
+	// A restart often fetches the exact same copy. Keep its existing marker.
+	if(ours != NULL && used == oursize && local == previous_local &&
+	   (previous_local < oursize || used == 0) && memcmp(buf, ours, used) == 0)
+		ok = true;
+	else
+		ok = cluster_leases_write(buf, used, local, from);
+	if(ok)
+		publish_lease_names(&theirs);
 	goto done;
 
 fallback:
 	// Too large to merge cheaply or out of memory: take the whole file
-	ok = cluster_leases_write(incoming, insize);
+	ok = cluster_leases_write(incoming, insize, 0, from);
 	// No parsed snapshot. Retire the previous names, including infinite leases.
 	if(ok)
 		publish_lease_names(&(const struct lease_merge_set){ 0 });
@@ -1010,13 +1051,9 @@ done:
 	free(theirs.extras);
 	free(mine.leases);
 	free(mine.extras);
-	free(before.leases);
-	free(before.extras);
 	free(chosen);
 	if(buf != NULL)
 		free(buf);
-	if(keep != NULL)
-		free(keep);
 	return ok;
 }
 
