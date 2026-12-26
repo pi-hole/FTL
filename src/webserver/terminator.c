@@ -2762,6 +2762,7 @@ struct h3_conn {
 	SSL *ssl;              // OpenSSL QUIC connection object
 	nghttp3_conn *h3;
 	struct h3_stream *streams;
+	uint64_t requests;     // request streams accepted so far
 	bool dead;             // scheduled for teardown
 	// Real QUIC client (source) and local UDP (destination) addresses, captured
 	// at accept time so each backend request can carry a PROXY v2 header.
@@ -3693,12 +3694,20 @@ static void h3_accept_streams(struct h3_conn *c)
 		SSL *st = SSL_accept_stream(c->ssl, SSL_ACCEPT_STREAM_NO_BLOCK);
 		if(st == NULL)
 			break;
+		if(SSL_get_stream_type(st) == SSL_STREAM_TYPE_BIDI)
+			c->requests++;
 		if(h3_stream_new(c, st, false) == NULL)
 		{
 			SSL_free(st);
-			break;
+			return;
 		}
 	}
+
+	// A PRIORITY_UPDATE may arrive before its request (RFC 9218, section 7.2),
+	// nghttp3 accepts it only for streams the client is allowed to open
+	uint64_t avail = 0;
+	if(SSL_get_quic_stream_bidi_remote_avail(c->ssl, &avail) == 1)
+		nghttp3_conn_set_max_client_streams_bidi(c->h3, c->requests + avail);
 }
 
 static const nghttp3_callbacks h3_callbacks = {
