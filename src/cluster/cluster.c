@@ -2543,7 +2543,7 @@ static void take_gravity(const bool member)
 		// that is in step
 		if(peer->gravity_changed > sync_state.gravity_changed &&
 		   gravity_state == GRAVITY_IDLE)
-			publish_gravity_state(peer->gravity_changed, sync_state.gravity_hash);
+			publish_gravity_state(peer->gravity_changed, peer->gravityhash);
 		return;
 	}
 
