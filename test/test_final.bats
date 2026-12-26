@@ -1614,6 +1614,12 @@ stop_ftl() {
 
   # Clean up before asserting, so a failure does not leave the FIFO behind
   kill -CONT "${reader}"
+  # QEMU has no robust mutexes: a TCP worker killed on shutdown while holding the
+  # SHM lock would block FTL forever there, so let it finish first
+  for i in $(seq 1 100); do
+    pgrep -P "$(cat /run/pihole-FTL.pid)" > /dev/null || break
+    sleep 0.1
+  done
   stopped=0
   stop_ftl || stopped=$?
   kill "${reader}" 2> /dev/null || true
