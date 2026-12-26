@@ -501,8 +501,10 @@ void write_json_log(const time_t now, const char *log_level, const char *compone
 	if(off < 0 || off >= (int)sizeof(line))
 		off = sizeof(line) - 1;
 
-	// Use write() to avoid stdio buffering
-	write(STDOUT_FILENO, line, off);
+	// Use write() to avoid stdio buffering, a line lost to a failed write
+	// to stdout cannot be reported anywhere
+	const ssize_t ret = write(STDOUT_FILENO, line, off);
+	(void)ret;
 }
 
 bool __attribute__((pure)) FTL_want_stdout(void)
