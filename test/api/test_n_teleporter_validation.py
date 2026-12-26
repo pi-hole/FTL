@@ -261,6 +261,22 @@ def _import_v5(ftl, ftl_conf: str):
                               "application/gzip")})
 
 
+def _v5_archive_with_files(ftl_conf: str, extra: dict[str, str]) -> bytes:
+    """Pack a pihole-FTL.conf plus extra files into a v5 Teleporter tar.gz archive."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        data = ftl_conf.encode("utf-8")
+        info = tarfile.TarInfo("pihole-FTL.conf")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+        for name, content in extra.items():
+            data = content.encode("utf-8")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
 # A v5 archive carries the legacy pihole-FTL.conf instead of a pihole.toml and
 # is migrated rather than parsed, but the same items are locked. The values
 # are ordinary directories that every validator accepts, so only the lock can
@@ -289,6 +305,33 @@ def test_v5_archive_locked_item_is_not_carried_over(ftl, line, dotted):
     finally:
         # A v5 import rebuilds the whole configuration from the legacy files,
         # so put back the one the remaining tests expect
+        pos = _log_end()
+        response = _import(ftl, _replace(toml_before, "hosts", "[]"))
+        assert "error" not in response, f"restoring the configuration failed: {response}"
+        _wait_for_restart(pos)
+
+
+def test_v5_archive_oversized_custom_list_is_truncated(ftl):
+    """A v5 archive with a custom.list larger than tomlc17 allows is imported,
+    but the oversized array is truncated during migration instead of breaking
+    the next config reload."""
+    limit = 1 << 14
+    lines = [f"10.0.{i // 256}.{i % 256} host{i}.example.com" for i in range(limit + 5)]
+    archive = _v5_archive_with_files("PRIVACYLEVEL=0\n", {"custom.list": "\n".join(lines) + "\n"})
+
+    toml_before = _current_toml()
+    pos = _log_end()
+    response = ftl.POST("/api/teleporter", None, AuthenticationMethods.HEADER,
+                        {"file": ("teleporter.tar.gz", archive, "application/gzip")})
+    assert "error" not in response, f"refused: {response}"
+    _wait_for_v5_restart(ftl, pos)
+
+    try:
+        hosts = _config_value(ftl, "dns.hosts")
+        assert len(hosts) == limit, f"expected {limit} entries, got {len(hosts)}"
+        assert hosts[0] == lines[0]
+        assert hosts[-1] == lines[limit - 1]
+    finally:
         pos = _log_end()
         response = _import(ftl, _replace(toml_before, "hosts", "[]"))
         assert "error" not in response, f"restoring the configuration failed: {response}"
@@ -358,3 +401,28 @@ def test_import_refused_in_read_only_mode(ftl, ftl_url, api_session):
         if accepted:
             _wait_for_restart(pos)
         _set_read_only(ftl, before, was_read_only)
+
+
+# ---------------------------------------------------------------------------
+# tomlc17 parser robustness
+# ---------------------------------------------------------------------------
+
+TOMLC17_PARSE_ERRORS = [
+    # tomlc17 ARRAY_MAX is 16384
+    ("hosts", "[" + ", ".join(['"127.0.0.1 h%d.invalid"' % i for i in range((1 << 14) + 1)]) + "]",
+     "oversized-array"),
+    # tomlc17 LITBUF_SIZE is 120; a number literal that fills it is rejected
+    ("blockTTL", "1" * 200, "number-too-long"),
+]
+
+
+@pytest.mark.parametrize("key,value,case", TOMLC17_PARSE_ERRORS,
+                         ids=[c[2] for c in TOMLC17_PARSE_ERRORS])
+def test_tomlc17_parse_robustness_is_refused(ftl, key, value, case):
+    """Malformed/oversized TOML rejected by tomlc17 must not be imported."""
+    before = _current_toml()
+    response = _import(ftl, _replace(before, key, value))
+
+    assert "error" in response, f"{case}: archive was accepted, response: {response}"
+    assert _current_toml() == before, f"{case}: configuration was modified by a refused import"
+
