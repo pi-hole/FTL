@@ -2589,6 +2589,14 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 		return false;
 	}
 
+	// A reply to a query started before the last list reload must not change
+	// the DNS cache, check its CNAME target on a scratch entry instead
+	const bool cacheable = query->db >= counters->first_cacheable_query_id;
+	DNSCacheData scratch = { .query_type = query->type, .list_id = -1,
+	                         .CNAME_domainID = (unsigned int)-1 };
+	if(!cacheable)
+		dns_cache = &scratch;
+
 	// Check per-client blocking for the child domain. Timed into its own
 	// slot (not PERF_STAT_CHECK_BLOCKING) so the 5-minute rollup splits
 	// primary-query work from CNAME-hop work: one user-facing DNS query
@@ -2637,7 +2645,7 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 		// Take a reference only when the entry is not already holding one
 		// for this domain, and hand back the old one when it moves
 		const int parent_cacheID = query->cacheID > -1 ? query->cacheID : findCacheID(parent_domainID, clientID, query->type, false);
-		DNSCacheData *parent_cache = parent_cacheID < 0 ? NULL : getDNSCache(parent_cacheID, true);
+		DNSCacheData *parent_cache = !cacheable || parent_cacheID < 0 ? NULL : getDNSCache(parent_cacheID, true);
 		if(parent_cache != NULL && parent_cache->CNAME_domainID != (unsigned int)child_domainID)
 		{
 			if(parent_cache->CNAME_domainID != (unsigned int)-1)

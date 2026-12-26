@@ -20,6 +20,8 @@ import subprocess
 import time
 from urllib.parse import quote
 
+import pytest
+
 FTL_URL = "http://127.0.0.1"
 MAC_GROUP4 = "+ednsopt=65001:aabbccddeeff"
 
@@ -158,3 +160,50 @@ class TestEmptyExactAllowlist:
                 _put_allow(api_session, entry, True)
             _wait_for(api_session, "allowed", before)
             _wait_for(api_session, "denied", denied)
+
+
+@pytest.mark.parametrize("first_status", ["EXTERNAL_BLOCKED_NULL", "REGEX_CNAME"])
+def test_reply_across_reload(api_session, first_status):
+    """A late upstream answer must not restore a verdict after a reload."""
+    cname = first_status == "REGEX_CNAME"
+    name = "alias.delayed.ftl" if cname else "reload.delayed.ftl"
+    url = f"{FTL_URL}/api/domains/deny/exact/{name}"
+    before = _info_domains(api_session)["denied"]["enabled"]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        upstream.bind(("127.0.0.1", 5559))
+        upstream.settimeout(5)
+        client.settimeout(5)
+        # Request this synthetic upstream answer with checking disabled.
+        # The single-label CNAME target has no DNSSEC chain in the fixture.
+        msg = struct.pack(">HHHHHH", 0x4242, 0x0110, 1, 0, 0, 0)
+        msg += b"".join(bytes([len(p)]) + p.encode() for p in name.split("."))
+        msg += b"\0" + struct.pack(">HH", 1, 1)
+        client.sendto(msg, ("127.0.0.1", 53))
+        request, peer = upstream.recvfrom(4096)
+        try:
+            r = api_session.put(url, json={"groups": [0], "enabled": True}, timeout=5)
+            assert r.status_code in (200, 201), r.text
+            _wait_for(api_session, "denied", before + 1)
+
+            # The first reply belongs in the query log. Its blocking
+            # decision must not replace the new deny in the DNS cache.
+            reply = request[:2] + struct.pack(">HHHHH", 0x8180, 1, 2 if cname else 1, 0, 0)
+            reply += request[12:len(msg)]
+            if cname:
+                # The fixture blocks this target only for A queries.
+                target = b"\x07regex-a\0"
+                reply += b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, 60, len(target)) + target
+                reply += target + struct.pack(">HHIHI", 1, 1, 60, 4, 0xc0000207)
+            else:
+                reply += b"\xc0\x0c" + struct.pack(">HHIHI", 1, 1, 60, 4, 0)
+            upstream.sendto(reply, peer)
+            assert client.recv(4096)[:2] == msg[:2]
+            _dig(name)
+            r = api_session.get(f"{FTL_URL}/api/queries?domain={name}", timeout=5)
+            assert r.status_code == 200, r.text
+            statuses = [q["status"] for q in r.json()["queries"]]
+            assert statuses == ["DENYLIST", first_status]
+        finally:
+            api_session.delete(url, timeout=5)
+            _wait_for(api_session, "denied", before)

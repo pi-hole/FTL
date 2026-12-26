@@ -48,6 +48,8 @@ typedef struct {
 	unsigned int queries_offset;
 	// Database ID the next new query gets, see _FTL_new_query()
 	int64_t next_query_id;
+	// Only queries started since the last list reload can update the DNS cache
+	int64_t first_cacheable_query_id;
 	// The newest timestamp in the queries array, how far a query's may
 	// fall behind it and the ID of the query that set this bound, see
 	// track_query_time()
