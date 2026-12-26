@@ -2734,15 +2734,48 @@ static void observe_forward(const int upstream_id, const int id, const bool refr
 	slot->upstream_id = upstream_id;
 }
 
+// Only direct, complete A/AAAA sets can be compared reliably. Keep a bounded
+// sample per outstanding refresh in this dnsmasq process, never in the log.
+struct address_set {
+	int id;
+	unsigned int size, count;
+	bool skip;
+	unsigned char addresses[16][16];
+};
+static struct address_set served[256];
+
+static void add_address(struct address_set *set, const void *value, const unsigned int size)
+{
+	if(set->skip || (set->size && set->size != size))
+	{
+		set->skip = true;
+		return;
+	}
+	set->size = size;
+	for(unsigned int i = 0; i < set->count; i++)
+		if(memcmp(set->addresses[i], value, size) == 0)
+			return;
+	if(set->count == ArraySize(set->addresses))
+		set->skip = true;
+	else
+		memcpy(set->addresses[set->count++], value, size);
+}
+
 // Minimum TTL across the address answer and any CNAME chain. Never
-// dereference compressed names or use authority, additional or OPT TTLs.
-static bool address_ttl(struct dns_header *header, const size_t length, unsigned int *minimum)
+// use authority, additional or OPT TTLs. For comparisons also check owners.
+static bool address_ttl(struct dns_header *header, const size_t length, unsigned int *minimum,
+                        struct address_set *set)
 {
 	unsigned char *p = skip_questions(header, length);
+	char owner[MAXDNAMESTR + 1];
+	if(set && (ntohs(header->qdcount) != 1 ||
+	           !extract_name(header, length, NULL, owner, EXTR_NAME_EXTRACT, 4)))
+		set->skip = true;
 	bool address = false;
 	*minimum = UINT32_MAX;
 	for(unsigned int i = 0; i < ntohs(header->ancount); i++)
 	{
+		unsigned char *name = p;
 		if(!p || !(p = skip_name(p, header, length, 10)))
 			return false;
 		unsigned int type, class, ttl, len;
@@ -2756,6 +2789,13 @@ static bool address_ttl(struct dns_header *header, const size_t length, unsigned
 			continue;
 		if((type == T_A && len != 4) || (type == T_AAAA && len != 16))
 			return false;
+		if(set && !set->skip)
+		{
+			if(type == T_CNAME || extract_name(header, length, &name, owner, EXTR_NAME_COMPARE, 10) != 1)
+				set->skip = true;
+			else
+				add_address(set, p - len, len);
+		}
 		address |= type != T_CNAME;
 		// dnsmasq treats TTLs with the high bit set as zero.
 		if(ttl & 0x80000000u)
@@ -2782,7 +2822,27 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 	const bool truncated = (header->hb3 & HB3_TC) != 0;
 	const int rcode = RCODE(header);
 	unsigned int ttl = 0;
-	const bool positive = rcode == NOERROR && !slot->bogus && !truncated && address_ttl(header, length, &ttl);
+	struct address_set *old = &served[id % ArraySize(served)];
+	const bool compare = slot->refresh && !stale && old->id == id && !old->skip && old->count;
+	struct address_set fresh;
+	if(compare)
+		fresh = (struct address_set){ 0 };
+	const bool positive = rcode == NOERROR && !slot->bogus && !truncated &&
+	                      address_ttl(header, length, &ttl, compare ? &fresh : NULL);
+	const bool compared = positive && compare && !fresh.skip && old->size == fresh.size;
+	bool changed = false;
+	if(compared)
+	{
+		// The sets are equal if they have equal sizes and the union adds nothing.
+		changed = old->count != fresh.count;
+		for(unsigned int i = 0; !changed && i < old->count; i++)
+		{
+			add_address(&fresh, old->addresses[i], old->size);
+			changed = fresh.skip || fresh.count != old->count;
+		}
+	}
+	if(old->id == id)
+		*old = (struct address_set){ 0 };
 
 	// Upstream IDs are stable for the run. Only races and failovers need
 	// a second address conversion and lookup to identify the winner.
@@ -2824,6 +2884,8 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 		if(slot->refresh)
 		{
 			s->refresh_replies++;
+			s->refresh_compared += compared;
+			s->refresh_changed += changed;
 			s->refresh_ms += ms;
 			s->refresh_slow += ms > 100;
 			if(slot->bogus)
@@ -3219,6 +3281,14 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 		domainsData *qdomain = getDomain(query->domainID, true);
 		if(qdomain != NULL && strcasecmp(name, getstr(qdomain->domainpos)) == 0)
 		{
+			if((flags & F_STALE) && !(flags & (F_CNAME | F_NEG)) &&
+			   (query->type == TYPE_A || query->type == TYPE_AAAA))
+			{
+				struct address_set *set = &served[id % ArraySize(served)];
+				if(!query->flags.complete || set->id != id)
+					*set = (struct address_set){ .id = id, .skip = query->flags.complete };
+				add_address(set, addr, flags & F_IPV4 ? 4 : 16);
+			}
 			const enum query_status new_status = detect_blocked_IP(flags, addr);
 			if(new_status != QUERY_UNKNOWN)
 				query_blocked(query, qdomain, getClient(query->clientID, true), new_status);

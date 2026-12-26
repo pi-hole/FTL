@@ -1041,6 +1041,7 @@ class TestStatsUpstreams:
             assert sum(row["ttl"]) <= row["replies"]
             outcomes = ("positive", "zero", "expired", "nxdomain", "errors", "bogus")
             assert sum(row["refresh_" + k] for k in outcomes) <= row["refresh_replies"] <= row["replies"]
+            assert row["refresh_changed"] <= row["refresh_compared"] <= row["refresh_replies"]
             assert row["refresh_short"] <= row["refresh_positive"]
             assert row["refresh_slow"] <= row["slow"]
             assert row["refresh_ms"] <= row["total_ms"]

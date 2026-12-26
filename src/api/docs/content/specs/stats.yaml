@@ -561,6 +561,8 @@ components:
               refresh_errors: {type: integer, description: Refresh DNS errors excluding NXDOMAIN and local BOGUS}
               refresh_bogus: {type: integer, description: Refresh replies rejected as BOGUS}
               refresh_nxdomain: {type: integer, description: Complete NXDOMAIN refreshes without BOGUS or expiry signal}
+              refresh_compared: {type: integer, description: Comparable direct A or AAAA refreshes with at most 16 distinct addresses in each answer}
+              refresh_changed: {type: integer, description: Comparable refreshes where the address set changed regardless of order}
               refresh_slow: {type: integer, description: Refresh replies taking over 100 milliseconds}
               refresh_ms: {type: number, description: Total elapsed milliseconds for selected refresh replies}
               stale: {type: integer, description: Upstream expiry signals via EDE 3 or 19}

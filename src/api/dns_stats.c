@@ -55,6 +55,8 @@ static cJSON *upstream_stats(const struct dns_stats *s, const uint64_t hour)
 	ADD(refresh_bogus);
 	ADD(refresh_nxdomain);
 	ADD(refresh_slow);
+	ADD(refresh_compared);
+	ADD(refresh_changed);
 	ADD(refresh_ms);
 	ADD(stale);
 #undef ADD

@@ -85,7 +85,7 @@ struct dns_stats {
 	uint64_t retries, connection_errors, consecutive, recoveries;
 	uint64_t refresh_sent, refresh_replies, refresh_positive, stale;
 	uint64_t refresh_zero, refresh_expired, refresh_errors, refresh_bogus, refresh_nxdomain;
-	uint64_t refresh_short, refresh_slow;
+	uint64_t refresh_short, refresh_slow, refresh_compared, refresh_changed;
 	double refresh_ms;
 	uint64_t latency[DNS_LATENCY_BUCKETS], ttl[DNS_TTL_BUCKETS];
 	struct dns_hour history[DNS_HISTORY_HOURS];

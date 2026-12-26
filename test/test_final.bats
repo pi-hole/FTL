@@ -645,7 +645,7 @@ for s in socks:
   counts() {
     curl -fsS '127.0.0.1/api/stats/dns' | jq -c '
       ([.upstreams[] | select(.port == 5559)][0] // {}) |
-      [.sent, .replies, .refresh_sent, .refresh_replies, .refresh_positive, .ttl[1], .slow, .refresh_short, .refresh_slow] |
+      [.sent, .replies, .refresh_sent, .refresh_replies, .refresh_positive, .ttl[1], .slow, .refresh_short, .refresh_slow, .refresh_compared, .refresh_changed] |
       map(. // 0)'
   }
   before=$(counts)
@@ -654,12 +654,12 @@ for s in socks:
   second=$(dig +short +tries=1 +time=2 stats.delayed.ftl @127.0.0.1)
   for i in $(seq 1 30); do
     delta=$(counts | jq -c --argjson before "$before" '. as $after | [range(length) | $after[.] - $before[.]]')
-    [[ "$delta" == '[2,2,1,1,1,2,2,1,1]' ]] && break
+    [[ "$delta" == '[2,2,1,1,1,2,2,1,1,1,0]' ]] && break
     sleep 0.1
   done
   kill "$pid"
   [[ "$first" == "192.168.7.1" && "$second" == "$first" ]]
-  [[ "$delta" == '[2,2,1,1,1,2,2,1,1]' ]]
+  [[ "$delta" == '[2,2,1,1,1,2,2,1,1,1,0]' ]]
 }
 
 @test "Clients answered from stale cache keep their status when the refresh gets no reply" {
