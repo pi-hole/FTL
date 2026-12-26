@@ -1059,6 +1059,16 @@ static int api_config_put_delete(struct ftl_conn *api)
 		if(api->method == HTTP_PUT)
 		{
 			char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
+			if(config_array_too_large(new_item, errbuf))
+			{
+				free_config(&newconf, false);
+				free_config_path(requested_path);
+				cluster_sync_unlock();
+				return send_json_error(api, 400,
+				                       "bad_request",
+				                       "Invalid value",
+				                       errbuf);
+			}
 			if(!new_item->c(&new_item->v, new_item->k, errbuf))
 			{
 				free_config(&newconf, false);
