@@ -50,6 +50,17 @@ void cluster_leases_hash_bytes(const uint8_t *data, const size_t size, char out[
 // ours stay where it never had one, so an outage does not drop the leases
 // granted meanwhile. from is the serving node's identity
 bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const char *from);
+
+// A standby advertises DNS too. Pass the serving node's lease names to
+// dnsmasq without letting the cluster thread modify the DNS cache.
+struct cluster_lease_name {
+	time_t expires;
+	char ip[INET6_ADDRSTRLEN];
+	char name[64];
+	char fqdn[254];
+};
+void cluster_publish_lease_names(struct cluster_lease_name *names);
+
 void cluster_credentials_hash(char out[CLUSTER_HASHLEN]);
 
 // What each item's value hashes to, zero for one that never takes part

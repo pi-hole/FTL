@@ -17,6 +17,7 @@
 #include "dotdoh/proxy.h"
 // cluster_start_thread()
 #include "cluster/cluster.h"
+#include "cluster/sync.h"
 #include "dotdoh/server.h"
 #include "shmem.h"
 #include "overTime.h"
@@ -1458,9 +1459,73 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	return blockDomain;
 }
 
+// A TCP child inherits a consistent snapshot at fork. UDP uses the main
+// thread's copy. Neither takes a lock that a worker could hold at fork.
+static _Atomic(struct cluster_lease_name *) pending_names = NULL;
+static struct cluster_lease_name *standby_names = NULL;
+static time_t next_lease_expiry = 0;
+
+void cluster_publish_lease_names(struct cluster_lease_name *names)
+{
+	struct cluster_lease_name *old = atomic_exchange(&pending_names, names);
+	if(old != NULL)
+		free(old);
+}
+
+static void refresh_lease_names(void)
+{
+	struct cluster_lease_name *names = atomic_exchange(&pending_names, NULL);
+	if(daemon->dhcp || daemon->doing_dhcp6)
+	{
+		if(names != NULL)
+			free(names);
+		return;
+	}
+
+	// dnsmasq keeps pointers to the names. Remove the old records before
+	// freeing their storage, including when the last lease was released.
+	cache_unhash_dhcp();
+	if(names != NULL)
+	{
+		if(standby_names != NULL)
+			free(standby_names);
+		standby_names = names;
+	}
+
+	const time_t now = dnsmasq_time();
+	next_lease_expiry = 0;
+	for(struct cluster_lease_name *l = standby_names; l != NULL && l->name[0]; l++)
+	{
+		union all_addr addr = { 0 };
+		const int family = strchr(l->ip, ':') ? AF_INET6 : AF_INET;
+		if((l->expires && l->expires <= now) || !legal_hostname(l->name) ||
+		   inet_pton(family, l->ip, &addr) != 1)
+			continue;
+
+		if(l->expires && (!next_lease_expiry || l->expires < next_lease_expiry))
+			next_lease_expiry = l->expires;
+
+		// Add the qualified name first so it owns the PTR, as on the
+		// serving node. dnsmasq gives local host records precedence.
+		const char *domain = family == AF_INET ? get_domain(addr.addr4) : get_domain6(&addr.addr6);
+		if(domain != NULL && strlen(l->name) + 1 + strlen(domain) < sizeof(l->fqdn))
+		{
+			snprintf(l->fqdn, sizeof(l->fqdn), "%s.%s", l->name, domain);
+			cache_add_dhcp_entry(l->fqdn, family, &addr, l->expires);
+		}
+		if(!option_bool(OPT_DHCP_FQDN))
+			cache_add_dhcp_entry(l->name, family, &addr, l->expires);
+	}
+}
+
 void _FTL_iface(struct irec *recviface, const union all_addr *addr, const sa_family_t addrfamily,
                 const char *file, const int line)
 {
+	// Before extracting the question, while dnsmasq's scratch buffers are free.
+	if(atomic_load_explicit(&pending_names, memory_order_relaxed) != NULL ||
+	   (next_lease_expiry && dnsmasq_time() >= next_lease_expiry))
+		refresh_lease_names();
+
 	// Debug logging
 	log_debug(DEBUG_NETWORKING, "Interfaces: Called from %s:%d", short_path(file), line);
 
@@ -2857,6 +2922,13 @@ void FTL_dnsmasq_reload(void)
 	// *before* clearing the cache and re-reading the lists
 	if(reload++ > 0)
 		log_info("Flushing cache and re-reading config");
+
+	// Check the copied names against the new hosts on the next query.
+	if(standby_names != NULL)
+	{
+		cache_unhash_dhcp();
+		next_lease_expiry = 1;
+	}
 
 	// Gravity database updates
 	// - (Re-)open gravity database connection

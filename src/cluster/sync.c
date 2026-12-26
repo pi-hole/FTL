@@ -843,6 +843,34 @@ static void lease_append_extras(uint8_t *buf, size_t *used, const struct lease_m
 			lease_append(buf, used, set->extras[j].line, set->extras[j].len);
 }
 
+// Use only the serving node's records. Our merged file can also contain
+// older leases retained for a future takeover. An empty set clears DNS.
+static void publish_lease_names(const struct lease_merge_set *set)
+{
+	struct cluster_lease_name *names = calloc(set->num + 1, sizeof(*names));
+	if(names == NULL)
+		return;
+
+	unsigned int used = 0;
+	for(unsigned int i = 0; i < set->num; i++)
+	{
+		const struct lease_line *l = &set->leases[i];
+		const char *host = NULL;
+		size_t len = 0;
+		if(l->addrlen >= sizeof(names->ip) || memchr(l->line, '\0', l->len) ||
+		   l->expiry > LONG_MAX || (l->infinite && strncmp(l->line, "0 ", 2) != 0) ||
+		   !lease_token(l->line, l->len, 3, &host, &len) || len >= sizeof(names->name) ||
+		   memchr(host, '.', len) || memchr(host, '*', len))
+			continue;
+
+		names[used].expires = (time_t)l->expiry;
+		memcpy(names[used].ip, l->addr, l->addrlen);
+		memcpy(names[used].name, host, len);
+		used++;
+	}
+	cluster_publish_lease_names(names);
+}
+
 // The serving node's file as it was last merged, and whose it was. A lease of
 // that file which the server has since dropped was released there
 static uint8_t *merged_from = NULL;
@@ -956,6 +984,7 @@ bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const cha
 	if(!ok)
 		goto done;
 
+	publish_lease_names(&theirs);
 	if(insize > 0)
 		memcpy(keep, incoming, insize);
 	if(merged_from != NULL)
@@ -970,6 +999,9 @@ bool cluster_leases_take(const uint8_t *incoming, const size_t insize, const cha
 fallback:
 	// Too large to merge cheaply or out of memory: take the whole file
 	ok = cluster_leases_write(incoming, insize);
+	// No parsed snapshot. Retire the previous names, including infinite leases.
+	if(ok)
+		publish_lease_names(&(const struct lease_merge_set){ 0 });
 
 done:
 	if(ours != NULL)

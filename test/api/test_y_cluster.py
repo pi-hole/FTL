@@ -156,6 +156,16 @@ def _read_secret():
         return None
 
 
+def _leases_hash(data):
+    """The fingerprint of a lease file, as in cluster_leases_hash_bytes()."""
+    if data is None:
+        return ""
+    value = 0xcbf29ce484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001B3) % 2**64
+    return f"{value:016x}"
+
+
 class _FakePeer(http.server.BaseHTTPRequestHandler):
     """A second member that never configured anything, so the node under test
     hands it its configuration - the one path that builds the cluster document
@@ -177,6 +187,8 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
     refuse = 0
     bad_gateway_once = False
     clock_offset = 0
+    # The lease file it serves DHCP with, None while it does not
+    leases = None
 
     def log_message(self, *args):
         pass
@@ -192,7 +204,7 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
             self.send_response(500)
             self.end_headers()
             return
-        body = json.dumps(document).encode()
+        body = document if isinstance(document, bytes) else json.dumps(document).encode()
         key = hmac.new(secret.encode(), RESPONSE_KEY.encode(), hashlib.sha256).digest()
         canonical = "\n".join([SIG_VERSION + "-R", FAKE_NODE, seq,
                                hashlib.sha256(body).hexdigest()])
@@ -222,6 +234,9 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/api/cluster/leases" and _FakePeer.leases is not None:
+            self._answer(_FakePeer.leases)
+            return
         if not self.path.startswith("/api/cluster/status"):
             self.send_response(404)
             self.end_headers()
@@ -235,8 +250,9 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
                 "name": "fake", "id": FAKE_NODE, "run": _FakePeer.run,
                 "time": time.time(), "interval": 10,
                 "resolving": True, "vip_capable": False,
-                "dhcp": {"active": False, "failover": False, "capable": False,
-                         "configured": False},
+                "dhcp": {"active": _FakePeer.leases is not None, "failover": False,
+                         "capable": False, "configured": False,
+                         "leases": _leases_hash(_FakePeer.leases)},
                 "vip": {"address": "", "held": False},
                 "sync": {
                     "config": {"changed": 0, "hash": confhash, "credentials": "",
@@ -954,6 +970,48 @@ class TestClusterPush:
             r = api_session.patch(f"{FTL_URL}/api/config?restart=false",
                                   json={"config": {"dhcp": {"hosts": []}}}, timeout=25)
             assert r.status_code == 200, r.text[:200]
+
+
+class TestClusterLeases:
+
+    def test_standby_answers_lease_names(self, signed, api_session):
+        """Every node is advertised as a DNS server, so one that does not serve
+        DHCP answers the names of the clients as well - until the serving node
+        released the lease."""
+        if signed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        def dig(*args):
+            r = subprocess.run(["dig", "+short", "+time=2", "+tries=1", "@127.0.0.1", *args],
+                               capture_output=True, text=True, check=False)
+            return r.stdout.strip()
+
+        def wait_for(name, expected):
+            answer = None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                answer = dig(name)
+                if answer == expected:
+                    return
+                time.sleep(1)
+            pytest.fail(f"{name} answered {answer!r}, not {expected!r}")
+
+        expires = int(time.time()) + 3600
+        lease = f"{expires} 00:11:22:33:44:66 192.168.0.124 lease-laptop *\n".encode()
+        try:
+            _FakePeer.leases = lease
+            _patch(api_session, {"cluster": {"dhcp": {"failover": True}}}, expect_restart=True)
+            assert _relogin(api_session), "could not log in after the restart"
+
+            wait_for("lease-laptop", "192.168.0.124")
+            assert dig("-x", "192.168.0.124").startswith("lease-laptop.")
+
+            _FakePeer.leases = b""
+            wait_for("lease-laptop", "")
+        finally:
+            _patch(api_session, {"cluster": {"dhcp": {"failover": False}}}, expect_restart=True)
+            _FakePeer.leases = None
+            assert _relogin(api_session), "could not log in after the restart"
 
 
 # ---------------------------------------------------------------------------
