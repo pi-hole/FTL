@@ -1235,6 +1235,26 @@ setup() {
   assert_success
 }
 
+@test "Regex Test 61: Approximate matching, deletion entering a nested scope: MATCH" {
+  run bash -c './pihole-FTL regex-test "a" "^(ab(c){~1}){~1}$"'
+  assert_success
+}
+
+@test "Regex Test 62: Approximate matching, one error in each adjacent scope: MATCH" {
+  run bash -c './pihole-FTL regex-test "gogle-facebok.com" "(google){~1}(-facebook){~1}"'
+  assert_success
+}
+
+@test "Regex Test 63: Approximate matching, two errors in one adjacent scope: NO MATCH" {
+  run bash -c './pihole-FTL regex-test "google-facebk.com" "(google){~1}(-facebook){~1}"'
+  assert_failure 2
+}
+
+@test "Regex Test 64: Approximate matching, one error in each repetition: MATCH" {
+  run bash -c './pihole-FTL regex-test "axax" "^((ab){~1}){2}$"'
+  assert_success
+}
+
 @test "Regex Test 65: Useful hint for invalid regular expression \"[[:alpha:\": Missing ']'" {
   run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:alpha:"'
   assert_line --index 1 "Invalid regex CLI filter \"[[:alpha:\": Missing ']'"
