@@ -963,11 +963,14 @@ static struct tls_conn *borrow(struct tls_pool *p, uint64_t deadline, bool *reus
 			pthread_mutex_unlock(&p->lock);
 
 			enum hs_outcome outcome;
+			const uint64_t start = now_ms();
 			const bool ok = conn_connect(p, c, deadline, &outcome);
+			const uint64_t elapsed = now_ms() - start;
 
 			pthread_mutex_lock(&p->lock);
 			if(!ok)
 			{
+				p->stats.setup_failed++;
 				// Never became a session; drop the slot without reuse stats.
 				free(c);
 				p->slots[free_slot] = NULL;
@@ -976,6 +979,7 @@ static struct tls_conn *borrow(struct tls_pool *p, uint64_t deadline, bool *reus
 				pthread_mutex_unlock(&p->lock);
 				return NULL;
 			}
+			p->stats.setup_ms += elapsed;
 			p->stats.conns_opened++;
 			if(outcome == HS_RESUMED)
 				p->stats.handshakes_resumed++;
@@ -1022,6 +1026,7 @@ static void return_ok(struct tls_pool *p, struct tls_conn *c)
 	pthread_mutex_lock(&p->lock);
 	c->in_use = false;
 	c->last_used_ms = now_ms();
+	p->stats.queries_reused += c->queries_served > 0;
 	c->queries_served++;
 	p->stats.queries_total++;
 	if(c->borrowed_idle_ms > 0)
@@ -1078,6 +1083,10 @@ ssize_t tls_pool_exchange(struct tls_pool *p, const uint8_t *query, size_t qlen,
 		}
 		return_dead(p, c, reused);
 	}
+	pthread_mutex_lock(&p->lock);
+	p->stats.failed++;
+	p->stats.timeouts += now_ms() >= deadline;
+	pthread_mutex_unlock(&p->lock);
 	return -1;
 }
 

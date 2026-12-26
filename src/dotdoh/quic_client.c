@@ -473,7 +473,8 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 		return -1;
 
 	const struct upstream_uri *u = &p->u;
-	const uint64_t deadline = quic_now_ms() + QUIC_EXCHANGE_TIMEOUT_MS;
+	const uint64_t start = quic_now_ms();
+	const uint64_t deadline = start + QUIC_EXCHANGE_TIMEOUT_MS;
 
 	// 1. Connected, non-blocking UDP socket to the upstream.
 	int fd = -1;
@@ -481,7 +482,7 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 	if(!quic_udp_connect(u->connect_host, u->port, deadline, &fd, &peer))
 	{
 		log_warn("dotdoh: DoH3 connect to %s#%d failed", u->connect_host, u->port);
-		return -1;
+		goto setup_failed;
 	}
 
 	// 2. QUIC connection object over that socket.
@@ -500,7 +501,7 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 		if(c.ssl != NULL)
 			SSL_free(c.ssl);
 		BIO_ADDR_free(peer);
-		return -1;
+		goto setup_failed;
 	}
 	SSL_set_bio(c.ssl, bio, bio); // SSL owns the BIO (and the fd via BIO_CLOSE)
 
@@ -518,11 +519,13 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 
 	ssize_t rv = -1;
 	bool connected = false;
+	uint64_t setup_ms = 0;
 
 	// 3. Handshake (fail-closed: bad chain/hostname aborts here).
 	if(vok && quic_do_handshake(c.ssl, fd, deadline))
 	{
 		connected = true;
+		setup_ms = quic_now_ms() - start;
 		// 4. HTTP/3 session + control/QPACK streams, then submit the request.
 		if(conn_setup_h3(&c) &&
 		   conn_submit_request(&c, u, query, qlen, answer, answer_sz))
@@ -572,6 +575,7 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 	pthread_mutex_lock(&p->lock);
 	if(connected)
 	{
+		p->stats.setup_ms += setup_ms;
 		p->stats.conns_opened++;
 		p->stats.handshakes_fresh_cold++; // QUIC exchange = one fresh connection
 		p->stats.sessions_closed++;
@@ -579,12 +583,27 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 		if(rv >= 0 && p->stats.queries_per_session_max < 1)
 			p->stats.queries_per_session_max = 1;
 	}
+	else
+		p->stats.setup_failed++;
 	if(rv >= 0)
 		p->stats.queries_total++;
+	else
+	{
+		p->stats.failed++;
+		p->stats.timeouts += quic_now_ms() >= deadline;
+	}
 	pthread_mutex_unlock(&p->lock);
 
 	conn_teardown(&c);
 	return rv;
+
+setup_failed:
+	pthread_mutex_lock(&p->lock);
+	p->stats.setup_failed++;
+	p->stats.failed++;
+	p->stats.timeouts += quic_now_ms() >= deadline;
+	pthread_mutex_unlock(&p->lock);
+	return -1;
 }
 
 void quic_pool_get_stats(struct quic_pool *p, struct dotdoh_stats *out)

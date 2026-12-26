@@ -90,6 +90,9 @@ paths:
   /stats/database/summary:
     $ref: 'stats.yaml#/components/paths/database_summary'
 
+  /stats/dns:
+    $ref: 'stats.yaml#/components/paths/dns'
+
   /stats/upstreams:
     $ref: 'stats.yaml#/components/paths/upstreams'
 

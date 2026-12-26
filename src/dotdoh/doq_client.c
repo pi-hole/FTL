@@ -236,7 +236,8 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 		return -1;
 
 	const struct upstream_uri *u = &p->u;
-	const uint64_t deadline = quic_now_ms() + DOQ_EXCHANGE_TIMEOUT_MS;
+	const uint64_t start = quic_now_ms();
+	const uint64_t deadline = start + DOQ_EXCHANGE_TIMEOUT_MS;
 
 	// 1. Connected, non-blocking UDP socket to the upstream.
 	int fd = -1;
@@ -244,7 +245,7 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 	if(!quic_udp_connect(u->connect_host, u->port, deadline, &fd, &peer))
 	{
 		log_warn("dotdoh: DoQ connect to %s#%d failed", u->connect_host, u->port);
-		return -1;
+		goto setup_failed;
 	}
 
 	// 2. QUIC connection object over that socket.
@@ -262,7 +263,7 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 		if(conn != NULL)
 			SSL_free(conn);
 		BIO_ADDR_free(peer);
-		return -1;
+		goto setup_failed;
 	}
 	SSL_set_bio(conn, bio, bio); // SSL owns the BIO (and the fd via BIO_CLOSE)
 
@@ -276,6 +277,7 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 
 	ssize_t rv = -1;
 	bool connected = false;
+	uint64_t setup_ms = 0;
 
 	// 3. Handshake (fail-closed: a bad chain or hostname aborts here), then the
 	// single query/answer stream.
@@ -283,6 +285,7 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 	   quic_do_handshake(conn, fd, deadline))
 	{
 		connected = true;
+		setup_ms = quic_now_ms() - start;
 		rv = doq_exchange_on_conn(conn, fd, query, qlen, answer, answer_sz, deadline);
 	}
 
@@ -290,6 +293,7 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 	pthread_mutex_lock(&p->lock);
 	if(connected)
 	{
+		p->stats.setup_ms += setup_ms;
 		p->stats.conns_opened++;
 		p->stats.handshakes_fresh_cold++; // DoQ exchange = one fresh connection
 		p->stats.sessions_closed++;
@@ -297,8 +301,15 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 		if(rv >= 0 && p->stats.queries_per_session_max < 1)
 			p->stats.queries_per_session_max = 1;
 	}
+	else
+		p->stats.setup_failed++;
 	if(rv >= 0)
 		p->stats.queries_total++;
+	else
+	{
+		p->stats.failed++;
+		p->stats.timeouts += quic_now_ms() >= deadline;
+	}
 	pthread_mutex_unlock(&p->lock);
 
 	// Best-effort immediate close so the upstream does not wait on us; do not
@@ -312,6 +323,14 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 	                SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH, NULL, 0);
 	SSL_free(conn); // frees the datagram BIO and closes the UDP fd
 	return rv;
+
+setup_failed:
+	pthread_mutex_lock(&p->lock);
+	p->stats.setup_failed++;
+	p->stats.failed++;
+	p->stats.timeouts += quic_now_ms() >= deadline;
+	pthread_mutex_unlock(&p->lock);
+	return -1;
 }
 
 void doq_pool_get_stats(struct doq_pool *p, struct dotdoh_stats *out)

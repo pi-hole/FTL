@@ -633,6 +633,35 @@ for s in socks:
   [[ "${statuses}" == '["FORWARDED","IN_PROGRESS"]' ]]
 }
 
+@test "DNS statistics count an address refresh separately from the stale client answer" {
+  python3 test/slow_upstream.py 5559 0.12 1 > "${BATS_TEST_TMPDIR}/stats.out" 2>&1 3>&- &
+  pid=$!
+  for i in $(seq 1 50); do
+    grep -q ready "${BATS_TEST_TMPDIR}/stats.out" && break
+    sleep 0.1
+  done
+
+  # Other tests use this server too. Compare deltas for this pair only.
+  counts() {
+    curl -fsS '127.0.0.1/api/stats/dns' | jq -c '
+      ([.upstreams[] | select(.port == 5559)][0] // {}) |
+      [.sent, .replies, .refresh_sent, .refresh_replies, .refresh_positive, .ttl[1], .slow, .refresh_short, .refresh_slow] |
+      map(. // 0)'
+  }
+  before=$(counts)
+  first=$(dig +short +tries=1 +time=2 stats.delayed.ftl @127.0.0.1)
+  sleep 2.2
+  second=$(dig +short +tries=1 +time=2 stats.delayed.ftl @127.0.0.1)
+  for i in $(seq 1 30); do
+    delta=$(counts | jq -c --argjson before "$before" '. as $after | [range(length) | $after[.] - $before[.]]')
+    [[ "$delta" == '[2,2,1,1,1,2,2,1,1]' ]] && break
+    sleep 0.1
+  done
+  kill "$pid"
+  [[ "$first" == "192.168.7.1" && "$second" == "$first" ]]
+  [[ "$delta" == '[2,2,1,1,1,2,2,1,1]' ]]
+}
+
 @test "Clients answered from stale cache keep their status when the refresh gets no reply" {
   # The upstream answers only the first query, with a TTL of one second
   python3 test/slow_upstream.py 5559 0 1 once > "${BATS_TEST_TMPDIR}/slow_upstream.out" 2>&1 3>&- &

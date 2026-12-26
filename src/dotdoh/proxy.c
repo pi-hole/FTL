@@ -87,6 +87,8 @@ static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, size_t qle
 }
 
 static struct proxy_up g_ups[DOTDOH_MAX_UPSTREAMS];
+static pthread_mutex_t g_summary_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_published = 0;
 static int g_nups = 0;       // number of encrypted upstreams recorded
 static int g_nactive = 0;    // number of those successfully armed
 static bool g_armed = false; // init runs once per process
@@ -294,6 +296,10 @@ void dotdoh_init(void)
 		}
 		enc++;
 	}
+
+	pthread_mutex_lock(&g_summary_lock);
+	g_published = g_nups;
+	pthread_mutex_unlock(&g_summary_lock);
 
 	if(g_nactive == 0)
 	{
@@ -715,8 +721,37 @@ static void handle_tcp(struct proxy_up *up)
 // debug.dotdoh. Single-flighted so exactly one worker prints per interval. The
 // interval is short because it only fires when the (verbose) debug flag is on.
 #define SUMMARY_INTERVAL_MS 10000
-static pthread_mutex_t g_summary_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_last_summary_ms = 0;
+
+static void pool_snapshot(struct proxy_up *up, struct dotdoh_stats *s)
+{
+	if(up->qpool)
+		quic_pool_get_stats(up->qpool, s);
+	else if(up->dpool)
+		doq_pool_get_stats(up->dpool, s);
+	else if(up->pool)
+		tls_pool_get_stats(up->pool, s);
+}
+
+bool dotdoh_snapshot(const int index, struct upstream_uri *uri, const char **transport,
+                     bool *active, struct dotdoh_stats *stats)
+{
+	// Publish only fully initialized pools. Cleanup withdraws them under
+	// the same lock before freeing any connection.
+	pthread_mutex_lock(&g_summary_lock);
+	const bool found = index >= 0 && index < g_published;
+	if(found)
+	{
+		struct proxy_up *up = &g_ups[index];
+		*uri = up->uri;
+		*transport = ustype_name(uri->type);
+		*active = up->active;
+		if(*active)
+			pool_snapshot(up, stats);
+	}
+	pthread_mutex_unlock(&g_summary_lock);
+	return found;
+}
 
 static void emit_summary(void)
 {
@@ -724,25 +759,8 @@ static void emit_summary(void)
 	{
 		if(!g_ups[i].active)
 			continue;
-		struct dotdoh_stats s;
-		if(g_ups[i].uri.type == UST_DOH3)
-		{
-			if(g_ups[i].qpool == NULL)
-				continue;
-			quic_pool_get_stats(g_ups[i].qpool, &s);
-		}
-		else if(g_ups[i].uri.type == UST_DOQ)
-		{
-			if(g_ups[i].dpool == NULL)
-				continue;
-			doq_pool_get_stats(g_ups[i].dpool, &s);
-		}
-		else
-		{
-			if(g_ups[i].pool == NULL)
-				continue;
-			tls_pool_get_stats(g_ups[i].pool, &s);
-		}
+		struct dotdoh_stats s = { 0 };
+		pool_snapshot(&g_ups[i], &s);
 		const double avg = s.sessions_closed > 0
 		                 ? (double)s.queries_per_session_sum / (double)s.sessions_closed : 0.0;
 		log_debug(DEBUG_DOTDOH,
@@ -838,6 +856,10 @@ void dotdoh_cleanup(void)
 	// A final statistics summary on the way out, if anyone is watching.
 	if(debug_flags[DEBUG_DOTDOH])
 		emit_summary();
+
+	pthread_mutex_lock(&g_summary_lock);
+	g_published = 0;
+	pthread_mutex_unlock(&g_summary_lock);
 
 	// Now no worker touches the pools; tear them down.
 	for(int i = 0; i < g_nups; i++)

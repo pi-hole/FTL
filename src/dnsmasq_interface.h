@@ -26,8 +26,11 @@ void _FTL_iface(struct irec *recviface, const union all_addr *addr, const sa_fam
 #define FTL_new_query(flags, name, addr, arg, qtype, id, proto) _FTL_new_query(flags, name, addr, arg, qtype, id, proto, __FILE__, __LINE__)
 bool _FTL_new_query(const unsigned int flags, const char *name, union mysockaddr *addr, char *arg, const unsigned short qtype, int id, enum protocol proto, const char *file, const int line);
 
-#define FTL_header_analysis(header, server, id) _FTL_header_analysis(header, server, id, __FILE__, __LINE__)
-void _FTL_header_analysis(const struct dns_header *header, const struct server *server, const int id, const char *file, const int line);
+// All three call sites in forward.c have the packet length n. Only
+// process_reply has the selected server and restored query ID after validation.
+#define FTL_header_analysis(header, server, id) \
+	_FTL_header_analysis(header, server, id, strcmp(__func__, "process_reply") == 0 ? (size_t)n : 0, __FILE__, __LINE__)
+void _FTL_header_analysis(struct dns_header *header, const struct server *server, const int id, const size_t length, const char *file, const int line);
 
 #define FTL_check_reply(rcode, flags, addr, id) _FTL_check_reply(rcode, flags, addr, id, __FILE__, __LINE__)
 int _FTL_check_reply(const unsigned int rcode, const unsigned short flags, const union all_addr *addr, const int id, const char *file, const int line);

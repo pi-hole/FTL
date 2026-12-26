@@ -31,6 +31,11 @@ void dotdoh_init(void);
 // Number of encrypted upstreams that are armed and being served.
 int dotdoh_count(void) __attribute__((pure));
 
+struct dotdoh_stats;
+// Snapshot one pool without exposing the configured URI or its DoH path.
+bool dotdoh_snapshot(int index, struct upstream_uri *uri, const char **transport,
+                     bool *active, struct dotdoh_stats *stats);
+
 // Release the worker pool, listeners, connection pools and the CA store.
 void dotdoh_cleanup(void);
 
