@@ -14,6 +14,8 @@
 #include "dnsmasq_config.h"
 // logging routines
 #include "log.h"
+// set_event()
+#include "events.h"
 // get_blocking_mode_str()
 #include "datastructure.h"
 // struct config
@@ -1403,6 +1405,7 @@ bool write_custom_list(void)
 			return false;
 		}
 		log_debug(DEBUG_CONFIG, "HOSTS file written to "DNSMASQ_CUSTOM_LIST);
+		set_event(RESOLVE_LOCAL_HOSTNAMES);
 	}
 	else
 	{

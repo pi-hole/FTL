@@ -2304,12 +2304,50 @@ const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type
 	}
 }
 
+// Called under the SHM lock. Only flag known clients, the resolver asks
+// dnsmasq for the new name so other hosts sources keep their precedence
+static void mark_host_client(const cJSON *entry)
+{
+	const char *line = cJSON_GetStringValue(entry);
+	char ip[INET6_ADDRSTRLEN];
+	if(line == NULL || sscanf(line, "%45s", ip) != 1)
+		return;
+
+	// Use the spelling of the client table for IPv6
+	struct in6_addr addr;
+	if(inet_pton(AF_INET6, ip, &addr) == 1 && inet_ntop(AF_INET6, &addr, ip, sizeof(ip)) == NULL)
+		return;
+
+	const int id = findClientID(ip, false, false, 0);
+	clientsData *client = id < 0 ? NULL : getClient(id, true);
+	if(client != NULL)
+		client->flags.local_name_changed = true;
+}
+
 void replace_config(struct config *newconf)
 {
 	// Lock shared memory
 	lock_shm();
 
 	const enum blocking_status before = get_blockingstatus();
+
+	// Flag the addresses of changed and removed records, the resolver
+	// is notified once the new hosts file is written
+	if(!cli_mode && counters != NULL && counters->clients > 0)
+	{
+		const cJSON *old = cJSON_GetArrayItem(config.dns.hosts.v.json, 0);
+		const cJSON *new = cJSON_GetArrayItem(newconf->dns.hosts.v.json, 0);
+		while(old != NULL || new != NULL)
+		{
+			if(!cJSON_Compare(old, new, true))
+			{
+				mark_host_client(old);
+				mark_host_client(new);
+			}
+			old = old == NULL ? NULL : old->next;
+			new = new == NULL ? NULL : new->next;
+		}
+	}
 
 	// A new password, app password or 2FA secret ends all sessions, whichever
 	// way the configuration arrives (API, Teleporter archive or pihole.toml)

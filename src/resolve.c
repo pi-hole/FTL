@@ -1193,8 +1193,12 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 }
 
 // Resolve client host names
-static void resolveClients(const bool onlynew, const bool force_refreshing)
+static void resolveClients(const enum events event)
 {
+	const bool onlynew = event == RESOLVE_NEW_HOSTNAMES;
+	const bool force_refreshing = event == RERESOLVE_HOSTNAMES_FORCE;
+	// A local DNS edit is not a periodic refresh, apply it to every flagged client
+	const bool local_edit = event == RESOLVE_LOCAL_HOSTNAMES;
 	const double now = double_time();
 	// Lock counter access here, we use a copy in the following loop
 	lock_shm();
@@ -1204,8 +1208,18 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 	unsigned int skipped = 0;
 	for(unsigned int clientID = 0; clientID < clientscount; clientID++)
 	{
+		// Wait for a running config change to install its hosts file,
+		// so this pass cannot consume the flags of that later edit
+		if(local_edit && !trylock_config())
+		{
+			set_event(RESOLVE_LOCAL_HOSTNAMES);
+			break;
+		}
 		// Memory access needs to get locked
 		lock_shm();
+		if(local_edit)
+			unlock_config();
+
 		// Get client pointer for the first time (reading data)
 		clientsData *client = getClient(clientID, true);
 		if(client == NULL)
@@ -1222,6 +1236,20 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			unlock_shm();
 			skipped++;
 			continue;
+		}
+
+		// Clear the flag under the lock, an edit during the lookup flags
+		// the client again for the next pass
+		if(local_edit)
+		{
+			const bool changed = client->flags.local_name_changed;
+			client->flags.local_name_changed = false;
+			if(!changed || client->flags.new)
+			{
+				unlock_shm();
+				skipped++;
+				continue;
+			}
 		}
 
 		bool newflag = client->flags.new;
@@ -1241,7 +1269,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 		// Only try to resolve host names of clients which were recently active if we are re-resolving
 		// Limit for a "recently active" client is two hours ago
-		if(!force_refreshing && !onlynew && client->lastQuery < now - 2*60*60)
+		if(!force_refreshing && !onlynew && !local_edit && client->lastQuery < now - 2*60*60)
 		{
 			log_debug(DEBUG_RESOLVER, "Skipping client %s -> \"%s\" because it was inactive for %i seconds",
 			          getstr(ippos), getstr(oldnamepos), (int)(now - client->lastQuery));
@@ -1298,7 +1326,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// - need to be resolved
 		const bool new_ipv6_needs_resolve = newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION <= now;
 
-		if(onlynew == false && !new_ipv6_needs_resolve &&
+		if(onlynew == false && !local_edit && !new_ipv6_needs_resolve &&
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_NONE ||
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_IPV4_ONLY && IPv6) ||
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_UNKNOWN && oldnamepos != 0)))
@@ -1542,7 +1570,7 @@ void *DNSclient_thread(void *val)
 			// Try to resolve new client host names
 			// (onlynew=true)
 			// We're not forcing refreshing here
-			resolveClients(true, false);
+			resolveClients(RESOLVE_NEW_HOSTNAMES);
 			// Try to resolve new upstream destination host names
 			// (onlynew=true)
 			resolveUpstreams(true);
@@ -1554,6 +1582,10 @@ void *DNSclient_thread(void *val)
 		// Intermediate cancellation-point
 		if(killed)
 			break;
+
+		// Local DNS edits only concern clients
+		if(resolver_ready && get_and_clear_event(RESOLVE_LOCAL_HOSTNAMES))
+			resolveClients(RESOLVE_LOCAL_HOSTNAMES);
 
 		// Run every hour to update possibly changed client host names
 		if(resolver_ready && (time(NULL) % RERESOLVE_INTERVAL == 0))
@@ -1573,7 +1605,7 @@ void *DNSclient_thread(void *val)
 		{
 			// Try to resolve all client host names
 			// (onlynew=false)
-			resolveClients(false, force_refreshing);
+			resolveClients(force_refreshing ? RERESOLVE_HOSTNAMES_FORCE : RERESOLVE_HOSTNAMES);
 
 			// Intermediate cancellation-point
 			if(killed)
