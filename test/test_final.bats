@@ -2471,3 +2471,23 @@ with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
   run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
   assert_output '1'
 }
+
+@test "A rejected DNSSEC reply is attributed to the responding upstream" {
+  # Only the second server answers. The test zone has a mismatched trust
+  # anchor, so validation rejects the reply before normal answer logging.
+  local db=/etc/pihole/parallel-bogus.db log=/var/log/pihole/FTL.log
+  local pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=$db FTLCONF_dns_upstreams='127.0.0.1#5599;127.0.0.1#5555' FTLCONF_misc_dnsmasq_lines=all-servers FTLCONF_dns_dnssec=true FTLCONF_misc_etc_dnsmasq_d=true /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  run dig @127.0.0.1 a.bogus A +tries=1 +time=5
+  reply=$output
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  [[ "$reply" == *"status: SERVFAIL"* ]]
+  run ./pihole-FTL sqlite3 "$db" "SELECT forward FROM queries WHERE domain = 'a.bogus' AND type = 1;"
+  assert_output '127.0.0.1#5555'
+}

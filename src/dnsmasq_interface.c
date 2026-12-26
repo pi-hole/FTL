@@ -2806,6 +2806,9 @@ static bool address_ttl(struct dns_header *header, const size_t length, unsigned
 	return address;
 }
 
+static void assign_reply_upstream(queriesData *query, const int id, const int upstreamID,
+                                  const char *ip, const in_port_t port);
+
 static void observe_reply(struct dns_header *header, const size_t length, const int id)
 {
 	struct pending_forward *slot = &pending[id % ArraySize(pending)];
@@ -2854,6 +2857,17 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 		in_port_t port;
 		mysockaddr_extract_ip_port(&last_server, ip, &port);
 		upstream_id = findUpstreamID(ip, port);
+
+		// Validation records REPLY_NONE before process_reply() tells us
+		// which server answered. A rejected answer can skip FTL_reply()
+		// entirely. Keep the Query Log and the reply counters together.
+		if(slot->bogus && !slot->refresh && upstream_id >= 0)
+		{
+			const int index = findQueryID(id);
+			queriesData *query = index >= 0 ? getQuery(index, true) : NULL;
+			if(query && query->flags.upstream_counted)
+				assign_reply_upstream(query, id, upstream_id, ip, port);
+		}
 	}
 	upstreamsData *up = getUpstream(upstream_id, true);
 	if(up != NULL)
@@ -3181,7 +3195,12 @@ static void update_upstream(queriesData *query, const int id)
 	char ip[ADDRSTRLEN+1] = { 0 };
 	in_port_t port = 0;
 	mysockaddr_extract_ip_port(&last_server, ip, &port);
-	int upstreamID = findUpstreamID(ip, port);
+	assign_reply_upstream(query, id, findUpstreamID(ip, port), ip, port);
+}
+
+static void assign_reply_upstream(queriesData *query, const int id, const int upstreamID,
+                                  const char *ip, const in_port_t port)
+{
 	if(upstreamID != query->upstreamID)
 	{
 		// Debug output
