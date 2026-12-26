@@ -478,6 +478,10 @@ static bool validate_udp_ptr_response(uint8_t *buf, const size_t response_len,
 	return true;
 }
 
+// Set when a name came from an expired record in dnsmasq's cache, cleared by
+// the caller. Only used by the resolver thread
+static bool stale_reply = false;
+
 // Perform a name lookup by sending a packet to ourselves
 static bool ngethostbyname(const int sock, const bool tcp,
                            char hostn[MAXDOMAINLEN], const char *host, const char *ipaddr, bool *truncated)
@@ -792,6 +796,10 @@ static bool ngethostbyname(const int sock, const bool tcp,
 			free(answers[i].name);
 			free(answers[i].rdata);
 			have_name = true;
+			// Expired records are served with a TTL of zero and, unlike
+			// local ones, not as authoritative. Leave out addresses with
+			// several names, their order may change with every lookup
+			stale_reply = !dns.aa && ntohs(dns.ans_count) == 1 && answers[i].resource->ttl == 0;
 			break;
 		}
 		else
@@ -1329,6 +1337,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 		// Obtain/update hostname of this client
 		size_t newnamepos = 0;
+		stale_reply = false;
 		const enum resolve_result res = resolveAndAddHostname(ippos, oldnamepos, &newnamepos);
 		if(res == RESOLVE_NO_SOCKET)
 		{
@@ -1393,8 +1402,11 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			// get_client_groupids()).
 			client->flags.found_group = false;
 		}
-		// Mark entry as not new
-		client->flags.new = false;
+		// Mark entry as not new. If the refresh got an expired name, dnsmasq
+		// is updating it right now: look once more in the next pass
+		client->flags.new = !onlynew && stale_reply;
+		if(client->flags.new)
+			set_event(RESOLVE_NEW_HOSTNAMES);
 
 		log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" is new", getstr(ippos), getstr(newnamepos));
 
