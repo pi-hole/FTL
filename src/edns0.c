@@ -25,6 +25,10 @@
 #include <sys/random.h>
 // HMAC-SHA256 for the per-run client-attribution MAC (same crypto lib as the TOTP code)
 #include <nettle/hmac.h>
+// SHA256_DIGEST_SIZE
+#include <nettle/sha2.h>
+// NETTLE_VERSION_MAJOR
+#include <nettle/version.h>
 
 // EDNS(0) Client Subnet [Optional, RFC7871]
 #define EDNS0_ECS EDNS0_OPTION_CLIENT_SUBNET
@@ -51,9 +55,10 @@
 
 static ednsData edns = { 0 };
 
-ednsData *getEDNS(void)
+// Only the query or reply whose packet carried the data may consume it
+ednsData *getEDNS(const int id)
 {
-	if(edns.valid)
+	if(edns.valid && edns.id == abs(id))
 	{
 		// Return pointer to ednsData structure and reset it for the
 		// next query
@@ -63,6 +68,12 @@ ednsData *getEDNS(void)
 
 	// No valid EDNS data available
 	return NULL;
+}
+
+// Like getEDNS(), but leaves the data to the next consumer of the same packet
+const ednsData * __attribute__((pure)) peekEDNS(const int id)
+{
+	return edns.valid && edns.id == abs(id) ? &edns : NULL;
 }
 
 // Per-run secret shared between our inbound DoT/DoH server (which injects the
@@ -75,6 +86,7 @@ ednsData *getEDNS(void)
 // source is loopback. It does not defend against a process that can read our
 // memory, which is already privileged and out of scope.
 #define DOTDOH_MAC_LEN 16
+static_assert(DOTDOH_MAC_LEN <= SHA256_DIGEST_SIZE, "The MAC is a truncated SHA256 digest");
 static unsigned char dotdoh_mac_key[DOTDOH_MAC_LEN];
 static pthread_once_t dotdoh_mac_key_once = PTHREAD_ONCE_INIT;
 static void dotdoh_mac_key_init(void)
@@ -118,13 +130,16 @@ static size_t __attribute__((pure)) dotdoh_question_len(const unsigned char *msg
 	return pos - 12;
 }
 
-// HMAC-SHA256(key = dotdoh_mac_key, code || addr || question), truncated into out.
-// Binds the value to the exact query (so the MAC is not a reusable bearer secret)
-// AND to the option code (so a dest option cannot be replayed as a client one).
+// HMAC-SHA256(key = dotdoh_mac_key, code || addr || question), of which the
+// first DOTDOH_MAC_LEN bytes are the MAC. Binds the value to the exact query (so
+// the MAC is not a reusable bearer secret) AND to the option code (so a dest
+// option cannot be replayed as a client one).
+// The whole digest is written, so out has to hold SHA256_DIGEST_SIZE bytes even
+// though only the first DOTDOH_MAC_LEN of them are ever looked at.
 static void dotdoh_addr_mac(const unsigned short code,
                             const unsigned char *addr, const size_t addrlen,
                             const unsigned char *question, const size_t qlen,
-                            unsigned char out[DOTDOH_MAC_LEN])
+                            unsigned char out[SHA256_DIGEST_SIZE])
 {
 	const unsigned char codebytes[2] = { (unsigned char)(code >> 8), (unsigned char)(code & 0xff) };
 	struct hmac_sha256_ctx ctx;
@@ -133,7 +148,12 @@ static void dotdoh_addr_mac(const unsigned short code,
 	hmac_sha256_update(&ctx, addrlen, addr);
 	if(qlen > 0)
 		hmac_sha256_update(&ctx, qlen, question);
-	hmac_sha256_digest(&ctx, DOTDOH_MAC_LEN, out);
+#if NETTLE_VERSION_MAJOR >= 4
+	// nettle 4.0 dropped the length argument, the digest is always written in full
+	hmac_sha256_digest(&ctx, out);
+#else
+	hmac_sha256_digest(&ctx, SHA256_DIGEST_SIZE, out);
+#endif
 }
 
 // Encode ip as [family(1B): 4 or 6][address] into out (<= 17 bytes), returning the
@@ -209,10 +229,18 @@ static bool dotdoh_opt_rrfilter_safe(unsigned char *buf, size_t plen)
 static size_t dotdoh_inject_addr(unsigned char *buf, size_t plen, size_t cap,
                                  const unsigned short code, const char *ip)
 {
-	unsigned char payload[1 + 16 + DOTDOH_MAC_LEN];
+	unsigned char payload[1 + 16 + SHA256_DIGEST_SIZE];
 	size_t optlen = dotdoh_encode_addr(ip, payload);
 	if(optlen == 0)
 		return plen;
+
+	// The digest lands directly behind the encoded address and is written
+	// in full, so payload carries room for all of it. Only the first
+	// DOTDOH_MAC_LEN bytes travel, the rest is scratch. The bound is
+	// checked rather than trusted: optlen comes out of dotdoh_encode_addr()
+	if(optlen + SHA256_DIGEST_SIZE > sizeof(payload))
+		return plen;
+
 	dotdoh_addr_mac(code, payload + 1, optlen - 1, buf + 12,
 	                dotdoh_question_len(buf, plen), payload + optlen);
 	optlen += DOTDOH_MAC_LEN;
@@ -243,7 +271,34 @@ size_t dotdoh_inject_client(unsigned char *buf, size_t plen, size_t cap,
 	return plen;
 }
 
-void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
+// Blank the Pi-hole-private options in the OPT of msg
+static void blank_private_options(unsigned char *msg, const size_t msglen)
+{
+	size_t plen = 0;
+	unsigned char *p = find_pseudoheader((struct dns_header *)(void *)msg, msglen, &plen, NULL, NULL, NULL);
+	// NAME, TYPE, CLASS, TTL and RDLEN take 11 bytes
+	if(p == NULL || plen < 11)
+		return;
+	p += 9;
+	unsigned short rdlen;
+	GETSHORT(rdlen, p);
+	if(rdlen > plen - 11)
+		return;
+	const unsigned char *end = p + rdlen;
+	while(end - p >= 4)
+	{
+		unsigned short code, optlen;
+		GETSHORT(code, p);
+		GETSHORT(optlen, p);
+		if(optlen > end - p)
+			return;
+		if(code == EDNS0_OPTION_PIHOLE_CLIENT || code == EDNS0_OPTION_PIHOLE_DEST)
+			memset(p, 0, optlen);
+		p += optlen;
+	}
+}
+
+void FTL_parse_pseudoheaders(unsigned char *msg, const size_t msglen,
                              unsigned char *pheader, const size_t plen)
 {
 	// Invalidate any previous query's EDNS up front. getEDNS() is consume-once,
@@ -261,17 +316,18 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 
 	// Working pointer
 	unsigned char *p = pheader;
+	bool private_seen = false;
 
 // RFC 6891                   EDNS(0) Extensions                   6.1.2.  Wire Format
-// 
+//
 //    An OPT RR has a fixed part and a variable set of options expressed as
 //    {attribute, value} pairs.  The fixed part holds some DNS metadata,
 //    and also a small collection of basic extension elements that we
 //    expect to be so popular that it would be a waste of wire space to
 //    encode them as {attribute, value} pairs.
-// 
+//
 //    The fixed part of an OPT RR is structured as follows:
-// 
+//
 //        +------------+--------------+------------------------------+
 //        | Field Name | Field Type   | Description                  |
 //        +------------+--------------+------------------------------+
@@ -357,6 +413,7 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 	// Reset EDNS(0) data
 	memset(&edns, 0, sizeof(ednsData));
 	edns.ede = EDE_UNSET;
+	edns.id = abs(daemon->log_display_id);
 	edns.valid = true;
 
 	size_t offset; // The header is 11 bytes before the beginning of OPTION-DATA
@@ -370,10 +427,15 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 		GETSHORT(optlen, p);
 		offset += 4;
 
-		// Avoid buffer overflow due to an malicious packet
+		// Avoid buffer overflow due to an malicious packet. Every client
+		// allowed to query can send such a query, so only a malformed
+		// upstream reply is logged as a warning.
 		if(offset + optlen > rdlen)
 		{
-			log_warn("Found malicious EDNS payload (payload larger than advertised), skipping record.");
+			if(((const struct dns_header *)(const void *)msg)->hb3 & HB3_QR)
+				log_warn("Found malicious EDNS payload (payload larger than advertised), skipping record.");
+			else
+				log_debug(DEBUG_EDNS0, "Found malicious EDNS payload (payload larger than advertised), skipping record.");
 			break;
 		}
 
@@ -493,7 +555,7 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 				const size_t qbound = ((const unsigned char *)pheader >= msg &&
 				    (size_t)((const unsigned char *)pheader - msg) <= msglen)
 				    ? (size_t)((const unsigned char *)pheader - msg) : msglen;
-				unsigned char want[DOTDOH_MAC_LEN];
+				unsigned char want[SHA256_DIGEST_SIZE];
 				dotdoh_addr_mac(code, p + 1, addrlen, msg + 12,
 				                dotdoh_question_len(msg, qbound), want);
 				for(size_t i = 0; i < DOTDOH_MAC_LEN; i++)
@@ -526,6 +588,7 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 			// zero the payload - because shortening it would require changing the
 			// caller's plen at the dnsmasq call sites (a core patch).
 			memset(p, 0, optlen);
+			private_seen = true;
 			p += optlen; // advance to the next option
 		}
 		else if(code == EDNS0_COOKIE && optlen == 8)
@@ -692,6 +755,11 @@ void FTL_parse_pseudoheaders(const unsigned char *msg, const size_t msglen,
 			p += optlen;
 		}
 	}
+
+	// Over TCP, pheader is a copy of what the client sent, so blank the options
+	// in the query dnsmasq forwards, too
+	if(private_seen && (pheader < msg || pheader >= msg + msglen))
+		blank_private_options(msg, msglen);
 
 	// Debug dump AFTER the parse loop: if our private-client option was present
 	// it has been neutralised above, so its per-run MAC is never written to

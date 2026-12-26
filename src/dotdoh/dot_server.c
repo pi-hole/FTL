@@ -42,6 +42,7 @@
 
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -54,13 +55,12 @@
 #include <sys/prctl.h>
 #include <time.h>
 
-#define DOT_PORT 853
 // Cap concurrent DoT connections so a flood cannot exhaust memory. Each slot
 // holds a small state record plus ~192 KiB of I/O buffers, allocated once and
 // then pooled across connections (freed only at thread shutdown), so the cap
 // bounds the worst-case footprint while a connection flood costs no per-
 // connection allocation. The event loop itself scales far higher.
-#define DOT_MAX_CONNS 64
+#define DOT_MAX_CONNS 32
 // Cap concurrent connections from a single source IP so one client cannot hold
 // every slot (a drip of one query per connection re-arms the per-query deadline,
 // so the slow-loris sweep never fires; this is what bounds a single source).
@@ -151,17 +151,24 @@ static bool dot_server_init(void)
 	if(g_ready)
 		return true;
 
-	const char *cert = config.webserver.tls.cert.v.s;
-	if(cert == NULL || cert[0] == '\0' || access(cert, R_OK) != 0)
+	char *cert = dotdoh_cert_path();
+	if(cert == NULL || access(cert, R_OK) != 0)
+	{
+		free(cert);
 		return false; // not written yet; the caller retries
+	}
 
 	g_ctx = dot_build_ctx(cert);
 	if(g_ctx == NULL)
+	{
+		free(cert);
 		return false;
+	}
 
 	struct stat st;
 	g_cert_mtime = stat(cert, &st) == 0 ? st.st_mtime : 0;
 	g_ready = true;
+	free(cert);
 	return true;
 }
 
@@ -171,21 +178,28 @@ static bool dot_server_init(void)
 // reference to the old context and release it when they close.
 static void dot_reload_cert_if_changed(void)
 {
-	const char *cert = config.webserver.tls.cert.v.s;
-	if(cert == NULL || cert[0] == '\0')
+	char *cert = dotdoh_cert_path();
+	if(cert == NULL)
 		return;
 	struct stat st;
 	if(stat(cert, &st) != 0 || st.st_mtime == g_cert_mtime)
+	{
+		free(cert);
 		return;
+	}
 
 	SSL_CTX *nctx = dot_build_ctx(cert);
 	if(nctx == NULL)
+	{
+		free(cert);
 		return; // keep serving the current context; retry on the next change
+	}
 
 	SSL_CTX_free(g_ctx);
 	g_ctx = nctx;
 	g_cert_mtime = st.st_mtime;
 	log_info("dotdoh: reloaded DoT certificate from %s", cert);
+	free(cert);
 }
 
 // Monotonic seconds for connection deadlines: immune to wall-clock steps
@@ -202,6 +216,7 @@ static time_t dot_now(void)
 enum dot_state {
 	DS_HANDSHAKE,  // SSL_accept
 	DS_READ,       // read a length-prefixed query over TLS
+	DS_UP_UDP,     // wait for dnsmasq's answer over loopback UDP
 	DS_UP_CONNECT, // connect() to the loopback DNS listener (non-blocking)
 	DS_UP_WRITE,   // write the framed query to the loopback listener
 	DS_UP_READ,    // read the framed answer from the loopback listener
@@ -212,10 +227,13 @@ struct dot_conn {
 	bool used;
 	int cfd;                 // client TLS socket (non-blocking)
 	SSL *ssl;
-	int upfd;                // loopback resolve socket, kept open across keep-alive
-	                         // queries for reuse; -1 when none is open
-	bool up_reused;          // upfd carried over from a previous query this conn
+	int upfd;                // loopback resolve socket, borrowed from the shared
+	                         // pool for one query; -1 when none is open
+	bool up_reused;          // upfd came from the shared pool (may be stale)
 	bool up_retried;         // already reconnected once for the current query
+	int udpfd;               // loopback UDP socket awaiting an answer, else -1
+	int64_t udp_resend;      // when the query is sent once more, 0 once it was
+	uint8_t qid[2];          // the client's ID while the query carries a random one
 	enum dot_state st;
 	int active_fd;           // fd this connection is currently waiting on
 	short active_ev;         // POLLIN or POLLOUT
@@ -228,6 +246,8 @@ struct dot_conn {
 
 	uint8_t *rbuf; size_t have;              // client read accumulation
 	uint8_t *abuf; size_t alen, agot;        // answer from dnsmasq
+	size_t qsave;                            // bytes of the query kept in abuf, so a
+	                                         // refusal can still be answered
 	uint8_t  lenbuf[2]; size_t up_lengot;    // answer length prefix
 	uint8_t *wbuf; size_t wlen, woff;        // framed bytes being written
 };
@@ -247,8 +267,13 @@ static void conn_free(struct dot_conn *c)
 	}
 	if(c->cfd >= 0)
 		close(c->cfd);
+	// A loopback socket still held here is mid-exchange (a completed one goes back
+	// to the pool in drive_up_read()), so it is closed rather than pooled.
 	if(c->upfd >= 0)
-		close(c->upfd);
+		dotdoh_loopback_drop(c->upfd);
+	// An answer may still arrive on it, so it is not reused
+	if(c->udpfd >= 0)
+		dotdoh_fd_close(c->udpfd);
 	// Keep the I/O buffers attached to the slot for the next connection to reuse
 	// (they are freed once, at thread shutdown); reset only the bookkeeping.
 	uint8_t *rbuf = c->rbuf, *abuf = c->abuf, *wbuf = c->wbuf;
@@ -306,6 +331,7 @@ static struct dot_conn *conn_new(int cfd, const char *client, const char *dest)
 	c->used = true;
 	c->cfd = cfd;
 	c->upfd = -1;
+	c->udpfd = -1;
 	c->st = DS_HANDSHAKE;
 	c->active_fd = cfd;
 	c->active_ev = POLLIN;
@@ -317,13 +343,116 @@ static struct dot_conn *conn_new(int cfd, const char *client, const char *dest)
 	return c;
 }
 
+// RFC 1035 Sec. 4.1.1 RCODEs
+#define DOT_RCODE_FORMERR 1
+#define DOT_RCODE_SERVFAIL 2
+
+// Build a reply with `rcode` to the query `q` in `out`. The question is echoed
+// when it parses, else the reply carries an empty question section. Returns its
+// length, or -1 if it does not fit.
+static ssize_t dot_error_reply(const uint8_t *q, size_t qlen, const uint8_t rcode,
+                               uint8_t *out, size_t outcap)
+{
+	if(qlen < DNS_HEADER_LEN || outcap < DNS_HEADER_LEN)
+		return -1;
+
+	// Walk the QNAME. A compression pointer cannot legitimately appear in a
+	// question, so anything that is not a plain label ends the attempt.
+	size_t n = DNS_HEADER_LEN;
+	while(n < qlen && q[n] != 0)
+	{
+		if(q[n] > 63)
+			break;
+		n += 1u + q[n];
+	}
+	// RFC 1035 Sec. 4.1.2: the response's question mirrors the request's. Trust
+	// QDCOUNT for that, not the byte layout - a QDCOUNT=0 message (an EDNS-only
+	// probe, or a DSO request whose OPCODE we now preserve) would otherwise have
+	// bytes from its OPT echoed back as a fabricated question.
+	const bool has_qd = ((q[4] << 8) | q[5]) == 1;
+	// RFC 1035 Sec. 2.3.4 caps a name at 255 octets. Mirroring a longer one would
+	// emit an illegal question, and make each refusal copy up to 64 KiB about
+	// while we are already shedding load.
+	const bool have_q = has_qd && n < qlen && q[n] == 0 && n + 5 <= qlen &&
+	                    n + 1 - DNS_HEADER_LEN <= 255;
+	const size_t len = have_q ? n + 5 : DNS_HEADER_LEN;
+	if(len > outcap)
+		return -1;
+
+	memmove(out, q, len); // may be called in place (out == q)
+	// RFC 1035 Sec. 4.1.1: OPCODE is copied into the response; RFC 4035 Sec. 3.2.2
+	// does the same for CD. AA and TC are ours to clear.
+	out[2] = 0x80 | (q[2] & 0x79);          // QR=1, OPCODE and RD from the query
+	out[3] = 0x80 | (q[3] & 0x10) | rcode;  // RA=1, CD from the query
+	out[4] = 0; out[5] = have_q ? 1 : 0;
+	out[6] = 0; out[7] = 0;         // ANCOUNT
+	out[8] = 0; out[9] = 0;         // NSCOUNT
+	out[10] = 0; out[11] = 0;       // ARCOUNT
+	return (ssize_t)len;
+}
+
+// Answer the query kept in c->abuf with `rcode` and arm the write, leaving the
+// connection up. Returns 1 to keep driving, or -1 if the reply cannot be built.
+static int conn_answer_error(struct dot_conn *c, const uint8_t rcode)
+{
+	c->upfd = -1; // clear the sentinel dotdoh_loopback_take() left behind
+	// Sample the query's EDNS state before dot_error_reply() overwrites the buffer
+	// it sits in.
+	bool query_do = false;
+	const bool query_edns = edns_query_opt(c->abuf, c->qsave, &query_do);
+
+	ssize_t slen = dot_error_reply(c->abuf, c->qsave, rcode, c->abuf, ABUF_SZ);
+	if(slen < 0)
+		return -1;
+	// RFC 6891 Sec. 6.1.1: answer an EDNS query with an OPT, whether or not it
+	// padded - replying without one marks us EDNS-lame. RFC 7830 Sec. 4: only
+	// pad when it asked, as the resolved answer does, or the refusal leaks the
+	// query length the client paid to hide. The synthesised OPT copies the
+	// query's DO bit (RFC 3225 Sec. 3).
+	if(query_edns)
+		slen = (ssize_t)edns_pad_response_synth(c->abuf, (size_t)slen, ABUF_SZ,
+		                                        query_do, c->client_padded);
+	const ssize_t flen = dot_frame(c->abuf, (size_t)slen, c->wbuf, WBUF_SZ);
+	if(flen < 0)
+		return -1;
+	c->wlen = (size_t)flen;
+	c->woff = 0;
+	c->alen = 0; c->agot = 0; c->up_lengot = 0;
+	c->up_reused = false;
+	c->st = DS_WRITE;
+	return 1;
+}
+
 // Open a non-blocking loopback socket to dnsmasq's own DNS listener and begin
-// connecting. Returns 0 and sets c->upfd + the wait state, or -1 on failure.
+// connecting. Returns 0 and sets c->upfd + the wait state; -2 when the shared
+// concurrency limit refuses the query, which the caller answers with SERVFAIL
+// rather than dropping the connection; -1 on failure.
 static int conn_start_resolve(struct dot_conn *c)
 {
+	// Prefer a pooled loopback socket: a client that opens a fresh DoT
+	// connection per query would otherwise fork a dnsmasq child per query, and a
+	// burst of those exhausts dnsmasq's child slots - after which queries are
+	// read but never answered.
+	c->upfd = dotdoh_loopback_take();
+	if(c->upfd >= 0)
+	{
+		c->up_reused = true;
+		c->st = DS_UP_WRITE;
+		return 0;
+	}
+	if(c->upfd == -2)
+	{
+		log_debug(DEBUG_TLS, "dotdoh: DoT query from %s refused, concurrency limit reached",
+		          c->client);
+		return -2; // distinct from -1: answer this query, keep the connection
+	}
 	c->upfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if(c->upfd < 0)
+	{
+		dotdoh_loopback_drop(-1);
 		return -1;
+	}
+	dotdoh_fd_track(c->upfd);
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
@@ -352,13 +481,16 @@ static int conn_start_resolve(struct dot_conn *c)
 // (advanced, keep driving), 0 (reconnect in flight, yield), -1 (give up).
 static int conn_retry_upstream(struct dot_conn *c)
 {
-	close(c->upfd);
+	dotdoh_loopback_drop(c->upfd);
 	c->upfd = -1;
 	c->up_reused = false;
 	c->up_retried = true;
 	c->woff = 0;                     // resend the framed query from the start
 	c->alen = 0; c->agot = 0; c->up_lengot = 0;
-	if(conn_start_resolve(c) != 0)   // sets DS_UP_WRITE or DS_UP_CONNECT
+	const int rs = conn_start_resolve(c);   // sets DS_UP_WRITE or DS_UP_CONNECT
+	if(rs == -2)
+		return conn_answer_error(c, DOT_RCODE_SERVFAIL); // the slot went elsewhere while we retried
+	if(rs != 0)
 		return -1;
 	return c->st == DS_UP_CONNECT ? 0 : 1;
 }
@@ -366,6 +498,53 @@ static int conn_retry_upstream(struct dot_conn *c)
 // State-handler return contract (shared by the helpers below and drive_conn's
 // switch): 1 = keep driving (state advanced, loop again), 0 = yield until the next
 // poll (active_fd/active_ev set for the wait), -1 = close and free the connection.
+
+// Hand the framed query in wbuf to dnsmasq over a loopback TCP connection
+static int conn_resolve_tcp(struct dot_conn *c)
+{
+	// The socket is handed back to the pool after each answer, so this query
+	// takes one of its own. Warm sockets still come from there, which is what
+	// keeps dnsmasq from forking a child per query.
+	c->up_retried = false;
+	c->up_reused = false;
+	const int rs = conn_start_resolve(c);
+	if(rs == -2)
+	{
+		// At the concurrency limit. Answer SERVFAIL so the client backs off and
+		// keeps its session; tearing the connection down would cost it a fresh
+		// TLS handshake exactly when we are already overloaded.
+		return conn_answer_error(c, DOT_RCODE_SERVFAIL);
+	}
+	if(rs != 0)
+		return -1;
+	// If the non-blocking connect is still in flight it set DS_UP_CONNECT and a
+	// POLLOUT wait; yield so the SO_ERROR check runs only once the socket is
+	// actually connected. A loopback connect usually completes immediately
+	// (DS_UP_WRITE), in which case we keep driving.
+	if(c->st == DS_UP_CONNECT)
+		return 0;
+	return 1;
+}
+
+// Send the query in wbuf to dnsmasq over loopback UDP and wait for its answer.
+// False if that fails, the query then goes over TCP
+static bool conn_start_udp(struct dot_conn *c)
+{
+	const int fd = dotdoh_udp_take();
+	if(fd < 0)
+		return false;
+	if(!dotdoh_udp_send(fd, c->wbuf + 2, c->wlen - 2, c->qid))
+	{
+		dotdoh_fd_close(fd);
+		return false;
+	}
+	c->udpfd = fd;
+	c->udp_resend = dotdoh_msec() + LOOPBACK_UDP_RESEND_MS;
+	c->st = DS_UP_UDP;
+	c->active_fd = fd;
+	c->active_ev = POLLIN;
+	return true;
+}
 
 // DS_READ: buffer and deframe one client query. On a complete query, attribute it
 // to the real downstream client and kick off the loopback resolve.
@@ -398,38 +577,48 @@ static int drive_read(struct dot_conn *c)
 	// the memmove below drops the consumed bytes, and stays intact for any
 	// pipelined query queued behind this one.
 	c->client_padded = edns_has_padding_option(c->rbuf + off, (size_t)qlen);
+
+	// Keep the query itself before anything can fail: whenever we cannot resolve
+	// it - refused below, or unattributable here - we answer it rather than
+	// dropping the connection, and the deframe further down discards it.
+	c->qsave = (size_t)qlen < ABUF_SZ ? (size_t)qlen : ABUF_SZ;
+	memcpy(c->abuf, c->rbuf + off, c->qsave);
+
 	const ssize_t flen = dotdoh_prepare_query(c->rbuf + off, (size_t)qlen, c->client,
 	                                          c->dest[0] != '\0' ? c->dest : NULL,
 	                                          c->wbuf, WBUF_SZ);
 	if(flen < 0)
-		return -1;
+	{
+		// Not a query (shorter than a header, or QR set), or attribution failed -
+		// an OPT we cannot safely rewrite, or no room for the client option. That
+		// is this one query's problem, not the session's. A message too short to
+		// carry an ID cannot be answered, so that one closes the connection.
+		const bool malformed = flen == DOTDOH_MALFORMED;
+		log_debug(DEBUG_TLS, "dotdoh: DoT query from %s %s, answering %s", c->client,
+		          malformed ? "is not a query" : "could not be attributed",
+		          malformed ? "FORMERR" : "SERVFAIL");
+		const size_t consumed_bad = off + (size_t)qlen;
+		memmove(c->rbuf, c->rbuf + consumed_bad, c->have - consumed_bad);
+		c->have -= consumed_bad;
+		return conn_answer_error(c, malformed ? DOT_RCODE_FORMERR : DOT_RCODE_SERVFAIL);
+	}
 	c->wlen = (size_t)flen;
 	c->woff = 0;
+
 	const size_t consumed = off + (size_t)qlen;
 	memmove(c->rbuf, c->rbuf + consumed, c->have - consumed);
 	c->have -= consumed;
 
-	// Reuse an open loopback connection across this connection's keep-alive
-	// queries: dnsmasq serves up to TCP_MAX_QUERIES per TCP connection, so we do
-	// not fork a fresh child per query. If dnsmasq has since closed it, the resend
-	// path in drive_up_write/drive_up_read reconnects once.
-	c->up_retried = false;
-	if(c->upfd >= 0)
-	{
-		c->up_reused = true;
-		c->st = DS_UP_WRITE;
-		return 1;
-	}
-	c->up_reused = false;
-	if(conn_start_resolve(c) != 0)
-		return -1;
-	// If the non-blocking connect is still in flight it set DS_UP_CONNECT and a
-	// POLLOUT wait; yield so the SO_ERROR check runs only once the socket is
-	// actually connected. A loopback connect usually completes immediately
-	// (DS_UP_WRITE), in which case we keep driving.
-	if(c->st == DS_UP_CONNECT)
+	// dnsmasq ignores a longer query over UDP and TCP alike
+	const size_t mlen = c->wlen - 2;
+	if(mlen > FTL_dnsmasq_query_max())
+		return conn_answer_error(c, DOT_RCODE_SERVFAIL);
+
+	// Over UDP, dnsmasq answers from the cache of its main process and needs no
+	// fork. A query longer than dnsmasq reads from a datagram goes over TCP
+	if(mlen <= FTL_dnsmasq_udp_query_max() && conn_start_udp(c))
 		return 0;
-	return 1;
+	return conn_resolve_tcp(c);
 }
 
 // DS_UP_WRITE: write the framed query to the loopback upstream. A hard error on a
@@ -450,6 +639,24 @@ static int drive_up_write(struct dot_conn *c)
 	// Query sent; prepare to read the framed answer.
 	c->alen = 0; c->agot = 0; c->up_lengot = 0;
 	c->st = DS_UP_READ;
+	return 1;
+}
+
+// Pad the answer in abuf when the query asked for it and frame it for the TLS
+// write back to the client
+static int conn_frame_answer(struct dot_conn *c)
+{
+	// RFC 7830 Sec. 4: a padded query MUST get a padded answer. We pad only then.
+	if(c->client_padded)
+		c->alen = edns_pad_response(c->abuf, c->alen, ABUF_SZ);
+
+	// Frame the answer into wbuf for the TLS write.
+	const ssize_t flen = dot_frame(c->abuf, c->alen, c->wbuf, WBUF_SZ);
+	if(flen < 0)
+		return -1;
+	c->wlen = (size_t)flen;
+	c->woff = 0;
+	c->st = DS_WRITE;
 	return 1;
 }
 
@@ -487,21 +694,55 @@ static int drive_up_read(struct dot_conn *c)
 		{ c->active_fd = c->upfd; c->active_ev = POLLIN; return 0; }
 		return -1;
 	}
-	// Answer complete. Keep the loopback socket open so the next keep-alive query
-	// reuses it instead of forking a fresh dnsmasq child.
+	// Hand the loopback socket back now that the exchange is complete, rather
+	// than holding it until the connection closes. It stays warm in the pool for
+	// whoever needs it next - including this connection's next query - but an
+	// idle keep-alive client no longer occupies one of the shared admission
+	// slots, which would otherwise let a handful of idle DoT connections starve
+	// DoQ and DoH.
+	if(c->upfd >= 0)
+	{
+		dotdoh_loopback_give(c->upfd);
+		c->upfd = -1;
+		c->up_reused = false;
+		c->up_retried = false;
+	}
 
-	// RFC 8467 Sec. 4: pad the answer only if the query asked for it.
-	if(c->client_padded)
-		c->alen = edns_pad_response(c->abuf, c->alen, ABUF_SZ);
+	return conn_frame_answer(c);
+}
 
-	// Frame the answer into wbuf for the TLS write.
-	const ssize_t flen = dot_frame(c->abuf, c->alen, c->wbuf, WBUF_SZ);
-	if(flen < 0)
-		return -1;
-	c->wlen = (size_t)flen;
-	c->woff = 0;
-	c->st = DS_WRITE;
-	return 1;
+// DS_UP_UDP: read dnsmasq's answer. A truncated answer, or a failed read, sends
+// the query over TCP instead
+static int drive_up_udp(struct dot_conn *c)
+{
+	// Behind the query kept in abuf, which a refusal of the TCP handoff needs
+	uint8_t *answer = c->abuf + c->qsave;
+	const ssize_t r = dotdoh_udp_recv(c->udpfd, c->wbuf + 2, c->wlen - 2, c->qid,
+	                                  answer, ABUF_SZ - c->qsave);
+	if(r == DOTDOH_UDP_PENDING)
+	{
+		c->active_fd = c->udpfd;
+		c->active_ev = POLLIN;
+		return 0;
+	}
+
+	// The socket is free for the next query once an answer arrived
+	if(r >= 0)
+		dotdoh_udp_give(c->udpfd);
+	else
+		dotdoh_fd_close(c->udpfd);
+	c->udpfd = -1;
+	c->udp_resend = 0;
+	if(r <= 0)
+	{
+		memcpy(c->wbuf + 2, c->qid, sizeof(c->qid));
+		c->woff = 0;
+		return conn_resolve_tcp(c);
+	}
+
+	memmove(c->abuf, answer, (size_t)r);
+	c->alen = (size_t)r;
+	return conn_frame_answer(c);
 }
 
 // Drive a connection's state machine as far as it can go without blocking.
@@ -534,6 +775,13 @@ static int drive_conn(struct dot_conn *c)
 			const int r = drive_read(c);
 			if(r <= 0) return r; // 0 = yield (wait armed), -1 = close
 			continue;            // 1 = state advanced, keep driving
+		}
+
+		case DS_UP_UDP:
+		{
+			const int r = drive_up_udp(c);
+			if(r <= 0) return r; // 0 = yield (wait armed), -1 = close
+			continue;            // 1 = answer framed or handed to TCP
 		}
 
 		case DS_UP_CONNECT:
@@ -662,6 +910,11 @@ static void dot_accept_all(int lfd)
 			return;
 		}
 
+		// Answers are small writes: send each at once instead of letting
+		// Nagle hold it until the client acknowledges the session tickets
+		const int one = 1;
+		setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
 		char client[INET6_ADDRSTRLEN];
 		if(peer.ss_family == AF_INET6)
 		{
@@ -733,8 +986,9 @@ void *dotdoh_dot_thread(void *val)
 			log_info("dotdoh: DoT waiting for the webserver TLS certificate");
 			waited = true;
 		}
-		const struct timespec wait = { .tv_sec = 1, .tv_nsec = 0 };
-		nanosleep(&wait, NULL);
+		wait_for_shutdown(1000);
+		if(killed)
+			return NULL;
 	}
 
 	int lfds[2];
@@ -762,7 +1016,7 @@ void *dotdoh_dot_thread(void *val)
 			dot_reload_cert_if_changed();
 		}
 		// Build the poll set: the listeners plus one active fd per live connection.
-		struct pollfd pfd[2 + DOT_MAX_CONNS];
+		struct pollfd pfd[2 + DOT_MAX_CONNS + 1];
 		struct dot_conn *pc[2 + DOT_MAX_CONNS];
 		nfds_t n = 0;
 		for(int i = 0; i < nlisten; i++)
@@ -771,6 +1025,7 @@ void *dotdoh_dot_thread(void *val)
 			pc[n] = NULL; n++;
 		}
 		const time_t now = dot_now();
+		const int64_t now_ms = dotdoh_msec();
 		int timeout_ms = 1000; // also bounds how quickly we notice `killed`
 		for(int i = 0; i < DOT_MAX_CONNS; i++)
 		{
@@ -782,9 +1037,15 @@ void *dotdoh_dot_thread(void *val)
 			const long ms = (long)(c->deadline - now) * 1000;
 			if(ms < timeout_ms)
 				timeout_ms = ms < 0 ? 0 : (int)ms;
+			if(c->st == DS_UP_UDP && c->udp_resend > 0 && c->udp_resend - now_ms < timeout_ms)
+				timeout_ms = c->udp_resend <= now_ms ? 0 : (int)(c->udp_resend - now_ms);
 		}
 
-		const int pr = poll(pfd, n, timeout_ms);
+		// The final descriptor only wakes the poll, it has no connection.
+		pfd[n] = (struct pollfd){ .fd = shutdown_event_fd, .events = POLLIN };
+		const int pr = poll(pfd, n + 1, timeout_ms);
+		if(killed)
+			break;
 		if(pr < 0)
 		{
 			if(errno != EINTR)
@@ -810,6 +1071,19 @@ void *dotdoh_dot_thread(void *val)
 					dot_accept_all(pfd[i].fd);
 		}
 
+		// Send a query dnsmasq has not answered in time once more. A failed
+		// resend leaves the first copy to be answered
+		const int64_t resend_ms = dotdoh_msec();
+		for(int i = 0; i < DOT_MAX_CONNS; i++)
+		{
+			struct dot_conn *c = &g_conns[i];
+			if(c->used && c->st == DS_UP_UDP && c->udp_resend > 0 && resend_ms >= c->udp_resend)
+			{
+				dotdoh_udp_send(c->udpfd, c->wbuf + 2, c->wlen - 2, NULL);
+				c->udp_resend = 0;
+			}
+		}
+
 		// Sweep connections that overran their deadline (slow-loris / stalled).
 		const time_t swept = dot_now();
 		for(int i = 0; i < DOT_MAX_CONNS; i++)
@@ -824,6 +1098,7 @@ void *dotdoh_dot_thread(void *val)
 	for(int i = 0; i < DOT_MAX_CONNS; i++)
 		if(g_conns[i].used)
 			conn_free(&g_conns[i]);
+	dotdoh_udp_release();
 	// Release the pooled per-connection buffers (kept attached across reuse). Only
 	// slots that actually served a connection have them; guard against NULL as
 	// FTL's free() wrapper warns on a NULL argument.
@@ -841,10 +1116,24 @@ void *dotdoh_dot_thread(void *val)
 
 #else // !HAVE_TLS
 
+// Without TLS there is no DoT listener. dns.dot still starts this thread, which
+// returns immediately, so the setting is inert rather than fatal. The stub is a
+// const-folding candidate, so silence the GCC-only -Wsuggest-attribute
+// suggestion that -Werror would otherwise turn into a build failure.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
 void *dotdoh_dot_thread(void *val)
 {
 	(void)val;
+	// The log also gives the stub a side effect, so it is not mistaken for a
+	// candidate for __attribute__((const)) under -Wsuggest-attribute=const.
+	log_warn("FTL was compiled without TLS support, DoT is not available");
 	return NULL;
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #endif // HAVE_TLS

@@ -47,6 +47,8 @@
 #include <string.h>
 #include <sys/time.h>
 #include <sys/socket.h>
+// struct sockaddr_un
+#include <sys/un.h>
 // struct sockaddr_in
 #include <netinet/in.h>
 // char *inet_ntoa(struct in_addr in)
@@ -72,12 +74,6 @@
 
 // Number of elements in an array
 #define ArraySize(X) (sizeof(X)/sizeof(*X))
-
-// Constant socket buffer length
-#define SOCKETBUFFERLEN 1024
-
-// How many client connection do we accept at once?
-#define MAXCONNS 255
 
 // Over how many queries do we iterate at most when trying to find a match?
 #define MAXITER 1000
@@ -151,6 +147,16 @@
 // Default: 86400 (once per day)
 #define DATABASE_DELETE_OLD_QUERIES_INTERVAL 86400
 
+// How many old queries should be deleted from the database at once? The
+// database thread continues with the rest after its other tasks
+// Default: 10000
+#define DATABASE_DELETE_BATCH 10000
+
+// How long does main() wait for the database thread to finish its current
+// operation before it runs the final export at shutdown? [seconds]
+// Default: 30
+#define DB_THREAD_JOIN_TIMEOUT 30
+
 // Over how many seconds should the query-per-second (QPS) value be averaged?
 // Default: 30 (seconds)
 #define QPS_AVGLEN 30
@@ -213,7 +219,8 @@
 #define recv(sockfd, buf, len, flags) FTLrecv(sockfd, buf, len, flags, true, __FILE__,  __FUNCTION__,  __LINE__)
 #define recv_nowarn(sockfd, buf, len, flags) FTLrecv(sockfd, buf, len, flags,false,  __FILE__,  __FUNCTION__,  __LINE__)
 #define recvfrom(sockfd, buf, len, flags, src_addr, addrlen) FTLrecvfrom(sockfd, buf, len, flags, src_addr, addrlen, __FILE__,  __FUNCTION__,  __LINE__)
-#define sendto(sockfd, buf, len, flags, dest_addr, addrlen) FTLsendto(sockfd, buf, len, flags, dest_addr, addrlen, __FILE__,  __FUNCTION__,  __LINE__)
+#define sendto(sockfd, buf, len, flags, dest_addr, addrlen) FTLsendto(sockfd, buf, len, flags, dest_addr, addrlen, true, __FILE__,  __FUNCTION__,  __LINE__)
+#define sendto_nowarn(sockfd, buf, len, flags, dest_addr, addrlen) FTLsendto(sockfd, buf, len, flags, dest_addr, addrlen, false, __FILE__,  __FUNCTION__,  __LINE__)
 #define select(nfds, readfds, writefds, exceptfds, timeout) FTLselect(nfds, readfds, writefds, exceptfds, timeout, __FILE__,  __FUNCTION__,  __LINE__)
 #define pthread_mutex_lock(mutex) FTLpthread_mutex_lock(mutex, __FILE__,  __FUNCTION__,  __LINE__)
 #define fopen(pathname, mode) FTLfopen(pathname, mode, __FILE__,  __FUNCTION__,  __LINE__)

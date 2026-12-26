@@ -9,8 +9,13 @@ Usage:
     pytest test/api/test_api.py -v
 """
 
+import itertools
 import json
+import os
 import re
+import subprocess
+import time
+from urllib.parse import quote
 
 import pytest
 
@@ -28,7 +33,7 @@ FTL_URL = "http://127.0.0.1"
 # DNSSEC-dependent counters below flaky.  If you add or remove queries in
 # test_suite.bats, update these.
 
-TOTAL       = 131
+TOTAL       = 134
 FORWARDED   = 41
 DNSKEY      = 4
 TOP_DOMAIN  = "localhost"
@@ -54,6 +59,12 @@ def _j(response, dump=None):
         except OSError:
             pass
     return data
+
+
+def _sort(column, direction):
+    """Query string part sorting /api/queries by a column, as DataTables does"""
+    return (f"&order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D={direction}"
+            f"&columns%5B0%5D%5Bdata%5D={column}")
 
 
 def set_config(api_session, dotted_key, value):
@@ -98,6 +109,81 @@ class TestHTTPErrors:
         r = api_session.head(f"{FTL_URL}/undefined", timeout=5)
         assert r.status_code == 404
 
+    @pytest.mark.parametrize("body", [
+        "[" * 1000 + "]" * 1000,
+        '{"a":' * 1000 + "0" + "}" * 1000,
+    ], ids=["arrays", "objects"])
+    def test_deeply_nested_body_is_rejected(self, api_session, body):
+        """Bodies are parsed before authentication, as deep as cJSON's nesting
+        limit, on the webserver thread's stack."""
+        r = api_session.post(f"{FTL_URL}/api/auth", data=body, timeout=10)
+        assert r.status_code == 400
+        r = api_session.get(f"{FTL_URL}/api/info/login", timeout=5)
+        assert r.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# CORS headers for cross-origin web apps
+# ---------------------------------------------------------------------------
+
+class TestCORS:
+    """Cross-origin requests must work for all methods.
+
+    Browsers send a preflight OPTIONS request before "non-simple" cross-origin
+    requests (DELETE, PUT, PATCH, JSON POST) and only send the real request if
+    the preflight is answered with the matching Access-Control-Allow-* headers.
+    The actual response must carry Access-Control-Allow-Origin as well.
+    Regression test for https://github.com/pi-hole/FTL/issues/2261.
+    """
+
+    ORIGIN = "http://example.com"
+
+    def test_preflight_returns_cors_headers(self, api_session):
+        """OPTIONS preflight advertises the allowed origin and methods.
+
+        A valid cross-origin preflight (carrying both Origin and
+        Access-Control-Request-Method) is answered by civetweb's built-in CORS
+        handler with a 200 response and the matching Access-Control-Allow-*
+        headers, before the request reaches FTL's own OPTIONS branch.
+        """
+        r = api_session.options(
+            f"{FTL_URL}/api/auth",
+            headers={
+                "Origin": self.ORIGIN,
+                "Access-Control-Request-Method": "DELETE",
+            },
+            timeout=5,
+        )
+        assert r.status_code == 200
+        assert "Access-Control-Allow-Origin" in r.headers
+        assert "DELETE" in r.headers.get("Access-Control-Allow-Methods", "")
+
+    def test_preflight_without_origin_omits_cors_headers(self, api_session):
+        """A bare OPTIONS request (no Origin) is not a CORS preflight.
+
+        Like civetweb's send_cors_header(), we only emit Access-Control-Allow-*
+        when the request carries an Origin header, otherwise we answer with a
+        plain 204 and just the RFC 7231 Allow header.
+        """
+        r = api_session.options(f"{FTL_URL}/api/auth", timeout=5)
+        assert r.status_code == 204
+        assert "Allow" in r.headers
+        assert "Access-Control-Allow-Origin" not in r.headers
+
+    def test_error_response_carries_cors_header(self, api_session):
+        """Non-200 responses include Access-Control-Allow-Origin too.
+
+        DELETE endpoints answer with 204 No Content, which - like this 404 - is
+        sent via the same code path.
+        """
+        r = api_session.get(
+            f"{FTL_URL}/api/undefined",
+            headers={"Origin": self.ORIGIN},
+            timeout=5,
+        )
+        assert r.status_code == 404
+        assert "Access-Control-Allow-Origin" in r.headers
+
 
 # ---------------------------------------------------------------------------
 # Config validation via API (type-based)
@@ -132,11 +218,11 @@ class TestConfigValidationAPIValidator:
 
     def test_files_pcap_rejects_invalid_path(self, api_session):
         data = _j(api_session.patch(f"{FTL_URL}/api/config",
-                                    json={"config": {"files": {"pcap": "%gh4b"}}}, timeout=20))
+                                    json={"config": {"files": {"pcap": "\u0001gh4b"}}}, timeout=20))
         assert data["error"] == {
             "key": "bad_request",
             "message": "Config item validation failed",
-            "hint": 'files.pcap: not a valid file path ("%gh4b")',
+            "hint": "files.pcap: not a valid file path (invalid character 0x01 at position 0)",
         }, json.dumps(data, indent=2)
 
     def test_cnameRecords_rejects_too_few_elements(self, api_session):
@@ -182,6 +268,17 @@ class TestEnvvarProtectedConfig:
             "message": "Config items set via environment variables cannot be changed via the API",
             "hint": "misc.nice",
         }, json.dumps(data, indent=2)
+
+
+class TestConfigFlags:
+
+    def test_write_only_flag(self, api_session):
+        """Write-only items are marked as such in the detailed config."""
+        data = _j(api_session.get(f"{FTL_URL}/api/config/webserver/api?detailed=true", timeout=20))
+        api = data["config"]["webserver"]["api"]
+        assert api["password"]["flags"]["write_only"] is True
+        assert api["totp_secret"]["flags"]["write_only"] is True
+        assert api["max_sessions"]["flags"]["write_only"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +376,50 @@ class TestDomainSearch:
         assert search["results"]["total"] > 0, \
             f"Expected partial matches for 'gravity':\n{json.dumps(data, indent=2)}"
 
+    def test_partial_matching_abp_subdomain(self, api_session):
+        """Partial matching must resolve ABP-style entries like exact matching.
+
+        The gravity table stores "||special.gravity.ftl^", which a plain
+        substring search for a subdomain of it cannot find.
+        """
+        data = _j(api_session.get(f"{FTL_URL}/api/search/sub.special.gravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert search["results"]["gravity"] == {"allow": 0, "block": 1}, \
+            json.dumps(data, indent=2)
+        assert [g["domain"] for g in search["gravity"]] == ["||special.gravity.ftl^"], \
+            json.dumps(data, indent=2)
+
+    def test_partial_matching_abp_antigravity_subdomain(self, api_session):
+        """ABP-style antigravity entries are found for subdomains, too."""
+        data = _j(api_session.get(f"{FTL_URL}/api/search/sub.antigravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert [g["domain"] for g in search["gravity"]] == ["@@||antigravity.ftl^"], \
+            json.dumps(data, indent=2)
+
+    def test_partial_matching_abp_leading_dot(self, api_session):
+        """A leading dot is stripped from the ABP patterns, so the pattern
+        built from the full term is no substring hit and must be looked up."""
+        data = _j(api_session.get(f"{FTL_URL}/api/search/.special.gravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert [g["domain"] for g in search["gravity"]] == ["||special.gravity.ftl^"], \
+            json.dumps(data, indent=2)
+        data = _j(api_session.get(f"{FTL_URL}/api/search/.antigravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert [g["domain"] for g in search["gravity"]] == ["@@||antigravity.ftl^"], \
+            json.dumps(data, indent=2)
+
+    def test_partial_matching_abp_no_duplicates(self, api_session):
+        """The substring hit and the generated ABP pattern must not both count."""
+        data = _j(api_session.get(f"{FTL_URL}/api/search/special.gravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert [g["domain"] for g in search["gravity"]] == ["||special.gravity.ftl^"], \
+            json.dumps(data, indent=2)
+
 
 # ---------------------------------------------------------------------------
 # History
@@ -361,6 +502,26 @@ class TestQueries:
         assert data["queries"] == []
         assert data["recordsFiltered"] == 0, json.dumps(data, indent=2)
 
+    @pytest.mark.parametrize("disk", ("false", "true"))
+    @pytest.mark.parametrize("param, limit", (
+        ("domain", 511), ("client_ip", 511), ("client_name", 511),
+        ("upstream", 255), ("type", 31), ("status", 31), ("reply", 31),
+        ("dnssec", 31), ("columns[3][search][value]", 509),
+        ("columns[4][search][value]", 509)))
+    def test_filter_too_long(self, api_session, param, limit, disk):
+        """A filter value longer than its limit is answered with 400 naming
+        the parameter and the limit, one at the limit is not"""
+        url = f"{FTL_URL}/api/queries"
+        r = api_session.get(url, params={param: "a" * (limit + 1), "disk": disk}, timeout=5)
+        assert r.status_code == 400, r.text
+        assert _j(r)["error"] == {
+            "key": "bad_request",
+            "message": "Requested filter is too long",
+            "hint": f"{param}: at most {limit} bytes",
+        }, r.text
+        r = api_session.get(url, params={param: "a" * limit, "disk": disk}, timeout=5)
+        assert "too long" not in r.text, r.text
+
 
 # ---------------------------------------------------------------------------
 # Lua server pages
@@ -373,6 +534,16 @@ class TestLuaServerPages:
         set_config(api_session, "webserver.serve_all", False)
         r = api_session.head(f"{FTL_URL}/broken_lua", timeout=5)
         assert r.status_code == 404
+
+    def test_root_not_served_by_default(self, api_session):
+        """/ under a Host other than webserver.domain follows serve_all too."""
+        set_config(api_session, "webserver.serve_all", False)
+        r = api_session.get(f"{FTL_URL}/", allow_redirects=False, timeout=5)
+        assert r.status_code == 404
+        r = api_session.get(f"{FTL_URL}/", headers={"Host": "pi.hole"},
+                            allow_redirects=False, timeout=5)
+        assert r.status_code == 308
+        assert r.headers["Location"].endswith("/admin/")
 
     def test_lua_page_generates_proper_backtrace(self, api_session):
         """Lua server page generates proper backtrace on error."""
@@ -389,6 +560,37 @@ class TestLuaServerPages:
         r = api_session.get(f"{FTL_URL}/broken_lua", timeout=5)
         lines = r.text.splitlines()
         assert lines[0] == "Hello, world 1!", f"Unexpected response:\n{r.text}"
+
+    def test_lp_redirect_stays_on_host(self):
+        """The .lp redirect never points to another host (serve_all is on)."""
+        # Relies on webserver.serve_all being on, set by the backtrace test above
+        for path in ("//evil.example/x.lp", "/%5Cevil.example/x.lp"):
+            raw = _raw_http(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                            "Connection: close\r\n\r\n".encode())
+            head = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+            location = [line.split(":", 1)[1].strip()
+                        for line in head.split("\r\n")[1:]
+                        if line.lower().startswith("location:")]
+            assert location, f"No redirect for {path}:\n{head}"
+            assert not location[0].startswith(("//", "/\\")), location[0]
+
+    def test_head_sends_headers_only(self):
+        """HEAD gets the status and headers of GET but no body, both from a
+        Lua page and from the built-in error page."""
+        # Relies on webserver.serve_all being on, set by the backtrace test above
+        for path in ("/broken_lua", "/does_not_exist.html"):
+            resp = {}
+            for method in ("HEAD", "GET"):
+                raw = _raw_http(f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                "Connection: close\r\n\r\n".encode())
+                head, sep, body = raw.partition(b"\r\n\r\n")
+                assert sep, f"Incomplete response to {method} {path}:\n{raw!r}"
+                lines = [line for line in head.split(b"\r\n")
+                         if not line.lower().startswith(b"date:")]
+                resp[method] = (lines, body)
+            assert resp["HEAD"][0] == resp["GET"][0], path
+            assert resp["HEAD"][1] == b"", f"HEAD {path} sent a body:\n{resp['HEAD'][1]!r}"
+            assert resp["GET"][1], f"GET {path} sent no body"
 
 
 # ---------------------------------------------------------------------------
@@ -468,6 +670,44 @@ class TestURIControlCharRejection:
         status_line = resp.split(b"\r\n", 1)[0]
         assert b" 400 " not in status_line, \
             f"Legitimate .lp request was rejected: {status_line!r}"
+
+
+class TestRequestParsing:
+    """Malformed requests get exactly one clean response."""
+
+    def test_status_line_does_not_echo_request(self):
+        """The status line carries HTTP/1.0 or HTTP/1.1, never bytes taken
+        from a malformed request line."""
+        for request_line, status in ((b"GET /admin/ ", b"400"),
+                                     (b"GET /admin/ HTTP/9.9x", b"505")):
+            raw = _raw_http(request_line + b"\r\nHost: 127.0.0.1\r\n"
+                            b"X-Probe: echoed\r\n\r\n")
+            head = raw.split(b"\r\n\r\n", 1)[0]
+            assert head.startswith(b"HTTP/1.0 " + status + b" "), \
+                f"Unexpected response to {request_line!r}:\n{raw!r}"
+            assert b"X-Probe" not in head, raw
+
+    def test_huge_content_length_is_answered_once(self):
+        """A keep-alive request with a Content-Length close to INT64_MAX gets
+        one response, its header is not parsed a second time."""
+        # Only static files keep the connection open, CI does not install the
+        # dashboard
+        pages = "/var/www/html/admin"
+        created = not os.path.isdir(pages)
+        os.makedirs(pages, exist_ok=True)
+        path = os.path.join(pages, "keepalive.txt")
+        with open(path, "w") as f:
+            f.write("static\n")
+        try:
+            raw = _raw_http(b"GET /admin/keepalive.txt HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Content-Length: 9223372036854775800\r\n\r\n")
+        finally:
+            os.remove(path)
+            if created:
+                os.rmdir(pages)
+        statuses = re.findall(rb"^HTTP/1\.[01] \d{3}", raw, re.MULTILINE)
+        assert statuses == [b"HTTP/1.1 200"], raw
 
 
 # ---------------------------------------------------------------------------
@@ -592,18 +832,18 @@ class TestStatsSummary:
         data = _j(api_session.get(f"{FTL_URL}/api/stats/summary", timeout=5), dump="stats_summary")
         q = data["queries"]
         assert q["total"] == TOTAL, json.dumps(data, indent=2)
-        assert q["blocked"] == 49
+        assert q["blocked"] == 52
         assert q["forwarded"] == FORWARDED
         assert q["cached"] == 41
-        assert q["unique_domains"] == 77
+        assert q["unique_domains"] == 72
         assert q["status"]["UNKNOWN"] == 0
         assert q["status"]["GRAVITY"] == 7
         assert q["status"]["FORWARDED"] == FORWARDED
         assert q["status"]["CACHE"] == 41
         assert q["status"]["REGEX"] == 21
-        assert q["status"]["DENYLIST"] == 4
+        assert q["status"]["DENYLIST"] == 5
         assert q["status"]["SPECIAL_DOMAIN"] == 2
-        assert q["types"]["A"] == 69
+        assert q["types"]["A"] == 71
         assert q["types"]["AAAA"] == 19
 
         assert data["clients"]["active"] == 11
@@ -625,7 +865,7 @@ class TestStatsTopDomains:
         assert counts == sorted(counts, reverse=True), \
             f"Not sorted descending: {counts}"
         assert data["total_queries"] == TOTAL
-        assert data["blocked_queries"] == 49
+        assert data["blocked_queries"] == 52
 
     def test_top_domains_blocked(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/top_domains?blocked=true", timeout=5))
@@ -723,7 +963,7 @@ class TestStatsUpstreams:
         assert data["forwarded_queries"] == FORWARDED
 
         blocklist = next(u for u in upstreams if u["ip"] == "blocklist")
-        assert blocklist["count"] == 49
+        assert blocklist["count"] == 52
         assert blocklist["port"] == -1
 
         cache = next(u for u in upstreams if u["ip"] == "cache")
@@ -740,8 +980,8 @@ class TestStatsQueryTypes:
     def test_query_types(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/query_types", timeout=5), dump="query_types")
         assert data["types"] == {
-            "A": 69, "AAAA": 19, "ANY": 3, "SRV": 1, "SOA": 0,
-            "PTR": 8, "TXT": 10, "NAPTR": 1, "MX": 1, "DS": 6,
+            "A": 71, "AAAA": 19, "ANY": 3, "SRV": 1, "SOA": 0,
+            "PTR": 8, "TXT": 11, "NAPTR": 1, "MX": 1, "DS": 6,
             "RRSIG": 0, "DNSKEY": DNSKEY, "NS": 0, "SVCB": 3, "HTTPS": 3,
             "OTHER": 1,
         }, json.dumps(data, indent=2)
@@ -784,42 +1024,77 @@ class TestStatsDatabase:
             assert key in data, f"Missing key '{key}' in database summary"
 
     def test_database_top_domains_with_range(self, api_session):
-        data = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/top_domains?from=1&until=9999999999",
-            timeout=5))
-        summary = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/summary?from=1&until=9999999999",
-            timeout=5))
+        data, summary = self._with_summary(api_session, "top_domains")
         assert "domains" in data
         assert isinstance(data["domains"], list)
         assert data["total_queries"] == summary["sum_queries"]
         assert data["blocked_queries"] == summary["sum_blocked"]
 
     def test_database_top_clients_with_range(self, api_session):
-        data = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/top_clients?from=1&until=9999999999",
-            timeout=5))
-        summary = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/summary?from=1&until=9999999999",
-            timeout=5))
+        data, summary = self._with_summary(api_session, "top_clients")
         assert "clients" in data
         assert isinstance(data["clients"], list)
         assert data["total_queries"] == summary["sum_queries"]
         assert data["blocked_queries"] == summary["sum_blocked"]
 
     def test_database_upstreams_with_range(self, api_session):
-        data = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/upstreams?from=1&until=9999999999",
-            timeout=5))
+        data, summary = self._with_summary(api_session, "upstreams")
         assert "upstreams" in data
         assert isinstance(data["upstreams"], list)
+        # Same status sets as the in-memory endpoint: every stored query is
+        # counted once at most, blocked ones under "blocklist"
+        assert data["total_queries"] == summary["sum_queries"]
+        pseudo = {u["ip"]: u for u in data["upstreams"] if u["port"] == -1}
+        assert set(pseudo) == {"cache", "blocklist"}, json.dumps(data, indent=2)
+        assert pseudo["blocklist"]["count"] == summary["sum_blocked"]
+        real = [u for u in data["upstreams"] if u["port"] != -1]
+        assert sum(u["count"] for u in real) == data["forwarded_queries"]
+        assert sum(u["count"] for u in data["upstreams"]) <= data["total_queries"]
+        for u in real:
+            assert not u["ip"].isdigit(), json.dumps(u, indent=2)
+
+    @staticmethod
+    def _with_summary(api_session, endpoint, *reads):
+        # FTL stores queries in the background, so retry until the summary is
+        # the same before and after the request and the extra reads
+        def get(name):
+            return _j(api_session.get(
+                f"{FTL_URL}/api/stats/database/{name}?from=1&until=9999999999",
+                timeout=5))
+        for _ in range(5):
+            before = get("summary")
+            data = get(endpoint)
+            results = [read() for read in reads]
+            summary = get("summary")
+            if before == summary:
+                return (data, summary, *results)
+            time.sleep(1)
+        pytest.fail(f"Database kept changing while reading {endpoint}")
+
+    @staticmethod
+    def _stored_non_queries():
+        # A non-query (a DNS opcode other than QUERY, like the zone updates of
+        # test_suite.bats) is stored with type 0, which has no query type
+        import sqlite3
+        db = sqlite3.connect("file:/etc/pihole/pihole-FTL.db?mode=ro", uri=True)
+        try:
+            return db.execute("SELECT COUNT(*) FROM query_storage "
+                              "WHERE type = 0").fetchone()[0]
+        finally:
+            db.close()
 
     def test_database_query_types_with_range(self, api_session):
-        data = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/query_types?from=1&until=9999999999",
-            timeout=5))
+        data, summary, non_queries = self._with_summary(
+            api_session, "query_types", self._stored_non_queries)
         assert "types" in data
         assert isinstance(data["types"], dict)
+        # Every stored query has exactly one type, OTHER included. The
+        # summary also counts the non-queries
+        assert set(data["types"]) == {
+            "A", "AAAA", "ANY", "SRV", "SOA", "PTR", "TXT", "NAPTR", "MX",
+            "DS", "RRSIG", "DNSKEY", "NS", "SVCB", "HTTPS", "OTHER"}
+        assert sum(data["types"].values()) == \
+            summary["sum_queries"] - non_queries, json.dumps(data, indent=2)
 
 
 # ---------------------------------------------------------------------------
@@ -846,6 +1121,96 @@ class TestEndpoints:
             assert method in eps, f"Missing method '{method}':\n{json.dumps(eps.keys(), indent=2)}"
         # GET should have the most endpoints
         assert len(eps["get"]) > 20
+
+
+# ---------------------------------------------------------------------------
+# Wrong method on an existing endpoint
+# ---------------------------------------------------------------------------
+
+class TestMethodNotAllowed:
+
+    @staticmethod
+    def _allow(response):
+        return sorted(m.strip() for m in response.headers["Allow"].split(","))
+
+    def test_wrong_method_returns_405_with_allow(self, api_session):
+        """DELETE on a GET-only endpoint is a 405 naming the methods that work."""
+        r = api_session.delete(f"{FTL_URL}/api/stats/summary", timeout=5)
+        assert r.status_code == 405, \
+            f"Expected 405, got {r.status_code} {r.text}"
+
+        assert r.headers.get("Allow") is not None, \
+            f"No Allow header, got {dict(r.headers)}"
+        assert self._allow(r) == ["GET", "OPTIONS"]
+
+        assert _j(r)["error"]["key"] == "method_not_allowed"
+
+    def test_allow_lists_every_accepted_method(self, api_session):
+        """An endpoint reached by several methods names all of them."""
+        r = api_session.patch(f"{FTL_URL}/api/dns/blocking", json={}, timeout=5)
+        assert r.status_code == 405, \
+            f"Expected 405, got {r.status_code} {r.text}"
+        assert self._allow(r) == ["GET", "OPTIONS", "POST"]
+
+    def test_allow_names_the_methods_of_every_row_of_the_uri(self, api_session):
+        """Rows sharing a URI are not told apart, Allow is the union of them.
+
+        The table describes the documented shapes of a URI, the handlers
+        accept more than that, e.g., PATCH /api/config/<element>.
+        """
+        union = ["DELETE", "GET", "OPTIONS", "POST", "PUT"]
+        for uri in ("/api/domains", "/api/domains/deny/exact"):
+            r = api_session.patch(f"{FTL_URL}{uri}", json={}, timeout=5)
+            assert r.status_code == 405, \
+                f"Expected 405, got {r.status_code} {r.text}"
+            assert self._allow(r) == union, f"{uri}: {self._allow(r)}"
+
+    def test_trailing_slash_does_not_change_the_answer(self, api_session):
+        """/api/domains/deny/ is the same resource as /api/domains/deny."""
+        plain = api_session.patch(f"{FTL_URL}/api/domains/deny", json={}, timeout=5)
+        slash = api_session.patch(f"{FTL_URL}/api/domains/deny/", json={}, timeout=5)
+        assert plain.status_code == 405, \
+            f"Expected 405, got {plain.status_code} {plain.text}"
+        assert slash.status_code == 405, \
+            f"Expected 405, got {slash.status_code} {slash.text}"
+        assert self._allow(slash) == self._allow(plain), \
+            f"{self._allow(slash)} != {self._allow(plain)}"
+
+    def test_uri_with_slashes_in_its_last_part(self, api_session):
+        """A config element, a list address and the docs carry further slashes."""
+        r = api_session.post(f"{FTL_URL}/api/config/dns/cache/size", json={}, timeout=5)
+        assert r.status_code == 405, \
+            f"Expected 405, got {r.status_code} {r.text}"
+        assert self._allow(r) == ["DELETE", "GET", "OPTIONS", "PATCH", "PUT"]
+
+        address = quote("https://pytest.example.com/list.txt", safe="")
+        r = api_session.options(f"{FTL_URL}/api/lists/{address}", timeout=5)
+        assert r.status_code == 204, \
+            f"Expected 204, got {r.status_code} {r.text}"
+        assert self._allow(r) == ["DELETE", "GET", "OPTIONS", "POST", "PUT"]
+
+        r = api_session.post(f"{FTL_URL}/api/docs/index.html", json={}, timeout=5)
+        assert r.status_code == 405, \
+            f"Expected 405, got {r.status_code} {r.text}"
+        assert self._allow(r) == ["GET", "OPTIONS"]
+
+    def test_handler_asking_for_404_still_gets_one(self, api_session):
+        """api_docs() returns 0 for a file it does not have, which is a 404.
+
+        It must not be mistaken for "no method matched" and answered 405 with
+        an Allow header naming the very method that was used.
+        """
+        r = api_session.get(f"{FTL_URL}/api/docs/_pytest_no_such_file.html",
+                            timeout=5)
+        assert r.status_code == 404, \
+            f"Expected 404, got {r.status_code} {r.text}"
+
+    def test_unknown_uri_is_still_404(self, api_session):
+        """A URI that does not exist keeps its 404, no Allow header."""
+        r = api_session.delete(f"{FTL_URL}/api/_pytest_no_such_endpoint", timeout=5)
+        assert r.status_code == 404, \
+            f"Expected 404, got {r.status_code} {r.text}"
+        assert "Allow" not in r.headers
 
 
 # ---------------------------------------------------------------------------
@@ -913,7 +1278,10 @@ class TestInfo:
         s = data["system"]
         assert "uptime" in s
         assert s["memory"]["ram"]["total"] > 0
-        assert s["cpu"]["nprocs"] > 0
+        # All CPUs present, not only those in FTL's affinity mask
+        with open("/sys/devices/system/cpu/present") as f:
+            ranges = [r.split("-") for r in f.read().strip().split(",")]
+        assert s["cpu"]["nprocs"] == sum(int(r[-1]) - int(r[0]) + 1 for r in ranges)
         assert "ftl" in s
         assert "%mem" in s["ftl"]
         assert "%cpu" in s["ftl"]
@@ -948,7 +1316,8 @@ class TestNetwork:
         devices = data["devices"]
         hwaddrs = [d["hwaddr"] for d in devices]
         assert "aa:bb:cc:dd:ee:ff" in hwaddrs, json.dumps(hwaddrs, indent=2)
-        assert "ip-127.0.0.1" in hwaddrs
+        ips = [ip["ip"] for d in devices for ip in d["ips"]]
+        assert "127.0.0.1" in ips, json.dumps(devices, indent=2)
 
     def test_network_interfaces(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/network/interfaces", timeout=5))
@@ -982,6 +1351,40 @@ class TestLogs:
         data = _j(api_session.get(f"{FTL_URL}/api/logs/webserver", timeout=5))
         assert len(data["log"]) > 0
 
+    def test_dnsmasq_log_wraps(self, api_session):
+        """Once the log has wrapped, it returns its last 512 messages in order
+        and nextID picks up exactly where an earlier reply ended."""
+        import socket
+        import struct
+
+        # dnsmasq logs pi.hole queries but FTL does not count them, so they
+        # fill the log without changing what other tests expect
+        query = struct.pack('!HHHHHH', 0x4242, 0x0100, 1, 0, 0, 0) + \
+            b'\x02pi\x04hole\x00' + struct.pack('!HH', 1, 1)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(2.0)
+        try:
+            for _ in range(600):
+                sock.sendto(query, ('127.0.0.1', 53))
+                sock.recvfrom(512)
+        finally:
+            sock.close()
+
+        url = f"{FTL_URL}/api/logs/dnsmasq"
+        data = _j(api_session.get(url, timeout=5))
+        log, next_id = data["log"], data["nextID"]
+        assert len(log) == 512, len(log)
+        stamps = [entry["timestamp"] for entry in log]
+        assert stamps == sorted(stamps)
+
+        # Lines logged in between can only add to the end of these replies
+        tail = _j(api_session.get(f"{url}?nextID={next_id - 10}", timeout=5))["log"]
+        assert tail[:10] == log[-10:], json.dumps(tail[:10], indent=2)
+        oldest = _j(api_session.get(f"{url}?nextID=0", timeout=5))["log"]
+        assert len(oldest) == 512, len(oldest)
+        newer = _j(api_session.get(f"{url}?nextID={next_id}", timeout=5))["log"]
+        assert all(entry["timestamp"] >= stamps[-1] for entry in newer)
+
 
 # ---------------------------------------------------------------------------
 # PADD
@@ -995,11 +1398,11 @@ class TestPADD:
         assert data["gravity_size"] == 8
         assert data["active_clients"] == 11
         assert data["top_domain"] == TOP_DOMAIN
-        assert data["top_blocked"] == "gravity.ftl"
+        assert data["top_blocked"] == "denied.ftl"
         assert data["top_client"] == "127.0.0.1"
         q = data["queries"]
         assert q["total"] == TOTAL, json.dumps(data, indent=2)
-        assert q["blocked"] == 49
+        assert q["blocked"] == 52
         cache = data["cache"]
         assert cache["size"] == 10000
 
@@ -1239,6 +1642,130 @@ class TestQueriesAdditional:
         assert "AAAA" in s["type"]
 
 
+@pytest.fixture(scope="class")
+def no_excluded_clients(api_session):
+    """The test config excludes a client, which makes every query log request
+    count its matches. Without it, a sorted request without a filter takes
+    the number of queries from shared memory"""
+    url = f"{FTL_URL}/api/config/webserver/api/excludeClients"
+    excluded = _j(api_session.get(url, timeout=5))["config"]["webserver"]["api"]["excludeClients"]
+    set_config(api_session, "webserver.api.excludeClients", [])
+    yield
+    set_config(api_session, "webserver.api.excludeClients", excluded)
+
+
+@pytest.mark.usefixtures("no_excluded_clients")
+class TestQueriesSorted:
+
+    @pytest.mark.parametrize("filters", ["", "&client_ip=127.0.0.1"])
+    @pytest.mark.parametrize("column", ["status", "type", "reply"])
+    def test_queries_sorted_pages(self, api_session, column, filters):
+        """Sorted by a column with many equal keys, equal keys come in ID order
+        in the direction of the sort, and pages hold every query once. A page
+        in the back half of the result is read from the other end if it ends
+        more than 10000 rows in, as one of 10000 rows does from any start but 0"""
+        key = (lambda q: q["reply"]["type"]) if column == "reply" else (lambda q: q[column])
+        order = {}
+        for direction in ("asc", "desc"):
+            sort = _sort(column, direction) + filters
+            whole = _j(api_session.get(f"{FTL_URL}/api/queries?length=10000{sort}", timeout=5))
+            rows, total = whole["queries"], whole["recordsTotal"]
+            ids, n = [q["id"] for q in rows], len(rows)
+            assert whole["recordsFiltered"] == n
+            assert n < total if filters else n == total
+            # Equal keys are next to each other, in ID order in the direction
+            # of the sort
+            runs = [(k, [q["id"] for q in g]) for k, g in itertools.groupby(rows, key)]
+            assert len({k for k, _ in runs}) == len(runs) < n
+            for _, run in runs:
+                assert run == sorted(run, reverse=direction == "desc")
+
+            # Pages of 7 rows from the front, and the rest from a few starts
+            # in one page of 10000 rows, which is read from the other end
+            url = f"{FTL_URL}/api/queries?cursor={whole['cursor']}{sort}"
+            pages = [_j(api_session.get(f"{url}&start={start}&length=7", timeout=5))
+                     for start in range(0, n + 7, 7)]
+            assert [q["id"] for p in pages for q in p["queries"]] == ids
+            for start in (1, 7, n // 2, n - 1, n):
+                pages.append(_j(api_session.get(f"{url}&start={start}&length=10000", timeout=5)))
+                assert [q["id"] for q in pages[-1]["queries"]] == ids[start:], start
+            if filters:
+                assert {p["recordsFiltered"] for p in pages} == {n}
+            order[direction] = ids
+        # The order is total, one direction is the other one backwards
+        assert order["asc"] == order["desc"][::-1]
+
+    def test_queries_time_range(self, api_session):
+        """from is inclusive and until exclusive. Sorted by time, equal times
+        come in ID order in the direction of the sort"""
+        # Times as printed. With 15 digits a time can be a ULP off the stored
+        # one, so the range starts and ends at times printed with more
+        r = api_session.get(f"{FTL_URL}/api/queries?length=10000", timeout=5)
+        whole = r.json(parse_float=str)
+        times = sorted({q["time"] for q in whole["queries"] if len(q["time"]) > 16}, key=float)
+        begin, end = times[len(times) // 3], times[2 * len(times) // 3]
+        inside = [q for q in whole["queries"] if float(begin) <= float(q["time"]) < float(end)]
+        by_time = [q["id"] for q in sorted(inside, key=lambda q: (float(q["time"]), q["id"]))]
+        url = (f"{FTL_URL}/api/queries?length=10000&cursor={whole['cursor']}"
+               f"&from={begin}&until={end}")
+        for sort, ids in (("", [q["id"] for q in inside]), (_sort("time", "asc"), by_time),
+                          (_sort("time", "desc"), by_time[::-1])):
+            data = _j(api_session.get(url + sort, timeout=5))
+            assert [q["id"] for q in data["queries"]] == ids, sort
+            assert data["recordsFiltered"] == len(ids) > 0
+
+    def test_queries_on_disk_filtered_pages(self, api_session):
+        """Filtered and sorted pages of the on-disk query log hold the rows
+        SQLite selects for them, and recordsFiltered counts all matches. The
+        thirty queries are two days old, so only the database has them"""
+        def sql(statement):
+            return subprocess.run(["./pihole-FTL", "sqlite3", "/etc/pihole/pihole-FTL.db",
+                                   ".timeout 5000", statement],
+                                  capture_output=True, text=True, timeout=30, check=True).stdout
+
+        domains = ",".join(f"('p{n}.paging.ftl')" for n in range(10))
+        sql("INSERT OR IGNORE INTO client_by_id (ip) VALUES ('127.0.0.99');"
+            f"INSERT OR IGNORE INTO domain_by_id (domain) VALUES {domains};"
+            "INSERT INTO query_storage (timestamp, type, status, domain, client) "
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 29) "
+            "SELECT CAST(strftime('%s', 'now') AS INTEGER) - 172800 + i, 1 + i % 2, 2, "
+            "(SELECT id FROM domain_by_id WHERE domain = 'p' || (i % 10) || '.paging.ftl'), "
+            "(SELECT id FROM client_by_id WHERE ip = '127.0.0.99' AND name IS NULL) FROM n;")
+        try:
+            rows = ("FROM query_storage q JOIN domain_by_id d ON q.domain = d.id "
+                    "WHERE d.domain GLOB 'p*.paging.ftl'")
+            url = f"{FTL_URL}/api/queries?disk=true&domain=*.paging.ftl&client_ip=127.0.0.99"
+
+            # Newest first, the default order
+            ids = [int(i) for i in sql(f"SELECT q.id {rows} ORDER BY q.id DESC;").split()]
+            assert len(ids) == 30
+            for start in (0, 7, 28):
+                page = _j(api_session.get(f"{url}&start={start}&length=7", timeout=5))
+                assert [q["id"] for q in page["queries"]] == ids[start:start + 7], start
+                assert page["recordsFiltered"] == 30
+
+            # Another filter narrows the rows and the count
+            aaaa = [int(i) for i in sql(f"SELECT q.id {rows} AND q.type = 2 ORDER BY q.id DESC;").split()]
+            page = _j(api_session.get(f"{url}&type=AAAA&start=5&length=5", timeout=5))
+            assert [q["id"] for q in page["queries"]] == aaaa[5:10]
+            assert page["recordsFiltered"] == len(aaaa) == 15
+
+            # Sorted by a column with equal keys, the pages add up to all rows
+            # once each, in the order of a single request
+            sort = _sort("domain", "asc")
+            whole = _j(api_session.get(f"{url}{sort}&length=30", timeout=5))
+            pages = [q["id"] for start in range(0, 30, 7)
+                     for q in _j(api_session.get(f"{url}{sort}&start={start}&length=7", timeout=5))["queries"]]
+            assert pages == [q["id"] for q in whole["queries"]]
+            assert sorted(pages) == sorted(ids)
+            assert [q["domain"] for q in whole["queries"]] == sorted(f"p{n}.paging.ftl" for n in range(10) for _ in range(3))
+        finally:
+            sql("DELETE FROM query_storage WHERE domain IN "
+                "(SELECT id FROM domain_by_id WHERE domain GLOB 'p*.paging.ftl');"
+                "DELETE FROM domain_by_id WHERE domain GLOB 'p*.paging.ftl';"
+                "DELETE FROM client_by_id WHERE ip = '127.0.0.99';")
+
+
 # ---------------------------------------------------------------------------
 # History (additional -- database endpoints)
 # ---------------------------------------------------------------------------
@@ -1265,6 +1792,18 @@ class TestHistoryDatabase:
             f"{FTL_URL}/api/history/database/clients?from=1&until=9999999999", timeout=5))
         assert "history" in data
         assert "clients" in data
+        clients = data["clients"]
+        # history[].data and clients share their keys, and the per-slot
+        # counts of a client add up to its total
+        totals = {}
+        for slot in data["history"]:
+            for client, count in slot["data"].items():
+                assert client in clients, json.dumps(data, indent=2)
+                totals[client] = totals.get(client, 0) + count
+        for client, item in clients.items():
+            assert "name" in item and "total" in item, json.dumps(item, indent=2)
+            assert totals.get(client, 0) == item["total"], \
+                json.dumps(data, indent=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1305,3 +1844,30 @@ class TestNTP:
         drift = abs(tx_seconds - now_ntp)
         assert drift <= 2, \
             f"NTP transmit timestamp off by {drift}s (expected ≤2s)"
+
+    def test_ntp_server_stratum(self, api_session):
+        """The NTP server never answers with stratum 0, also when FTL's own
+        NTP client is not running (no CAP_SYS_TIME in the test environment).
+        It either reports itself synchronized with a valid stratum and a
+        reference timestamp, or unsynchronized (LI = 3, stratum 16)."""
+        import socket
+        import struct
+
+        request = b'\x23' + 47 * b'\0'
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(2.0)
+        try:
+            sock.sendto(request, ('127.0.0.1', 123))
+            data, _ = sock.recvfrom(1024)
+        finally:
+            sock.close()
+
+        assert len(data) == 48, f"Expected 48-byte NTP packet, got {len(data)}"
+        leap = data[0] >> 6
+        stratum = data[1]
+        ref = struct.unpack('!Q', data[16:24])[0]
+        if leap == 3:
+            assert stratum == 16, f"Unsynchronized reply with stratum {stratum}"
+        else:
+            assert 1 <= stratum <= 15, f"Synchronized reply with stratum {stratum}"
+            assert ref != 0, "Synchronized reply with zero reference timestamp"

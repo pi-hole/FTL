@@ -31,12 +31,20 @@
 #include "events.h"
 // resolve_regex_cnames()
 #include "regex_r.h"
-// statis_assert()
-#include <assert.h>
+#include <poll.h>
+#include <time.h>
 // TCP_MAX_QUERIES
 #include "dnsmasq/config.h"
 // get_secure_randomness()
 #include "config/password.h"
+// dotdoh_fd_track(), dotdoh_fd_close()
+#include "dotdoh/server.h"
+// rename_client()
+#include "name-history.h"
+
+// Wall-clock budget for a single PTR lookup, used both as the socket-level
+// receive timeout and as the deadline bounding the receive loops below
+#define RESOLVER_TIMEOUT_MS 2000
 
 // Function Prototypes
 static size_t nameToDNS(unsigned char *dns, const size_t dnslen, const char *host, const size_t hostlen) __attribute__((nonnull(1,3)));
@@ -44,7 +52,7 @@ static unsigned char *nameFromDNS(unsigned char *reader, unsigned char *buffer, 
 
 // Avoid "error: packed attribute causes inefficient alignment for ..." on ARM32
 // builds due to the use of __attribute__((packed)) in the following structs
-// Their correct size is ensured for each by check_struct_sizes() below
+// Their correct size is enforced for each by the _Static_assert below
 _Pragma("GCC diagnostic push")
 _Pragma("GCC diagnostic ignored \"-Wattributes\"")
 
@@ -53,6 +61,23 @@ struct DNS_HEADER
 {
 	uint16_t id; // identification number
 
+#if !defined(__BYTE_ORDER__)
+#error "Unknown byte order, cannot lay out the DNS header flags"
+#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	// On big-endian targets, bit-fields are allocated starting at the most
+	// significant bit, so the flags have to be listed in wire order
+	bool qr :1; // query/response flag
+	uint8_t opcode :4; // purpose of message
+	bool aa :1; // authoritative answer
+	bool tc :1; // truncated message
+	bool rd :1; // recursion desired
+
+	bool ra :1; // recursion available
+	bool z :1; // its z! reserved
+	bool ad :1; // authenticated data
+	bool cd :1; // checking disabled
+	uint8_t rcode :4; // response code
+#else
 	bool rd :1; // recursion desired
 	bool tc :1; // truncated message
 	bool aa :1; // authoritative answer
@@ -64,6 +89,7 @@ struct DNS_HEADER
 	bool ad :1; // authenticated data
 	bool z :1; // its z! reserved
 	bool ra :1; // recursion available
+#endif
 
 	uint16_t q_count; // number of question entries
 	uint16_t ans_count; // number of answer entries
@@ -88,15 +114,10 @@ struct R_DATA
 } __attribute__((packed));
 _Pragma("GCC diagnostic pop")
 
-static bool check_struct_sizes(void)
-{
-	// Check sizes of structs
-	assert(sizeof(struct DNS_HEADER) == 12);
-	assert(sizeof(struct QUESTION) == 4);
-	assert(sizeof(struct R_DATA) == 10);
-
-	return true;
-}
+// Wire-format sizes, checked at compile time as assert() is gone with NDEBUG
+_Static_assert(sizeof(struct DNS_HEADER) == 12, "DNS_HEADER must be 12 bytes");
+_Static_assert(sizeof(struct QUESTION) == 4, "QUESTION must be 4 bytes");
+_Static_assert(sizeof(struct R_DATA) == 10, "R_DATA must be 10 bytes");
 
 // Pointers to resource record contents
 struct RES_RECORD
@@ -185,9 +206,12 @@ static const char *getDNScode(int code)
 	return "Unknown";
 }
 
-// Validate given hostname
-static bool valid_hostname(char *name, const char *clientip)
+// Validate given hostname, on failure badpos is the offset of the first
+// invalid character
+static bool valid_hostname(char *name, const char *clientip, unsigned int *badpos)
 {
+	*badpos = 0;
+
 	// Check for validity of input
 	if(name == NULL)
 		return false;
@@ -218,6 +242,7 @@ static bool valid_hostname(char *name, const char *clientip)
 			continue;
 
 		// Invalid character found => return hostname being invalid
+		*badpos = i;
 		return false;
 	}
 
@@ -245,7 +270,7 @@ bool __attribute__((pure)) resolve_this_name(const char *ipaddr)
 	return true;
 }
 
-int create_socket(bool tcp, struct sockaddr_in *dest)
+int create_socket(bool tcp)
 {
 	// Create a UDP (datagram) or TCP (stream) socket
 	const int sock = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, tcp ? IPPROTO_TCP : IPPROTO_UDP);
@@ -254,30 +279,42 @@ int create_socket(bool tcp, struct sockaddr_in *dest)
 		log_err("Unable to create DNS resolver socket: %s", strerror(errno));
 		return -1;
 	}
+	// A TCP connection forks a dnsmasq worker, which must not keep this end open
+	if(tcp)
+		dotdoh_fd_track(sock);
 
-	// Set timeout for socket (2 seconds)
+	// Set timeout for socket
 	struct timeval tv;
-	tv.tv_sec = 2;
-	tv.tv_usec = 0;
+	tv.tv_sec = RESOLVER_TIMEOUT_MS / 1000;
+	tv.tv_usec = (RESOLVER_TIMEOUT_MS % 1000) * 1000;
 	if(setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
 	{
 		log_err("Unable to set DNS resolver socket timeout: %s", strerror(errno));
-		close(sock);
+		if(tcp)
+			dotdoh_fd_close(sock);
+		else
+			close(sock);
 		return -1;
 	}
 
-	// Create socket destination structure
-	memset(dest, 0, sizeof(*dest));
-	dest->sin_family = AF_INET; // IPv4
-	dest->sin_addr.s_addr = htonl(INADDR_LOOPBACK); // 127.0.0.1
-	dest->sin_port = htons(config.dns.port.v.u16); // Configured DNS port
+	// The DNS server we talk to is always the local dnsmasq
+	struct sockaddr_in dest = { 0 };
+	dest.sin_family = AF_INET; // IPv4
+	dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // 127.0.0.1
+	dest.sin_port = htons(config.dns.port.v.u16); // Configured DNS port
 
-	// Connect to the DNS server (only done for TCP as UDP is
-	// connectionless)
-	if(tcp && connect(sock, (struct sockaddr*)dest, sizeof(*dest)) < 0)
+	// Connect to the DNS server. This is done for UDP as well: connecting
+	// fixes the peer, so the kernel drops datagrams from foreign sources
+	// for us and, more importantly, reports ICMP errors on this socket. A
+	// dnsmasq that is not listening then fails with ECONNREFUSED right
+	// away instead of making us wait out the receive timeout
+	if(connect(sock, (struct sockaddr*)&dest, sizeof(dest)) < 0)
 	{
 		log_err("Unable to connect to DNS resolver: %s", strerror(errno));
-		close(sock);
+		if(tcp)
+			dotdoh_fd_close(sock);
+		else
+			close(sock);
 		return -1;
 	}
 
@@ -287,13 +324,166 @@ int create_socket(bool tcp, struct sockaddr_in *dest)
 // Helper macro to reduce code duplication
 #define log_resolve_info(host, port, tcp) { log_info("Tried to resolve PTR \"%s\" on 127.0.0.1#%u (%s)", host, port, tcp ? "TCP" : "UDP"); }
 
+static int64_t resolver_monotonic_msec(void)
+{
+	struct timespec now = { 0 };
+	if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return -1;
+
+	return (int64_t)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
+}
+
+// Receive exactly len bytes from a stream socket. recv() may return fewer
+// bytes than requested, so keep reading until the full amount has arrived,
+// bounded by one absolute deadline for the entire lookup.
+static bool recv_all(const int sock, void *target, const size_t len,
+                     const int64_t deadline, const char *what)
+{
+	size_t received = 0;
+	while(received < len)
+	{
+		const int64_t now = resolver_monotonic_msec();
+		if(now < 0)
+		{
+			log_err("Cannot read resolver monotonic clock: %s", strerror(errno));
+			return false;
+		}
+
+		const int64_t remaining = deadline - now;
+		if(remaining <= 0)
+		{
+			log_err("Cannot receive TCP DNS reply (%s): Timed out after %d ms",
+			        what, RESOLVER_TIMEOUT_MS);
+			return false;
+		}
+
+		struct pollfd pfd = {
+			.fd = sock,
+			.events = POLLIN,
+			.revents = 0,
+		};
+
+		const int ready = poll(&pfd, 1, (int)remaining);
+		if(ready < 0)
+		{
+			if(errno == EINTR)
+				continue;
+
+			log_err("Cannot wait for TCP DNS reply (%s): %s", what, strsockerr(errno));
+			return false;
+		}
+		if(ready == 0)
+		{
+			log_err("Cannot receive TCP DNS reply (%s): Timed out after %d ms",
+			        what, RESOLVER_TIMEOUT_MS);
+			return false;
+		}
+
+		// recv_nowarn() as the error is logged below with the name of
+		// the part we were reading
+		const ssize_t bytes = recv_nowarn(sock, (uint8_t *)target + received,
+		                                  len - received, 0);
+		if(bytes < 0)
+		{
+			log_err("Cannot receive TCP DNS reply (%s): %s", what, strsockerr(errno));
+			return false;
+		}
+		if(bytes == 0)
+		{
+			log_err("Cannot receive TCP DNS reply (%s): connection closed after "
+			        "%zu of %zu bytes", what, received, len);
+			return false;
+		}
+
+		received += (size_t)bytes;
+	}
+
+	return true;
+}
+
+static bool validate_udp_ptr_response(uint8_t *buf, const size_t response_len,
+                                      const uint16_t request_id, const char *host,
+                                      struct DNS_HEADER *dns, uint8_t **answer)
+{
+	if(response_len < sizeof(struct DNS_HEADER))
+	{
+		log_debug(DEBUG_RESOLVER,
+		          "Discarding short UDP DNS reply while resolving PTR \"%s\" (%zu bytes)",
+		          host, response_len);
+		return false;
+	}
+
+	struct DNS_HEADER response = { 0 };
+	memcpy(&response, buf, sizeof(response));
+
+	if(response.id != request_id || response.qr != 1 || response.opcode != 0 ||
+	   ntohs(response.q_count) != 1)
+	{
+		log_debug(DEBUG_RESOLVER,
+		          "Discarding unrelated UDP DNS reply while resolving PTR \"%s\" "
+		          "(id %u, expected %u, qr %u, opcode %u, questions %u)",
+		          host, (unsigned int)ntohs(response.id),
+		          (unsigned int)ntohs(request_id), (unsigned int)response.qr,
+		          (unsigned int)response.opcode,
+		          (unsigned int)ntohs(response.q_count));
+		return false;
+	}
+
+	const unsigned char *bufend = buf + response_len;
+	uint8_t *reader = buf + sizeof(struct DNS_HEADER);
+	uint16_t consumed = 0;
+	unsigned char *question_name = nameFromDNS(reader, buf, bufend, &consumed);
+	if(question_name == NULL)
+	{
+		log_debug(DEBUG_RESOLVER,
+		          "Discarding malformed UDP DNS question while resolving PTR \"%s\"",
+		          host);
+		return false;
+	}
+
+	if(consumed > (size_t)(bufend - reader) ||
+	   sizeof(struct QUESTION) > (size_t)(bufend - reader - consumed))
+	{
+		free(question_name);
+		log_debug(DEBUG_RESOLVER,
+		          "Discarding truncated UDP DNS question while resolving PTR \"%s\"",
+		          host);
+		return false;
+	}
+
+	reader += consumed;
+	struct QUESTION question = { 0 };
+	memcpy(&question, reader, sizeof(question));
+
+	const bool matches =
+	    strcasecmp((const char *)question_name, host) == 0 &&
+	    ntohs(question.qtype) == T_PTR &&
+	    ntohs(question.qclass) == 1;
+
+	if(!matches)
+	{
+		log_debug(DEBUG_RESOLVER,
+		          "Discarding UDP DNS reply with mismatched question while resolving "
+		          "PTR \"%s\" (received \"%s\", type %u, class %u)",
+		          host, (const char *)question_name,
+		          (unsigned int)ntohs(question.qtype),
+		          (unsigned int)ntohs(question.qclass));
+		free(question_name);
+		return false;
+	}
+
+	free(question_name);
+	*dns = response;
+	*answer = reader + sizeof(struct QUESTION);
+	return true;
+}
+
 // Perform a name lookup by sending a packet to ourselves
-static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *dest,
+static bool ngethostbyname(const int sock, const bool tcp,
                            char hostn[MAXDOMAINLEN], const char *host, const char *ipaddr, bool *truncated)
-{	
+{
 	// Initialize request DNS header
 	struct DNS_HEADER dns = { 0 };
-
 	// Random query ID. This has to be unpredictable, as an off-path
 	// attacker who can guess it may forge a reply
 	uint16_t query_id = 0;
@@ -303,6 +493,7 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 		return false;
 	}
 	dns.id = htons(query_id);
+	const uint16_t request_id = dns.id;
 	dns.qr = 0; // This is a query
 	dns.opcode = 0; // This is a standard query
 	dns.aa = 0; // Not Authoritative
@@ -325,7 +516,7 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 	if(hname == NULL)
 	{
 		log_err("Unable to allocate memory for hname");
-		return NULL;
+		return false;
 	}
 	strncpy(hname, host, hnamelen);
 	strncat(hname, ".", hnamelen - strlen(hname));
@@ -353,25 +544,94 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 	log_debug(DEBUG_RESOLVER, "Resolving PTR \"%s\" on 127.0.0.1#%u (%s)",
 	          host, config.dns.port.v.u16, tcp ? "TCP" : "UDP");
 
+	ssize_t response_len = 0;
+	uint8_t *reader = NULL;
+	uint16_t prefix = 0;
+
 	// Send the query and receive the answer
 	if(!tcp)
 	{
 		// **** UDP ****
-		// Send the query
-		socklen_t addrlen = sizeof(*dest);
-		if(sendto(sock, buf, len, 0, (struct sockaddr*)dest, addrlen) < 0)
+		// Send the query. The socket is connected, so the destination
+		// is implicit. _nowarn: the error is logged right below, with
+		// the context the generic wrapper does not have
+		if(sendto_nowarn(sock, buf, len, 0, NULL, 0) < 0)
 		{
 			log_err("Cannot send UDP DNS query: %s", strsockerr(errno));
 			log_resolve_info(host, config.dns.port.v.u16, tcp);
-			return NULL;
+			return false;
 		}
 
-		// Receive the answer
-		if(recvfrom (sock, buf, sizeof(buf), 0, (struct sockaddr*)dest, &addrlen) < 0)
+		const int64_t start = resolver_monotonic_msec();
+		if(start < 0)
 		{
-			log_err("Cannot receive UDP DNS reply: %s", strsockerr(errno));
+			log_err("Cannot read resolver monotonic clock: %s", strerror(errno));
 			log_resolve_info(host, config.dns.port.v.u16, tcp);
-			return NULL;
+			return false;
+		}
+		const int64_t deadline = start + RESOLVER_TIMEOUT_MS;
+
+		while(true)
+		{
+			const int64_t now = resolver_monotonic_msec();
+			if(now < 0)
+			{
+				log_err("Cannot read resolver monotonic clock: %s", strerror(errno));
+				log_resolve_info(host, config.dns.port.v.u16, tcp);
+				return false;
+			}
+
+			const int64_t remaining = deadline - now;
+			if(remaining <= 0)
+			{
+				log_err("Cannot receive UDP DNS reply: Timed out after %d ms",
+				        RESOLVER_TIMEOUT_MS);
+				log_resolve_info(host, config.dns.port.v.u16, tcp);
+				return false;
+			}
+
+			struct pollfd pfd = {
+				.fd = sock,
+				.events = POLLIN,
+				.revents = 0,
+			};
+
+			const int ready = poll(&pfd, 1, (int)remaining);
+			if(ready < 0)
+			{
+				if(errno == EINTR)
+					continue;
+
+				log_err("Cannot wait for UDP DNS reply: %s", strsockerr(errno));
+				log_resolve_info(host, config.dns.port.v.u16, tcp);
+				return false;
+			}
+			if(ready == 0)
+			{
+				log_err("Cannot receive UDP DNS reply: Timed out after %d ms",
+				        RESOLVER_TIMEOUT_MS);
+				log_resolve_info(host, config.dns.port.v.u16, tcp);
+				return false;
+			}
+
+			response_len = recv_nowarn(sock, buf, sizeof(buf), MSG_DONTWAIT);
+			if(response_len < 0)
+			{
+				if(errno == EAGAIN)
+					continue;
+
+				log_err("Cannot receive UDP DNS reply: %s", strsockerr(errno));
+				log_resolve_info(host, config.dns.port.v.u16, tcp);
+				return false;
+			}
+
+			if(!validate_udp_ptr_response(buf, (size_t)response_len,
+			                              request_id, host, &dns, &reader))
+				continue;
+
+			// Unrelated datagrams may keep the loop active until this request's
+			// deadline, but they cannot extend the original two-second wait.
+			break;
 		}
 	}
 	else
@@ -383,7 +643,7 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 		// not sending messages (datagrams) but a continuous stream of
 		// bytes. We therefore need a way to tell the receiver about
 		// this length of the message.
-		uint16_t prefix = htons(len & 0xffffu);
+		prefix = htons(len & 0xffffu);
 		if(send(sock, &prefix, sizeof(prefix), 0) < 0 ||
 		   send(sock, buf, len, 0) < 0)
 		{
@@ -392,15 +652,32 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 			return false;
 		}
 
+		const int64_t start = resolver_monotonic_msec();
+		if(start < 0)
+		{
+			log_err("Cannot read resolver monotonic clock: %s", strerror(errno));
+			log_resolve_info(host, config.dns.port.v.u16, tcp);
+			return false;
+		}
+		const int64_t deadline = start + RESOLVER_TIMEOUT_MS;
+
 		// Receive the answer, first the length of the message ...
 		prefix = 0;
-		if(recv(sock, &prefix, sizeof(prefix), 0) < 0)
+		if(!recv_all(sock, &prefix, sizeof(prefix), deadline, "length prefix"))
 		{
-			log_err("Cannot receive TCP DNS reply (1): %s", strsockerr(errno));
 			log_resolve_info(host, config.dns.port.v.u16, tcp);
 			return false;
 		}
 		prefix = ntohs(prefix);
+
+		// A reply shorter than the DNS header cannot be parsed, and the
+		// header copy below would otherwise take bytes that never arrived
+		if(prefix < sizeof(struct DNS_HEADER))
+		{
+			log_err("Received TCP DNS reply is too short (%u bytes)", prefix);
+			log_resolve_info(host, config.dns.port.v.u16, tcp);
+			return false;
+		}
 
 		// Sanity check the length of the message. Reject prefix == sizeof(buf)
 		// as well, otherwise the bzero(buf, prefix + 1) below writes one byte
@@ -412,19 +689,18 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 			return false;
 		}
 		bzero(buf, prefix + 1);
+
 		// ... then the message itself
-		if(recv(sock, buf, sizeof(buf), 0) < 0)
+		if(!recv_all(sock, buf, prefix, deadline, "message"))
 		{
-			log_err("Cannot receive TCP DNS reply (2): %s", strsockerr(errno));
 			log_resolve_info(host, config.dns.port.v.u16, tcp);
 			return false;
 		}
-	}
+		response_len = prefix;
 
-	// Parse the reply
-	memcpy(&dns, buf, sizeof(struct DNS_HEADER));
-	// Move ahead of the dns header and the query field
-	uint8_t *reader = &buf[len];
+		memcpy(&dns, buf, sizeof(struct DNS_HEADER));
+		reader = &buf[len];
+	}
 
 	// Log the status of the query
 	log_debug(DEBUG_RESOLVER, "DNS query for PTR \"%s\" returned status %s (%i)",
@@ -436,14 +712,14 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 		log_debug(DEBUG_RESOLVER, " --> DNS response truncated");
 		if(truncated != NULL)
 			*truncated = true;
-		return NULL;
+		return false;
 	}
 
 	// Start reading answers
 	uint16_t stop = 0;
 	bool have_name = false;
 	struct RES_RECORD answers[20] = { 0 };
-	const unsigned char *bufend = buf + sizeof(buf);
+	const unsigned char *bufend = buf + (size_t)response_len;
 	for(uint16_t i = 0; i < min(ntohs(dns.ans_count), ArraySize(answers)); i++)
 	{
 		// Ensure the read pointer still points within the receive
@@ -499,7 +775,8 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 		          i, answers[i].name, answers[i].rdata);
 
 		// We break out of the loop if this is a valid hostname
-		if(strlen(hostn) > 0 && valid_hostname(hostn, ipaddr))
+		unsigned int badpos = 0;
+		if(strlen(hostn) > 0 && valid_hostname(hostn, ipaddr, &badpos))
 		{
 			free(answers[i].name);
 			free(answers[i].rdata);
@@ -512,7 +789,12 @@ static bool ngethostbyname(const int sock, const bool tcp, struct sockaddr_in *d
 			log_warn("Resolved PTR \"%s\" on 127.0.0.1#%u (%s) with status %s (%i): answer %u (PTR \"%s\" => \"%s\") is invalid",
 			         host, config.dns.port.v.u16, tcp ? "TCP" : "UDP",
 			         getDNScode(dns.rcode), dns.rcode, i, answers[i].name, escaped_name);
-			log_hostname_warning(ipaddr, escaped_name, i);
+			// Valid characters are never escaped, so badpos is the
+			// same in escaped_name (where a non-printable invalid
+			// byte starts its \xNN escape). An empty name has no
+			// invalid character to report
+			if(strlen(hostn) > 0)
+				log_hostname_warning(ipaddr, escaped_name, badpos);
 
 			// Discard this answer: free memory and set name to NULL
 			free(answers[i].name);
@@ -681,7 +963,7 @@ static size_t __attribute__((nonnull(1,3))) nameToDNS(unsigned char *dns, const 
 	return dns - dns_start;
 }
 
-bool resolveHostname(const int sock, const bool tcp, struct sockaddr_in *dest,
+bool resolveHostname(const int sock, const bool tcp,
                      char hostn[MAXDOMAINLEN], const char *addr, const bool force, bool *truncated)
 {
 	// Check if we want to resolve host names
@@ -793,12 +1075,25 @@ bool resolveHostname(const int sock, const bool tcp, struct sockaddr_in *dest,
 	// Get host name by making a reverse lookup to ourselves (server at 127.0.0.1 with port 53)
 	// We implement a minimalistic resolver here as we cannot rely on the system resolver using whatever
 	// nameserver we configured in /etc/resolv.conf
-	return ngethostbyname(sock, tcp, dest, hostn, inaddr, addr, truncated);
+	return ngethostbyname(sock, tcp, hostn, inaddr, addr, truncated);
 }
 
+// Outcome of a single host name lookup
+enum resolve_result
+{
+	// A name was obtained, or resolution is switched off for this address,
+	// which is not a failure. *newnamepos is what to store
+	RESOLVE_OK,
+	// Nothing resolved. The caller keeps the old name and retries later
+	RESOLVE_NO_NAME,
+	// No socket. Nothing will resolve until that changes, so the caller
+	// gives up on the rest of the sweep rather than repeating the failure
+	RESOLVE_NO_SOCKET,
+};
+
 // Resolve upstream destination host names
-static size_t resolveAndAddHostname(const int udp_sock, struct sockaddr_in *dest,
-                                    size_t ippos, size_t oldnamepos, bool *success)
+static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos,
+                                                 size_t *newnamepos)
 {
 	// Get IP and host name strings. They are cloned in case shared memory is
 	// resized before the next lock
@@ -817,29 +1112,47 @@ static size_t resolveAndAddHostname(const int udp_sock, struct sockaddr_in *dest
 	{
 		log_debug(DEBUG_RESOLVER, " ---> \"\" (configured to not resolve host name)");
 
-		// Not resolving names is intentional, not a failure
-		if(success != NULL)
-			*success = true;
-
-		// Return fixed position of empty string
-		return 0;
+		// Not resolving names is intentional, not a failure. Fixed
+		// position of the empty string
+		*newnamepos = 0;
+		return RESOLVE_OK;
 	}
 
 	// Important: Don't hold a lock while resolving as the main thread
 	// (dnsmasq) needs to be operable during the call to resolveHostname()
 	bool truncated = false;
 	char newname[MAXDOMAINLEN] = { 0 };
-	bool resolved = resolveHostname(udp_sock, false, dest, newname, ipaddr, false, &truncated);
+	bool resolved = false;
+
+	// One socket per lookup. A connected UDP socket queues ICMP errors on
+	// itself and delivers them on the next call, so a socket shared by the
+	// whole sweep could report one client's port-unreachable on the next
+	// client's lookup. A fresh socket also means a fresh source port, so a
+	// late reply to the previous query is dropped by the kernel rather than
+	// having to be recognized as stale
+	const int udp_sock = create_socket(false);
+	if(udp_sock < 0)
+	{
+		// create_socket() has already logged the reason. Return before the
+		// database fallback below, so nothing is added to shared memory for
+		// a name the caller is about to discard
+		*newnamepos = oldnamepos;
+		return RESOLVE_NO_SOCKET;
+	}
+
+	resolved = resolveHostname(udp_sock, false, newname, ipaddr, false, &truncated);
+	close(udp_sock);
+
 	if(!resolved && truncated)
 	{
 		// Retry with TCP if UDP failed due to truncation (RFC 7766)
-		const int tcp_sock = create_socket(true, dest);
-		if(tcp_sock > 0)
+		const int tcp_sock = create_socket(true);
+		if(tcp_sock >= 0)
 		{
 			// Only attempt to resolve the hostname if we have a
 			// valid socket
-			resolved = resolveHostname(tcp_sock, true, dest, newname, ipaddr, false, NULL);
-			close(tcp_sock);
+			resolved = resolveHostname(tcp_sock, true, newname, ipaddr, false, NULL);
+			dotdoh_fd_close(tcp_sock);
 		}
 		else
 			log_warn("Unable to create TCP socket for DNS resolution");
@@ -853,29 +1166,30 @@ static size_t resolveAndAddHostname(const int udp_sock, struct sockaddr_in *dest
 			log_debug(DEBUG_RESOLVER, " ---> \"%s\" (provided by database)", newname);
 	}
 
-	// Report whether we actually obtained a host name so the caller can
-	// keep the old name and retry later when resolution failed
-	if(success != NULL)
-		*success = newname[0] != '\0';
+	// Nothing resolved: the caller keeps the old name and retries later
+	if(newname[0] == '\0')
+	{
+		*newnamepos = oldnamepos;
+		return RESOLVE_NO_NAME;
+	}
 
-	// Only store new newname if it is valid and differs from oldname
-	// We do not need to check for oldname == NULL as names are
-	// always initialized with an empty string at position 0
-	if(newname[0] != '\0' && strcmp(oldname, newname) != 0)
+	// Only store the new name if it differs from oldname. We do not need to
+	// check for oldname == NULL as names are always initialized with an
+	// empty string at position 0
+	if(strcmp(oldname, newname) != 0)
 	{
 		lock_shm();
-		const size_t newnamepos = addstr(newname);
+		*newnamepos = addstr(newname);
 		unlock_shm();
-		return newnamepos;
-	}
-	else
-	{
-		// Debugging output
-		log_debug(DEBUG_SHMEM, "Not adding \"%s\" to buffer (unchanged)", oldname);
+		return RESOLVE_OK;
 	}
 
-	// Not changed, return old namepos
-	return oldnamepos;
+	// Debugging output
+	log_debug(DEBUG_SHMEM, "Not adding \"%s\" to buffer (unchanged)", oldname);
+
+	// Not changed, keep the old namepos
+	*newnamepos = oldnamepos;
+	return RESOLVE_OK;
 }
 
 // Resolve client host names
@@ -886,15 +1200,6 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 	lock_shm();
 	const unsigned int clientscount = counters->clients;
 	unlock_shm();
-
-	// Create DNS client socket
-	struct sockaddr_in dest = { 0 };
-	const int udp_sock = create_socket(false, &dest);
-	if(udp_sock < 0)
-	{
-		log_err("Unable to create DNS resolver socket, client host name resolution failed");
-		return;
-	}
 
 	unsigned int skipped = 0;
 	for(unsigned int clientID = 0; clientID < clientscount; clientID++)
@@ -922,6 +1227,17 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		bool newflag = client->flags.new;
 		size_t ippos = client->ippos;
 		size_t oldnamepos = client->namepos;
+		const unsigned int strgen = get_strings_generation();
+
+		// Copy, do not keep pointing. Everything below runs with the
+		// lock released, and a concurrent mremap(MREMAP_MAYMOVE) of the
+		// strings region or of the clients array leaves both the shm
+		// string pointer and the clientsData pointer aimed at memory
+		// that is no longer mapped. resolveAndAddHostname() copies for
+		// the same reason
+		char ipaddr_copy[INET6_ADDRSTRLEN + 1] = { 0 };
+		strncpy(ipaddr_copy, getstr(ippos), sizeof(ipaddr_copy) - 1);
+		const double firstSeen = client->firstSeen;
 
 		// Only try to resolve host names of clients which were recently active if we are re-resolving
 		// Limit for a "recently active" client is two hours ago
@@ -947,8 +1263,8 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			continue;
 		}
 
-		// Get IP address of client
-		const char *ipaddr = getstr(ippos);
+		// Get IP address of client, from the copy taken under the lock
+		const char *ipaddr = ipaddr_copy;
 		unlock_shm();
 
 		// Check if we want to resolve an IPv6 address
@@ -961,10 +1277,10 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// slightly to ensure the network table has had time to possibly
 		// correlate the IPv6 address via a related other address (e.g.,
 		// IPv4 address) though an identical MAC address.
-		if(onlynew && newflag && IPv6 && client->firstSeen + DELAY_V6_RESOLUTION > now)
+		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now)
 		{
 			log_debug(DEBUG_RESOLVER, "Postponing resolution of new client %s (IPv6) for at least %.0f more seconds",
-			          getstr(ippos), now - client->firstSeen + DELAY_V6_RESOLUTION);
+			          ipaddr, now - firstSeen + DELAY_V6_RESOLUTION);
 
 			skipped++;
 			continue;
@@ -980,7 +1296,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// - still new,
 		// - IPv6, and
 		// - need to be resolved
-		const bool new_ipv6_needs_resolve = newflag && IPv6 && client->firstSeen + DELAY_V6_RESOLUTION <= now;
+		const bool new_ipv6_needs_resolve = newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION <= now;
 
 		if(onlynew == false && !new_ipv6_needs_resolve &&
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_NONE ||
@@ -1007,8 +1323,13 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		}
 
 		// Obtain/update hostname of this client
-		bool success = true;
-		size_t newnamepos = resolveAndAddHostname(udp_sock, &dest, ippos, oldnamepos, &success);
+		size_t newnamepos = 0;
+		const enum resolve_result res = resolveAndAddHostname(ippos, oldnamepos, &newnamepos);
+		if(res == RESOLVE_NO_SOCKET)
+		{
+			log_err("Unable to create DNS resolver socket, client host name resolution failed");
+			return;
+		}
 
 		lock_shm();
 		// Get client pointer for the second time (writing data)
@@ -1018,13 +1339,25 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		client = getClient(clientID, true);
 		if(client == NULL)
 		{
-			log_warn("Unable to get client pointer (2) with ID %u in resolveClients(), skipping...", clientID);
+			// Recycled while the lock was released
+			log_debug(DEBUG_RESOLVER, "Client ID %u was recycled while resolving %s, skipping", clientID, ipaddr);
 			skipped++;
 			unlock_shm();
 			continue;
 		}
 
-		if(!success)
+		// The slot may have been recycled and handed to another client
+		// while the lock was released, the name belongs to ipaddr only.
+		// A compacted string pool moved all positions, try again later
+		if(client->ippos != ippos || get_strings_generation() != strgen)
+		{
+			log_debug(DEBUG_RESOLVER, "Client ID %u no longer is %s, skipping the result", clientID, ipaddr);
+			skipped++;
+			unlock_shm();
+			continue;
+		}
+
+		if(res != RESOLVE_OK)
 		{
 			// We could not resolve the hostname, so we keep the old one
 			// and mark the entry as not new - it will be retried later
@@ -1041,7 +1374,8 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// Store obtained host name (may be unchanged)
 		if(client->namepos != newnamepos)
 		{
-			client->namepos = newnamepos;
+			// Its queries so far keep the name they were made with
+			rename_client(client, clientID, newnamepos, counters->next_query_id);
 			// Reset in_database flag and cached row ID so the new
 			// (ip, name) pair gets inserted as a new record into
 			// client_by_id on the next batch insertion of queries
@@ -1062,9 +1396,6 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		unlock_shm();
 	}
 
-	// Close socket
-	close(udp_sock);
-
 	log_debug(DEBUG_RESOLVER, "%u / %u client host names resolved",
 	          clientscount - skipped, clientscount);
 }
@@ -1077,15 +1408,6 @@ static void resolveUpstreams(const bool onlynew)
 	lock_shm();
 	const int upstreams = counters->upstreams;
 	unlock_shm();
-
-	// Create socket
-	struct sockaddr_in dest = { 0 };
-	const int udp_sock = create_socket(false, &dest);
-	if(udp_sock < 0)
-	{
-		log_err("Unable to create DNS resolver socket, client host name resolution failed");
-		return;
-	}
 
 	int skipped = 0;
 	for(int upstreamID = 0; upstreamID < upstreams; upstreamID++)
@@ -1105,6 +1427,7 @@ static void resolveUpstreams(const bool onlynew)
 		bool newflag = upstream->flags.new;
 		size_t ippos = upstream->ippos;
 		size_t oldnamepos = upstream->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Encrypted (DoT/DoH) upstreams are recorded by their scheme URL, e.g.
 		// "https://dns.quad9.net@9.9.9.9/dns-query", not a bare IP. They have no
@@ -1144,8 +1467,13 @@ static void resolveUpstreams(const bool onlynew)
 		}
 
 		// Obtain/update hostname of this client
-		bool success = true;
-		size_t newnamepos = resolveAndAddHostname(udp_sock, &dest, ippos, oldnamepos, &success);
+		size_t newnamepos = 0;
+		const enum resolve_result res = resolveAndAddHostname(ippos, oldnamepos, &newnamepos);
+		if(res == RESOLVE_NO_SOCKET)
+		{
+			log_err("Unable to create DNS resolver socket, upstream host name resolution failed");
+			return;
+		}
 
 		lock_shm();
 		// Get upstream pointer for the second time (writing data)
@@ -1161,7 +1489,15 @@ static void resolveUpstreams(const bool onlynew)
 			continue;
 		}
 
-		if(!success)
+		// A compacted string pool moved all positions, try again later
+		if(get_strings_generation() != strgen)
+		{
+			skipped++;
+			unlock_shm();
+			continue;
+		}
+
+		if(res != RESOLVE_OK)
 		{
 			// We could not resolve the hostname, so we keep the old one
 			// and mark the entry as not new - it will be retried later
@@ -1184,9 +1520,6 @@ static void resolveUpstreams(const bool onlynew)
 		unlock_shm();
 	}
 
-	// Close socket
-	close(udp_sock);
-
 	log_debug(DEBUG_RESOLVER, "%i / %i upstream server host names resolved",
 	          upstreams-skipped, upstreams);
 }
@@ -1195,13 +1528,6 @@ void *DNSclient_thread(void *val)
 {
 	// Set thread name
 	prctl(PR_SET_NAME, thread_names[DNSclient], 0, 0, 0);
-
-	// Test struct sizes
-	if(!check_struct_sizes())
-	{
-		log_err("Struct sizes do not match expected sizes, aborting resolver thread");
-		return NULL;
-	}
 
 	// Initial delay until we first try to resolve anything
 	thread_sleepms(DNSclient, 2000);

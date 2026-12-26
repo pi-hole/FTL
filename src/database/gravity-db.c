@@ -9,6 +9,8 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+// set_event()
+#include "events.h"
 #include "sqlite3.h"
 #include "gravity-db.h"
 // struct config
@@ -35,9 +37,19 @@
 #include "common.h"
 // pthread_mutex_t
 #include <pthread.h>
+// sleepms()
+#include "timers.h"
+// main_pid()
+#include "signals.h"
 
 // Prefix of interface names in the client table
 #define INTERFACE_SEP ":"
+
+// How long a domain lookup waits for a busy database, and in which steps [ms]
+#define GRAVITY_BUSY_WAIT 100u
+#define GRAVITY_BUSY_STEP 5u
+// How long lookups do not wait again after a wait was in vain [s]
+#define GRAVITY_BUSY_BACKOFF 1
 
 // Process-private prepared statements are used to support multiple forks (might
 // be TCP workers) to use the database simultaneously without corrupting the
@@ -81,6 +93,9 @@ static sqlite3 *gravity_db = NULL;
 // worker's active statement, leading to use-after-free and random SIGSEGV.
 static _Thread_local sqlite3_stmt* table_stmt = NULL;
 bool gravityDB_opened = false;
+// List generation (counters->regex_change) a forked TCP worker's connection
+// was opened at
+static unsigned int gravity_generation = 0;
 static bool gravity_abp_format = false;
 static bool gravity_has_antigravity = false;
 static bool gravity_has_exact_allowlist = false;
@@ -195,16 +210,17 @@ do { \
 
 // Variables memorizing the parent gravity database connection and prepared
 // statements to avoid valgrind warnings about memory leaks
-static sqlite3 *parent_gravity_db = NULL;
-static sqlite3_stmt *parent_gravity_shared_stmt = NULL;
-static sqlite3_stmt *parent_antigravity_shared_stmt = NULL;
-static sqlite3_stmt *parent_allowlist_shared_stmt = NULL;
-static sqlite3_stmt *parent_denylist_shared_stmt = NULL;
-static sqlite3_stmt *parent_regex_deny_groups_stmt = NULL;
-static sqlite3_stmt *parent_regex_allow_groups_stmt = NULL;
+static sqlite3 *parent_gravity_db __attribute__((unused)) = NULL;
+static sqlite3_stmt *parent_gravity_shared_stmt __attribute__((unused)) = NULL;
+static sqlite3_stmt *parent_antigravity_shared_stmt __attribute__((unused)) = NULL;
+static sqlite3_stmt *parent_allowlist_shared_stmt __attribute__((unused)) = NULL;
+static sqlite3_stmt *parent_denylist_shared_stmt __attribute__((unused)) = NULL;
+static sqlite3_stmt *parent_regex_deny_groups_stmt __attribute__((unused)) = NULL;
+static sqlite3_stmt *parent_regex_allow_groups_stmt __attribute__((unused)) = NULL;
 
 // Private prototypes
 static bool gravityDB_open(void);
+static void gravity_remember_open(const struct stat *st);
 
 // Table names corresponding to the enum defined in gravity-db.h
 static const char* tablename[] = { "vw_gravity", "antigravity", "vw_denylist", "vw_allowlist", "vw_regex_denylist", "vw_regex_allowlist", "client", "group", "adlist", "denied_domains", "allowed_domains", "" };
@@ -269,7 +285,8 @@ void gravityDB_forked(void)
 	last_ptr_allowlist = NULL;
 	last_ptr_denylist = NULL;
 
-	// Open the database
+	// Open the database, remembering the list generation it reflects
+	gravity_generation = counters->regex_change;
 	gravityDB_open();
 }
 
@@ -338,7 +355,49 @@ static void gravity_check_list_presence(void)
 	log_debug(DEBUG_DATABASE, "Exact denylist has entries: %s", gravity_has_exact_denylist ? "yes" : "no");
 }
 
-// Open gravity database
+// Connection settings every gravity connection gets. They live in one place
+// because a pragma added to one opener and forgotten in the other does not fail
+// anywhere, it just makes that connection slower - which is how the search
+// connection ended up without them
+static const struct gravity_pragma {
+	const char *sql;
+	bool required;
+} gravity_pragmas[] = {
+	// Temporary tables, indices and views are read from memory rather than disk
+	{ "PRAGMA temp_store = MEMORY", true },
+	// Read B-tree pages straight from the kernel page cache by virtual address
+	// instead of pread() plus a copy. gravity.db is effectively read-only at
+	// runtime (journal_mode = OFF, "pihole -g" swaps in a new file), 256 MiB
+	// covers every real-world gravity, and SQLite falls back to regular I/O
+	// where mmap is unavailable. The in-process page cache is raised globally
+	// via -DSQLITE_DEFAULT_CACHE_SIZE, so no cache_size pragma here
+	{ "PRAGMA mmap_size = 268435456", false },
+};
+
+// Returns false only when a required pragma failed
+static bool gravity_apply_pragmas(sqlite3 *db, const char *func)
+{
+	for(unsigned int i = 0; i < ArraySize(gravity_pragmas); i++)
+	{
+		const struct gravity_pragma *p = &gravity_pragmas[i];
+		char *zErrMsg = NULL;
+		if(sqlite3_exec(db, p->sql, NULL, NULL, &zErrMsg) == SQLITE_OK)
+			continue;
+
+		if(p->required)
+			log_err("%s(%s) - SQL error: %s", func, p->sql, zErrMsg);
+		else
+			log_warn("%s(%s) - SQL error: %s", func, p->sql, zErrMsg);
+		sqlite3_free(zErrMsg);
+
+		if(p->required)
+			return false;
+	}
+
+	return true;
+}
+
+// Open gravity database (read-write mode)
 static bool gravityDB_open(void)
 {
 	struct stat st;
@@ -355,7 +414,7 @@ static bool gravityDB_open(void)
 		return true;
 	}
 
-	log_debug(DEBUG_DATABASE, "gravityDB_open(): Trying to open %s in read-only mode", config.files.gravity.v.s);
+	log_debug(DEBUG_DATABASE, "gravityDB_open(): Trying to open %s in read-write mode", config.files.gravity.v.s);
 	int rc = sqlite3_open_v2(config.files.gravity.v.s, &gravity_db, SQLITE_OPEN_READWRITE, NULL);
 	if( rc != SQLITE_OK )
 	{
@@ -370,44 +429,11 @@ static bool gravityDB_open(void)
 	// Database connection is now open
 	gravityDB_opened = true;
 
-	// Tell SQLite3 to store temporary tables in memory. This speeds up read operations on
-	// temporary tables, indices, and views.
-	log_debug(DEBUG_DATABASE, "gravityDB_open(): Setting location for temporary object to MEMORY");
-	char *zErrMsg = NULL;
-	rc = sqlite3_exec(gravity_db, "PRAGMA temp_store = MEMORY", NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK )
+	log_debug(DEBUG_DATABASE, "gravityDB_open(): Applying connection pragmas");
+	if(!gravity_apply_pragmas(gravity_db, "gravityDB_open"))
 	{
-		log_err("gravityDB_open(PRAGMA temp_store) - SQL error (%i): %s", rc, zErrMsg);
-		sqlite3_free(zErrMsg);
 		gravityDB_close();
 		return false;
-	}
-
-	// Enable memory-mapped I/O for the gravity database.
-	// gravity.db is effectively read-only at runtime (journal_mode = OFF;
-	// writes only happen during "pihole -g" which then swaps in a new
-	// file). With mmap enabled, SQLite reads B-tree pages directly from the
-	// kernel's page cache via virtual-address loads rather than going
-	// through pread() + a kernel-to-user copy. This eliminates syscall
-	// overhead for every domain lookup. 256 MiB covers all real-world
-	// gravity databases; SQLite falls back silently to regular I/O on
-	// systems where mmap is unavailable.
-	// Memory implications: Without mmap, SQLite reads pages via pread()
-	// which the kernel caches AND SQLite caches separately in its own page
-	// cache. Two copies. With mmap, SQLite reads directly from the kernel
-	// page cache via a virtual address mapping — one copy, shared. Process
-	// RSS (virtual) increases, but physical RAM usage stays the same or
-	// decreases.
-	// Note: the in-process page cache size is already raised globally via
-	// -DSQLITE_DEFAULT_CACHE_SIZE=16384 in src/CMakeLists.txt, so we do
-	// NOT issue a separate PRAGMA cache_size here.
-	log_debug(DEBUG_DATABASE, "gravityDB_open(): Enabling memory-mapped I/O (mmap_size = 256 MiB)");
-	rc = sqlite3_exec(gravity_db, "PRAGMA mmap_size = 268435456", NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK )
-	{
-		log_warn("gravityDB_open(PRAGMA mmap_size) - SQL error (%i): %s", rc, zErrMsg);
-		sqlite3_free(zErrMsg);
-		// Non-fatal: gravity lookups continue with regular I/O
 	}
 
 	// Pre-warm: advise kernel to read gravity.db into page cache
@@ -505,6 +531,8 @@ static bool gravityDB_open(void)
 	// empty
 	gravity_check_list_presence();
 
+	gravity_remember_open(&st);
+
 	log_debug(DEBUG_DATABASE, "gravityDB_open(): Successfully opened gravity.db");
 
 	return true;
@@ -517,6 +545,65 @@ bool gravityDB_reopen(void)
 
 	// Re-open gravity database
 	return gravityDB_open();
+}
+
+// Longest wait between two attempts to reopen a shut gravity database
+#define GRAVITY_REOPEN_BACKOFF_MAX 60
+
+// Make sure the gravity database is open before a lookup gives up on it.
+//
+// A reload whose reopen failed leaves the database shut and the four shared
+// statements NULL. The lookups test those statements before they reach
+// gravityDB_prepare_client_statements(), which holds the only other retry on
+// that path, so without this one nothing reopens until the next
+// RELOAD_GRAVITY and, on the default dns.replyWhenBusy, nothing is blocked
+// meanwhile.
+//
+// Attempts back off from a second up to GRAVITY_REOPEN_BACKOFF_MAX, doubling
+// after each failure and resetting once the database is back. A failed
+// gravityDB_open() stats the file and warns, and gravity.db can be away for
+// minutes at a time - a gravity run rebuilding it - so a fixed retry would fill
+// the log from a path that used to say nothing at all
+static bool gravity_ensure_open(void)
+{
+	// A forked TCP worker opens its connection, and computes the
+	// gravity_has_* flags, once at fork time and may live for minutes.
+	// Reopen when the main process has reloaded the lists since
+	if(gravityDB_opened && main_pid() != getpid() &&
+	   gravity_generation != counters->regex_change)
+	{
+		log_debug(DEBUG_DATABASE, "Reopening gravity database after a list reload");
+		gravity_generation = counters->regex_change;
+		gravityDB_reopen();
+	}
+
+	if(gravityDB_opened)
+		return true;
+
+	static time_t next_attempt = 0;
+	static unsigned int backoff = 1;
+	const time_t now = time(NULL);
+	if(now < next_attempt)
+		return false;
+
+	if(!gravityDB_open())
+	{
+		next_attempt = now + backoff;
+		backoff = backoff < GRAVITY_REOPEN_BACKOFF_MAX / 2
+		        ? backoff * 2
+		        : GRAVITY_REOPEN_BACKOFF_MAX;
+		return false;
+	}
+
+	backoff = 1;
+	next_attempt = 0;
+
+	// The reopen brings back the statements and the gravity_has_exact_*
+	// flags; the reload brings back the regexes, the counters->database.*
+	// fields and the per-client domain cache
+	set_event(RELOAD_GRAVITY);
+
+	return true;
 }
 
 // Determine whether to show IP or hardware address
@@ -539,10 +626,13 @@ static const char *show_client_string(const char *hwaddr, const char *hostname,
 }
 
 // Get associated groups for this client (if defined)
-static bool get_client_groupids(clientsData *client)
+// ftl_db is an open pihole-FTL.db handle to use for the network table
+// lookups, or NULL to have each lookup open its own
+static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 {
 	const char *ip = getstr(client->ippos);
 	client->flags.found_group = false;
+	client->flags.groups_looked_up = true;
 	client->groupspos = 0u;
 
 	// Do not proceed when database is not available
@@ -631,17 +721,31 @@ static bool get_client_groupids(clientsData *client)
 
 	// If we didn't find an IP address match above, try with MAC address matches
 	// 1. Look up MAC address of this client
-	//   1.1. Look up IP address in network_addresses table
-	//   1.2. Get MAC address from this network_id
+	//   1.1. Use the MAC known in-memory (kernel neighbor cache, EDNS(0) or
+	//        the last neighbor cache parse) if there is one
+	//   1.2. Otherwise look up the IP address in the network_addresses
+	//        table and get the MAC address from this network_id
 	// 2. If found -> Get groups by looking up MAC address in client table
 	char hwaddr[MAXMACLEN] = { 0 };
 	bool got_hwaddr = false;
-	if(chosen_match_id < 0 && config.resolver.macNames.v.b)
+	if(chosen_match_id < 0 && config.resolver.macNames.v.b && client->hwlen == 6)
+	{
+		// The in-memory MAC is updated as soon as a new one is seen, the
+		// network_addresses table only when the neighbor cache parse that
+		// saw it commits, so it is the fresher of the two
+		snprintf(hwaddr, sizeof(hwaddr), "%02X:%02X:%02X:%02X:%02X:%02X",
+		         client->hwaddr[0], client->hwaddr[1], client->hwaddr[2],
+		         client->hwaddr[3], client->hwaddr[4], client->hwaddr[5]);
+		got_hwaddr = true;
+
+		log_debug(DEBUG_CLIENTS, "--> Obtained %s from internal ARP cache", hwaddr);
+	}
+	else if(chosen_match_id < 0 && config.resolver.macNames.v.b)
 	{
 		log_debug(DEBUG_CLIENTS, "Querying gravity database for MAC address of %s...", ip);
 
 		// Do the lookup
-		got_hwaddr = getMACfromIP(NULL, hwaddr, ip);
+		got_hwaddr = getMACfromIP(ftl_db, hwaddr, ip);
 
 		if(!got_hwaddr)
 		{
@@ -655,8 +759,9 @@ static bool get_client_groupids(clientsData *client)
 			got_hwaddr = false;
 		}
 
-		// Set MAC address from database information if available and the MAC address is not already set
-		else if(client->hwlen != 6)
+		// Set MAC address from database information as no MAC address is
+		// known in-memory so far
+		else
 		{
 			// Proper MAC parsing
 			unsigned char data[6];
@@ -670,23 +775,6 @@ static bool get_client_groupids(clientsData *client)
 				memcpy(client->hwaddr, data, sizeof(data));
 				client->hwlen = sizeof(data);
 			}
-		}
-
-		// MAC address fallback: Try to synthesize MAC address from internal buffer
-		if(!got_hwaddr && client->hwlen == 6)
-		{
-			snprintf(hwaddr, sizeof(hwaddr), "%02X:%02X:%02X:%02X:%02X:%02X",
-			         client->hwaddr[0], client->hwaddr[1], client->hwaddr[2],
-			         client->hwaddr[3], client->hwaddr[4], client->hwaddr[5]);
-
-			// Mark the MAC as obtained so the gravity client table is
-			// actually queried for it below. Without this, the synthesized
-			// address is logged but never used, and a client whose new IP
-			// is not yet in the network_addresses table falls back to the
-			// default group despite its MAC being known in-memory (#2912).
-			got_hwaddr = true;
-
-			log_debug(DEBUG_CLIENTS, "--> Obtained %s from internal ARP cache", hwaddr);
 		}
 	}
 
@@ -773,7 +861,7 @@ static bool get_client_groupids(clientsData *client)
 			// from imported history (no live query yet, so no name)
 			log_debug(DEBUG_CLIENTS, "Querying gravity database for host name of %s...", ip);
 
-			got_name = getNameFromIP(NULL, hostname, ip);
+			got_name = getNameFromIP(ftl_db, hostname, ip);
 			if(!got_name)
 				log_debug(DEBUG_CLIENTS, "--> No result.");
 
@@ -868,7 +956,7 @@ static bool get_client_groupids(clientsData *client)
 			// from imported history (no live query yet, so no interface)
 			log_debug(DEBUG_CLIENTS, "Querying gravity database for interface of %s...", ip);
 
-			got_iface = getIfaceFromIP(NULL, interface, ip);
+			got_iface = getIfaceFromIP(ftl_db, interface, ip);
 
 			if(!got_iface)
 				log_debug(DEBUG_CLIENTS, "--> No result.");
@@ -1116,20 +1204,27 @@ bool gravityDB_prepare_client_statements(clientsData *client)
 	// Get associated groups for this client (if defined)
 	if(!client->flags.found_group)
 	{
-		if(!get_client_groupids(client))
+		const size_t old_groupspos = client->groupspos;
+		const bool first_lookup = !client->flags.groups_looked_up;
+		if(!get_client_groupids(client, NULL))
 			return false;
+
+		// Decisions cached for this client were taken with its previous
+		// groups, which a first lookup does not have. addintarray()
+		// deduplicates, so an unchanged group set keeps its position
+		if(!first_lookup && client->groupspos != old_groupspos)
+			FTL_reset_client_domain_data(client->id);
 
 		// The client's groups were just (re-)resolved. The per-client
 		// regex enable/disable state is cached separately (match_regex()
 		// reads a cached row) and must be rebuilt for the new groups,
 		// otherwise regex allow/deny decisions would keep using the
 		// previous groups after an identity change cleared found_group.
-		// This runs on the DNS query thread and, in check_domain_blocked(),
-		// before the in_regex() checks (in_denylist()/in_allowlist() call
-		// this first). It does not recurse: found_group is set now, so
-		// gravityDB_get_regex_client_groups() will not re-enter
-		// get_client_groupids().
-		reload_per_client_regex(client);
+		// FTL_check_blocking() calls this via gravityDB_ensure_client_groups()
+		// before any list or regex lookup. It does not recurse: found_group
+		// is set now, so gravityDB_get_regex_client_groups() will not
+		// re-enter get_client_groupids().
+		reload_per_client_regex(client, NULL);
 	}
 
 	return true;
@@ -1152,12 +1247,17 @@ void gravityDB_close(void)
 	if(!gravityDB_opened)
 		return;
 
-	// Finalize prepared list statements for all clients
-	for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
+	// Finalize prepared list statements for all clients. The client data
+	// lives in shared memory and is owned by the main process, a forked
+	// TCP worker closing its private connection leaves it untouched
+	if(main_pid() == getpid())
 	{
-		clientsData *client = getClient(clientID, true);
-		if(client != NULL)
-			gravityDB_finalize_client_statements(client);
+		for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
+		{
+			clientsData *client = getClient(clientID, true);
+			if(client != NULL)
+				gravityDB_finalize_client_statements(client);
+		}
 	}
 
 	// Reset carray bind cache (statements are about to be finalized)
@@ -1408,8 +1508,23 @@ static enum db_result domain_in_list(const char *domain, sqlite3_stmt *stmt, con
 		return LIST_NOT_AVAILABLE;
 	}
 
-	// Perform step
+	// Perform step. A list write from the API holds the database only while
+	// it commits, so wait that out before treating the list as unavailable
+	// Lookups run under the SHM lock, so after one wait was in vain the next
+	// ones do not wait again for GRAVITY_BUSY_BACKOFF seconds
+	static time_t last_busy_timeout = 0;
 	rc = sqlite3_step(stmt);
+	if(rc == SQLITE_BUSY && time(NULL) - last_busy_timeout >= GRAVITY_BUSY_BACKOFF)
+	{
+		for(unsigned int waited = 0; rc == SQLITE_BUSY && waited < GRAVITY_BUSY_WAIT; waited += GRAVITY_BUSY_STEP)
+		{
+			sqlite3_reset(stmt);
+			sleepms(GRAVITY_BUSY_STEP);
+			rc = sqlite3_step(stmt);
+		}
+		if(rc == SQLITE_BUSY)
+			last_busy_timeout = time(NULL);
+	}
 	if(rc == SQLITE_BUSY)
 	{
 		// Database is busy
@@ -1455,8 +1570,25 @@ void gravityDB_reload_groups(clientsData *client)
 	gravityDB_prepare_client_statements(client);
 }
 
+// Re-resolve the client's groups if an identity change cleared found_group.
+// in_allowlist() and in_denylist() return early when their list is empty, so
+// this must run before the regex checks, which read the per-client regex row
+void gravityDB_ensure_client_groups(clientsData *client)
+{
+	if(client->flags.found_group || !gravity_ensure_open())
+		return;
+
+	gravityDB_prepare_client_statements(client);
+}
+
 enum db_result in_allowlist(const char *domain, DNSCacheData *dns_cache, clientsData *client)
 {
+	// Before anything else: the flags and statements checked below are set
+	// up by gravityDB_open(), so a database that is shut has to be given a
+	// chance to come back rather than being read as "no entries"
+	if(!gravity_ensure_open())
+		return LIST_NOT_AVAILABLE;
+
 	// Skip when no exact allowlist entries exist (common for most users)
 	if(!gravity_has_exact_allowlist)
 		return NOT_FOUND;
@@ -1637,6 +1769,10 @@ static void gen_abp_offsets(const char *domain, struct abp_patterns *abp)
 
 enum db_result in_gravity(const char *domain, struct abp_patterns *abp, clientsData *client, const bool antigravity, int *domain_id)
 {
+	// See in_allowlist()
+	if(!gravity_ensure_open())
+		return LIST_NOT_AVAILABLE;
+
 	// Skip antigravity check entirely when no allow-adlists exist
 	if(antigravity && !gravity_has_antigravity)
 		return NOT_FOUND;
@@ -1726,6 +1862,10 @@ enum db_result in_gravity(const char *domain, struct abp_patterns *abp, clientsD
 
 enum db_result in_denylist(const char *domain, DNSCacheData *dns_cache, clientsData *client)
 {
+	// See in_allowlist()
+	if(!gravity_ensure_open())
+		return LIST_NOT_AVAILABLE;
+
 	// Skip when no exact denylist entries exist (common for most users)
 	if(!gravity_has_exact_denylist)
 		return NOT_FOUND;
@@ -1784,11 +1924,11 @@ void gravityDB_dump_perf_stats(void)
 }
 
 bool gravityDB_get_regex_client_groups(clientsData *client, const unsigned int numregex, const regexData *regex,
-                                       const unsigned char type, const char* table)
+                                       const unsigned char type, const char* table, sqlite3 *ftl_db)
 {
 	log_debug(DEBUG_REGEX, "Getting regex client groups for client with ID %u", client->id);
 
-	if(!client->flags.found_group && !get_client_groupids(client))
+	if(!client->flags.found_group && !get_client_groupids(client, ftl_db))
 		return false;
 
 	// Select the appropriate shared statement for this regex type
@@ -1800,12 +1940,23 @@ bool gravityDB_get_regex_client_groups(clientsData *client, const unsigned int n
 		return false;
 	}
 
-	// Bind client's group_id array via carray (parameter ?1)
+	// Bind client's group_id array via carray (parameter ?1). A client in no
+	// group at all must not reach the step below: the statement is shared
+	// between all clients and sqlite3_reset() keeps bindings, so skipping the
+	// bind would leave the previously processed client's array in place and
+	// hand this client that client's regexes. The gravity, allowlist and
+	// denylist lookups return early here for the same reason
 	int group_count = 0;
 	const int32_t *group_ids = getintarray(client->groupspos, &group_count);
-	if(group_ids != NULL && group_count > 0)
-		sqlite3_carray_bind(query_stmt, 1, (void*)group_ids, group_count,
-		                    SQLITE_CARRAY_INT32, SQLITE_STATIC);
+	if(group_ids == NULL || group_count <= 0)
+	{
+		log_debug(DEBUG_REGEX, "Regex %s: Client %s is in no group, no regex applies",
+		          regextype[type], getstr(client->ippos));
+		return true;
+	}
+
+	sqlite3_carray_bind(query_stmt, 1, (void*)group_ids, group_count,
+	                    SQLITE_CARRAY_INT32, SQLITE_STATIC);
 
 	// Perform query
 	log_debug(DEBUG_REGEX, "Regex %s: Querying associated regexes for client %s (groups: %s)",
@@ -1842,13 +1993,13 @@ bool gravityDB_get_regex_client_groups(clientsData *client, const unsigned int n
 // lookup never waits for the database (see gravityDB_open()). A write does want
 // to wait: the database thread reads gravity.db once per second in
 // gravity_updated(), and a COMMIT meeting that reader fails outright otherwise
-static sqlite3 *gravity_write_open(const char **message)
+sqlite3 *gravityDB_write_open(const char **message)
 {
 	sqlite3 *db = NULL;
 	const int rc = sqlite3_open_v2(config.files.gravity.v.s, &db, SQLITE_OPEN_READWRITE, NULL);
 	if(rc != SQLITE_OK || db == NULL)
 	{
-		log_err("gravity_write_open() - SQL error open: %s", sqlite3_errstr(rc));
+		log_err("gravityDB_write_open() - SQL error open: %s", sqlite3_errstr(rc));
 		if(message != NULL)
 			*message = "Cannot open gravity database for writing";
 		sqlite3_close(db);
@@ -1856,7 +2007,7 @@ static sqlite3 *gravity_write_open(const char **message)
 	}
 
 	if(sqlite3_busy_handler(db, sqliteBusyCallback, NULL) != SQLITE_OK)
-		log_err("gravity_write_open() - Cannot set busy handler: %s", sqlite3_errmsg(db));
+		log_err("gravityDB_write_open() - Cannot set busy handler: %s", sqlite3_errmsg(db));
 
 	return db;
 }
@@ -1937,7 +2088,7 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 	{	// Create new or replace existing entry, no error if existing
 		// We UPSERT here to avoid violating FOREIGN KEY constraints
 		if(listtype == GRAVITY_GROUPS)
-			if(row->name == NULL)
+			if(row->name == NULL || strcmp(row->name, row->item) == 0)
 			{
 				// Name is not to be changed
 				querystr = "INSERT INTO \"group\" (name,enabled,description) VALUES (:item,:enabled,:comment) "
@@ -1957,7 +2108,12 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 			querystr = "INSERT INTO client (ip,comment) VALUES (:item,:comment) "\
 			           "ON CONFLICT(ip) DO UPDATE SET comment = :comment;";
 		else // domainlist
-			querystr = "INSERT INTO domainlist (domain,type,enabled,comment) VALUES (:item,:oldtype,:enabled,:comment) "\
+			// The row is inserted at the type named in the URI unless
+			// the request points at an existing row of another type,
+			// which the conflict clause then moves to the URI type
+			querystr = "INSERT INTO domainlist (domain,type,enabled,comment) VALUES (:item,"\
+			           "CASE WHEN EXISTS (SELECT 1 FROM domainlist WHERE domain = :item AND type = :oldtype) THEN :oldtype ELSE :type END,"\
+			           ":enabled,:comment) "\
 			           "ON CONFLICT(domain,type) DO UPDATE SET type = :type, enabled = :enabled, comment = :comment;";
 	}
 
@@ -2092,8 +2248,12 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 	bool okay = false;
 	if((rc = sqlite3_step(stmt)) == SQLITE_DONE)
 	{
-		// Domain added/modified
-		okay = true;
+		// A rename updates the group named in the URI, so a statement
+		// that changed no row found no such group
+		if(name_idx > 0 && sqlite3_changes(db) == 0)
+			*message = "Group not found";
+		else
+			okay = true;
 	}
 	else
 	{
@@ -2125,15 +2285,37 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 	return okay;
 }
 
-bool gravityDB_addToTable(const enum gravity_list_type listtype, tablerow *row,
+// sqlite3_errmsg() hands back a string owned by the connection, and the
+// wrappers below close that connection before their caller ever reads the
+// message. Copy it somewhere that outlives the handle. Thread-local because
+// the API answers several requests at once, and only called on failure: a
+// success leaves *message as an earlier iteration set it, which would make
+// this copy a string onto itself
+static const char *keep_message(const char *message)
+{
+	static _Thread_local char kept[256];
+
+	if(message == NULL)
+		return NULL;
+
+	strncpy(kept, message, sizeof(kept) - 1);
+	kept[sizeof(kept) - 1] = '\0';
+
+	return kept;
+}
+
+void gravityDB_write_close(sqlite3 *db)
+{
+	if(db != NULL)
+		dbclose_handle(db);
+}
+
+bool gravityDB_addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
                           const char **message, const enum http_method method)
 {
-	sqlite3 *db = gravity_write_open(message);
-	if(db == NULL)
-		return false;
-
 	const bool ret = addToTable(db, listtype, row, message, method);
-	dbclose_handle(db);
+	if(!ret && message != NULL)
+		*message = keep_message(*message);
 	return ret;
 }
 
@@ -2155,14 +2337,25 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 		return false;
 	}
 
+	const bool adlists = listtype == GRAVITY_ADLISTS ||
+	                     listtype == GRAVITY_ADLISTS_BLOCK ||
+	                     listtype == GRAVITY_ADLISTS_ALLOW;
 	const bool hasType = listtype == GRAVITY_DOMAINLIST_ALLOW_EXACT ||
 	                     listtype == GRAVITY_DOMAINLIST_DENY_EXACT ||
 	                     listtype == GRAVITY_DOMAINLIST_ALLOW_REGEX ||
 	                     listtype == GRAVITY_DOMAINLIST_DENY_REGEX ||
 	                     listtype == GRAVITY_DOMAINLIST_ALL_ALL ||
-	                     listtype == GRAVITY_ADLISTS ||
-	                     listtype == GRAVITY_ADLISTS_BLOCK ||
-	                     listtype == GRAVITY_ADLISTS_ALLOW;
+	                     adlists;
+
+	// A deleted list leaves its domains behind (see below), which their
+	// foreign key would refuse. The connection is opened for this deletion only
+	if(adlists && sqlite3_exec(db, "PRAGMA foreign_keys = OFF;", NULL, NULL, NULL) != SQLITE_OK)
+	{
+		*message = sqlite3_errmsg(db);
+		log_err("gravityDB_delFromTable(%d): Cannot disable foreign keys: %s",
+		        listtype, *message);
+		return false;
+	}
 
 	// Begin transaction
 	const char *querystr = "BEGIN TRANSACTION;";
@@ -2308,7 +2501,12 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 		{
 			log_debug(DEBUG_API, "SQL: %s", querystr);
 			if(item_idx > 0)
-				log_debug(DEBUG_API, "     :item = \"%s\"", item->valuestring);
+			{
+				char *escaped = escape_control_chars(item->valuestring);
+				log_debug(DEBUG_API, "     :item = \"%s\"",
+				          escaped != NULL ? escaped : "(unable to display)");
+				free(escaped);
+			}
 			if(type_idx > 0)
 				log_debug(DEBUG_API, "     :type = %i", cJSON_IsNumber(type) ? type->valueint : -1);
 		}
@@ -2321,15 +2519,13 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 	const char *querystrs[4] = {NULL, NULL, NULL, NULL};
 	if(listtype == GRAVITY_GROUPS)
 		querystrs[0] = "DELETE FROM \"group\" WHERE name IN (SELECT item FROM deltable);";
-	else if(listtype == GRAVITY_ADLISTS ||
-	        listtype == GRAVITY_ADLISTS_BLOCK ||
-	        listtype == GRAVITY_ADLISTS_ALLOW)
+	else if(adlists)
 	{
-		// This is actually a four-step deletion to satisfy foreign-key constraints
-		querystrs[0] = "DELETE FROM gravity WHERE adlist_id IN (SELECT id FROM adlist WHERE address IN (SELECT item FROM deltable WHERE type = 0));";
-		querystrs[1] = "DELETE FROM antigravity WHERE adlist_id IN (SELECT id FROM adlist WHERE address IN (SELECT item FROM deltable WHERE type = 1));";
-		querystrs[2] = "DELETE FROM adlist WHERE address IN (SELECT item FROM deltable WHERE type = 0) AND type = 0;";
-		querystrs[3] = "DELETE FROM adlist WHERE address IN (SELECT item FROM deltable WHERE type = 1) AND type = 1;";
+		// Only the lists are deleted. Deleting their domains would scan the
+		// whole gravity table, which has no index on adlist_id. The views skip
+		// domains whose list is gone, and the next gravity run drops them
+		querystrs[0] = "DELETE FROM adlist WHERE address IN (SELECT item FROM deltable WHERE type = 0) AND type = 0;";
+		querystrs[1] = "DELETE FROM adlist WHERE address IN (SELECT item FROM deltable WHERE type = 1) AND type = 1;";
 	}
 	else if(listtype == GRAVITY_CLIENTS)
 		querystrs[0] = "DELETE FROM client WHERE ip IN (SELECT item FROM deltable);";
@@ -2403,21 +2599,70 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 
 bool gravityDB_delFromTable(const enum gravity_list_type listtype, const cJSON* array, unsigned int *deleted, const char **message)
 {
-	sqlite3 *db = gravity_write_open(message);
+	sqlite3 *db = gravityDB_write_open(message);
 	if(db == NULL)
 		return false;
 
 	const bool ret = delFromTable(db, listtype, array, deleted, message);
+	if(!ret && message != NULL)
+		*message = keep_message(*message);
 	dbclose_handle(db);
 	return ret;
 }
 
-bool gravityDB_readTable(const enum gravity_list_type listtype,
+// A read-only connection of its own, for reads too long to run on the shared
+// one. Holding the SHM lock across such a read would stall DNS for its whole
+// duration, and without the lock a reload could close the shared connection
+// underneath it
+sqlite3 *gravityDB_open_RO(void)
+{
+	sqlite3 *db = NULL;
+	const int rc = sqlite3_open_v2(config.files.gravity.v.s, &db,
+	                               SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL);
+	if(rc != SQLITE_OK || db == NULL)
+	{
+		log_err("gravityDB_open_RO() - SQL error open: %s", sqlite3_errstr(rc));
+		sqlite3_close_v2(db);
+		return NULL;
+	}
+
+	if(sqlite3_busy_handler(db, sqliteBusyCallback, NULL) != SQLITE_OK)
+		log_err("gravityDB_open_RO() - Cannot set busy handler: %s", sqlite3_errmsg(db));
+
+	if(!gravity_apply_pragmas(db, "gravityDB_open_RO"))
+	{
+		sqlite3_close_v2(db);
+		return NULL;
+	}
+
+	return db;
+}
+
+void gravityDB_close_RO(sqlite3 *db)
+{
+	if(db == NULL)
+		return;
+
+	const int rc = sqlite3_close_v2(db);
+	if(rc != SQLITE_OK)
+		log_err("gravityDB_close_RO() - Cannot close gravity database: %s", sqlite3_errstr(rc));
+}
+
+bool gravityDB_readTable(sqlite3 *db, const enum gravity_list_type listtype,
                          const char *item, const char **message,
                          const bool exact, const char *ids,
                          sqlite3_stmt **read_stmt_p)
 {
-	if(gravity_db == NULL)
+	// NULL means the shared connection. Passing one in pins it for the whole
+	// read: we take the global here and only prepare on it further below, and a
+	// reload landing in that window frees the handle right there - an open
+	// cursor keeps it alive (see gravityDB_close()), but between two calls
+	// there is none. A caller making several calls also wants them to see one
+	// gravity, not one per reload
+	if(db == NULL)
+		db = gravity_db;
+
+	if(db == NULL)
 	{
 		*message = "Database not available";
 		return false;
@@ -2475,7 +2720,12 @@ bool gravityDB_readTable(const enum gravity_list_type listtype,
 		*message = "Failed to allocate memory for query string";
 		return false;
 	}
+	// like_name is the caller's item until we build a LIKE pattern of our own.
+	// The free() calls below have to follow the allocation, not just !exact:
+	// an empty non-exact item skips the allocation and would otherwise make
+	// this function free a string it never owned
 	char *like_name = (char*)item;
+	bool like_name_allocated = false;
 	if(!exact && item != NULL && item[0] != '\0')
 	{
 		// Build LIKE string (% + item + %)
@@ -2491,6 +2741,7 @@ bool gravityDB_readTable(const enum gravity_list_type listtype,
 			return false;
 		}
 		snprintf(like_name, maxlen, "%%%s%%", item);
+		like_name_allocated = true;
 	}
 	const char *filter = "";
 	if(listtype == GRAVITY_GROUPS)
@@ -2578,12 +2829,12 @@ bool gravityDB_readTable(const enum gravity_list_type listtype,
 
 	// Prepare SQLite statement
 	*read_stmt_p = NULL;
-	int rc = sqlite3_prepare_v2(gravity_db, querystr, -1, read_stmt_p, NULL);
+	int rc = sqlite3_prepare_v2(db, querystr, -1, read_stmt_p, NULL);
 	if( rc != SQLITE_OK ){
-		*message = sqlite3_errmsg(gravity_db);
+		*message = sqlite3_errmsg(db);
 		log_err("gravityDB_readTable(%d => (%s)) - SQL error prepare (%i): %s => %s",
 		        listtype, type, rc, querystr, *message);
-		if(!exact)
+		if(like_name_allocated)
 			free(like_name);
 		free(querystr);
 		return false;
@@ -2593,12 +2844,12 @@ bool gravityDB_readTable(const enum gravity_list_type listtype,
 	int idx = sqlite3_bind_parameter_index(*read_stmt_p, ":item");
 	if(idx > 0 && (rc = sqlite3_bind_text(*read_stmt_p, idx, like_name, -1, SQLITE_TRANSIENT)) != SQLITE_OK)
 	{
-		*message = sqlite3_errmsg(gravity_db);
+		*message = sqlite3_errmsg(db);
 		log_err("gravityDB_readTable(%d => (%s), %s): Failed to bind item (error %d) - %s",
 		        listtype, type, like_name, rc, *message);
 		sqlite3_finalize(*read_stmt_p);
 		*read_stmt_p = NULL;
-		if(!exact)
+		if(like_name_allocated)
 			free(like_name);
 		free(querystr);
 		return false;
@@ -2608,12 +2859,12 @@ bool gravityDB_readTable(const enum gravity_list_type listtype,
 	idx = sqlite3_bind_parameter_index(*read_stmt_p, ":ids");
 	if(idx > 0 && (rc = sqlite3_bind_text(*read_stmt_p, idx, ids, -1, SQLITE_STATIC)) != SQLITE_OK)
 	{
-		*message = sqlite3_errmsg(gravity_db);
+		*message = sqlite3_errmsg(db);
 		log_err("gravityDB_readTable(%d => (%s), %s): Failed to bind ids (error %d) - %s",
 		        listtype, type, like_name, rc, *message);
 		sqlite3_finalize(*read_stmt_p);
 		*read_stmt_p = NULL;
-		if(!exact)
+		if(like_name_allocated)
 			free(like_name);
 		free(querystr);
 		return false;
@@ -2629,7 +2880,7 @@ bool gravityDB_readTable(const enum gravity_list_type listtype,
 
 	// Free memory
 	free(querystr);
-	if(!exact)
+	if(like_name_allocated)
 		free(like_name);
 
 	return true;
@@ -2778,7 +3029,7 @@ bool gravityDB_readTableGetRow(const enum gravity_list_type listtype, tablerow *
 	// SQLITE_DONE (we are finished reading the table)
 	if(rc != SQLITE_DONE)
 	{
-		*message = sqlite3_errmsg(gravity_db);
+		*message = sqlite3_errmsg(sqlite3_db_handle(read_stmt));
 		log_err("gravityDB_readTableGetRow() - SQL error step (%i): %s",
 		        rc, *message);
 		return false;
@@ -3007,15 +3258,12 @@ static bool edit_groups(sqlite3 *db, const enum gravity_list_type listtype, cJSO
 	return okay;
 }
 
-bool gravityDB_edit_groups(const enum gravity_list_type listtype, cJSON *groups,
+bool gravityDB_edit_groups(sqlite3 *db, const enum gravity_list_type listtype, cJSON *groups,
                            const tablerow *row, const char **message)
 {
-	sqlite3 *db = gravity_write_open(message);
-	if(db == NULL)
-		return false;
-
 	const bool ret = edit_groups(db, listtype, groups, row, message);
-	dbclose_handle(db);
+	if(!ret && message != NULL)
+		*message = keep_message(*message);
 	return ret;
 }
 
@@ -3101,14 +3349,80 @@ void check_restored_gravity(void)
 	sqlite3_finalize(query_stmt);
 }
 
-// Shared between the DB thread and API/status readers
-static sqlite3_int64 last_updated = -1;
-static pthread_mutex_t last_updated_lock = PTHREAD_MUTEX_INITIALIZER;
-bool gravity_updated(void)
+// The gravity database last loaded, or last reacted to. Shared between the DB
+// thread, the lookups opening the database and API/status readers
+static struct {
+	dev_t dev;
+	ino_t ino;
+	sqlite3_int64 updated;
+} gravity_file = { 0, 0, -1 };
+static pthread_mutex_t gravity_file_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Remember the database gravityDB_open() has just opened, st is its path's stat()
+static void gravity_remember_open(const struct stat *st)
+{
+	// Forked TCP workers do not poll, and must not take a lock their
+	// parent's DB thread may have held at fork time
+	if(main_pid() != getpid())
+		return;
+
+	sqlite3_int64 updated = 0;
+	sqlite3_stmt *stmt = NULL;
+	if(sqlite3_prepare_v2(gravity_db, "SELECT value FROM info WHERE property = 'updated';",
+	                      -1, &stmt, NULL) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW)
+		updated = sqlite3_column_int64(stmt, 0);
+	sqlite3_finalize(stmt);
+
+	pthread_mutex_lock(&gravity_file_lock);
+	gravity_file.dev = st->st_dev;
+	gravity_file.ino = st->st_ino;
+	gravity_file.updated = updated;
+	pthread_mutex_unlock(&gravity_file_lock);
+}
+
+// Check if the gravity database at the configured path is not the one loaded.
+// A different file is detected on every call, a changed timestamp only with
+// check_timestamp as that needs opening the database
+bool gravity_updated(const bool check_timestamp)
 {
 	bool changed = false;
 	sqlite3 *db = NULL;
 	sqlite3_stmt *query_stmt = NULL;
+
+	// The file as of the last timestamp check, once its time is old enough to trust
+	static struct timespec checked_mtime = { 0 };
+	static off_t checked_size = -1;
+
+	// pihole -g swaps in a new file, whatever its timestamp says
+	struct stat st;
+	const bool have_stat = stat(config.files.gravity.v.s, &st) == 0;
+	if(have_stat)
+	{
+		pthread_mutex_lock(&gravity_file_lock);
+		const bool replaced = gravity_file.ino != 0 &&
+		                      (st.st_dev != gravity_file.dev || st.st_ino != gravity_file.ino);
+		if(replaced)
+		{
+			gravity_file.dev = st.st_dev;
+			gravity_file.ino = st.st_ino;
+		}
+		pthread_mutex_unlock(&gravity_file_lock);
+
+		if(replaced)
+		{
+			log_info("Gravity database has been replaced, reloading now");
+			return true;
+		}
+	}
+
+	if(!check_timestamp)
+		return false;
+
+	// Every committed write changes the file, so an unchanged one cannot hold
+	// a new timestamp and need not be opened
+	if(have_stat && st.st_size == checked_size &&
+	   st.st_mtim.tv_sec == checked_mtime.tv_sec && st.st_mtim.tv_nsec == checked_mtime.tv_nsec)
+		return false;
 
 	// Check if database is a readable file
 	if(file_readable(config.files.gravity.v.s) == false)
@@ -3163,22 +3477,26 @@ bool gravity_updated(void)
 	// Get timestamp from database
 	const sqlite3_int64 updated = sqlite3_column_int64(query_stmt, 0);
 
-	// Check if timestamp has changed
-	pthread_mutex_lock(&last_updated_lock);
-	const sqlite3_int64 prev_updated = last_updated;
-	if(prev_updated == -1)
+	// File times come from a coarse clock, a write right after this check
+	// may keep the same one. Only a modification time that is already a few
+	// seconds old is trusted to skip the next checks
+	if(have_stat && st.st_mtim.tv_sec < time(NULL) - 2)
 	{
-		// First run, set last_updated
-		last_updated = updated;
+		checked_mtime = st.st_mtim;
+		checked_size = st.st_size;
 	}
-	else if(prev_updated < updated)
+	else
+		checked_size = -1;
+
+	// Check if timestamp differs from the database loaded
+	pthread_mutex_lock(&gravity_file_lock);
+	if(updated != gravity_file.updated)
 	{
-		// Gravity database has been updated
-		last_updated = updated;
+		gravity_file.updated = updated;
 		changed = true;
 		log_info("Gravity database has been updated, reloading now");
 	}
-	pthread_mutex_unlock(&last_updated_lock);
+	pthread_mutex_unlock(&gravity_file_lock);
 
 	// Finalize statement
 	sqlite3_finalize(query_stmt);
@@ -3192,8 +3510,8 @@ bool gravity_updated(void)
 // Thread-safe getter for the last updated timestamp of the gravity database
 time_t gravity_last_updated(void)
 {
-	pthread_mutex_lock(&last_updated_lock);
-	const sqlite3_int64 updated = last_updated;
-	pthread_mutex_unlock(&last_updated_lock);
+	pthread_mutex_lock(&gravity_file_lock);
+	const sqlite3_int64 updated = gravity_file.updated;
+	pthread_mutex_unlock(&gravity_file_lock);
 	return updated > 0 ? (time_t)updated : 0;
 }

@@ -9,6 +9,8 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+// open(), O_NOFOLLOW
+#include <fcntl.h>
 #include "log.h"
 #include "config/config.h"
 #include "password.h"
@@ -22,12 +24,16 @@
 
 // writeFTLtoml()
 #include "config/toml_writer.h"
+// lock_shm()
+#include "shmem.h"
 
 // crypto library
 #include <nettle/sha2.h>
 #include <nettle/base64.h>
 #include <nettle/version.h>
 #include <nettle/balloon.h>
+// memeql_sec()
+#include <nettle/memops.h>
 
 // Salt length for balloon hashing
 // The purpose of including salts is to modify the function used to hash each
@@ -50,7 +56,7 @@
 // sufficient access to the memory (ptrace, swapfile) would also have access to
 // the password file. Leaking the password after exit is not a concern as a new
 // password is generated on every start.
-#define CLI_PW_FILE "/etc/pihole/cli_pw"
+#define CLI_PW_FILE PIHOLE_INSTALL_DIR "/cli_pw"
 static char *cli_password = NULL;
 
 // Convert RAW data into hex representation
@@ -178,14 +184,28 @@ static uint8_t * __attribute__((malloc)) base64_decode(const char *data, size_t 
 	// Base64 decoding requires 3 bytes for every 4 bytes of input, plus
 	// additional bytes for padding. The output buffer must be large enough
 	// to hold the decoded data.
-	uint8_t *decoded = calloc(BASE64_DECODE_LENGTH(strlen(data)), sizeof(uint8_t));
+	const size_t buflen = BASE64_DECODE_LENGTH(strlen(data));
+	uint8_t *decoded = calloc(buflen, sizeof(uint8_t));
+	if(decoded == NULL)
+		return NULL;
 
-	// Decode the data
+	// Decode the data. Since nettle 4.0, the length is passed in as well
+	// as out: it carries the size of the destination buffer in and the
+	// number of bytes written back out, and decoding fails when the
+	// buffer is too small. Earlier versions only write to it, so handing
+	// the size in is right for both
+	size_t decodedlen = buflen;
 	struct base64_decode_ctx ctx;
 	base64_decode_init(&ctx);
-	base64_decode_update(&ctx, length, decoded, strlen(data), data);
-	base64_decode_final(&ctx);
+	if(!base64_decode_update(&ctx, &decodedlen, decoded, strlen(data), data) ||
+	   !base64_decode_final(&ctx))
+	{
+		log_err("Base64 decoding failed");
+		free(decoded);
+		return NULL;
+	}
 
+	*length = decodedlen;
 	return decoded;
 }
 
@@ -315,14 +335,13 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 	salt_base64[sizeof(salt_base64) - 1] = '\0';
 	hash_base64[sizeof(hash_base64) - 1] = '\0';
 
-	// Debug output
-	log_debug(DEBUG_API, "Parsed PHC string: '%s'", phc);
+	// Debug output, never the salt or the hash: together they allow guessing
+	// the password offline
+	log_debug(DEBUG_API, "Parsed PHC string:");
 	log_debug(DEBUG_API, "   -> Algorithm: '%s'", algorithm);
 	log_debug(DEBUG_API, "   -> Version: %d", version);
 	log_debug(DEBUG_API, "   -> s_cost: %zu", *s_cost);
 	log_debug(DEBUG_API, "   -> t_cost: %zu", *t_cost);
-	log_debug(DEBUG_API, "   -> Salt: '%s'", salt_base64);
-	log_debug(DEBUG_API, "   -> Hash: '%s'", hash_base64);
 
 	// Check parsing result
 	if(size != 6)
@@ -353,7 +372,7 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 	if(*salt == NULL)
 	{
 		// Error
-		log_err("Error while decoding salt: %s", strerror(errno));
+		log_err("Error while decoding salt");
 		return false;
 	}
 	if(salt_len != SALT_LEN)
@@ -361,6 +380,8 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 		// Error
 		log_err("Invalid decoded salt length: %zu, should be %d",
 		        salt_len, SALT_LEN);
+		free(*salt);
+		*salt = NULL;
 		return false;
 	}
 
@@ -369,7 +390,9 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 	if(*hash == NULL)
 	{
 		// Error
-		log_err("Error while decoding hash: %s", strerror(errno));
+		log_err("Error while decoding hash");
+		free(*salt);
+		*salt = NULL;
 		return false;
 	}
 	if(hash_len != SHA256_DIGEST_SIZE)
@@ -377,6 +400,10 @@ static bool parse_PHC_string(const char *phc, size_t *s_cost, size_t *t_cost, ui
 		// Error
 		log_err("Invalid decoded hash length: %zu, should be %d",
 		        hash_len, SHA256_DIGEST_SIZE);
+		free(*salt);
+		free(*hash);
+		*salt = NULL;
+		*hash = NULL;
 		return false;
 	}
 
@@ -395,29 +422,74 @@ char * __attribute__((malloc)) create_password(const char *password)
 	return balloon_password(password, salt, true);
 }
 
+// Password attempts within the current second, shared by all webserver worker
+// threads, so they are guarded by a mutex to keep the rate limit effective
+static pthread_mutex_t rate_limit_lock = PTHREAD_MUTEX_INITIALIZER;
+static time_t last_password_attempt = 0;
+static unsigned int num_password_attempts = 0;
+
+// Hand back the attempt a correct password used up, successful logins do not
+// count against the rate limit
+static void refund_password_attempt(void)
+{
+	pthread_mutex_lock(&rate_limit_lock);
+	if(num_password_attempts > 0)
+		num_password_attempts--;
+	pthread_mutex_unlock(&rate_limit_lock);
+}
+
 enum password_result verify_login(const char *password)
 {
 	// Check if this is the CLI password
 	if(config.webserver.api.cli_pw.v.b && cli_password != NULL)
 	{
-		if(strcmp(cli_password, password) == 0)
+		// Compare in constant time, the length check keeps memeql_sec()
+		// within both strings
+		const size_t len = strlen(cli_password);
+		if(strlen(password) == len && memeql_sec(cli_password, password, len))
 			return CLIPASSWORD_CORRECT;
 	}
 
-	enum password_result pw = verify_password(password, config.webserver.api.pwhash.v.s, true);
-	log_debug(DEBUG_API, "Password %s correct", pw == PASSWORD_CORRECT ? "" : "not");
-
-	// Check if an application password is set and if it matches
-	if(pw == PASSWORD_INCORRECT &&
-	   strlen(config.webserver.api.app_pwhash.v.s) > 0 &&
-	   verify_password(password, config.webserver.api.app_pwhash.v.s, true) == PASSWORD_CORRECT)
+	// replace_config() frees the hashes under the SHM lock, check copies
+	lock_shm();
+	char *pwhash = strdup(config.webserver.api.pwhash.v.s);
+	char *app_pwhash = strdup(config.webserver.api.app_pwhash.v.s);
+	unlock_shm();
+	if(pwhash == NULL || app_pwhash == NULL)
 	{
-		log_debug(DEBUG_API, "App password correct");
-		return APPPASSWORD_CORRECT;
+		free(pwhash);
+		free(app_pwhash);
+		return PASSWORD_INCORRECT;
 	}
 
-	// Return result
+	enum password_result pw = verify_password(password, pwhash, true);
+	log_debug(DEBUG_API, "Password %s correct", pw == PASSWORD_CORRECT ? "" : "not");
+
+	// Check if an application password is set and if it matches. The check
+	// above already counted this attempt against the rate limit, so this one
+	// does not count it again, and a correct app password hands it back
+	if(pw == PASSWORD_INCORRECT &&
+	   strlen(app_pwhash) > 0 &&
+	   verify_password(password, app_pwhash, false) == PASSWORD_CORRECT)
+	{
+		refund_password_attempt();
+		log_debug(DEBUG_API, "App password correct");
+		pw = APPPASSWORD_CORRECT;
+	}
+
+	free(pwhash);
+	free(app_pwhash);
 	return pw;
+}
+
+// Callers must not hold the SHM lock, replace_config() frees the hash under it
+bool password_is_set(void)
+{
+	lock_shm();
+	const bool set = config.webserver.api.pwhash.v.s != NULL &&
+	                 config.webserver.api.pwhash.v.s[0] != '\0';
+	unlock_shm();
+	return set;
 }
 
 enum password_result verify_password(const char *password, const char *pwhash, const bool rate_limiting)
@@ -430,34 +502,31 @@ enum password_result verify_password(const char *password, const char *pwhash, c
 	if(password == NULL || password[0] == '\0')
 		return PASSWORD_INCORRECT;
 
-	// Check if there has already been one login attempt within this second.
-	// verify_password() runs concurrently from multiple webserver worker
-	// threads, so the shared counters must be guarded by a mutex to keep
-	// the rate limit effective.
-	static pthread_mutex_t rate_limit_lock = PTHREAD_MUTEX_INITIALIZER;
-	static time_t last_password_attempt = 0;
-	static unsigned int num_password_attempts = 0;
-	pthread_mutex_lock(&rate_limit_lock);
-	if(rate_limiting &&
-	   last_password_attempt > 0 &&
-	   last_password_attempt == time(NULL))
+	// Check if there have already been login attempts within this second. A
+	// check without rate limiting leaves the counters alone
+	if(rate_limiting)
 	{
-		// Check if we have reached the maximum number of attempts
-		if(++num_password_attempts > MAX_PASSWORD_ATTEMPTS_PER_SECOND)
+		pthread_mutex_lock(&rate_limit_lock);
+		if(last_password_attempt > 0 &&
+		   last_password_attempt == time(NULL))
 		{
-			// Rate limit reached
-			pthread_mutex_unlock(&rate_limit_lock);
-			sleepms(250);
-			return PASSWORD_RATE_LIMITED;
+			// Check if we have reached the maximum number of attempts
+			if(++num_password_attempts > MAX_PASSWORD_ATTEMPTS_PER_SECOND)
+			{
+				// Rate limit reached
+				pthread_mutex_unlock(&rate_limit_lock);
+				sleepms(250);
+				return PASSWORD_RATE_LIMITED;
+			}
 		}
+		else
+		{
+			// Reset counter
+			num_password_attempts = 1;
+			last_password_attempt = time(NULL);
+		}
+		pthread_mutex_unlock(&rate_limit_lock);
 	}
-	else
-	{
-		// Reset counter
-		num_password_attempts = 1;
-		last_password_attempt = time(NULL);
-	}
-	pthread_mutex_unlock(&rate_limit_lock);
 
 	// Check password hash format
 	if(pwhash[0] == '$')
@@ -480,8 +549,8 @@ enum password_result verify_password(const char *password, const char *pwhash, c
 		free(config_hash);
 
 		// Successful logins do not count against rate-limiting
-		if(result)
-			num_password_attempts--;
+		if(result && rate_limiting)
+			refund_password_attempt();
 
 		return result ? PASSWORD_CORRECT : PASSWORD_INCORRECT;
 	}
@@ -489,26 +558,47 @@ enum password_result verify_password(const char *password, const char *pwhash, c
 	{
 		// Legacy password
 		char *supplied = double_sha256_password(password);
-		const bool result = strcmp(pwhash, supplied) == 0;
-		free(supplied);
+		bool result = strcmp(pwhash, supplied) == 0;
 
-		// Upgrade double-hashed password to BALLOON hash
-		if(result)
+		// Upgrade double-hashed password to BALLOON hash. Only logins do,
+		// the other callers check a new hash or already hold the config lock
+		if(result && rate_limiting)
 		{
-			char *new_hash = create_password(password);
+			lock_config();
+			char *new_hash = NULL;
+			// A reread may have replaced the hash just verified meanwhile
+			if(strcmp(config.webserver.api.pwhash.v.s, supplied) != 0)
+				result = false;
+			else
+				new_hash = create_password(password);
 			if(new_hash != NULL)
 			{
 				log_info("Upgrading password from SHA256^2 to BALLOON-SHA256");
-				if(config.webserver.api.pwhash.t == CONF_STRING_ALLOCATED)
-					free(config.webserver.api.pwhash.v.s);
+				char *upgraded = strdup(new_hash);
+				// Swapped under the SHM lock, as replace_config() does
+				lock_shm();
+				char *old_hash = config.webserver.api.pwhash.t == CONF_STRING_ALLOCATED ?
+				                 config.webserver.api.pwhash.v.s : NULL;
 				config.webserver.api.pwhash.v.s = new_hash;
 				config.webserver.api.pwhash.t = CONF_STRING_ALLOCATED;
+				unlock_shm();
+				free(old_hash);
 				writeFTLtoml(true, NULL);
-			}
 
-			// Successful logins do not count against rate-limiting
-			num_password_attempts--;
+				// Writing took in a password set through the CLI meanwhile,
+				// the one just verified is no longer valid
+				if(upgraded == NULL || strcmp(config.webserver.api.pwhash.v.s, upgraded) != 0)
+					result = false;
+				free(upgraded);
+			}
+			unlock_config();
 		}
+
+		free(supplied);
+
+		// Successful logins do not count against rate-limiting
+		if(result && rate_limiting)
+			refund_password_attempt();
 
 		return result ? PASSWORD_CORRECT : PASSWORD_INCORRECT;
 	}
@@ -726,7 +816,7 @@ bool set_and_check_password(struct conf_item *conf_item, const char *password)
 	// Set item
 	conf_item->v.s = pwhash;
 	conf_item->t = CONF_STRING_ALLOCATED;
-	log_debug(DEBUG_CONFIG, "Set %s to \"%s\"", conf_item->k, conf_item->v.s);
+	log_debug(DEBUG_CONFIG, "Set %s to (hidden)", conf_item->k);
 
 	return true;
 }
@@ -792,9 +882,14 @@ bool create_cli_password(void)
 		return false;
 	}
 
-	// Store the CLI password in the corresponding file
-	FILE *file = fopen(CLI_PW_FILE, "w");
-	if(file == NULL)
+	// Create a new file rather than truncating an existing one, whose mode may
+	// be wider and which another process may already hold open. O_EXCL after
+	// unlink() means we create it ourselves, O_NOFOLLOW refuses a planted symlink
+	if(unlink(CLI_PW_FILE) != 0 && errno != ENOENT)
+		log_warn("Failed to remove old CLI password file: %s", strerror(errno));
+	const mode_t mode = S_IRUSR | S_IWUSR | S_IRGRP;
+	const int fd = open(CLI_PW_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+	if(fd < 0)
 	{
 		log_err("Failed to open CLI password file for writing: %s", strerror(errno));
 		free(cli_password);
@@ -802,27 +897,37 @@ bool create_cli_password(void)
 		return false;
 	}
 
+	// Pin the mode on the handle, the umask may have trimmed it
+	if(fchmod(fd, mode) != 0)
+		log_warn("Unable to set permissions on CLI password file: %s", strerror(errno));
+
 	// Write password
-	if(fputs(cli_password, file) == EOF)
+	const size_t len = strlen(cli_password);
+	size_t done = 0;
+	while(done < len)
+	{
+		const ssize_t ret = write(fd, cli_password + done, len - done);
+		if(ret < 0 && errno == EINTR)
+			continue;
+		if(ret <= 0)
+		{
+			if(ret == 0)
+				errno = EIO;
+			break;
+		}
+		done += (size_t)ret;
+	}
+	if(done < len)
 	{
 		log_err("Failed to write CLI password to file: %s", strerror(errno));
-		fclose(file);
+		close(fd);
+		unlink(CLI_PW_FILE);
 		free(cli_password);
 		cli_password = NULL;
 		return false;
 	}
 
-	// Close file
-	fclose(file);
-
-	// Set file permissions to 0640
-	if(chmod(CLI_PW_FILE, S_IRUSR | S_IWUSR | S_IRGRP) < 0)
-	{
-		log_err("Failed to set permissions on CLI password file: %s", strerror(errno));
-		free(cli_password);
-		cli_password = NULL;
-		return false;
-	}
+	close(fd);
 
 	log_debug(DEBUG_API, "CLI password set and stored in file");
 	return true;
@@ -837,19 +942,19 @@ bool remove_cli_password(void)
 		cli_password = NULL;
 	}
 
-	// Empty the CLI password file
-	FILE *file = fopen(CLI_PW_FILE, "w");
-	if(file == NULL)
-	{
-		log_err("Failed to open CLI password file for writing: %s", strerror(errno));
-		return false;
-	}
-
-	// Close file
-	fclose(file);
+	// Empty the CLI password file before removing it, for anyone still holding
+	// it open. Without O_CREAT, a missing file is not created, O_NOFOLLOW leaves
+	// the target of a symlink alone (the symlink is still removed below) and
+	// O_NONBLOCK keeps a FIFO from blocking us
+	const int fd = open(CLI_PW_FILE, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if(fd >= 0)
+		close(fd);
+	else if(errno == ENOENT)
+		return true;
+	else
+		log_warn("Failed to empty CLI password file: %s", strerror(errno));
 
 	// Remove the CLI password file from disk
-	// If the file does not exist, we returned above already
 	if(unlink(CLI_PW_FILE) < 0)
 	{
 		log_err("Failed to remove CLI password file: %s", strerror(errno));

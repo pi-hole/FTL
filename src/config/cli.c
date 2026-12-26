@@ -9,7 +9,12 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 #include "config/cli.h"
+// validate_config_paths()
+#include "config/validator.h"
 #include "config/config.h"
 #include "config/toml_helper.h"
 #include "config/toml_writer.h"
@@ -107,9 +112,23 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_UINT16:
 		{
-			uint16_t val;
-			if(sscanf(value, "%hu", &val) == 1)
-				conf_item->v.u16 = val;
+			const char *start = value;
+			while(isspace((unsigned char)*start))
+				start++;
+
+			char *end = NULL;
+			errno = 0;
+			const unsigned long val = strtoul(start, &end, 10);
+
+			// Reject invalid conversions before narrowing to uint16_t
+			const bool valid = errno == 0 && end != start &&
+				             *start != '-' && val <= UINT16_MAX;
+
+			while(isspace((unsigned char)*end))
+				end++;
+
+			if(valid && *end == '\0')
+				conf_item->v.u16 = (uint16_t)val;
 			else
 			{
 				log_err("Config setting %s is invalid, allowed options are: unsigned integer (16 bit)", conf_item->k);
@@ -366,7 +385,9 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			cJSON *elem = cJSON_ParseWithOpts(value, &json_error, 0);
 			if(elem == NULL)
 			{
-				log_err("Config setting %s is invalid: not valid JSON, error at: %.20s", conf_item->k, json_error);
+				char *json_error_escaped = escape_control_chars(json_error);
+				log_err("Config setting %s is invalid: not valid JSON, error at: %.20s", conf_item->k, json_error_escaped != NULL ? json_error_escaped : "(unable to display)");
+				free(json_error_escaped);
 				return false;
 			}
 			if(!cJSON_IsArray(elem))
@@ -395,34 +416,48 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 	return true;
 }
 
-int set_config_from_CLI(const char *key, const char *value)
+static void log_unknown_conf_key(const char *key)
 {
-	// Check if we are either
-	// - root, or
-	// - pihole with CAP_CHOWN capability on the pihole-FTL binary
-	const uid_t euid = geteuid();
-	const struct passwd *current_user = getpwuid(euid);
-	const bool is_root = euid == 0;
-	const bool is_pihole = current_user != NULL && strcmp(current_user->pw_name, "pihole") == 0;
-	const bool have_chown_cap = check_capability(CAP_CHOWN);
-	if(!is_root && !(is_pihole && have_chown_cap))
-	{
-		if(is_pihole)
-			printf("Permission error: CAP_CHOWN is missing on the binary\n");
-		else
-			printf("Permission error: User %s is not allowed to edit Pi-hole's config\n",
-			       current_user != NULL ? current_user->pw_name : "(unknown)");
+	char *escaped = escape_control_chars(key);
 
-		printf("Please run this command using sudo\n\n");
-		return EXIT_FAILURE;
-	}
+	log_err("Unknown config option %s, did you mean:",
+	        escaped != NULL ? escaped : "(unable to display)");
 
-	// Return early if the user tries to change some settings but the config
-	// is in read-only mode
-	if(config.misc.readOnly.v.b)
+	free(escaped);
+}
+
+int set_config_from_CLI(const char *key, const char *value, const bool test_only)
+{
+	// Testing whether a config value is valid never writes to the config file
+	if(!test_only)
 	{
-		printf("Config is in read-only mode, changes are not allowed (misc.readOnly = true)\n");
-		return EXIT_FAILURE;
+		// Check if we are either
+		// - root, or
+		// - pihole with CAP_CHOWN capability on the pihole-FTL binary
+		const uid_t euid = geteuid();
+		const struct passwd *current_user = getpwuid(euid);
+		const bool is_root = euid == 0;
+		const bool is_pihole = current_user != NULL && strcmp(current_user->pw_name, "pihole") == 0;
+		const bool have_chown_cap = check_capability(CAP_CHOWN);
+		if(!is_root && !(is_pihole && have_chown_cap))
+		{
+			if(is_pihole)
+				printf("Permission error: CAP_CHOWN is missing on the binary\n");
+			else
+				printf("Permission error: User %s is not allowed to edit Pi-hole's config\n",
+				       current_user != NULL ? current_user->pw_name : "(unknown)");
+
+			printf("Please run this command using sudo\n\n");
+			return EXIT_FAILURE;
+		}
+
+		// Return early if the user tries to change some settings but the config
+		// is in read-only mode
+		if(config.misc.readOnly.v.b)
+		{
+			printf("Config is in read-only mode, changes are not allowed (misc.readOnly = true)\n");
+			return EXIT_FAILURE;
+		}
 	}
 
 	// Identify config option
@@ -447,7 +482,7 @@ int set_config_from_CLI(const char *key, const char *value)
 		}
 
 		// Check if this the special read-only config option
-		if(item->f & FLAG_READ_ONLY)
+		if(item->f & FLAG_API_CLI_READ_ONLY)
 		{
 			log_err("Config option %s can only be set in pihole.toml, not via the CLI", key);
 			free_config(&newconf, false);
@@ -469,7 +504,7 @@ int set_config_from_CLI(const char *key, const char *value)
 	{
 		unsigned int N = 0;
 		char **matches = suggest_closest_conf_key(false, key, &N);
-		log_err("Unknown config option %s, did you mean:", key);
+		log_unknown_conf_key(key);
 		for(unsigned int i = 0; i < N; i++)
 			log_err(" - %s", matches[i]);
 		free(matches);
@@ -505,11 +540,21 @@ int set_config_from_CLI(const char *key, const char *value)
 			}
 		}
 
+		// The path rules span several items and are checked on the
+		// assembled configuration
+		char pathbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
+		if(!validate_config_paths(&newconf, pathbuf, NULL))
+		{
+			free_config(&newconf, false);
+			log_err("Invalid value: %s", pathbuf);
+			return 3;
+		}
+
 		// Is this a dnsmasq option we need to check?
 		if(conf_item->f & FLAG_RESTART_FTL)
 		{
 			char errbuf[ERRBUF_SIZE] = { 0 };
-			if(!write_dnsmasq_config(&newconf, true, errbuf))
+			if(!write_dnsmasq_config(&newconf, test_only ? DNSMASQ_TEST_ONLY : DNSMASQ_TEST_INSTALL, errbuf))
 			{
 				// Test failed
 				log_debug(DEBUG_CONFIG, "Config item %s: dnsmasq config test failed", conf_item->k);
@@ -517,11 +562,20 @@ int set_config_from_CLI(const char *key, const char *value)
 				return DNSMASQ_TEST_FAILED;
 			}
 		}
-		else if(conf_item == &config.dns.hosts)
+		else if(conf_item == &config.dns.hosts && !test_only)
 		{
 			// We need to rewrite the custom.list file but do not
 			// need to restart dnsmasq
 			write_custom_list();
+		}
+
+		// Test mode stops here: nothing is installed, nothing is written
+		if(test_only)
+		{
+			writeTOMLvalue(stdout, -1, new_item->t, &new_item->v);
+			putchar('\n');
+			free_config(&newconf, false);
+			return OKAY;
 		}
 
 		// Install new configuration
@@ -538,6 +592,12 @@ int set_config_from_CLI(const char *key, const char *value)
 
 		// Print value
 		writeTOMLvalue(stdout, -1, conf_item->t, &conf_item->v);
+
+		if(test_only)
+		{
+			putchar('\n');
+			return OKAY;
+		}
 	}
 
 	putchar('\n');
@@ -611,7 +671,7 @@ int get_config_from_CLI(const char *key, const bool quiet)
 	{
 		unsigned int N = 0;
 		char **matches = suggest_closest_conf_key(false, key, &N);
-		log_err("Unknown config option %s, did you mean:", key);
+		log_unknown_conf_key(key);
 		for(unsigned int i = 0; i < N; i++)
 			log_err(" - %s", matches[i]);
 		free(matches);
