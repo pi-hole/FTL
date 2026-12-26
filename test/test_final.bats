@@ -632,6 +632,29 @@ for s in socks:
   [[ "${statuses}" == '["FORWARDED","IN_PROGRESS"]' ]]
 }
 
+@test "Clients answered from stale cache keep their status when the refresh gets no reply" {
+  # The upstream answers only the first query, with a TTL of one second
+  python3 test/slow_upstream.py 5559 0 1 once > "${BATS_TEST_TMPDIR}/slow_upstream.out" 2>&1 3>&- &
+  pid=$!
+  for i in $(seq 1 50); do
+    grep -q ready "${BATS_TEST_TMPDIR}/slow_upstream.out" && break
+    sleep 0.1
+  done
+  dig +short +tries=1 +time=2 stale.delayed.ftl @127.0.0.1 > /dev/null
+  sleep 2.2
+  # Both are answered from the expired record, the second one joins the
+  # refresh the first one started
+  dig +short +tries=1 +time=2 stale.delayed.ftl @127.0.0.1 > "${BATS_TEST_TMPDIR}/first.out"
+  dig +short +tries=1 +time=2 stale.delayed.ftl @127.0.0.1 > "${BATS_TEST_TMPDIR}/second.out"
+  kill "${pid}"
+
+  answers="$(cat "${BATS_TEST_TMPDIR}/first.out" "${BATS_TEST_TMPDIR}/second.out")"
+  statuses="$(curl -s '127.0.0.1/api/queries?domain=stale.delayed.ftl' | jq -c '[.queries[].status] | sort')"
+  printf "answers: %s, statuses: %s\n" "${answers//$'\n'/ }" "${statuses}"
+  [[ "${answers}" == $'192.168.7.1\n192.168.7.1' ]]
+  [[ "${statuses}" == '["CACHE_STALE","CACHE_STALE","FORWARDED"]' ]]
+}
+
 @test "The EDE of an upstream reply is recorded, with and without records" {
   run bash -c "dig A ede-answer.ftl @127.0.0.1 +short"
   assert_output "192.0.2.18"
@@ -2348,6 +2371,75 @@ sessions_stop_ftl() {
   assert_equal "${last}" '[3,"first.ftl"]'
   assert_equal "${sorted}" '[3,"second.ftl"]'
   assert_equal "${hour}" '[2,"second.ftl","second.ftl"]'
+}
+
+@test "A clean service stop flushes the last UDP query to both logs exactly once" {
+  db=/etc/pihole/stop.db
+  dnslog=/var/log/pihole/stop.log
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_files_log_dnsmasq=${dnslog} /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  pid=$(cat /run/pihole-FTL.pid)
+  dig +short +tries=1 +time=2 @127.0.0.1 a.ftl A >/dev/null
+  kill "$pid"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  tail -c +$((pos + 1)) "$log" > /tmp/FTL.stop.log
+  run grep -Fc 'Finished final database update' /tmp/FTL.stop.log
+  assert_output '1'
+  run grep -Fc 'All threads joined' /tmp/FTL.stop.log
+  assert_output '1'
+  run grep -Fc 'query[A] a.ftl from ' "$dnslog"
+  assert_output '1'
+  run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
+  assert_output '1'
+}
+
+@test "An internal restart reaps the open TCP worker and saves its query" {
+  db=/etc/pihole/stop-tcp.db
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  pos=$(stat -c%s "$log")
+  # Identify the new worker after a complete answer. Hold the connection
+  # open until the restart and check that the worker was reaped before exec.
+  run python3 -c 'import json, socket, struct, sys, urllib.request
+from pathlib import Path
+children = Path("/proc/{0}/task/{0}/children".format(sys.argv[1]))
+before = set(children.read_text().split())
+with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
+    data = struct.pack("!6H", 42, 256, 1, 0, 0, 0) + b"\x01a\x03ftl\0\0\1\0\1"
+    s.sendall(struct.pack("!H", len(data)) + data)
+    with s.makefile("rb") as f:
+        size, = struct.unpack("!H", f.read(2))
+        reply = f.read(size)
+        assert len(reply) == size and reply[:2] == data[:2]
+        worker, = set(children.read_text().split()) - before
+        with urllib.request.urlopen("http://127.0.0.1/api/action/restartdns", data=b"", timeout=10) as r:
+            assert json.load(r)["status"] == "success"
+        assert f.read(1) == b""
+        print(worker)' "$(cat /run/pihole-FTL.pid)"
+  assert_success
+  worker=$output
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  pos=$(stat -c%s "$log")
+  run test ! -e "/proc/${worker}"
+  reaped=$status
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$reaped" "0"
+  run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
+  assert_output '1'
 }
 
 @test "Host names inherited from the network table expire and stay gone after a flush" {
