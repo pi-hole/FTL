@@ -19,6 +19,7 @@
 #include "config/config.h"
 
 // API router
+bool api_requests_active(void);
 int api_handler(struct mg_connection *conn, void *ignored);
 
 // Statistic methods

@@ -24,6 +24,8 @@ void handle_signals(void);
 void start_crash_watchdog(void);
 void crash_watchdog_progress(void);
 void handle_realtime_signals(void);
+extern int shutdown_event_fd;
+void wait_for_shutdown(const int milliseconds);
 void log_sigterm_info(void);
 pid_t main_pid(void);
 void check_if_want_terminate(void);
