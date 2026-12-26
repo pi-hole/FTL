@@ -43,7 +43,7 @@ static const unsigned char valid_domain_char[256] = {
 	['-'] = 1, ['.'] = 1, ['_'] = 1,
 };
 
-// Fast test for string containing specified character in 
+// Fast test for string containing specified character in
 // selected range from start of string
 static inline bool string_has_within(const char *s, const char character, const int maxlen)
 {
@@ -211,7 +211,8 @@ static bool valid_abp_domain(const char *line, const size_t len, const bool anti
 	const int ret = ascii != NULL ?
 		asprintf(punycode, "%s%s^", prefix, ascii) :
 		asprintf(punycode, "%s%.*s^", prefix, (int)name_len, name);
-	free(ascii);
+	if(ascii != NULL)
+		free(ascii);
 
 	// asprintf() leaves the pointer undefined when it fails
 	if(ret < 0)
@@ -326,8 +327,8 @@ int gravity_parseList(const char *infile, const char *outfile, const char *adlis
 
 	// Prepare SQL statement
 	const char *sql = antigravity ?
-		"INSERT INTO antigravity (domain, adlist_id) VALUES (?, ?);" :
-		"INSERT INTO gravity (domain, adlist_id) VALUES (?, ?);";
+		"INSERT OR IGNORE INTO antigravity (domain, adlist_id) VALUES (?, ?);" :
+		"INSERT OR IGNORE INTO gravity (domain, adlist_id) VALUES (?, ?);";
 	if(!checkOnly && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
 	{
 		printf("%s  %s Unable to prepare SQL statement to insert domains into database file %s\n",
@@ -530,8 +531,10 @@ int gravity_parseList(const char *infile, const char *outfile, const char *adlis
 					return EXIT_FAILURE;
 				}
 				sqlite3_reset(stmt);
-				// Increment counter
-				exact_domains++;
+				// Increment counter, unless INSERT OR IGNORE skipped a domain
+				// this list already holds
+				if(sqlite3_changes(db) > 0)
+					exact_domains++;
 			}
 			else if(token[0] == (antigravity ? '@' : '|') &&                   // <- ABP-style match
 			        valid_abp_domain(token, token_len, antigravity, &punycode)) // <- Valid ABP domain
@@ -569,7 +572,9 @@ int gravity_parseList(const char *infile, const char *outfile, const char *adlis
 					return EXIT_FAILURE;
 				}
 				sqlite3_reset(stmt);
-				abp_domains++;
+				// Same for a pattern this list already holds
+				if(sqlite3_changes(db) > 0)
+					abp_domains++;
 			}
 			else
 			{

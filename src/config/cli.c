@@ -9,6 +9,9 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 #include "config/cli.h"
 // validate_config_paths()
 #include "config/validator.h"
@@ -109,9 +112,23 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_UINT16:
 		{
-			uint16_t val;
-			if(sscanf(value, "%hu", &val) == 1)
-				conf_item->v.u16 = val;
+			const char *start = value;
+			while(isspace((unsigned char)*start))
+				start++;
+
+			char *end = NULL;
+			errno = 0;
+			const unsigned long val = strtoul(start, &end, 10);
+
+			// Reject invalid conversions before narrowing to uint16_t
+			const bool valid = errno == 0 && end != start &&
+				             *start != '-' && val <= UINT16_MAX;
+
+			while(isspace((unsigned char)*end))
+				end++;
+
+			if(valid && *end == '\0')
+				conf_item->v.u16 = (uint16_t)val;
 			else
 			{
 				log_err("Config setting %s is invalid, allowed options are: unsigned integer (16 bit)", conf_item->k);
@@ -288,6 +305,21 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			const int temp_unit = get_temp_unit_val(value);
 			if(temp_unit != -1)
 				conf_item->v.temp_unit = temp_unit;
+			else
+			{
+				char *allowed = NULL;
+				CONFIG_ITEM_ARRAY(conf_item->a, allowed);
+				log_err("Config setting %s is invalid, allowed options are: %s", conf_item->k, allowed);
+				free(allowed);
+				return false;
+			}
+			break;
+		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			const int tls_version = get_tls_version_val(value);
+			if(tls_version != -1)
+				conf_item->v.tls_version = tls_version;
 			else
 			{
 				char *allowed = NULL;

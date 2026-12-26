@@ -17,6 +17,8 @@
 
 // uint64_t
 #include <stdint.h>
+// htobe64(), be64toh()
+#include <endian.h>
 // bool
 #include <stdbool.h>
 
@@ -61,8 +63,8 @@ bool ntp_sync_rtc(void);
 #define NTPtoUSEC(x) (suseconds_t)((LFP2D(x & 0xFFFFFFFF) * 1e6))
 
 // Convert uint64_t to network byte order and vice versa
-#define hton64(x) ((((uint64_t)htonl(x)) << 32) + htonl((x) >> 32))
-#define ntoh64(x) ((((uint64_t)ntohl(x)) << 32) + ntohl((x) >> 32))
+#define hton64(x) htobe64((uint64_t)(x))
+#define ntoh64(x) be64toh((uint64_t)(x))
 
 extern uint64_t ntp_last_sync;
 extern uint32_t ntp_root_delay;

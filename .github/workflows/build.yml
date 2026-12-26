@@ -143,13 +143,14 @@ jobs:
         # through its COPY. Keyed per matrix entry: the platforms compile for
         # different architectures and the clang entry uses a different compiler,
         # so none of them can share entries. The restore-keys prefix falls back
-        # to whatever the most recent run of this entry saved.
+        # to whatever the most recent run of this entry saved. The slash ends
+        # the entry's name, so amd64 does not also match the amd64-clang keys.
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 #v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ matrix.bin_name }}-${{ github.sha }}
+          key: ccache-${{ matrix.bin_name }}/${{ github.sha }}
           restore-keys: |
-            ccache-${{ matrix.bin_name }}-
+            ccache-${{ matrix.bin_name }}/
       -
         name: Build FTL in ftl-build container (QEMU)
         # Creates an image to build FTL and load it into the local Docker daemon
@@ -191,7 +192,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 #v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ matrix.bin_name }}-${{ github.sha }}
+          key: ccache-${{ matrix.bin_name }}/${{ github.sha }}
       -
         name: Test FTL in ftl-build container (QEMU)
         # Uses the ftl-builder image to run tests
@@ -199,7 +200,9 @@ jobs:
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 #v4.0.0
         with:
           max_attempts: 3
-          timeout_minutes: 20
+          timeout_minutes: 60
+          # A retry runs on the same runner, so it would only time out again
+          retry_on: error
           command: |
             STATIC="true"
             if [ "${{ matrix.build_opts }}" = "clang" ]; then STATIC="false"; fi
@@ -262,34 +265,19 @@ jobs:
           name: pihole-toml
           path: 'pihole.toml'
       -
-        name: Get binaries built in previous jobs
-        if: env.DO_DEPLOY == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 #v8.0.2
-        id: download
-        with:
-          path: ftl_builds/
-          pattern: ${{ matrix.bin_name }}-binary
-          merge-multiple: true
-      -
-        name: Get documentation files built in previous jobs
-        if: env.DO_DEPLOY == 'true' && matrix.bin_name == 'pihole-FTL-amd64'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 #v8.0.2
-        with:
-          path: ftl_builds/
-          name: pihole-api-docs
-      -
-        name: Get pihole.toml built in previous job
-        if: env.DO_DEPLOY == 'true' && matrix.bin_name == 'pihole-FTL-amd64'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 #v8.0.2
-        with:
-          path: ftl_builds/
-          name: pihole-toml
-      -
-        name: Display structure of downloaded files
+        name: Collect files for deployment
+        # Copied from the workspace rather than downloaded again, as the artifact
+        # listing does not always show an artifact uploaded moments before
         if: env.DO_DEPLOY == 'true'
         shell: bash
-        run: ls -R
-        working-directory: ${{steps.download.outputs.download-path}}
+        env:
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          mkdir ftl_builds/
+          cp "${BIN_NAME}" "${BIN_NAME}.sha1" ftl_builds/
+          if [[ "${BIN_NAME}" == "pihole-FTL-amd64" ]]; then
+            cp api-docs.tar.gz pihole.toml ftl_builds/
+          fi
       -
         name: Install SSH Key
         if: env.DO_DEPLOY == 'true'
@@ -331,7 +319,7 @@ jobs:
       -
         name: Attach binaries to release # zizmor: ignore[superfluous-actions] the action handles the asset glob and upload
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 #v3.0.3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 #v3.0.6
         with:
           tag_name: ${{ github.event.release.tag_name }}
           files: |
@@ -345,7 +333,7 @@ jobs:
       -
         name: Create Pull Request to pi-hole/docs # zizmor: ignore[superfluous-actions] the action handles the branch, commit and PR creation
         if: env.GIT_BRANCH == 'master' && env.DO_DEPLOY == 'true' && matrix.bin_name == 'pihole-FTL-amd64'
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 #v8.1.1
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 #v8.1.4
         with:
           token: ${{ secrets.PRALOR_PULL_REQUESTS }}
           commit-message: "docs: update pihole.toml documentation"

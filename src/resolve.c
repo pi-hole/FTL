@@ -61,6 +61,23 @@ struct DNS_HEADER
 {
 	uint16_t id; // identification number
 
+#if !defined(__BYTE_ORDER__)
+#error "Unknown byte order, cannot lay out the DNS header flags"
+#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	// On big-endian targets, bit-fields are allocated starting at the most
+	// significant bit, so the flags have to be listed in wire order
+	bool qr :1; // query/response flag
+	uint8_t opcode :4; // purpose of message
+	bool aa :1; // authoritative answer
+	bool tc :1; // truncated message
+	bool rd :1; // recursion desired
+
+	bool ra :1; // recursion available
+	bool z :1; // its z! reserved
+	bool ad :1; // authenticated data
+	bool cd :1; // checking disabled
+	uint8_t rcode :4; // response code
+#else
 	bool rd :1; // recursion desired
 	bool tc :1; // truncated message
 	bool aa :1; // authoritative answer
@@ -72,6 +89,7 @@ struct DNS_HEADER
 	bool ad :1; // authenticated data
 	bool z :1; // its z! reserved
 	bool ra :1; // recursion available
+#endif
 
 	uint16_t q_count; // number of question entries
 	uint16_t ans_count; // number of answer entries
@@ -463,7 +481,7 @@ static bool validate_udp_ptr_response(uint8_t *buf, const size_t response_len,
 // Perform a name lookup by sending a packet to ourselves
 static bool ngethostbyname(const int sock, const bool tcp,
                            char hostn[MAXDOMAINLEN], const char *host, const char *ipaddr, bool *truncated)
-{	
+{
 	// Initialize request DNS header
 	struct DNS_HEADER dns = { 0 };
 	// Random query ID. This has to be unpredictable, as an off-path
@@ -725,19 +743,16 @@ static bool ngethostbyname(const int sock, const bool tcp,
 		answers[i].resource = (struct R_DATA*)(reader);
 		reader = reader + sizeof(struct R_DATA);
 
-		// Read the answer and convert from network to host representation
-		if(reader < buf || reader >= bufend)
+		// RDLENGTH says where this record ends, whatever its type. The
+		// record data has to fit into the message
+		const uint16_t rdlen = ntohs(answers[i].resource->data_len);
+		if((size_t)(bufend - reader) < rdlen)
 		{
 			free(answers[i].name);
 			break;
 		}
-		answers[i].rdata = nameFromDNS(reader, buf, bufend, &stop);
-		if(answers[i].rdata == NULL)
-		{
-			free(answers[i].name);
-			break;
-		}
-		reader = reader + stop;
+		unsigned char *rdata = reader;
+		reader = reader + rdlen;
 
 		// We only care about PTR answers and ignore all others
 		const uint16_t rtype = ntohs(answers[i].resource->type);
@@ -747,6 +762,20 @@ static bool ngethostbyname(const int sock, const bool tcp,
 			          i, rtype);
 
 			// Skip this answer
+			free(answers[i].name);
+			continue;
+		}
+
+		// Read the answer and convert from network to host
+		// representation. The name may point to earlier parts of the
+		// message, but what it takes up here has to be exactly the
+		// record data
+		answers[i].rdata = nameFromDNS(rdata, buf, bufend, &stop);
+		if(answers[i].rdata == NULL || stop != rdlen)
+		{
+			log_warn("Resolved PTR \"%s\" on 127.0.0.1#%u (%s) with status %s (%i): answer %u is malformed",
+			         host, config.dns.port.v.u16, tcp ? "TCP" : "UDP",
+			         getDNScode(dns.rcode), dns.rcode, i);
 			free(answers[i].name);
 			free(answers[i].rdata);
 			continue;
@@ -795,8 +824,15 @@ static bool ngethostbyname(const int sock, const bool tcp,
 // Convert hostname from network to host representation
 // This routine supports DNS compression pointers
 // 3www6google3com -> www.google.com
+//
+// reader points to the name, buffer to the start of the DNS message and end
+// just past its last byte. *count is set to the number of bytes the name
+// takes up at reader, which is less than its decoded length if it is
+// compressed. Returns NULL for a malformed name
 static u_char * __attribute__((malloc)) __attribute__((nonnull(1,2,3,4))) nameFromDNS(unsigned char *reader, unsigned char *buffer, const unsigned char *end, uint16_t *count)
 {
+	// RFC 1035, Section 3.1: A name is at most 255 bytes on the wire,
+	// which leaves at most 253 characters in its text form
 	const size_t MAXNAMELEN = 256;
 	unsigned char *name = calloc(MAXNAMELEN, sizeof(char));
 	if(name == NULL)
@@ -805,9 +841,10 @@ static u_char * __attribute__((malloc)) __attribute__((nonnull(1,2,3,4))) nameFr
 		return NULL;
 	}
 
-	unsigned int p = 0, jumped = 0, jumps = 0;
-	// Initialize count
-	*count = 1;
+	const unsigned char *pos = reader;
+	size_t p = 0, wirelen = 0;
+	bool jumped = false;
+	*count = 0;
 
 	// Parse DNS label string encoding (e.g, 3www6google3com)
 	//
@@ -815,104 +852,90 @@ static u_char * __attribute__((malloc)) __attribute__((nonnull(1,2,3,4))) nameFr
 	// "labels". The dot separators are not used in binary DNS messages.
 	// Instead, each label is preceded by a byte containing its length, and
 	// the name is terminated by a zero-length label representing the root
-	// zone.
-	while(reader < end && *reader != 0 && p < MAXNAMELEN - 2)
+	// zone. Only these length bytes are looked at; the bytes of a label
+	// are data and may take any value
+	while(true)
 	{
-		if(*reader >= 0xC0)
+		if(pos < buffer || pos >= end)
+			goto malformed;
+
+		const unsigned char len = *pos;
+		if(len == 0)
+		{
+			// End of name
+			if(!jumped)
+				*count = (uint16_t)(pos + 1 - reader);
+			break;
+		}
+
+		if((len & 0xC0) == 0xC0)
 		{
 			// A compression pointer is two bytes; the second byte
 			// must also lie within the buffer before we dereference it
-			if(reader + 1 >= end)
-			{
-				free(name);
-				return NULL;
-			}
+			if(pos + 1 >= end)
+				goto malformed;
 			// RFC 1035, Section 4.1.4: Message compression
 			//
-			// A label can be up to 63 bytes long; if the length
-			// byte is 64 (0x40) or greater, it has a special
-			// meaning. Values between 0x40 and 0xBF have no purpose
-			// except to cause painful memories for those involved
-			// in DNS extensions in the late 1990s.
-			//
-			// However, if the length byte is 0xC0 or greater, the
-			// length byte and the next byte form a "compression
-			// pointer". A DNS name compression pointer allows DNS
-			// messages to reuse parent domains. The lower 14 bits
-			// are an offset into the DNS message where the
-			// remaining suffix of the name previously occurred.
+			// If the length byte is 0xC0 or greater, the length
+			// byte and the next byte form a "compression pointer".
+			// A DNS name compression pointer allows DNS messages to
+			// reuse parent domains. The lower 14 bits are an offset
+			// into the DNS message where the remaining suffix of the
+			// name previously occurred.
 			//
 			//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 			//  | 1  1|                OFFSET                   |
 			//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 			//
-			// The first two bits are ones.  This allows a pointer
-			// to be distinguished from a label, since the label
-			// must begin with two zero bits because labels are
-			// restricted to 63 octets or less. See the referenced
-			// RFC for more details.
-			const unsigned int offset = ((*reader - 0xC0) << 8) + *(reader + 1);
-			if(offset >= MAXNAMELEN)
+			// The offset is into the whole message. As the suffix
+			// "previously occurred", a pointer has to point before
+			// itself, which keeps it inside the message. A loop
+			// through labels and back to this pointer is ended by
+			// the 255-byte limit below
+			const unsigned int offset = ((len & 0x3Fu) << 8) | *(pos + 1);
+			if(offset >= (size_t)(pos - buffer))
 			{
 				log_err("DNS compression pointer out of bounds: %u", offset);
-				free(name);
-				return NULL;
+				goto malformed;
 			}
-			// Guard against self-referential or cyclic compression
-			// pointers, which would otherwise spin here forever (p does
-			// not advance when following a pointer)
-			if(++jumps > MAXNAMELEN)
-			{
-				log_err("Too many DNS compression pointer jumps, aborting");
-				free(name);
-				return NULL;
-			}
-			reader = buffer + offset - 1;
-			jumped = 1; // We have jumped to another location so counting won't go up
+			if(!jumped)
+				*count = (uint16_t)(pos + 2 - reader);
+			jumped = true;
+			pos = buffer + offset;
+			continue;
 		}
-		else
-			// Copy character to name
-			name[p++] = *reader;
 
-		// Increment read pointer
-		reader = reader + 1;
+		// 0x40 and 0x80 mark extended (RFC 6891) and reserved label
+		// types, neither of which can appear in a host name
+		if(len > 63)
+			goto malformed;
 
-		if(jumped == 0)
-			*count = *count + 1; // If we haven't jumped to another location then we can count up
+		// The label must fit both into the message and, with its
+		// length byte and the final zero byte, into 255 bytes
+		if((size_t)(end - pos) <= len || wirelen + len + 2 > MAXNAMELEN - 1)
+			goto malformed;
+		// Reject a NUL byte, the text form of the name would end there
+		if(memchr(pos + 1, '\0', len) != NULL)
+			goto malformed;
+		wirelen += len + 1;
+
+		// Copy the label, separated by a dot from the one before
+		if(p > 0)
+			name[p++] = '.';
+		memcpy(name + p, pos + 1, len);
+		p += len;
+		pos += len + 1;
 	}
 
 	// Terminate string
 	name[p] = '\0';
-
-	// Number of steps we actually moved forward in the packet
-	if(jumped == 1)
-		*count += 1;
-
-	// Now convert 3www6google3com0 to www.google.com
-	unsigned int i = 0;
-	for(; i < strlen((const char*)name); i++)
-	{
-		p = name[i];
-		// A DNS label is at most 63 bytes; a larger length byte is
-		// malformed wire data. Bail out rather than letting i walk past
-		// the buffer (out-of-bounds read of name[i+1] and write of
-		// name[i] = '.').
-		if(p >= 64 || i + p >= MAXNAMELEN)
-		{
-			name[i] = '\0';
-			break;
-		}
-		for(unsigned j = 0; j < p; j++)
-		{
-			name[i] = name[i + 1];
-			i = i + 1;
-		}
-		name[i] = '.';
-	}
-
-	// Strip off the trailing dot
-	name[i > 0 ? i-1 : i] = '\0';
 	return name;
+
+malformed:
+	log_debug(DEBUG_RESOLVER, "Discarding malformed DNS name at offset %td",
+	          reader - buffer);
+	free(name);
+	return NULL;
 }
 
 // Convert hostname from host to network representation
@@ -1209,6 +1232,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		bool newflag = client->flags.new;
 		size_t ippos = client->ippos;
 		size_t oldnamepos = client->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Copy, do not keep pointing. Everything below runs with the
 		// lock released, and a concurrent mremap(MREMAP_MAYMOVE) of the
@@ -1328,8 +1352,9 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		}
 
 		// The slot may have been recycled and handed to another client
-		// while the lock was released, the name belongs to ipaddr only
-		if(client->ippos != ippos)
+		// while the lock was released, the name belongs to ipaddr only.
+		// A compacted string pool moved all positions, try again later
+		if(client->ippos != ippos || get_strings_generation() != strgen)
 		{
 			log_debug(DEBUG_RESOLVER, "Client ID %u no longer is %s, skipping the result", clientID, ipaddr);
 			skipped++;
@@ -1407,6 +1432,7 @@ static void resolveUpstreams(const bool onlynew)
 		bool newflag = upstream->flags.new;
 		size_t ippos = upstream->ippos;
 		size_t oldnamepos = upstream->namepos;
+		const unsigned int strgen = get_strings_generation();
 
 		// Encrypted (DoT/DoH) upstreams are recorded by their scheme URL, e.g.
 		// "https://dns.quad9.net@9.9.9.9/dns-query", not a bare IP. They have no
@@ -1463,6 +1489,14 @@ static void resolveUpstreams(const bool onlynew)
 		if(upstream == NULL)
 		{
 			log_warn("Unable to get upstream pointer (2) with ID %i in resolveUpstreams(), skipping...", upstreamID);
+			skipped++;
+			unlock_shm();
+			continue;
+		}
+
+		// A compacted string pool moved all positions, try again later
+		if(get_strings_generation() != strgen)
+		{
 			skipped++;
 			unlock_shm();
 			continue;

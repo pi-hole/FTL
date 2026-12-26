@@ -255,7 +255,7 @@ unsigned int __attribute__ ((pure)) config_path_depth(char **paths)
 // with duplicate_config() and installs it with replace_config() holds this
 // from before the copy until the result is written to disk, so a concurrent
 // change cannot be overwritten by an outdated copy. Taken before lock_shm().
-// The resolver, housekeeper and timer threads only try it and retry later
+// The resolver and housekeeper threads only try it and retry later
 static pthread_mutex_t config_write_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void lock_config(void)
@@ -319,6 +319,7 @@ void duplicate_config(struct config *dst, struct config *src)
 			case CONF_ENUM_LISTENING_MODE:
 			case CONF_ENUM_WEB_THEME:
 			case CONF_ENUM_TEMP_UNIT:
+			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
@@ -357,6 +358,7 @@ bool compare_config_item(const enum conf_type t, const union conf_value *val1, c
 		case CONF_ENUM_LISTENING_MODE:
 		case CONF_ENUM_WEB_THEME:
 		case CONF_ENUM_TEMP_UNIT:
+		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 		case CONF_STRUCT_IN_ADDR:
 		case CONF_STRUCT_IN6_ADDR:
@@ -413,6 +415,7 @@ void free_config(struct config *conf, const bool terminating)
 			case CONF_ENUM_LISTENING_MODE:
 			case CONF_ENUM_WEB_THEME:
 			case CONF_ENUM_TEMP_UNIT:
+			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
@@ -601,7 +604,7 @@ void initConfig(struct config *conf)
 	conf->dns.listeningMode.c = validate_stub; // Only type-based checking
 
 	conf->dns.queryLogging.k = "dns.queryLogging";
-	conf->dns.queryLogging.h = "Log DNS queries and replies to pihole.log";
+	conf->dns.queryLogging.h = "Log DNS queries and replies to pihole.log, or to syslog if files.log.dnsmasq is empty";
 	conf->dns.queryLogging.t = CONF_BOOL;
 	conf->dns.queryLogging.f = FLAG_RESTART_FTL;
 	conf->dns.queryLogging.d.b = true;
@@ -919,7 +922,7 @@ void initConfig(struct config *conf)
 	conf->dhcp.rapidCommit.c = validate_stub; // Only type-based checking
 
 	conf->dhcp.logging.k = "dhcp.logging";
-	conf->dhcp.logging.h = "Enable logging for DHCP. This will log all relevant DHCP-related activity, including, e.g., all the options sent to DHCP clients and the tags used to determine them (if any). This can be useful for debugging DHCP issues. The generated output is saved to the file specified by files.log.dnsmasq below.";
+	conf->dhcp.logging.h = "Enable logging for DHCP. This will log all relevant DHCP-related activity, including, e.g., all the options sent to DHCP clients and the tags used to determine them (if any). This can be useful for debugging DHCP issues. The generated output is saved to the file specified by files.log.dnsmasq below, or sent to syslog if it is empty.";
 	conf->dhcp.logging.t = CONF_BOOL;
 	conf->dhcp.logging.f = FLAG_RESTART_FTL;
 	conf->dhcp.logging.d.b = false;
@@ -1217,6 +1220,29 @@ void initConfig(struct config *conf)
 	conf->webserver.tls.cert.d.s = (char*)(PIHOLE_INSTALL_DIR "/tls.pem");
 	conf->webserver.tls.cert.c = validate_filepath_empty;
 
+	conf->webserver.tls.minVersion.k = "webserver.tls.minVersion";
+	conf->webserver.tls.minVersion.h = "Lowest TLS version accepted for HTTPS and DNS-over-TLS.\n\n HTTP/3 and DNS-over-QUIC always use TLS 1.3.";
+	{
+		struct enum_options tls_version[] =
+		{
+			{ "1.2", "Accept TLS 1.2 and TLS 1.3." },
+			{ "1.3", "Accept TLS 1.3 only, older clients cannot connect." },
+		};
+		CONFIG_ADD_ENUM_OPTIONS(conf->webserver.tls.minVersion.a, tls_version);
+	}
+	conf->webserver.tls.minVersion.f = FLAG_RESTART_FTL;
+	conf->webserver.tls.minVersion.t = CONF_ENUM_TLS_VERSION;
+	conf->webserver.tls.minVersion.d.tls_version = TLS_VERSION_1_2;
+	conf->webserver.tls.minVersion.c = validate_stub; // Only type-based checking
+
+	conf->webserver.tls.groups.k = "webserver.tls.groups";
+	conf->webserver.tls.groups.h = "Key exchange groups offered for HTTPS, HTTP/3, DNS-over-TLS and DNS-over-QUIC.\n\n Separate names with colons, e.g., \"X25519MLKEM768:secp384r1\". Post-quantum groups such as X25519MLKEM768 work with TLS 1.3 clients only.";
+	conf->webserver.tls.groups.a = cJSON_CreateStringReference("An OpenSSL group list, or empty for the OpenSSL defaults");
+	conf->webserver.tls.groups.f = FLAG_RESTART_FTL;
+	conf->webserver.tls.groups.t = CONF_STRING;
+	conf->webserver.tls.groups.d.s = (char*)"";
+	conf->webserver.tls.groups.c = validate_tls_groups;
+
 	// sub-struct paths
 	conf->webserver.paths.webroot.k = "webserver.paths.webroot";
 	conf->webserver.paths.webroot.h = "Server root on the host.\n\n Every file below this directory can be requested over the network once webserver.serve_all is enabled, so it cannot be \"/\" or any other directory containing \""CONFIG_DIR"\".\n\n Relocating the document root decides which files the web server serves, so it cannot be set through the API. Set it in "GLOBALTOMLPATH", through an environment variable, or with \"pihole-FTL --config\" - all of which require access to the host.";
@@ -1433,12 +1459,12 @@ void initConfig(struct config *conf)
 	// conf->files.log.ftl is set in a separate function (getLogFilePath)
 
 	conf->files.log.dnsmasq.k = "files.log.dnsmasq";
-	conf->files.log.dnsmasq.h = "The log file used by the embedded dnsmasq DNS server";
+	conf->files.log.dnsmasq.h = "The log file used by the embedded dnsmasq DNS server\n\n Setting this to an empty string disables pihole.log. Everything dnsmasq logs, including queries and DHCP activity, then goes to syslog.";
 	conf->files.log.dnsmasq.a = cJSON_CreateStringReference("Any writable file");
 	conf->files.log.dnsmasq.t = CONF_STRING;
 	conf->files.log.dnsmasq.f = FLAG_RESTART_FTL;
 	conf->files.log.dnsmasq.d.s = (char*)"/var/log/pihole/pihole.log";
-	conf->files.log.dnsmasq.c = validate_filepath;
+	conf->files.log.dnsmasq.c = validate_filepath_empty;
 
 	conf->files.log.webserver.k = "files.log.webserver";
 	conf->files.log.webserver.h = "The log file used by the webserver";
@@ -1471,6 +1497,13 @@ void initConfig(struct config *conf)
 	conf->misc.delay_startup.t = CONF_UINT;
 	conf->misc.delay_startup.d.ui = 0;
 	conf->misc.delay_startup.c = validate_stub; // Only type-based checking
+
+	conf->misc.restart_delay.k = "misc.restart_delay";
+	conf->misc.restart_delay.h = "Some configuration changes can only be applied by restarting the DNS resolver. When a client changes many settings one after another, restarting on each of them takes the resolver down repeatedly. With this setting, FTL waits the given number of seconds and applies everything arriving in the meantime in a single restart.\n\n This setting takes any integer value between 0 and 60 seconds, where 0 restarts immediately. Each further change extends the wait, but a restart is postponed by no more than five times this value (hard-coded). The wait is checked once a second, so the actual delay is rounded up accordingly. Deliberate one-off actions such as a Teleporter import or an explicit restart request are never delayed. The web interface does not wait for a delayed restart and may show a change as applied before FTL has restarted.";
+	conf->misc.restart_delay.a = cJSON_CreateStringReference("A positive integer value between 0 and 60");
+	conf->misc.restart_delay.t = CONF_UINT;
+	conf->misc.restart_delay.d.ui = 0;
+	conf->misc.restart_delay.c = validate_restart_delay;
 
 	conf->misc.nice.k = "misc.nice";
 	conf->misc.nice.h = "Set niceness of pihole-FTL. Defaults to -10 and can be disabled altogether by setting a value of -999. The nice value is an attribute that can be used to influence the CPU scheduler to favor or disfavor a process in scheduling decisions.\n\n The range of the nice value varies across UNIX systems. On modern Linux, the range is -20 (high priority = not very nice to other processes) to +19 (low priority).";
@@ -2280,6 +2313,7 @@ const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type
 		case CONF_ENUM_LISTENING_MODE:
 		case CONF_ENUM_WEB_THEME:
 		case CONF_ENUM_TEMP_UNIT:
+		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 			return "enum (string)";
 		case CONF_ENUM_PRIVACY_LEVEL:
@@ -2304,6 +2338,17 @@ void replace_config(struct config *newconf)
 
 	const enum blocking_status before = get_blockingstatus();
 
+	// A new password, app password or 2FA secret ends all sessions, whichever
+	// way the configuration arrives (API, Teleporter archive or pihole.toml)
+	bool invalidate_sessions = false;
+	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+	{
+		const struct conf_item *new_item = get_conf_item(newconf, i);
+		if(new_item->f & FLAG_INVALIDATE_SESSIONS && !(new_item->f & FLAG_PSEUDO_ITEM) &&
+		   !compare_config_item(new_item->t, &new_item->v, &get_conf_item(&config, i)->v))
+			invalidate_sessions = true;
+	}
+
 	// Backup old config struct (so we can free it)
 	struct config old_conf;
 	memcpy(&old_conf, &config, sizeof(struct config));
@@ -2316,6 +2361,10 @@ void replace_config(struct config *newconf)
 
 	// Unlock shared memory
 	unlock_shm();
+
+	// The CLI only writes pihole.toml, FTL rereads it and ends the sessions
+	if(invalidate_sessions && !cli_mode)
+		delete_all_sessions();
 
 	// The CLI only writes pihole.toml, FTL rereads it and applies the change
 	if(!cli_mode)
@@ -2371,7 +2420,7 @@ bool merge_config_file(void)
 		duplicate_config(&merged, &fileconf);
 		duplicate_config(&ours, &config);
 		struct config *base = &last_seen;
-		bool invalidate_sessions = false, rewrite_hosts = false;
+		bool rewrite_hosts = false;
 		for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 		{
 			struct conf_item *file_item = get_conf_item(&fileconf, i);
@@ -2399,8 +2448,6 @@ bool merge_config_file(void)
 				log_info("Restarting FTL due to change of %s", new_item->k);
 				restart = true;
 			}
-			if(new_item->f & FLAG_INVALIDATE_SESSIONS)
-				invalidate_sessions = true;
 			if(new_item == &merged.dns.hosts)
 				rewrite_hosts = true;
 		}
@@ -2419,8 +2466,6 @@ bool merge_config_file(void)
 		have_last_seen = true;
 
 		replace_config(&merged);
-		if(!cli_mode && invalidate_sessions)
-			delete_all_sessions();
 		if(!cli_mode && rewrite_hosts)
 			write_custom_list();
 	}

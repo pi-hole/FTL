@@ -1,7 +1,9 @@
 #!/usr/bin/env bats
 # webserver.port combinations for the TLS terminator: several secure entries,
 # address-scoped and IPv4/IPv6 entries on one port, an optional entry that
-# cannot be bound, and secure entries that are all malformed.
+# cannot be bound, the renewal of the certificate DoT and DoQ use while no
+# secure entry is bound, a restart while none of the optional ports could be
+# bound, and secure entries that are all malformed.
 #
 # Changing webserver.port restarts FTL, so this file runs after the pytest API
 # tests.
@@ -48,16 +50,175 @@ ipv6_loopback_available() {
   python3 -c 'import socket; socket.socket(socket.AF_INET6).bind(("::1", 0))' 2>/dev/null
 }
 
+# PATCH webserver.port, webserver.tls.cert, dns.dot and dns.doq together and
+# block until the restart it triggers has logged $4
+set_ports_cert() {  # $1 = webserver.port, $2 = webserver.tls.cert, $3 = dns.dot and dns.doq, $4 = log line
+  LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
+  python3 -c 'import json,sys; dot = sys.argv[3] == "true"
+print(json.dumps({"config":{"webserver":{"port":sys.argv[1],"tls":{"cert":sys.argv[2]}},"dns":{"dot":dot,"doq":dot}}}))' "$1" "$2" "$3" |
+    curl -s -o /dev/null --max-time 10 -X PATCH "http://127.0.0.1/api/config" -H "Content-Type: application/json" -d @- || true
+  ./pihole-FTL wait-for "$4" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+}
+
+# PATCH webserver.tls.minVersion and webserver.tls.groups together and block until
+# the restart it triggers has brought the terminator back up
+set_tls() {  # $1 = webserver.tls.minVersion, $2 = webserver.tls.groups
+  # Remember a non-default policy, so teardown() can restore the defaults if a
+  # test fails before it does so itself
+  if [[ "$1" == "1.2" && -z "$2" ]]; then
+    rm -f "${BATS_FILE_TMPDIR}/tls_policy_changed"
+  else
+    touch "${BATS_FILE_TMPDIR}/tls_policy_changed"
+  fi
+  LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
+  curl -s -o /dev/null --max-time 10 -X PATCH "http://127.0.0.1/api/config" \
+       -H "Content-Type: application/json" \
+       -d "{\"config\":{\"webserver\":{\"tls\":{\"minVersion\":\"$1\",\"groups\":\"$2\"}}}}" || true
+  ./pihole-FTL wait-for "TLS terminator listening" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  ./pihole-FTL wait-for "DoT server listening on port 853" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  ./pihole-FTL wait-for "DoQ server listening on UDP port 853" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  ./pihole-FTL wait-for "HTTP/3 (QUIC) listening on " /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+}
+
+# TLS handshake with 127.0.0.1:$1, extra openssl s_client arguments after it.
+# Prints the protocol and the group negotiated (s_client names a hybrid group on
+# "Negotiated TLS1.3 group:" and a classical one on "Peer Temp Key:"); fails if
+# the handshake fails.
+handshake() {  # $1 = port, $2.. = s_client arguments
+  local port=$1
+  shift
+  local out
+  out=$(openssl s_client -connect "127.0.0.1:${port}" -servername pi.hole "$@" < /dev/null 2>&1) || return 1
+  grep -E '^(Protocol *:|Negotiated TLS1.3 group:|Peer Temp Key:)' <<< "$out" | sed -E 's/ +/ /g'
+}
+
+# QUIC handshake with 127.0.0.1:$2 using ALPN $1 (h3 or doq) and only the group
+# $3 offered. s_client -quic does not exit at the end of its input, so success is
+# the QUIC protocol line in what it printed before the timeout, not its exit code.
+quic_handshake() {  # $1 = ALPN, $2 = port, $3 = group
+  local out
+  out=$(timeout 4 openssl s_client -quic -alpn "$1" -connect "127.0.0.1:$2" -servername pi.hole -groups "$3" < /dev/null 2>&1)
+  grep -q '^Protocol: QUICv1' <<< "$out" || return 1
+  grep -E '^Peer Temp Key:' <<< "$out" | sed -E 's/ +/ /g'
+  return 0
+}
+
 setup_file() {
-  # The list test/pihole.toml sets, restored at the end
+  # The list, the certificate and DoT/DoQ as test/pihole.toml sets them,
+  # restored at the end
   ./pihole-FTL --config webserver.port | head -n 1 > "${BATS_FILE_TMPDIR}/ports"
+  ./pihole-FTL --config webserver.tls.cert | head -n 1 > "${BATS_FILE_TMPDIR}/cert"
+  ./pihole-FTL --config dns.dot | head -n 1 > "${BATS_FILE_TMPDIR}/dot"
+}
+
+teardown() {
+  # Only after a test that failed with webserver.tls.minVersion or groups changed
+  if [[ -f "${BATS_FILE_TMPDIR}/tls_policy_changed" ]]; then
+    set_tls "1.2" ""
+  fi
 }
 
 teardown_file() {
   if [[ -f "${BATS_FILE_TMPDIR}/holder.pid" ]]; then
     kill "$(cat "${BATS_FILE_TMPDIR}/holder.pid")" 2>/dev/null || true
   fi
-  set_ports "$(cat "${BATS_FILE_TMPDIR}/ports")"
+  set_ports_cert "$(cat "${BATS_FILE_TMPDIR}/ports")" "$(cat "${BATS_FILE_TMPDIR}/cert")" "$(cat "${BATS_FILE_TMPDIR}/dot")" "TLS terminator listening"
+  rm -f /etc/pihole/renew.pem /etc/pihole/renew.crt /etc/pihole/renew_ca.crt
+}
+
+@test "webserver.tls: minVersion and groups apply to HTTPS, DoT, HTTP/3 and DoQ" {
+  # The defaults keep what FTL did before both settings existed
+  for port in 443 853; do
+    run handshake "$port" -tls1_2
+    assert_success
+    assert_output --partial "Protocol: TLSv1.2"
+  done
+
+  set_tls "1.3" "X25519MLKEM768:secp384r1"
+  for port in 443 853; do
+    # TLS 1.2 is refused
+    run handshake "$port" -tls1_2
+    assert_failure
+    # TLS 1.3 with one of the listed groups is served
+    run handshake "$port" -tls1_3 -groups secp384r1
+    assert_success
+    assert_output --partial "Protocol: TLSv1.3"
+    assert_output --partial "Peer Temp Key: ECDH, secp384r1"
+    run handshake "$port" -tls1_3 -groups X25519MLKEM768
+    assert_success
+    assert_output --partial "Negotiated TLS1.3 group: X25519MLKEM768"
+    # A group left out of the list is not
+    run handshake "$port" -tls1_3 -groups X25519
+    assert_failure
+  done
+  # HTTP/3 and DoQ take the same groups (QUIC is always TLS 1.3)
+  for target in "h3 443" "doq 853"; do
+    read -r alpn port <<< "$target"
+    run quic_handshake "$alpn" "$port" secp384r1
+    assert_success
+    assert_output --partial "Peer Temp Key: ECDH, secp384r1"
+    run quic_handshake "$alpn" "$port" X25519
+    assert_failure
+  done
+
+  set_tls "1.2" ""
+  for port in 443 853; do
+    run handshake "$port" -tls1_2
+    assert_success
+    run handshake "$port" -tls1_3 -groups X25519
+    assert_success
+  done
+  for target in "h3 443" "doq 853"; do
+    read -r alpn port <<< "$target"
+    run quic_handshake "$alpn" "$port" X25519
+    assert_success
+  done
+}
+
+@test "HTTP/2 delivers parallel dashboard files beyond one output batch" {
+  mkdir -p /var/www/html/admin
+  run env PYTHONPATH=test python3 - <<'PY'
+import os, socket, ssl, struct, tempfile
+from dotdoh_shim import (H2_PREFACE, H2_SETTINGS, H2_ACK, H2_HEADERS, H2_DATA,
+                         H2_END_HEADERS, H2_END_STREAM, h2_frame, h2_literal_header, recvall)
+
+ctx = ssl.create_default_context(cafile="/etc/pihole/test.crt")
+ctx.set_alpn_protocols(["h2"])
+with tempfile.NamedTemporaryFile(dir="/var/www/html/admin") as asset, \
+     socket.create_connection(("127.0.0.1", 443), timeout=5) as raw, \
+     ctx.wrap_socket(raw, server_hostname="pi.hole") as conn:
+    assert conn.selected_alpn_protocol() == "h2"
+    content = b"x" * (192 * 1024)
+    asset.write(content)
+    asset.flush()
+    os.chmod(asset.name, 0o644)
+    path = "/admin/" + os.path.basename(asset.name)
+    headers = b"\x82\x87" + h2_literal_header(":authority", "pi.hole") + h2_literal_header(":path", path)
+    bodies = {i: bytearray() for i in (1, 3, 5, 7)}
+    # Let the backend fill all four streams before opening their windows.
+    initial_window, window_update = 4, 8
+    conn.sendall(H2_PREFACE + h2_frame(H2_SETTINGS, 0, 0, struct.pack("!HI", initial_window, 0)) +
+                 b"".join(h2_frame(H2_HEADERS, H2_END_HEADERS | H2_END_STREAM, i, headers) for i in bodies))
+    started = set()
+    while bodies:
+        header = recvall(conn, 9)
+        assert header, "connection closed with incomplete responses"
+        size, kind, flags, stream = struct.unpack("!3sBBI", header)
+        data = recvall(conn, int.from_bytes(size, "big"))
+        if kind == H2_SETTINGS and not flags & H2_ACK:
+            conn.sendall(h2_frame(H2_SETTINGS, H2_ACK, 0))
+        elif kind == H2_HEADERS:
+            started.add(stream)
+            if len(started) == len(bodies):
+                # Grant enough connection and stream credit for more than 512 KiB at once.
+                conn.sendall(h2_frame(window_update, 0, 0, struct.pack("!I", 1024 * 1024)) +
+                             h2_frame(H2_SETTINGS, 0, 0, struct.pack("!HI", initial_window, len(content))))
+        elif kind == H2_DATA:
+            bodies[stream].extend(data)
+            if flags & H2_END_STREAM:
+                assert bodies.pop(stream) == content
+PY
+  assert_success
 }
 
 @test "webserver.port: every secure entry is served, not only the first" {
@@ -110,7 +271,9 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   # optional entry, not the mandatory one
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -E 'ERROR: .*5443'"
   refute_output
-  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -cF 'Terminator: optional TLS port *#5443 not available'"
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -cF 'Terminator: optional TLS port 0.0.0.0#5443 not available'"
+  assert_output "1"
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -cF 'Terminator: optional TLS port ::#5443 not available'"
   assert_output "1"
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -E ':5443 \(HTTPS[^)]*optional[^)]*NOT bound\)'"
   assert_success
@@ -133,16 +296,16 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   # The rows mirroring the optional plaintext ports keep 4443 mandatory
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -E ':4443 \(HTTPS[^)]*optional'"
   refute_output
-  # The wildcard 9443 covers 127.0.0.1:9443 and every other address
+  # The bare 9443 covers 127.0.0.1:9443 and every other IPv4 address
   run status_at 127.0.0.2 9443 --http2
   assert_output "200"
   if ipv6_loopback_available; then
     run status_at "[::1]" 4443 --http2
     assert_output "200"
     run status_at "[::1]" 9443 --http2
-    assert_output "200"
+    assert_output "000"
   fi
-  wait_h3 "HTTP/3 (QUIC) listening on *#9443"
+  wait_h3 "HTTP/3 (QUIC) listening on 0.0.0.0#9443"
   run python3 test/dotdoh_query.py doh3 127.0.0.1 4443 a.ftl 192.168.1.1
   assert_output "OK"
   if ipv6_loopback_available; then
@@ -151,17 +314,126 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   fi
 }
 
-@test "webserver.port: a bare TLS entry after two address-scoped ones on its port" {
-  set_ports "80o,[::]:80o,8081r,0.0.0.0:4443s,[::]:4443s,4443s"
+@test "webserver.port: a '+' TLS entry after two address-scoped ones on its port" {
+  set_ports "80o,[::]:80o,8081r,0.0.0.0:4443s,[::]:4443s,+4443s"
   run status_at 127.0.0.1 4443 --http2
   assert_output "200"
   if ipv6_loopback_available; then
     run status_at "[::1]" 4443 --http2
     assert_output "200"
   fi
-  # The bare entry serves both halves, so neither half is bound on its own
+  # The '+' entry serves both halves, so neither half is bound on its own
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep 'Terminator: bind'"
   refute_output
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -c 'TLS terminator listening on'"
+  assert_output "1"
+}
+
+@test "webserver.port: a bare TLS entry is IPv4 only, a '+' entry serves both families" {
+  set_ports "80o,[::]:80o,8081r,4443s,+9443s"
+  run status_at 127.0.0.1 4443 --http2
+  assert_output "200"
+  run status_at 127.0.0.1 9443 --http2
+  assert_output "200"
+  if ipv6_loopback_available; then
+    run status_at "[::1]" 4443 --http2
+    assert_output "000"
+    run status_at "[::1]" 9443 --http2
+    assert_output "200"
+  fi
+  # The port list names each entry with the family it serves
+  run ./pihole-FTL wait-for "[::]:9443 (HTTPS" /var/log/pihole/FTL.log 30 "$LOG_OFFSET"
+  assert_success
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -oE '[^ ]+:(4443|9443) \(HTTPS'"
+  assert_output $'0.0.0.0:4443 (HTTPS\n0.0.0.0:9443 (HTTPS\n[::]:9443 (HTTPS'
+  wait_h3 "HTTP/3 (QUIC) listening on *#9443"
+  run python3 test/dotdoh_query.py doh3 127.0.0.1 9443 a.ftl 192.168.1.1
+  assert_output "OK"
+  if ipv6_loopback_available; then
+    run python3 test/dotdoh_query.py doh3 ::1 9443 a.ftl 192.168.1.1
+    assert_output "OK"
+  fi
+}
+
+# Write a Pi-hole certificate to /etc/pihole/renew.pem that expires within the
+# two days the renewal check looks ahead
+short_lived_cert() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+          -subj "/CN=pi.hole/O=Pi-hole/C=DE" -addext "subjectAltName=DNS:pi.hole" \
+          -keyout "${BATS_FILE_TMPDIR}/renew.key" -out "${BATS_FILE_TMPDIR}/renew.crt" 2> /dev/null
+  cat "${BATS_FILE_TMPDIR}/renew.key" "${BATS_FILE_TMPDIR}/renew.crt" > /etc/pihole/renew.pem
+  chown pihole:pihole /etc/pihole/renew.pem
+  ! openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
+}
+
+@test "webserver.port: the certificate DoT and DoQ serve is renewed while no TLS port can be bound" {
+  local web_offset
+  run short_lived_cert
+  assert_success
+  # Another process holds 5443, the only TLS entry, and it is optional
+  python3 -c 'import socket, time
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", 5443))
+s.listen()
+time.sleep(120)' > /dev/null 2>&1 3>&- &
+  echo $! > "${BATS_FILE_TMPDIR}/holder.pid"
+  run bash -c 'for _ in $(seq 1 300); do netstat -ltn | grep -q ":5443 " && exit 0; sleep 0.1; done; exit 1'
+  assert_success
+  # With DoT and DoQ off, only the TLS entries use the certificate
+  web_offset=$(stat -c%s /var/log/pihole/webserver.log)
+  set_ports_cert "80o,[::]:80o,5443os,[::]:5443os" "/etc/pihole/renew.pem" false \
+                 "None of the optional TLS ports could be bound"
+  run ./pihole-FTL wait-for "TLS certificate at /etc/pihole/renew.pem is about to expire soon, generating new one" \
+                            /var/log/pihole/webserver.log 30 "$web_offset"
+  assert_success
+  run ./pihole-FTL wait-for "Done. The new certificate is valid for" /var/log/pihole/webserver.log 30 "$web_offset"
+  assert_success
+  run openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
+  assert_success
+  # The TLS entry is configured, so the web server restarts to serve it
+  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting HTTP server'"
+  assert_success
+  kill "$(cat "${BATS_FILE_TMPDIR}/holder.pid")" 2>/dev/null || true
+  rm -f "${BATS_FILE_TMPDIR}/holder.pid"
+
+  # Without any TLS entry in webserver.port, DoT and DoQ use it
+  run short_lived_cert
+  assert_success
+  web_offset=$(stat -c%s /var/log/pihole/webserver.log)
+  set_ports_cert "80o,[::]:80o" "/etc/pihole/renew.pem" true "Web server ports:"
+  run ./pihole-FTL wait-for "Done. The new certificate is valid for" /var/log/pihole/webserver.log 30 "$web_offset"
+  assert_success
+  run openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
+  assert_success
+  # DoT and DoQ reload the file themselves, the web server does not use it
+  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting HTTP server'"
+  refute_output
+
+  set_ports_cert "$(cat "${BATS_FILE_TMPDIR}/ports")" "$(cat "${BATS_FILE_TMPDIR}/cert")" "$(cat "${BATS_FILE_TMPDIR}/dot")" "TLS terminator listening"
+}
+
+@test "webserver.port: FTL restarts while none of its optional ports could be bound" {
+  # Another process holds 8085, the only port of the list
+  python3 -c 'import socket, time
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", 8085))
+s.listen()
+time.sleep(120)' > /dev/null 2>&1 3>&- &
+  echo $! > "${BATS_FILE_TMPDIR}/holder.pid"
+  run bash -c 'for _ in $(seq 1 300); do netstat -ltn | grep -q ":8085 " && exit 0; sleep 0.1; done; exit 1'
+  assert_success
+  set_ports "8085o,[::]:8085o" "Start of webserver failed!"
+  # Without the API, restore the list through the CLI. The restart stops a
+  # web server that has no listening port
+  LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config webserver.port "$(cat "${BATS_FILE_TMPDIR}/ports")"
+  assert_success
+  run ./pihole-FTL wait-for "TLS terminator listening" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  assert_success
+  kill "$(cat "${BATS_FILE_TMPDIR}/holder.pid")" 2>/dev/null || true
+  rm -f "${BATS_FILE_TMPDIR}/holder.pid"
 }
 
 @test "webserver.port: TLS entries that are all malformed leave the plaintext ports up" {

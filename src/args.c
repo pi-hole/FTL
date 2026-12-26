@@ -1890,6 +1890,16 @@ void suggest_complete(const int argc, char *argv[])
 							}
 							break;
 
+						case CONF_ENUM_TLS_VERSION:
+							// Provide matching suggestions
+							for(size_t j = 0; j < TLS_VERSION_MAX; j++)
+							{
+								const char *version = get_tls_version_str(j);
+								if(strStartsWith(version, last_word) || strlen(last_word) == 0)
+									puts(version);
+							}
+							break;
+
 						case CONF_ENUM_PRIVACY_LEVEL:
 						{
 							// This enum is in reality a numeric value

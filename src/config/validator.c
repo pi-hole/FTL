@@ -88,11 +88,11 @@ bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDAT
 		// Check if it's in the form "IP[ \t]HOSTNAME"
 		char *str = strdup(item->valuestring);
 		char *tmp = str;
-		
+
 		// Strip leading spaces/tabs
 		while(isspace((unsigned char)*tmp))
 			tmp++;
-		
+
 		char *ip = strsep(&tmp, " \t");
 
 		// Skip any extra whitespace/tabs after the IP
@@ -650,25 +650,44 @@ static size_t normalize_path(const char *path, char *out, const size_t outlen)
 	return o;
 }
 
-// Where a path exists, follow its symbolic links and return the target in the
-// same normalized spelling, so a comparison can be repeated on what the name
+// Follow the symbolic links of a path and return the target in the same
+// normalized spelling, so a comparison can be repeated on what the name
 // actually leads to. Not every link needs access to the host to plant it: the
 // kernel provides /proc/self/root, which leads to "/" for any process.
 //
-// Returns 0 if the path does not exist or the target does not fit, which
-// callers treat as "nothing to follow": the lexical check stands on its own.
+// Components that do not exist yet are appended to where the existing part
+// leads, as that is where a file created later ends up.
+//
+// Returns 0 if the path is not absolute or the target does not fit.
 static size_t resolve_path(const char *path, char *out, const size_t outlen)
 {
-	char resolved[PATH_MAX];
-	if(realpath(path, resolved) == NULL)
+	char head[PATH_MAX], resolved[PATH_MAX];
+	const size_t len = strlen(path);
+	if(path[0] != '/' || len >= sizeof(head))
+		return 0;
+	memcpy(head, path, len + 1);
+
+	// Cut components off the end until the rest resolves, "/" always does
+	size_t keep = len;
+	while(realpath(head, resolved) == NULL)
+	{
+		if(keep <= 1)
+			return 0;
+		const char *slash = strrchr(head, '/');
+		keep = slash > head ? (size_t)(slash - head) : 1;
+		head[keep] = '\0';
+	}
+
+	// normalize_path() collapses the extra slash
+	if((size_t)snprintf(head, sizeof(head), "%s/%s", resolved, path + keep) >= sizeof(head))
 		return 0;
 
-	return normalize_path(resolved, out, outlen);
+	return normalize_path(head, out, outlen);
 }
 
 // Whether the document root stays clear of "/" and of Pi-hole's configuration
 // directory, both as written and where its links lead. On success, norm and
-// real hold the two spellings (rlen is 0 if the path does not exist yet) for
+// real hold the two spellings (rlen is 0 if the path cannot be resolved) for
 // the caller's further checks.
 static bool webroot_confined(const char *key, const char *webroot,
                              char norm[NORMALIZED_PATH_LEN], size_t *nlen,
@@ -765,10 +784,10 @@ bool validate_config_paths(struct config *conf, char err[VALIDATOR_ERRBUF_LEN],
 
 		char pnorm[NORMALIZED_PATH_LEN], preal[NORMALIZED_PATH_LEN];
 		const size_t plen = normalize_path(path, pnorm, sizeof(pnorm));
-		const char *peff = resolve_path(path, preal, sizeof(preal)) > 0 ? preal : pnorm;
-		if(plen == 0 ||
+		const size_t prlen = resolve_path(path, preal, sizeof(preal));
+		if(plen == 0 || prlen == 0 ||
 		   paths_overlap(wnorm, wlen, pnorm) ||
-		   paths_overlap(weff, strlen(weff), peff))
+		   paths_overlap(weff, strlen(weff), preal))
 		{
 			snprintf(err, VALIDATOR_ERRBUF_LEN,
 			         "%s (\"%s\") must not be inside %s (\"%s\")",
@@ -1117,6 +1136,17 @@ bool validate_max_history(union conf_value *val, const char *key, char err[VALID
 	return true;
 }
 
+bool validate_restart_delay(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->ui > 60)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than 60", key);
+		return false;
+	}
+
+	return true;
+}
+
 // Sanitize the dns.hosts array
 // This function normalizes whitespace formatting in the dns.hosts entries
 // to ensure consistent formatting when saving to pihole.toml
@@ -1138,18 +1168,18 @@ void sanitize_dns_hosts(union conf_value *val)
 		// Parse and sanitize the entry
 		char *str = strdup(item->valuestring);
 		char *tmp = str;
-		
+
 		// Strip leading spaces/tabs
 		while(isspace((unsigned char)*tmp))
 			tmp++;
-		
+
 		// If the string is empty or starts with a comment, skip it
 		if(strlen(tmp) == 0 || tmp[0] == '#')
 		{
 			free(str);
 			continue;
 		}
-		
+
 		char *ip = strsep(&tmp, " \t");
 
 		// Skip any extra whitespace/tabs after the IP
@@ -1173,7 +1203,7 @@ void sanitize_dns_hosts(union conf_value *val)
 		}
 		strcpy(sanitized, ip);
 		size_t current_len = strlen(ip);
-		
+
 		// Process hostnames
 		char *host = NULL;
 		while(tmp && (host = strsep(&tmp, " \t")) != NULL)
@@ -1200,7 +1230,7 @@ void sanitize_dns_hosts(union conf_value *val)
 					strcpy(sanitized + current_len, host);
 					current_len += host_len;
 				}
-				
+
 				// Add any remaining content after this comment token
 				if(tmp && strlen(tmp) > 0)
 				{
