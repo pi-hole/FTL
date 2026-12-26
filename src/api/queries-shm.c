@@ -123,7 +123,27 @@ struct slow_lookup {
 	double time;
 };
 
+struct validation_event {
+	const char *domain, *host;
+	double time;
+	unsigned int source;
+	int ede;
+	enum query_type type;
+	bool internal, bogus, insecure, missing, error, cached, matched;
+};
+
+struct blocked_key {
+	unsigned int count, gravity;
+	const char *domain, *client, *status;
+	double time;
+};
+
 struct qlog_scan {
+	struct blocked_key blocked_keys[2];
+	const struct qlog_request *scope;
+	struct validation_event *validation;
+	size_t n_validation, cap_validation;
+	unsigned int servfail, refused, nxdomain;
 	double *timings;
 	unsigned int capacity;
 	struct impact_client *impact_clients;
@@ -824,6 +844,243 @@ static void scan_bounds(const struct qlog_request *req, unsigned int *lo, unsign
 	}
 }
 
+// Validation questions belong to the internal client, often at a parent
+// name. Apply exclusions to every row, then apply the exact investigation
+// filters to the original lookups only. Never count a dependency as a client.
+static bool validation_lookup(struct qlog_scan *s, const queriesData *q)
+{
+	const struct qlog_request *scope = s->scope;
+	size_t pos;
+	const bool selected = (!scope->has_client_ip || strcmp(query_client_ip(q, &pos), scope->client_ip) == 0) &&
+	                      (!scope->has_domain || strcmp(query_domain(q, &pos), scope->domain) == 0);
+	if(selected)
+	{
+		s->servfail += q->reply == REPLY_SERVFAIL;
+		s->refused += q->reply == REPLY_REFUSED;
+		s->nxdomain += q->reply == REPLY_NXDOMAIN;
+	}
+	const bool key = q->type == TYPE_DS || q->type == TYPE_DNSKEY;
+	const bool bogus = q->dnssec == DNSSEC_BOGUS;
+	if((!key && (!selected || !bogus)) || q->privacylevel >= PRIVACY_HIDE_DOMAINS)
+		return selected;
+
+	const bool internal = key && strcmp(query_client_ip(q, &pos), "::") == 0;
+	// A filtering Pi-hole sees incoming DS/DNSKEY requests as ordinary
+	// client traffic, even when another resolver uses them for validation.
+	const bool gravity = q->status == QUERY_GRAVITY || q->status == QUERY_GRAVITY_CNAME;
+	const bool blocked = selected && key && !internal &&
+	                     (gravity || q->status == QUERY_REGEX || q->status == QUERY_REGEX_CNAME ||
+	                      q->status == QUERY_DENYLIST || q->status == QUERY_DENYLIST_CNAME);
+	if(!internal && !blocked && (!selected || !bogus))
+		return selected;
+	const char *domain = query_domain(q, &pos);
+	if(!pos || !*domain || strcmp(domain, HIDDEN_DOMAIN) == 0 || strchr(domain, '*'))
+		return selected;
+	if(blocked)
+	{
+		struct blocked_key *b = &s->blocked_keys[q->type == TYPE_DNSKEY];
+		b->count++;
+		b->gravity += gravity;
+		if(q->timestamp > b->time)
+		{
+			b->time = q->timestamp;
+			b->status = get_query_status_str(q->status);
+			b->domain = pool_str(s, pos);
+			query_client_ip(q, &pos);
+			if(scope->impact->clients)
+				b->client = pool_str(s, pos);
+		}
+		if(!bogus)
+			return selected;
+	}
+	const upstreamsData *up = q->upstreamID >= 0 ? getUpstream(q->upstreamID, true) : NULL;
+	struct validation_event *e = &s->validation[s->n_validation++];
+	*e = (struct validation_event){
+		.domain = pool_str(s, pos), .time = q->timestamp, .type = q->type,
+		.source = up && (unsigned int)q->upstreamID < s->n_upstream_str ? (unsigned int)q->upstreamID + 1 : 0,
+		.host = up ? pool_str(s, up->namepos) : "", .internal = internal, .bogus = bogus,
+		.ede = query_get_ede(q), .insecure = q->flags.insecure_ds,
+		.missing = (q->reply == REPLY_NONE || q->reply == REPLY_UNKNOWN) && q->timestamp <= scope->until - 30,
+		.error = q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED,
+		.cached = is_cached(q->status) || query_get_ede(q) == 13 // Cached Error
+	};
+	if(e->source)
+		query_upstream(s, q);
+	return selected;
+}
+
+// Checks first, sorted by name and time. Original failures follow in time
+// order so overlapping one-second intervals can share a check only once.
+static int validation_order(const void *a, const void *b)
+{
+	const struct validation_event *x = a, *y = b;
+	if(x->internal != y->internal)
+		return x->internal ? -1 : 1;
+	const int cmp = x->internal ? strcasecmp(x->domain, y->domain) : 0;
+	return cmp ? cmp : (x->time > y->time) - (x->time < y->time);
+}
+
+static void match_checks(struct validation_event *events, const size_t checks, const struct validation_event *q)
+{
+	for(const char *name = q->domain; name && *name; )
+	{
+		const struct validation_event target = { .domain = name, .internal = true, .time = q->time + 1 };
+		size_t lo = 0, hi = checks;
+		while(lo < hi)
+		{
+			const size_t mid = lo + (hi - lo) / 2;
+			if(validation_order(&events[mid], &target) <= 0)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		while(lo)
+		{
+			struct validation_event *e = &events[--lo];
+			if(e->matched || e->time < q->time || strcasecmp(e->domain, name) != 0)
+				break;
+			e->matched = true;
+		}
+		name = strchr(name, '.');
+		if(name)
+			name++;
+	}
+}
+
+struct validation_source {
+	const char *host, *last_name;
+	unsigned int ds, dnskey, ds_failed, dnskey_failed, names, missing, errors, insecure;
+	double last;
+};
+
+static void validation_results(struct qlog_scan *s)
+{
+	struct validation_source *sources = calloc((size_t)s->n_upstream_str + 1, sizeof(*sources));
+	if(!sources)
+	{
+		s->oom = true;
+		return;
+	}
+	cJSON *out = s->scope->impact->validation;
+	const bool scoped = s->scope->has_domain || s->scope->has_client_ip;
+	cJSON_AddBoolToObject(out, "related", scoped);
+	cJSON_AddNumberToObject(out, "servfail", s->servfail);
+	cJSON_AddNumberToObject(out, "refused", s->refused);
+	cJSON_AddNumberToObject(out, "nxdomain", s->nxdomain);
+	cJSON *blocks = cJSON_AddArrayToObject(out, "blocked");
+	for(unsigned int i = 0; i < 2; i++)
+	{
+		const struct blocked_key *b = &s->blocked_keys[i];
+		if(!b->count)
+			continue;
+		cJSON *row = cJSON_CreateObject();
+		cJSON_AddStringToObject(row, "type", i ? "DNSKEY" : "DS");
+		cJSON_AddNumberToObject(row, "count", b->count);
+		cJSON_AddNumberToObject(row, "gravity", b->gravity);
+		cJSON_AddStringToObject(row, "status", b->status);
+		cJSON_AddStringToObject(row, "example", b->domain);
+		cJSON_AddNumberToObject(row, "last", b->time);
+		if(b->client)
+			cJSON_AddStringToObject(row, "client", b->client);
+		cJSON_AddItemToArray(blocks, row);
+	}
+	struct validation_event *events = s->validation;
+	if(s->n_validation)
+		qsort(events, s->n_validation, sizeof(*events), validation_order);
+	size_t checks = 0;
+	while(checks < s->n_validation && events[checks].internal)
+		checks++;
+
+	// Keep the defined Extended DNS Errors separate from the internal
+	// failure counts. One failed check can affect many original lookups.
+	unsigned int cached = 0, names = 0, reasons[30] = { 0 };
+	const char *last = NULL;
+	for(size_t i = checks; i < s->n_validation; i++)
+	{
+		if(scoped)
+			match_checks(events, checks, &events[i]);
+		cached += events[i].cached;
+		if(events[i].ede >= 0 && events[i].ede < 30)
+			reasons[events[i].ede]++;
+	}
+	for(size_t i = 0; i < checks; i++)
+	{
+		const struct validation_event *e = &events[i];
+		if(scoped && !e->matched)
+			continue;
+		struct validation_source *src = &sources[e->source];
+		src->host = e->host;
+		src->ds += e->type == TYPE_DS;
+		src->dnskey += e->type == TYPE_DNSKEY;
+		src->missing += e->missing && !e->bogus;
+		src->errors += e->error && !e->bogus;
+		if(!e->bogus)
+			continue;
+		src->ds_failed += e->type == TYPE_DS;
+		src->dnskey_failed += e->type == TYPE_DNSKEY;
+		src->insecure += e->insecure;
+		if(src->last < e->time)
+			src->last = e->time;
+		if(!src->last_name || strcasecmp(src->last_name, e->domain))
+			src->names++;
+		if(!last || strcasecmp(last, e->domain))
+			names++;
+		last = src->last_name = e->domain;
+	}
+
+	cJSON_AddNumberToObject(out, "failed", s->n_validation - checks);
+	cJSON_AddNumberToObject(out, "cached", cached);
+	cJSON_AddNumberToObject(out, "names", names);
+	cJSON *codes = cJSON_AddArrayToObject(out, "reasons");
+	for(unsigned int i = 0; i < 30; i++)
+		if(reasons[i])
+		{
+			cJSON *code = cJSON_CreateObject();
+			cJSON_AddNumberToObject(code, "ede", i);
+			cJSON_AddNumberToObject(code, "count", reasons[i]);
+			cJSON_AddItemToArray(codes, code);
+		}
+	cJSON *rows = cJSON_AddArrayToObject(out, "sources");
+	for(unsigned int i = 0; i <= s->n_upstream_str; i++)
+	{
+		const struct validation_source *src = &sources[i];
+		if(!src->ds && !src->dnskey)
+			continue;
+		cJSON *row = cJSON_CreateObject();
+		const char *addr = i ? s->upstream_str[i - 1] : NULL;
+		if(addr)
+		{
+			// Do not expose paths or parameters from encrypted server URIs.
+			const char *scheme = strstr(addr, "://");
+			if(scheme)
+			{
+				char safe[512];
+				snprintf(safe, sizeof(safe), "%.*s", (int)(scheme + 3 - addr + strcspn(scheme + 3, "/?#")), addr);
+				cJSON_AddStringToObject(row, "upstream", safe);
+			}
+			else
+				cJSON_AddStringToObject(row, "upstream", addr);
+		}
+		else
+			cJSON_AddNullToObject(row, "upstream");
+		cJSON_AddStringToObject(row, "host", i ? src->host : "");
+		cJSON_AddStringToObject(row, "example", src->last_name ? src->last_name : "");
+#define ADD(field) cJSON_AddNumberToObject(row, #field, src->field)
+		ADD(ds);
+		ADD(dnskey);
+		ADD(ds_failed);
+		ADD(dnskey_failed);
+		ADD(names);
+		ADD(last);
+		ADD(missing);
+		ADD(errors);
+		ADD(insecure);
+#undef ADD
+		cJSON_AddItemToArray(rows, row);
+	}
+	free(sources);
+}
+
 // Keep the same population as the interactive client drill-down. Exclusions
 // and privacy masking are applied by the same code as for the Query Log.
 static void measure_lookup(struct qlog_scan *s, const queriesData *q)
@@ -982,6 +1239,8 @@ static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsign
 	const queriesData *query = getQuery(idx, true);
 	if(query == NULL || !query_matches(s, query))
 		return;
+	if(s->scope && !validation_lookup(s, query))
+		return;
 	s->counted++;
 
 	if(s->req->impact != NULL)
@@ -1020,6 +1279,17 @@ static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsign
 static bool scan_reserve(struct qlog_scan *s)
 {
 	// Reserve a whole chunk outside the lock, even if every query is slow.
+	if(s->scope && s->cap_validation - s->n_validation < QLOG_CHUNK)
+	{
+		const size_t cap = s->cap_validation + s->cap_validation / 2 + QLOG_CHUNK;
+		if(cap > SIZE_MAX / sizeof(*s->validation))
+			return false;
+		struct validation_event *events = realloc(s->validation, cap * sizeof(*events));
+		if(!events)
+			return false;
+		s->validation = events;
+		s->cap_validation = cap;
+	}
 	if(s->impact_clients != NULL && s->cap_events - s->n_events < QLOG_CHUNK)
 	{
 		const size_t cap = s->cap_events + s->cap_events / 2 + QLOG_CHUNK;
@@ -1140,6 +1410,14 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 {
 	struct qlog_scan s = { 0 };
 	s.req = req;
+	struct qlog_request unfiltered;
+	if(req->impact && req->impact->validation)
+	{
+		unfiltered = *req;
+		unfiltered.has_domain = unfiltered.has_client_ip = false;
+		s.scope = req;
+		s.req = &unfiltered;
+	}
 	s.hidden_domain = s.hidden_client = -1;
 	s.heap_mode = req->sort != QLOG_SORT_ID;
 	s.k = (uint64_t)req->start + (uint64_t)req->length;
@@ -1272,6 +1550,10 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 			client_bursts(&s);
 		free(s.events);
 	}
+	if(s.scope && !s.oom)
+		validation_results(&s);
+	if(s.validation != NULL)
+		free(s.validation);
 	pthread_mutex_unlock(&qlog_gate);
 	if(s.impact_clients != NULL)
 	{

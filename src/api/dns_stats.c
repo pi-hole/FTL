@@ -225,7 +225,7 @@ int api_stats_dns_impact(struct ftl_conn *api)
 		.impact = &impact, .cursor = INT64_MAX, .length = 1, .filtering = true,
 		.has_from = true, .from = from, .has_until = true, .until = until
 	};
-	bool clients = false;
+	bool clients = false, validation = false;
 	if(qs != NULL)
 	{
 		const int ip = GET_VAR("client_ip", req.client_ip, qs);
@@ -250,6 +250,11 @@ int api_stats_dns_impact(struct ftl_conn *api)
 		   (strcmp(details, "true") != 0 && strcmp(details, "false") != 0)))
 			return send_json_error(api, 400, "bad_request", "Expected a boolean clients parameter", NULL);
 		clients = len == 4;
+		const int val = GET_VAR("validation", details, qs);
+		if(val != -1 && (val < 0 || (size_t)val != strlen(details) ||
+		   (strcmp(details, "true") != 0 && strcmp(details, "false") != 0)))
+			return send_json_error(api, 400, "bad_request", "Expected a boolean validation parameter", NULL);
+		validation = val == 4;
 	}
 	if(clients)
 		impact.clients = cJSON_CreateArray();
@@ -259,6 +264,8 @@ int api_stats_dns_impact(struct ftl_conn *api)
 	double earliest = 0;
 	const bool hidden = config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS_CLIENTS ||
 	                    (req.has_domain && config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS);
+	if(validation && !hidden && config.misc.privacylevel.v.privacy_level < PRIVACY_HIDE_DOMAINS)
+		impact.validation = cJSON_CreateObject();
 	if(!hidden)
 	{
 		get_db_info(false, NULL, &earliest);
@@ -274,6 +281,7 @@ int api_stats_dns_impact(struct ftl_conn *api)
 		if(ret != 0)
 		{
 			cJSON_Delete(impact.clients);
+			cJSON_Delete(impact.validation);
 			return ret;
 		}
 	}
@@ -298,6 +306,8 @@ int api_stats_dns_impact(struct ftl_conn *api)
 	JSON_ADD_NUMBER_TO_OBJECT(json, "cached_slow", impact.cached_slow);
 	if(impact.clients != NULL)
 		JSON_ADD_ITEM_TO_OBJECT(json, "clients", impact.clients);
+	if(impact.validation != NULL)
+		JSON_ADD_ITEM_TO_OBJECT(json, "validation", impact.validation);
 	if(impact.cached)
 		JSON_ADD_NUMBER_TO_OBJECT(json, "cached_p95", impact.cached_p95);
 	else

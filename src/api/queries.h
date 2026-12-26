@@ -56,6 +56,7 @@ struct dns_impact {
 	unsigned int blocked, negative, addresses, cached_slow;
 	double p95, cached_p95, forwarded_p95;
 	cJSON *clients; // Only requested for an interactive investigation
+	cJSON *validation; // Optional DNSSEC evidence
 };
 
 // A /api/queries request after parsing. A string filter with a '*' in it is

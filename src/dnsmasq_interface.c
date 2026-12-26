@@ -1257,6 +1257,7 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	track_query_time(query);
 	query->flags.complete = false;
 	query->flags.upstream_counted = false;
+	query->flags.insecure_ds = false;
 	query->response = querytimestamp;
 	query->flags.response_calculated = false;
 	// Initialize reply type
@@ -3461,7 +3462,9 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 			}
 			else if(strstr(arg, "BOGUS") != NULL)
 			{
-				// BOGUS DS
+				// Only this diagnostic identifies an insecure DS reply.
+				// Neither NODATA nor an indeterminate EDE proves that.
+				query->flags.insecure_ds = strcmp(arg, "BOGUS DS - not secure") == 0;
 				query_set_dnssec(query, DNSSEC_BOGUS);
 			}
 			else

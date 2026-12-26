@@ -983,6 +983,21 @@ class TestStatsUpstreams:
             assert data["p95"] == pytest.approx(times[-1 - len(times) // 20] * 1000)
         else:
             assert data["p95"] is None
+        assert "validation" not in data
+        evidence = _j(api_session.get(url, params={**bounds, "validation": "true"}, timeout=5))
+        assert evidence["records"] == data["records"]
+        v = evidence["validation"]
+        assert not v["related"]
+        assert all("client" not in b for b in v["blocked"])
+        local = {"GRAVITY", "GRAVITY_CNAME", "REGEX", "REGEX_CNAME", "DENYLIST", "DENYLIST_CNAME"}
+        assert sum(b["count"] for b in v["blocked"]) == sum(
+            q["status"] in local and q["type"] in ("DS", "DNSKEY") and q["client"]["ip"] != "::"
+            for q in rows)
+        for code in ("SERVFAIL", "REFUSED", "NXDOMAIN"):
+            assert v[code.lower()] == sum(q["reply"]["type"] == code for q in rows)
+        checks = [q for q in rows if q["type"] in ("DS", "DNSKEY") and q["client"]["ip"] == "::"]
+        assert sum(r["ds"] + r["dnskey"] for r in v["sources"]) == len(checks)
+        assert v["names"] == len({q["domain"] for q in checks if q["dnssec"] == "BOGUS"})
         assert "clients" not in data
         grouped = _j(api_session.get(url, params={**bounds, "clients": "true"}, timeout=5))
         for key in ("count", "cached", "slow", "pending", "failed", "blocked"):
@@ -999,8 +1014,12 @@ class TestStatsUpstreams:
                       "domain": domain}, timeout=5))
         assert filtered["records"] == sum(q["client"]["ip"] == client
                                           and q["domain"] == domain for q in rows)
+        scoped = _j(api_session.get(url, params={**bounds, "domain": domain, "client_ip": client,
+                    "validation": "true"}, timeout=5))
+        assert scoped["records"] == filtered["records"]
+        assert scoped["validation"]["related"]
         for invalid in [{"domain": "*"}, {"domain": "x"*254}, {"client_ip": "not-an-address"},
-                        {"clients": "maybe"}]:
+                        {"clients": "maybe"}, {"validation": "maybe"}]:
             assert api_session.get(url, params=invalid, timeout=5).status_code == 400
         for start in [end, end + 1, end - 86401, "1.5", "bad"]:
             assert api_session.get(url, params={"from": start, "until": end},

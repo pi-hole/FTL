@@ -59,6 +59,7 @@ typedef struct {
 		// query stops being a forwarded one, or by the GC when it expires
 		bool upstream_counted :1;
 		bool has_ede :1;
+		bool insecure_ds :1; // Explicit validator diagnostic, unavailable after import
 	} flags;
 } queriesData;
 

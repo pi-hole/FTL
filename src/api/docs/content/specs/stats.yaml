@@ -25,6 +25,15 @@ components:
             required: false
             description: Exact name as displayed in the Query Log without a trailing dot
             schema: {type: string, maxLength: 253}
+          - name: validation
+            in: query
+            required: false
+            description: |
+              Include response totals and visible DNSSEC validation evidence.
+              With exact filters, check counts include only same-name or parent
+              checks starting within one second after a matching validation
+              failure in the interval. This is a temporal association.
+            schema: {type: boolean, default: false}
           - name: clients
             in: query
             required: false
@@ -416,6 +425,56 @@ components:
         cached_slow: {type: integer, description: Cached replies over 100 milliseconds}
         cached_p95: {type: number, nullable: true, description: Cache 95th percentile in milliseconds}
         forwarded_p95: {type: number, nullable: true, description: Forwarded 95th percentile in milliseconds}
+        validation:
+          type: object
+          description: Optional full-window evidence. Omitted when domain privacy is enabled.
+          properties:
+            related: {type: boolean, description: Only checks related to filtered failures are included}
+            servfail: {type: integer, description: All matching SERVFAIL replies}
+            refused: {type: integer, description: All matching REFUSED replies}
+            nxdomain: {type: integer, description: All matching NXDOMAIN replies}
+            failed: {type: integer, description: Visible validation failures excluding internal DS and DNSKEY checks}
+            cached: {type: integer, description: Such failures with local cache status or Cached Error EDE}
+            names: {type: integer, description: Distinct visible names with failed internal checks}
+            blocked:
+              type: array
+              description: Client DS and DNSKEY lookups blocked by local policy. Example and status refer to the latest block.
+              items:
+                type: object
+                properties:
+                  type: {type: string, enum: [DS, DNSKEY]}
+                  count: {type: integer}
+                  gravity: {type: integer, description: Subset blocked by Gravity}
+                  status: {type: string}
+                  example: {type: string}
+                  last: {type: number}
+                  client: {type: string, description: Only included with clients enabled}
+            reasons:
+              type: array
+              description: Recorded Extended DNS Errors from non-internal validation failures
+              items:
+                type: object
+                properties:
+                  ede: {type: integer}
+                  count: {type: integer}
+            sources:
+              type: array
+              description: Internal DS and DNSKEY checks by recorded upstream including unknown outcomes in totals
+              items:
+                type: object
+                properties:
+                  upstream: {type: string, nullable: true}
+                  host: {type: string}
+                  ds: {type: integer}
+                  dnskey: {type: integer}
+                  ds_failed: {type: integer, description: DS checks explicitly marked BOGUS}
+                  dnskey_failed: {type: integer, description: DNSKEY checks explicitly marked BOGUS}
+                  insecure: {type: integer, description: Explicit insecure DS diagnostics since startup}
+                  missing: {type: integer, description: Checks without a reply after 30 seconds excluding validation failures}
+                  errors: {type: integer, description: SERVFAIL and REFUSED checks excluding validation failures}
+                  names: {type: integer, description: Distinct names with failed validation}
+                  example: {type: string, description: One such name or an empty string}
+                  last: {type: number, description: Time of last failed check in Unix seconds or zero}
         clients:
           type: array
           items:
