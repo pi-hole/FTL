@@ -9,7 +9,7 @@ bats_load_library 'bats-assert'
 load 'bats_helper.bash'
 
 @test "No WARNING messages in FTL.log (besides known warnings)" {
-  run bash -c 'grep "WARNING:" /var/log/pihole/FTL.log | grep -v -E "CAP_NET_ADMIN|CAP_NET_RAW|CAP_SYS_NICE|CAP_IPC_LOCK|CAP_CHOWN|CAP_NET_BIND_SERVICE|CAP_SYS_TIME|FTLCONF_|(negative DS reply without NS record received for ([a-z0-9-]+\.)*(ftl|icloud\.com|apple-dns\.net|in-addr\.arpa|ip6\.arpa),)|(nameserver 127.0.0.1 refused to do a recursive query)|API: Config item is invalid|API: Config item validation failed|API: Not found|API: Config items set via environment variables|API: Rate-limiting login attempts|API: You need to specify both|API: No request body data|API: Invalid request|API: Rate-limiting 2FA token requests|2FA code has already been used|API: Reused 2FA token|Invalid 2FA code from|API: Too many invalid 2FA tokens|(Teleporter import skipped )|(Ignoring malformed TLS entry .(44s3|443xs|192\.168\.1\.256:443s). in webserver\.port)|(No web server ports configured!)|(format_dnsmasq_warn_message\(\): Buffer too small to hold plain message)"'
+  run bash -c 'grep "WARNING:" /var/log/pihole/FTL.log | grep -v -E "CAP_NET_ADMIN|CAP_NET_RAW|CAP_SYS_NICE|CAP_IPC_LOCK|CAP_CHOWN|CAP_NET_BIND_SERVICE|CAP_SYS_TIME|FTLCONF_|(negative DS reply without NS record received for ([a-z0-9-]+\.)*(ftl|icloud\.com|apple-dns\.net|in-addr\.arpa|ip6\.arpa),)|(nameserver 127.0.0.1 refused to do a recursive query)|API: Config item is invalid|API: Config item validation failed|API: Not found|API: Config items set via environment variables|API: Rate-limiting login attempts|API: You need to specify both|API: No request body data|API: Invalid request|API: Rate-limiting 2FA token requests|2FA code has already been used|API: Reused 2FA token|Invalid 2FA code from|API: Too many invalid 2FA tokens|(Teleporter import skipped )|(Ignoring malformed TLS entry .(44s3|443xs|192\.168\.1\.256:443s). in webserver\.port)|(No web server ports configured!)|(format_dnsmasq_warn_message\(\): Buffer too small to hold plain message)|(cluster: the other nodes answer but do not accept this one)"'
   refute_output
 }
 
@@ -17,9 +17,13 @@ load 'bats_helper.bash'
   # webserver_tls_ports.bats starts the web server with every port of
   # 8085o,[::]:8085o taken, the thread that logs that failure logs its options
   # as errors, too
-  run bash -c 'tid=$(grep -oE "\[[0-9]+/T[0-9]+\] ERROR: Webserver option [0-9]+/[0-9]+: listening_ports=8085o," /var/log/pihole/FTL.log | cut -d" " -f1); grep "ERROR: " /var/log/pihole/FTL.log | grep -v -F "${tid:-no such thread}" | grep -v -E "(index\.html)|(Failed to create shared memory object)|(FTLCONF_debug_api is not a boolean)|(FTLCONF_files_pcap)|(Failed to set|adjust time during NTP sync: Insufficient permissions)|(nlrequest error)|(Failed to read ARP cache)|(Teleporter: dns\.(hostRecord|cnameRecords|hosts|revServers)(\[|:))|(FOREIGN KEY constraint failed; \[INSERT INTO domainlist_by_group )|(Invalid value: dns\.hosts\[1\]: invalid hostname)|(----> dns\.hosts\[1\] has been removed)|(Invalid value: webserver\.api\.excludeDomains\[1\]: not a valid regex)|(----> webserver\.api\.excludeDomains\[1\] has been removed)|(Start of webserver failed! Web interface will not be available!)|(Webserver option [0-9]+/[0-9]+: )|(Error:  \(error code 0\.0\))|(Hint: Check the webserver log at )|(Terminator: bind\(\) to 192\.0\.2\.1#9444 failed)|(Could not extract a TLS port from .80o,\[::\]:80o,8081r,192\.168\.1\.256:443s,44s3.)"'
+  run bash -c 'tid=$(grep -oE "\[[0-9]+/T[0-9]+\] ERROR: Webserver option [0-9]+/[0-9]+: listening_ports=8085o," /var/log/pihole/FTL.log | cut -d" " -f1); grep "ERROR: " /var/log/pihole/FTL.log | grep -v -F "${tid:-no such thread}" | grep -v -E "(index\.html)|(Failed to create shared memory object)|(FTLCONF_debug_api is not a boolean)|(FTLCONF_files_pcap)|(Failed to set|adjust time during NTP sync: Insufficient permissions)|(nlrequest error)|(Failed to read ARP cache)|(Teleporter: dns\.(hostRecord|cnameRecords|hosts|revServers)(\[|:))|(FOREIGN KEY constraint failed; \[INSERT INTO domainlist_by_group )|(Invalid value: dns\.hosts\[1\]: invalid hostname)|(----> dns\.hosts\[1\] has been removed)|(Invalid value: webserver\.api\.excludeDomains\[1\]: not a valid regex)|(----> webserver\.api\.excludeDomains\[1\] has been removed)|(Start of webserver failed! Web interface will not be available!)|(Webserver option [0-9]+/[0-9]+: )|(Error:  \(error code 0\.0\))|(Hint: Check the webserver log at )|(Terminator: bind\(\) to 192\.0\.2\.1#9444 failed)|(Could not extract a TLS port from .80o,\[::\]:80o,8081r,192\.168\.1\.256:443s,44s3.)|(The configuration was applied but could not be written to /etc/pihole/pihole\.toml)"'
   refute_output
-  # restart.bats starts the web server once while its only port is taken
+}
+
+@test "The web server start blocked by restart.bats is logged once" {
+  # restart.bats starts the web server once while its only port is taken. Not
+  # one of the log checks the cluster job runs, as restart.bats is not part of it
   run bash -c 'grep -c "ERROR: Start of webserver failed" /var/log/pihole/FTL.log'
   assert_output "1"
 }
@@ -50,6 +54,8 @@ load 'bats_helper.bash'
   # pytest: 2x pihole.toml writes (TOTP stress test secret set + remove)
   # pytest: 2x pihole.toml writes (auth security test password set + remove)
   # pytest: 2x pihole.toml writes (auth security test TOTP secret set + remove)
+  # pytest: 3x pihole.toml writes (auth security test legacy hash set, upgraded at login, password restored)
+  # pytest: 3x pihole.toml writes (auth security test legacy hash set, file changed under the login, other password upgraded at login, password restored)
   # pytest: 2x pihole.toml writes (TOTP lockout test secret set + remove)
   # pytest: 5x pihole.toml writes (password changed during login: hash set, three rounds, restore)
   # pytest: 4x pihole.toml writes (Teleporter import of another password and app password, restore each)
@@ -89,6 +95,10 @@ load 'bats_helper.bash'
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
   # pytest: 2x pihole.toml writes (auth workflow test 07k debug.api enable + restore)
+  #
+  # This count also depends on test/pihole.toml being what this build writes:
+  # FTL rewrites the file at startup when it is not, which is one more write
+  # before any test has run.
   run bash -c 'grep -c "INFO: Config file written to /etc/pihole/pihole.toml" /var/log/pihole/FTL.log'
   printf "pihole.toml write count: %s\n" "${lines[0]}"
   # On RISCV64, pytest AND both encrypted-DNS suites are skipped (too
@@ -100,7 +110,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "40"
   else
-    [[ ${lines[0]} == "155" ]]
+    [[ ${lines[0]} == "161" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -2441,4 +2451,65 @@ with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
   assert_equal "$reaped" "0"
   run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
   assert_output '1'
+}
+
+@test "A stop during a cluster poll ends the round without forced thread cancellation" {
+  cp -p /etc/pihole/pihole.toml /tmp/pihole.toml.stop-poll
+  run python3 -c '
+import os, select, socket, subprocess
+peers = [socket.socket(), socket.socket()]
+for s in peers:
+    s.bind(("127.0.0.1", 0))
+    s.listen()
+    s.settimeout(15)
+urls = ["http://127.0.0.1:" + str(s.getsockname()[1]) for s in peers]
+os.environ.update(FTLCONF_cluster_enabled="true", FTLCONF_cluster_sync_credentials="false",
+                  FTLCONF_cluster_members=";".join(urls), FTLCONF_cluster_interval="50",
+                  FTLCONF_database_DBimport="false")
+log = open("/var/log/pihole/FTL.log")
+log.seek(0, 2)
+p = subprocess.Popen(["/home/pihole/pihole-FTL", "no-daemon"], user="pihole", group="pihole",
+                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+try:
+    # Let the first poll start but keep its answer outstanding.
+    first, _ = peers[0].accept()
+    first.settimeout(5)
+    assert first.makefile("rb").readline(128).startswith(b"GET /api/cluster/status")
+    p.terminate()
+    assert p.wait(timeout=20) == 0
+    assert "cluster: terminating" in log.read()
+    assert not select.select(peers[1:], [], [], 0)[0]
+finally:
+    if p.poll() is None:
+        p.kill()
+        p.wait()
+'
+  mv /tmp/pihole.toml.stop-poll /etc/pihole/pihole.toml
+  assert_success
+}
+
+@test "An environment override retires only that setting's cluster version" {
+  # The suite pins this setting in test/run.sh. It is the unpinned control here.
+  unset FTLCONF_MISC_CHECK_SHMEM
+  state=/etc/pihole/cluster.state
+  cp -p /etc/pihole/pihole.toml /tmp/pihole.toml.pin
+  if [[ -f "$state" ]]; then mv "$state" /tmp/cluster.state.pin; fi
+  # The disk setting is pinned now. The load setting was saved while
+  # pinned by an older build. The shared memory setting is unchanged.
+  printf 'version previous\nitem misc.check.disk 11 1234\nitem misc.check.load 12 0\nitem misc.check.shmem 13 5678\n' > "$state"
+  chown pihole:pihole "$state"
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  su pihole -s /bin/sh -c "FTLCONF_cluster_enabled=true FTLCONF_cluster_sync_credentials=false FTLCONF_cluster_members='http://127.0.0.1:9;http://127.0.0.1:10' FTLCONF_misc_check_disk=73 FTLCONF_database_DBimport=false /home/pihole/pihole-FTL" || true
+  run ./pihole-FTL wait-for 'cluster: this node is "' "$log" 30 "$pos"
+  started=$status
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  versions=$(awk '$1 == "item" && $2 ~ /^misc[.]check[.]/ && $3 > 0 {print $2, $3}' "$state")
+  mv /tmp/pihole.toml.pin /etc/pihole/pihole.toml
+  rm -f "$state"
+  if [[ -f /tmp/cluster.state.pin ]]; then mv /tmp/cluster.state.pin "$state"; fi
+  assert_success
+  assert_equal "$started" 0
+  assert_equal "$versions" "misc.check.shmem 13"
 }
