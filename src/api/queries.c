@@ -643,13 +643,22 @@ bool qlog_client_excluded(const struct qlog_request *req, const char *client_ip,
 	return false;
 }
 
+// Attach value to object, or free it if that fails, as nothing else owns it
+static bool add_or_free(cJSON *object, const char *key, cJSON *value)
+{
+	if(cJSON_AddItemToObject(object, key, value))
+		return true;
+	cJSON_Delete(value);
+	return false;
+}
+
 // Add the JSON object of one query to the queries array. Returns 0, or the
 // status of the error reply sent when memory runs out
 int add_query_item(struct ftl_conn *api, cJSON *queries, const struct qlog_row *row)
 {
 	cJSON *item = JSON_NEW_OBJECT();
 	if(item == NULL)
-		return send_http_internal_error(api);
+		goto oom;
 
 	// Unmapped query types are stored as 100 + the DNS type
 	queriesData query = { 0 };
@@ -676,7 +685,7 @@ int add_query_item(struct ftl_conn *api, cJSON *queries, const struct qlog_row *
 	// cannot fill them, as they would delete only the nested object
 	cJSON *reply = cJSON_AddObjectToObject(item, "reply");
 	if(reply == NULL ||
-	   !cJSON_AddItemToObject(reply, "type", cJSON_CreateStringReference(get_query_reply_str(row->reply))) ||
+	   !add_or_free(reply, "type", cJSON_CreateStringReference(get_query_reply_str(row->reply))) ||
 	   cJSON_AddNumberToObject(reply, "time", row->reply_time) == NULL)
 		goto oom;
 
@@ -697,8 +706,8 @@ int add_query_item(struct ftl_conn *api, cJSON *queries, const struct qlog_row *
 	cJSON *ede = cJSON_AddObjectToObject(item, "ede");
 	if(ede == NULL ||
 	   cJSON_AddNumberToObject(ede, "code", row->ede) == NULL ||
-	   !cJSON_AddItemToObject(ede, "text", row->ede > 0 ? cJSON_CreateStringReference(edestr(row->ede)) :
-	                                                      cJSON_CreateNull()))
+	   !add_or_free(ede, "text", row->ede > 0 ? cJSON_CreateStringReference(edestr(row->ede)) :
+	                                            cJSON_CreateNull()))
 		goto oom;
 
 	// Add CNAME information if it exists
@@ -710,7 +719,10 @@ int add_query_item(struct ftl_conn *api, cJSON *queries, const struct qlog_row *
 oom:
 	log_err("add_query_item(): Failed to allocate JSON object");
 	cJSON_Delete(item);
-	return send_http_internal_error(api);
+	// The reply writer returns 0 once the error is sent, which the row
+	// loops would take as success
+	send_http_internal_error(api);
+	return 500;
 }
 
 // Use identical filters and bindings for the page and its count.
@@ -1230,7 +1242,10 @@ int api_queries(struct ftl_conn *api)
 	cJSON *queries = NULL;
 	int ret = parse_queries_request(api, &req, largest_db_index);
 	if(ret == 0 && (queries = JSON_NEW_ARRAY()) == NULL)
-		ret = send_http_internal_error(api);
+	{
+		send_http_internal_error(api);
+		ret = 500;
+	}
 	if(ret == 0 && from_shm)
 		ret = queries_from_shm(api, &req, queries, &records);
 	else if(ret == 0)
