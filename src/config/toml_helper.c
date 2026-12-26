@@ -421,6 +421,9 @@ void writeTOMLvalue(FILE * fp, const int indent, const enum conf_type t, union c
 		case CONF_ENUM_TEMP_UNIT:
 			printTOMLstring(fp, get_temp_unit_str(v->temp_unit), toml);
 			break;
+		case CONF_ENUM_TLS_VERSION:
+			printTOMLstring(fp, get_tls_version_str(v->tls_version), toml);
+			break;
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 			printTOMLstring(fp, get_edns_mode_str(v->edns_mode), toml);
 			break;
@@ -725,6 +728,21 @@ void readTOMLvalue(struct conf_item *conf_item, const char* key, toml_datum_t to
 				const int temp_unit = get_temp_unit_val(val.u.s);
 				if(temp_unit != -1)
 					conf_item->v.temp_unit = temp_unit;
+				else
+					log_warn("Config setting %s is invalid, allowed options are: %s", conf_item->k, conf_item->h);
+			}
+			else
+				log_absent_or_wrong_type(val, conf_item, "string");
+			break;
+		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			toml_datum_t val = toml_table_find(toml, key);
+			if(val.type == TOML_STRING)
+			{
+				const int tls_version = get_tls_version_val(val.u.s);
+				if(tls_version != -1)
+					conf_item->v.tls_version = tls_version;
 				else
 					log_warn("Config setting %s is invalid, allowed options are: %s", conf_item->k, conf_item->h);
 			}
