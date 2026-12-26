@@ -2031,6 +2031,10 @@ except socket.timeout:
   sed -i 's|"2.2.2.2 äste.com steä.com"|"2.2.2.2 äste!.com steä.com"|' /etc/pihole/pihole.toml
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
+  # The removed record restarts the resolver (dns.hostsLocal), wait for it so
+  # the restore below cannot race the restart
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
 
   run bash -c "tail -c +$((logsize_before + 1)) /var/log/pihole/FTL.log | grep -c -F -e 'Invalid value: dns.hosts[1]: invalid hostname (\"äste!.com\")' -e '----> dns.hosts[1] has been removed'"
   assert_output "2"
@@ -2044,6 +2048,8 @@ except socket.timeout:
   run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de", "2.2.2.2 äste.com steä.com" ]'
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
   assert_success
 }
 
