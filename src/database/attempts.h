@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "database/sqlite3.h"
+#include "webserver/cJSON/cJSON.h"
 
 enum attempt_kind { ATT_CLIENT, ATT_REFRESH, ATT_VALIDATION, ATT_STREAM };
 uint64_t attempt_sent(uint16_t wire, sqlite3_int64 query, int upstream, enum attempt_kind kind,
@@ -15,5 +16,6 @@ void attempt_selected(uint64_t ticket, int upstream);
 uint64_t attempt_proxy_start(uint16_t wire, const char *address, int port, uint16_t source);
 uint64_t attempt_stream(int index, const char *address, int port);
 void attempt_proxy_finish(uint64_t ticket, int code, bool truncated, bool timeout);
+cJSON *attempt_snapshot(void);
 bool save_attempts(sqlite3 *db, bool final);
 #endif

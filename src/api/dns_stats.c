@@ -13,6 +13,7 @@
 #include "api/queries.h"
 #include "database/query-table.h"
 #include "database/dns-insights.h"
+#include "database/attempts.h"
 #include "gc.h"
 #include "webserver/json_macros.h"
 #include "datastructure.h"
@@ -264,6 +265,7 @@ int api_stats_dns(struct ftl_conn *api)
 		cJSON_AddNumberToObject(row, "port", port);
 		cJSON_AddItemToArray(servers, row);
 	}
+	cJSON_AddItemToObject(json, "attempts", attempt_snapshot());
 	cJSON_AddItemToObject(json, "links", local_links());
 	cJSON_AddItemToObject(json, "encryption", encrypted_stats());
 	cJSON_AddItemToObject(json, "insights", dns_insights_history(now / 3600));

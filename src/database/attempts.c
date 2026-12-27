@@ -23,7 +23,7 @@ struct attempt {
 	unsigned int number;
 	enum attempt_kind kind;
 	uint16_t source;
-	bool parallel, selected, truncated, failed, ended, timeout, claimed;
+	bool parallel, selected, truncated, failed, ended, timeout, claimed, more;
 };
 
 struct destination {
@@ -130,7 +130,7 @@ uint64_t attempt_sent(const uint16_t wire, const sqlite3_int64 query, const int 
 	if(prev == a || (prev && (prev->query != query || prev->ended)))
 		prev = NULL;
 	if(prev)
-		prev->parallel = true;
+		prev->parallel = prev->more = true;
 	if(a->ticket > saved)
 		dropped++;
 	*a = (struct attempt){
@@ -366,4 +366,117 @@ bool save_attempts(sqlite3 *db, const bool final)
 	saved = enabled && pos < end ? pos : end;
 	pthread_mutex_unlock(&guard);
 	return true;
+}
+
+struct totals {
+	unsigned int sent, replies, selected, parallel, pending, unobserved, failed, timeouts;
+	unsigned int compared, earlier, different, peer_failed;
+	uint64_t total, max;
+};
+
+// Only compare two distinct destinations in one forwarding round. An
+// encrypted peer can report a result even after dnsmasq chose an answer.
+static void compare_pair(const struct attempt *a, const struct attempt *b, struct totals *rows)
+{
+	if(!b || a->kind != ATT_CLIENT || b->kind != ATT_CLIENT || a->upstream == b->upstream ||
+	   a->selected == b->selected || a->truncated || b->truncated || a->ended)
+		return;
+	const struct attempt *chosen = a->selected ? a : b;
+	const struct attempt *other = a->selected ? b : a;
+	struct totals *t = &rows[chosen->upstream];
+	if(other->code >= 0 && chosen->code != other->code)
+		t->different++;
+	else if(chosen->code == 0 || chosen->code == 3)
+	{
+		if(other->failed)
+			t->peer_failed++;
+		else if(other->code == chosen->code)
+		{
+			t->compared++;
+			t->earlier += chosen->start + chosen->duration + 100000 < other->start + other->duration;
+		}
+	}
+}
+
+// Work is bounded independently of Query Log size. Release the lock
+// between batches. No allocation, JSON or database calls under the lock.
+cJSON *attempt_snapshot(void)
+{
+	cJSON *out = cJSON_CreateObject();
+	cJSON *servers = cJSON_AddArrayToObject(out, "servers");
+	struct totals totals[ArraySize(destinations)] = { 0 };
+	const uint64_t now = monotonic_us();
+	pthread_mutex_lock(&guard);
+	const uint64_t end = issued, lost = dropped;
+	pthread_mutex_unlock(&guard);
+	const uint64_t first = end > ATTEMPT_CAPACITY ? end - ATTEMPT_CAPACITY : 0;
+	bool partial = first || lost;
+	for(uint64_t pos = first; pos < end; )
+	{
+		pthread_mutex_lock(&guard);
+		const uint64_t stop = pos + 64 < end ? pos + 64 : end;
+		while(pos < stop)
+		{
+			const struct attempt *a = find(++pos);
+			if(!a)
+			{
+				partial = true;
+				continue;
+			}
+			struct totals *t = &totals[a->upstream];
+			t->sent++;
+			t->parallel += a->parallel;
+			t->selected += a->selected;
+			if(a->failed)
+			{
+				t->failed++;
+				t->timeouts += a->timeout;
+			}
+			else if(a->code >= 0)
+			{
+				t->replies++;
+				t->total += a->duration;
+				if(a->duration > t->max)
+					t->max = a->duration;
+			}
+			else if(a->start + SETTLE_US > now)
+				t->pending++;
+			else
+				t->unobserved++;
+			if(a->number == 2 && !a->more && a->previous > first)
+				compare_pair(a, find(a->previous), totals);
+		}
+		pthread_mutex_unlock(&guard);
+	}
+	cJSON_AddNumberToObject(out, "capacity", ATTEMPT_CAPACITY);
+	cJSON_AddNumberToObject(out, "dropped", lost);
+	cJSON_AddBoolToObject(out, "partial", partial);
+	for(unsigned int i = 0; i < ArraySize(destinations); i++)
+	{
+		const struct totals *t = &totals[i];
+		if(!t->sent)
+			continue;
+		cJSON *row = cJSON_CreateObject();
+		cJSON_AddItemToArray(servers, row);
+		cJSON_AddStringToObject(row, "endpoint", destinations[i].endpoint);
+		cJSON_AddNumberToObject(row, "port", destinations[i].real_port);
+		cJSON_AddBoolToObject(row, "tcp", i >= MAX_RESOLVERS);
+#define FIELD(name) cJSON_AddNumberToObject(row, #name, t->name)
+		FIELD(sent);
+		FIELD(replies);
+		FIELD(selected);
+		FIELD(parallel);
+		FIELD(pending);
+		FIELD(unobserved);
+		FIELD(failed);
+		FIELD(timeouts);
+		FIELD(compared);
+		FIELD(earlier);
+		FIELD(different);
+		FIELD(peer_failed);
+#undef FIELD
+		cJSON_AddNumberToObject(row, "total_ms", t->total / 1000.0);
+		cJSON_AddNumberToObject(row, "max_ms", t->max / 1000.0);
+	}
+	return out;
 }

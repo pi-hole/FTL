@@ -1044,6 +1044,14 @@ class TestStatsUpstreams:
     def test_dns_statistics(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/dns", timeout=5))
         assert data["uptime"] > 0
+        attempts = data["attempts"]
+        assert attempts["capacity"] > 0 and attempts["dropped"] >= 0
+        assert sum(r["sent"] for r in attempts["servers"]) <= attempts["capacity"]
+        for r in attempts["servers"]:
+            assert r["sent"] == r["replies"] + r["pending"] + r["unobserved"] + r["failed"]
+            assert r["earlier"] <= r["compared"] <= r["selected"] <= r["replies"]
+            assert r["timeouts"] <= r["failed"]
+            assert r["max_ms"] <= r["total_ms"]
         assert 0 <= data["recent"]["optimized"] <= data["recent"]["cached"]
         assert data["recent"]["forwarded"] > 0
         history = data["insights"]
