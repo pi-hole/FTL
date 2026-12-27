@@ -970,7 +970,7 @@ static struct tls_conn *borrow(struct tls_pool *p, uint64_t deadline, bool *reus
 			pthread_mutex_lock(&p->lock);
 			if(!ok)
 			{
-				p->stats.setup_failed++;
+				record_setup_failure(&p->stats);
 				// Never became a session; drop the slot without reuse stats.
 				free(c);
 				p->slots[free_slot] = NULL;

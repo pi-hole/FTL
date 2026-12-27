@@ -673,6 +673,16 @@ components:
               failed: {type: integer, description: Failed exchanges after internal retries}
               timeouts: {type: integer, description: Failed exchanges that exhausted the time budget}
               setup_failed: {type: integer, description: Failed connection attempts including handshake failures}
+              failure_seconds:
+                type: array
+                maxItems: 32
+                description: Last 32 distinct seconds with failures in this pool since startup. Attempts and failed exchanges can overlap.
+                items:
+                  type: object
+                  properties:
+                    at: {type: integer, description: Unix second}
+                    setup: {type: integer, description: Failed connection attempts}
+                    exchanges: {type: integer, description: Failed exchanges after retries}
               setup_ms: {type: integer, description: Total setup time through verified handshake on successful opens}
               sessions_closed: {type: integer}
               queries_per_session_sum: {type: integer, description: Successful exchanges on closed connections}

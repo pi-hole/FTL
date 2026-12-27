@@ -53,13 +53,42 @@ struct dotdoh_stats {
 	unsigned long long conns_reaped_idle;          // closed as (likely) idle-dead
 	unsigned long long conns_dead_on_reuse;        // reuse hit a dead connection
 	struct exchange_hour history[24];
+	// Sparse samples for comparison with Query Log times, local to this run.
+	struct exchange_failure {
+		time_t at;
+		unsigned int setup, exchanges;
+	} failures[32];
+	unsigned int latest;
 };
+
+// Called under the same pool lock as the totals. Track attempts separately
+// from completed failures: a retry can succeed within the same exchange.
+static inline struct exchange_failure *failure_second(struct dotdoh_stats *stats, const time_t now)
+{
+	struct exchange_failure *event = &stats->failures[stats->latest];
+	if(event->at != now)
+	{
+		stats->latest = (stats->latest + 1) % (sizeof(stats->failures) / sizeof(*stats->failures));
+		event = &stats->failures[stats->latest];
+		*event = (struct exchange_failure){ .at = now };
+	}
+	return event;
+}
+
+static inline void record_setup_failure(struct dotdoh_stats *stats)
+{
+	stats->setup_failed++;
+	failure_second(stats, time(NULL))->setup++;
+}
 
 // Called with the pool locked, once per exchange, after any internal retries.
 static inline void record_exchange(struct dotdoh_stats *stats, const bool success,
                                    const bool reused, const bool timeout)
 {
-	const uint64_t hour = (uint64_t)time(NULL) / 3600;
+	const time_t now = time(NULL);
+	if(!success)
+		failure_second(stats, now)->exchanges++;
+	const uint64_t hour = (uint64_t)now / 3600;
 	struct exchange_hour *h = &stats->history[hour % (sizeof(stats->history) / sizeof(*stats->history))];
 	if(h->hour != hour)
 		*h = (struct exchange_hour){ .hour = hour };

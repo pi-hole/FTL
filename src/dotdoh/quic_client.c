@@ -584,7 +584,7 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 			p->stats.queries_per_session_max = 1;
 	}
 	else
-		p->stats.setup_failed++;
+		record_setup_failure(&p->stats);
 	record_exchange(&p->stats, rv >= 0, false, rv < 0 && quic_now_ms() >= deadline);
 	pthread_mutex_unlock(&p->lock);
 
@@ -593,7 +593,7 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 
 setup_failed:
 	pthread_mutex_lock(&p->lock);
-	p->stats.setup_failed++;
+	record_setup_failure(&p->stats);
 	record_exchange(&p->stats, false, false, quic_now_ms() >= deadline);
 	pthread_mutex_unlock(&p->lock);
 	return -1;

@@ -118,6 +118,18 @@ static cJSON *encrypted_stats(void)
 		ADD(conns_reaped_idle);
 		ADD(conns_dead_on_reuse);
 #undef ADD
+		cJSON *events = cJSON_AddArrayToObject(row, "failure_seconds");
+		for(size_t j = 0; j < ArraySize(s.failures); j++)
+		{
+			const struct exchange_failure *event = &s.failures[j];
+			if(!event->at)
+				continue;
+			cJSON *item = cJSON_CreateObject();
+			cJSON_AddNumberToObject(item, "at", event->at);
+			cJSON_AddNumberToObject(item, "setup", event->setup);
+			cJSON_AddNumberToObject(item, "exchanges", event->exchanges);
+			cJSON_AddItemToArray(events, item);
+		}
 		cJSON_AddItemToArray(array, row);
 	}
 	return array;
