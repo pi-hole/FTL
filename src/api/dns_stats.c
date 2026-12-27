@@ -230,7 +230,7 @@ int api_stats_dns_impact(struct ftl_conn *api)
 		.impact = &impact, .cursor = INT64_MAX, .length = 1, .filtering = true,
 		.has_from = true, .from = from, .has_until = true, .until = until
 	};
-	bool clients = false, validation = false;
+	bool clients = false, validation = false, incidents = false;
 	if(qs != NULL)
 	{
 		const int ip = GET_VAR("client_ip", req.client_ip, qs);
@@ -260,6 +260,11 @@ int api_stats_dns_impact(struct ftl_conn *api)
 		   (strcmp(details, "true") != 0 && strcmp(details, "false") != 0)))
 			return send_json_error(api, 400, "bad_request", "Expected a boolean validation parameter", NULL);
 		validation = val == 4;
+		const int inc = GET_VAR("incidents", details, qs);
+		if(inc != -1 && (inc < 0 || (size_t)inc != strlen(details) ||
+		   (strcmp(details, "true") != 0 && strcmp(details, "false") != 0)))
+			return send_json_error(api, 400, "bad_request", "Expected a boolean incidents parameter", NULL);
+		incidents = inc == 4;
 	}
 	if(clients)
 		impact.clients = cJSON_CreateArray();
@@ -269,6 +274,8 @@ int api_stats_dns_impact(struct ftl_conn *api)
 	double earliest = 0;
 	const bool hidden = config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS_CLIENTS ||
 	                    (req.has_domain && config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS);
+	if(incidents && config.misc.privacylevel.v.privacy_level < PRIVACY_HIDE_DOMAINS)
+		impact.incidents = cJSON_CreateArray();
 	if(validation && !hidden && config.misc.privacylevel.v.privacy_level < PRIVACY_HIDE_DOMAINS)
 		impact.validation = cJSON_CreateObject();
 	if(!hidden)
@@ -287,6 +294,7 @@ int api_stats_dns_impact(struct ftl_conn *api)
 		{
 			cJSON_Delete(impact.clients);
 			cJSON_Delete(impact.validation);
+			cJSON_Delete(impact.incidents);
 			return ret;
 		}
 	}
@@ -311,6 +319,8 @@ int api_stats_dns_impact(struct ftl_conn *api)
 	JSON_ADD_NUMBER_TO_OBJECT(json, "cached_slow", impact.cached_slow);
 	if(impact.clients != NULL)
 		JSON_ADD_ITEM_TO_OBJECT(json, "clients", impact.clients);
+	if(impact.incidents != NULL)
+		JSON_ADD_ITEM_TO_OBJECT(json, "incidents", impact.incidents);
 	if(impact.validation != NULL)
 		JSON_ADD_ITEM_TO_OBJECT(json, "validation", impact.validation);
 	if(impact.cached)

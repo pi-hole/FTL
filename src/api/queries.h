@@ -57,6 +57,7 @@ struct dns_impact {
 	double p95, cached_p95, forwarded_p95;
 	cJSON *clients; // Only requested for an interactive investigation
 	cJSON *validation; // Optional DNSSEC evidence
+	cJSON *incidents; // Overlapping forwarded lookups, no client or domain names
 };
 
 // A /api/queries request after parsing. A string filter with a '*' in it is

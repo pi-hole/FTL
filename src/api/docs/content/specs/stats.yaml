@@ -25,6 +25,11 @@ components:
             required: false
             description: Exact name as displayed in the Query Log without a trailing dot
             schema: {type: string, maxLength: 253}
+          - name: incidents
+            in: query
+            required: false
+            description: Include up to 32 recent intervals of at least four seconds with overlapping forwarded waits of one second or more for one resolver.
+            schema: {type: boolean, default: false}
           - name: validation
             in: query
             required: false
@@ -429,6 +434,20 @@ components:
         cached_slow: {type: integer, description: Cached replies over 100 milliseconds}
         cached_p95: {type: number, nullable: true, description: Cache 95th percentile in milliseconds}
         forwarded_p95: {type: number, nullable: true, description: Forwarded 95th percentile in milliseconds}
+        incidents:
+          type: array
+          description: Newest first. Based on completed address and HTTPS lookups starting in the window. Omitted under domain privacy. Concurrent successful queries are possible.
+          maxItems: 32
+          items:
+            type: object
+            properties:
+              upstream: {type: string, description: Resolver without encrypted URL path or parameters}
+              start: {type: number, description: First lookup in Unix seconds}
+              end: {type: number, description: Last completion in Unix seconds}
+              longest: {type: number, description: Longest single lookup in seconds}
+              count: {type: integer}
+              names: {type: integer, description: Distinct DNS names}
+              recovered: {type: boolean, description: A later non-error lookup on this resolver took at most 100 ms}
         validation:
           type: object
           description: Optional full-window evidence. Omitted when domain privacy is enabled.

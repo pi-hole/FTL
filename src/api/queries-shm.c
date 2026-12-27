@@ -119,8 +119,8 @@ struct impact_client {
 };
 
 struct slow_lookup {
-	unsigned int client, domain;
-	double time;
+	unsigned int client, domain, source;
+	double time, duration;
 };
 
 struct validation_event {
@@ -148,6 +148,7 @@ struct qlog_scan {
 	unsigned int capacity;
 	struct impact_client *impact_clients;
 	struct slow_lookup *events;
+	double *last_fast;
 	size_t n_events, cap_events;
 	const struct qlog_request *req;
 	bool heap_mode;  // keep the first rows in a heap instead of reading in order
@@ -954,6 +955,25 @@ struct validation_source {
 	double last;
 };
 
+static void add_resolver(cJSON *row, const char *addr)
+{
+	if(addr)
+	{
+		// Do not expose paths or parameters from encrypted server URIs.
+		const char *scheme = strstr(addr, "://");
+		if(scheme)
+		{
+			char safe[512];
+			snprintf(safe, sizeof(safe), "%.*s", (int)(scheme + 3 - addr + strcspn(scheme + 3, "/?#")), addr);
+			cJSON_AddStringToObject(row, "upstream", safe);
+		}
+		else
+			cJSON_AddStringToObject(row, "upstream", addr);
+	}
+	else
+		cJSON_AddNullToObject(row, "upstream");
+}
+
 static void validation_results(struct qlog_scan *s)
 {
 	struct validation_source *sources = calloc((size_t)s->n_upstream_str + 1, sizeof(*sources));
@@ -1049,21 +1069,7 @@ static void validation_results(struct qlog_scan *s)
 			continue;
 		cJSON *row = cJSON_CreateObject();
 		const char *addr = i ? s->upstream_str[i - 1] : NULL;
-		if(addr)
-		{
-			// Do not expose paths or parameters from encrypted server URIs.
-			const char *scheme = strstr(addr, "://");
-			if(scheme)
-			{
-				char safe[512];
-				snprintf(safe, sizeof(safe), "%.*s", (int)(scheme + 3 - addr + strcspn(scheme + 3, "/?#")), addr);
-				cJSON_AddStringToObject(row, "upstream", safe);
-			}
-			else
-				cJSON_AddStringToObject(row, "upstream", addr);
-		}
-		else
-			cJSON_AddNullToObject(row, "upstream");
+		add_resolver(row, addr);
 		cJSON_AddStringToObject(row, "host", i ? src->host : "");
 		cJSON_AddStringToObject(row, "example", src->last_name ? src->last_name : "");
 #define ADD(field) cJSON_AddNumberToObject(row, #field, src->field)
@@ -1152,9 +1158,23 @@ static void measure_lookup(struct qlog_scan *s, const queriesData *q)
 		client->count++;
 		client->slow += slow;
 		client->cached += cached;
-		if(slow && q->privacylevel < PRIVACY_HIDE_DOMAINS && q->domainID < s->domains.n)
-			s->events[s->n_events++] = (struct slow_lookup){ q->clientID, q->domainID, q->timestamp };
 	}
+
+	if(q->privacylevel >= PRIVACY_HIDE_DOMAINS || q->domainID >= s->domains.n)
+		return;
+	unsigned int source = 0;
+	if(s->last_fast && !cached && q->upstreamID >= 0 && (unsigned int)q->upstreamID < s->n_upstream_str)
+	{
+		if(!slow && !failed && q->timestamp > s->last_fast[q->upstreamID])
+			s->last_fast[q->upstreamID] = q->timestamp;
+		if(q->response >= 1 && query_upstream(s, q))
+			source = (unsigned int)q->upstreamID + 1;
+	}
+	if((client && slow) || (source && !s->impact_clients))
+		s->events[s->n_events++] = (struct slow_lookup){
+			.client = q->clientID, .domain = q->domainID, .source = source,
+			.time = q->timestamp, .duration = q->response
+		};
 }
 
 static int event_order(const void *a, const void *b)
@@ -1196,6 +1216,89 @@ static void client_bursts(struct qlog_scan *s)
 			c->start = s->events[first].time;
 		}
 	}
+	free(seen);
+}
+
+static int incident_order(const void *a, const void *b)
+{
+	const struct slow_lookup *x = a, *y = b;
+	if(x->source != y->source)
+		return x->source > y->source ? 1 : -1;
+	return (x->time > y->time) - (x->time < y->time);
+}
+
+// Merge only intersecting waits for the same resolver. Their union measures
+// time spent waiting, not downtime: other connections can still succeed.
+static void incident_results(struct qlog_scan *s)
+{
+	if(!s->n_events)
+		return;
+	unsigned int *seen = calloc(s->domains.n, sizeof(*seen));
+	if(!seen)
+	{
+		s->oom = true;
+		return;
+	}
+	qsort(s->events, s->n_events, sizeof(*s->events), incident_order);
+	const struct slow_lookup *events = s->events;
+	// Keep the newest 32 incidents across all resolvers, independent of order.
+	cJSON *rows[32] = { 0 };
+	double starts[ArraySize(rows)] = { 0 };
+	unsigned int used = 0;
+	for(size_t i = 0; i < s->n_events; )
+	{
+		const unsigned int source = events[i].source;
+		if(!source)
+		{
+			i++;
+			continue;
+		}
+		const size_t first = i;
+		const double start = events[i].time;
+		double end = start, longest = 0;
+		unsigned int names = 0;
+		do
+		{
+			const struct slow_lookup *e = &events[i++];
+			if(seen[e->domain]++ == 0)
+				names++;
+			if(e->duration > longest)
+				longest = e->duration;
+			if(e->time + e->duration > end)
+				end = e->time + e->duration;
+		} while(i < s->n_events && events[i].source == source && events[i].time < end);
+		for(size_t j = first; j < i; j++)
+			seen[events[j].domain] = 0;
+		if(end - start < 4)
+			continue;
+
+		unsigned int pos = used;
+		if(pos == ArraySize(rows))
+		{
+			if(start <= starts[pos-1])
+				continue;
+			cJSON_Delete(rows[--pos]);
+		}
+		else
+			used++;
+		while(pos && starts[pos-1] < start)
+		{
+			rows[pos] = rows[pos-1];
+			starts[pos] = starts[pos-1];
+			pos--;
+		}
+		starts[pos] = start;
+		cJSON *row = rows[pos] = cJSON_CreateObject();
+		add_resolver(row, s->upstream_str[source-1]);
+		cJSON_AddNumberToObject(row, "start", start);
+		cJSON_AddNumberToObject(row, "end", end);
+		cJSON_AddNumberToObject(row, "longest", longest);
+		cJSON_AddNumberToObject(row, "count", i - first);
+		cJSON_AddNumberToObject(row, "names", names);
+		cJSON_AddBoolToObject(row, "recovered", s->last_fast[source-1] >= end);
+	}
+	for(unsigned int i = 0; i < used; i++)
+		cJSON_AddItemToArray(s->req->impact->incidents, rows[i]);
 	free(seen);
 }
 
@@ -1294,7 +1397,7 @@ static bool scan_reserve(struct qlog_scan *s)
 		s->validation = events;
 		s->cap_validation = cap;
 	}
-	if(s->impact_clients != NULL && s->cap_events - s->n_events < QLOG_CHUNK)
+	if((s->impact_clients || s->last_fast) && s->cap_events - s->n_events < QLOG_CHUNK)
 	{
 		const size_t cap = s->cap_events + s->cap_events / 2 + QLOG_CHUNK;
 		if(cap > SIZE_MAX / sizeof(*s->events))
@@ -1456,6 +1559,12 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 	{
 		s.capacity = hi - lo;
 		s.timings = calloc(s.capacity, sizeof(*s.timings));
+		if(req->impact->incidents && n_upstreams)
+		{
+			s.last_fast = calloc(n_upstreams, sizeof(*s.last_fast));
+			if(!s.last_fast)
+				s.oom = true;
+		}
 		if(req->impact->clients != NULL && n_clients > 0)
 		{
 			s.impact_clients = calloc(n_clients, sizeof(*s.impact_clients));
@@ -1550,10 +1659,14 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 	}
 	if(s.events != NULL)
 	{
-		if(!s.oom)
+		if(!s.oom && s.last_fast)
+			incident_results(&s);
+		if(!s.oom && s.impact_clients)
 			client_bursts(&s);
 		free(s.events);
 	}
+	if(s.last_fast != NULL)
+		free(s.last_fast);
 	if(s.scope && !s.oom)
 		validation_results(&s);
 	if(s.validation != NULL)
