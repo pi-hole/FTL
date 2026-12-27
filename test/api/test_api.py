@@ -1530,6 +1530,10 @@ class TestInfoAdditional:
         assert "list" in sensors
         assert isinstance(sensors["list"], list)
         assert "unit" in sensors
+        # PADD gets the same CPU sensor without the list
+        padd = _j(api_session.get(f"{FTL_URL}/api/padd", timeout=5))["sensors"]
+        assert "list" not in padd
+        assert (padd["cpu_temp"] is None) == (sensors["cpu_temp"] is None)
 
     def test_info_metrics(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/info/metrics", timeout=5))
