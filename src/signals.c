@@ -875,7 +875,6 @@ static void log_frame(const int idx, const struct frame_info *fi)
 }
 #endif // USE_UNWIND
 
-volatile sig_atomic_t thread_cancellable[THREADS_MAX] = { false };
 const char * const thread_names[THREADS_MAX] = {
 	"database",
 	"housekeeper",
@@ -1670,17 +1669,13 @@ void thread_sleepms(const enum thread_types thread, const int milliseconds)
 	if(killed)
 		return;
 
-	thread_cancellable[thread] = true;
-	if(thread == DB)
-		wait_for_shutdown(milliseconds);
-	else if(thread == GC && term_event_fd >= 0)
-	{
-		struct pollfd wake = { .fd = term_event_fd, .events = POLLIN };
-		poll(&wake, 1, milliseconds);
-	}
-	else
-		sleepms(milliseconds);
-	thread_cancellable[thread] = false;
+	// A pending SIGTERM wakes only the housekeeper, which checks whether
+	// gravity is busy. The shutdown itself wakes every worker
+	struct pollfd wake[] = {
+		{ .fd = shutdown_event_fd, .events = POLLIN },
+		{ .fd = term_event_fd, .events = POLLIN }
+	};
+	poll(wake, thread == GC ? 2 : 1, milliseconds);
 }
 
 static void print_signal(int signum, siginfo_t *si, void *context)

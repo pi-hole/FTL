@@ -1081,8 +1081,8 @@ bool cluster_adlist_hash(char hash[CLUSTER_HASHLEN])
 // lock_config(), the lock every other writer of the configuration takes.
 
 // Cancellation is switched off while the lock is held. terminate_threads()
-// cancels the cluster thread where it sleeps, and the writes below reach
-// cancellation points of their own (open, fsync, close) - being cancelled in
+// cancels a cluster thread that does not return in time, and the writes below
+// reach cancellation points of their own (open, fsync, close) - being cancelled in
 // one of those would leave the lock held forever, with every peer pushing to
 // this node parked behind it and FTL unable to finish stopping. The lock is
 // recursive, so only the outermost hold switches it back on
