@@ -491,6 +491,10 @@ static int api_config_get(struct ftl_conn *api, const bool refused)
 	if(from_cluster && api->method == HTTP_PATCH)
 		JSON_ADD_BOOL_TO_OBJECT(json, "taken", !refused);
 
+	// The web interface only needs to wait if this save requests a restart.
+	if(api->method == HTTP_PATCH)
+		JSON_ADD_BOOL_TO_OBJECT(json, "restart", api->ftl.restart);
+
 	// Build and return JSON response
 	JSON_SEND_OBJECT(json);
 }

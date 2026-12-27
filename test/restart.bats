@@ -180,9 +180,11 @@ wait_for_blocking() {
     sleep 0.2
   done
   pid=$(cat /run/pihole-FTL.pid)
-  curl -s -o /dev/null -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config"
+  curl -fsS -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config" |
+    jq -e '.restart == false' >/dev/null
   before=$(stat -c%s "$FTL_LOG")
-  curl -s -o /dev/null -X PATCH -d '{"config":{"dns":{"cache":{"size":10001}}}}' "${FTL_URL}/api/config"
+  curl -fsS -X PATCH -d '{"config":{"dns":{"cache":{"size":10001}}}}' "${FTL_URL}/api/config" |
+    jq -e '.restart == true' >/dev/null
   run ./pihole-FTL wait-for "Restart requested" "$FTL_LOG" 10 "$before"
   assert_success
   kill -STOP "$pid"
