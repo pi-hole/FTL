@@ -753,8 +753,7 @@ static bool trusted_proxy(const char *ip)
 // Client of a trusted proxy: the rightmost untrusted X-Forwarded-For hop, as
 // anything left of it may be forged. Returns 0, 400 (malformed header) or 426
 // (untrusted peer, or no HTTPS). The caller holds lock_shm().
-static int forwarded_client(struct mg_connection *conn, const struct mg_request_info *ri,
-                            char client[INET6_ADDRSTRLEN])
+static int forwarded_client(const struct mg_request_info *ri, char client[INET6_ADDRSTRLEN])
 {
 	if(!trusted_proxy(ri->remote_addr))
 		return 426;
@@ -844,7 +843,7 @@ static int dns_query_guard(struct mg_connection *conn, void *cbdata)
 		else
 		{
 			lock_shm();
-			st = forwarded_client(conn, ri, client);
+			st = forwarded_client(ri, client);
 			unlock_shm();
 		}
 	}
