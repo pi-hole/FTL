@@ -1257,7 +1257,7 @@ void initConfig(struct config *conf)
 	conf->cluster.enabled.c = validate_stub; // Only type-based checking
 
 	conf->cluster.name.k = "cluster.name";
-	conf->cluster.name.h = "Name of this node inside the cluster. If left empty, the system's hostname is used. It is what the logs and /api/cluster/status call this node, and nothing else: elections are settled by node identity, which is unique even where names collide - two Pi-holes imaged from the same card are both \"raspberrypi\".";
+	conf->cluster.name.h = "Name of this node inside the cluster. If left empty, the system's hostname is used. It is what the logs and /api/cluster/status call this node, and nothing else: election ties are settled by node identity, which is unique even where names collide - two Pi-holes imaged from the same card are both \"raspberrypi\".";
 	conf->cluster.name.a = cJSON_CreateStringReference("A name for this node, or an empty string to use the hostname");
 	conf->cluster.name.t = CONF_STRING;
 	conf->cluster.name.f = FLAG_NO_CLUSTER;
@@ -1275,6 +1275,33 @@ void initConfig(struct config *conf)
 	conf->cluster.members.f = FLAG_RESTART_FTL;
 	conf->cluster.members.d.json = cJSON_CreateArray();
 	conf->cluster.members.c = validate_cluster_members;
+
+	// Only the preference belongs to this machine. All members need the same
+	// rules for displacing a holder and for placing the VIP independently.
+	conf->cluster.priority.k = "cluster.priority";
+	conf->cluster.priority.h = "Local preference for the virtual IP and DHCP failover (0 to 65535). Higher values win vacancies. The lowest node ID breaks ties. Upgrade all nodes before using priorities.";
+	conf->cluster.priority.t = CONF_UINT16;
+	conf->cluster.priority.f = FLAG_NO_CLUSTER;
+	conf->cluster.priority.d.u16 = 100;
+	conf->cluster.priority.c = validate_stub;
+
+	conf->cluster.preempt.k = "cluster.preempt";
+	conf->cluster.preempt.h = "Allow a higher-priority node to reclaim the virtual IP and DHCP after several healthy polls. Moving DHCP restarts both servers. This setting is synchronized.";
+	conf->cluster.preempt.t = CONF_BOOL;
+	conf->cluster.preempt.d.b = false;
+	conf->cluster.preempt.c = validate_stub;
+
+	conf->cluster.loadAware.k = "cluster.loadAware";
+	conf->cluster.loadAware.h = "Elect the virtual IP independently of DHCP. A minute of sustained host pressure and slow local DNS answers lowers the node's DNS priority until five minutes of recovery. Only yield to a healthy peer. Allow ten minutes between voluntary moves. This setting is synchronized.";
+	conf->cluster.loadAware.t = CONF_BOOL;
+	conf->cluster.loadAware.d.b = false;
+	conf->cluster.loadAware.c = validate_stub;
+
+	conf->cluster.avoidGravity.k = "cluster.avoidGravity";
+	conf->cluster.avoidGravity.h = "Move the virtual IP away from a node running gravity when another healthy node can answer. DHCP and DNS on individual node addresses stay available. This setting is synchronized.";
+	conf->cluster.avoidGravity.t = CONF_BOOL;
+	conf->cluster.avoidGravity.d.b = false;
+	conf->cluster.avoidGravity.c = validate_stub;
 
 	conf->cluster.interval.k = "cluster.interval";
 	conf->cluster.interval.h = "How often should the peers be contacted [seconds]? This is also the granularity of DHCP failover decisions.";
@@ -1300,7 +1327,7 @@ void initConfig(struct config *conf)
 	conf->cluster.sync.credentials.c = validate_stub; // Only type-based checking
 
 	conf->cluster.dhcp.failover.k = "cluster.dhcp.failover";
-	conf->cluster.dhcp.failover.h = "Hand DHCP over to another node when this one fails? One node serves DHCP and the others keep their DHCP server switched off until they are needed. The node that serves keeps it, also when a node with a lower identity joins or comes back, and when none serves the node identities decide, so every node reaches the same answer on its own and there is nothing to configure. Only enable this when Pi-hole is your DHCP server on all cluster nodes.\n\n With three or more members, a node only serves DHCP while it reaches a majority of them, so a node cut off from the others does not start a second DHCP server. A cluster of three needs two of them running. A node that served DHCP when it stopped asks the other nodes before it serves again, so a plain restart of that node costs about one cluster.interval without DHCP and a second restart.\n\n The static leases in dhcp.hosts are synchronized. The other dhcp.* settings are not, as they describe the network of each node, so the range, router and lease time have to be the same on every node by hand. Serving DHCP needs the CAP_NET_ADMIN capability, which a container only has when it is granted.";
+	conf->cluster.dhcp.failover.h = "Hand DHCP over to another node when this one fails? One node serves DHCP and the others keep their DHCP server switched off until they are needed. By default the current server keeps serving. See cluster.priority and cluster.preempt for choosing a preferred server. Only enable this when Pi-hole is your DHCP server on all cluster nodes.\n\n With three or more members, a node only serves DHCP while it reaches a majority of them, so a node cut off from the others does not start a second DHCP server. A cluster of three needs two of them running. A node that served DHCP when it stopped asks the other nodes before it serves again, so a plain restart of that node costs about one cluster.interval without DHCP and a second restart.\n\n The static leases in dhcp.hosts are synchronized. The other dhcp.* settings are not, as they describe the network of each node, so the range, router and lease time have to be the same on every node by hand. Serving DHCP needs the CAP_NET_ADMIN capability, which a container only has when it is granted.";
 	conf->cluster.dhcp.failover.t = CONF_BOOL;
 	conf->cluster.dhcp.failover.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
 	conf->cluster.dhcp.failover.d.b = false;

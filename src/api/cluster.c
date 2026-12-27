@@ -79,6 +79,9 @@ int api_cluster_status(struct ftl_conn *api)
 	}
 	else if(api->session.used && api->session.cluster)
 	{
+		bool released = false;
+		if(get_bool_var(api->request->query_string, "vip_released", &released) && released)
+			cluster_note_release(mg_get_header(api->conn, CLUSTER_HDR_FROM));
 		bool dhcp = true, vip = true;
 		const bool told = get_bool_var(api->request->query_string, "dhcp", &dhcp) &&
 		                  get_bool_var(api->request->query_string, "vip", &vip);
@@ -146,6 +149,7 @@ int api_cluster_status(struct ftl_conn *api)
 		// and only its own page says otherwise
 		JSON_ADD_BOOL_TO_OBJECT(item, "resolving", peer->resolving);
 		JSON_ADD_BOOL_TO_OBJECT(item, "vip_capable", peer->vip_capable);
+		cluster_priority_json(item, &peer->policy);
 
 		cJSON *dhcp = JSON_NEW_OBJECT();
 		JSON_ADD_BOOL_TO_OBJECT(dhcp, "active", peer->dhcp_active);

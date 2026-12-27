@@ -12,6 +12,7 @@
 #define CLUSTER_H
 
 #include "FTL.h"
+#include "cluster/election.h"
 #include "webserver/cJSON/cJSON.h"
 #include <pthread.h>
 // CONFIG_ELEMENTS
@@ -108,6 +109,8 @@ static inline bool cluster_waiting(const double deadline, const double now, cons
 #define CLUSTER_MAX_INTERVAL 3600.0
 
 struct cluster_peer {
+	struct cluster_priority policy, relayed_policy;
+	unsigned int vip_ready, dhcp_ready; // consecutive direct confirmations
 	char *url;                       // "http(s)://host[:port]"
 	void *curl;                      // CURL handle, kept for connection reuse
 	char name[CLUSTER_STRLEN];       // node name as reported by the peer
@@ -208,6 +211,7 @@ struct cluster_peer {
 // cluster thread keeps working on its own peer structs, which own memory and
 // libcurl handles the API must never see
 struct cluster_peer_status {
+	struct cluster_priority policy;
 	char url[CLUSTER_URLLEN];
 	char name[CLUSTER_STRLEN];
 	char version[CLUSTER_STRLEN];
@@ -245,13 +249,21 @@ struct cluster_peer_status {
 };
 
 struct cluster_state {
+	struct cluster_priority policy;
 	unsigned int num_peers;
 	struct cluster_peer_status peers[CLUSTER_MAX_PEERS];
-	char leader[CLUSTER_STRLEN];     // node holding the VIP, else the lowest reachable identity
+	char leader[CLUSTER_STRLEN];     // elected VIP leader
 	char dhcp_owner[CLUSTER_STRLEN]; // node serving DHCP ("" if none)
 	bool vip_held;                   // this node holds the virtual IP
 	double last_round;
 };
+
+void cluster_priority_sample(struct cluster_priority *policy, const unsigned int interval, const bool held);
+void cluster_priority_json(cJSON *object, const struct cluster_priority *policy);
+void cluster_priority_read(const cJSON *object, struct cluster_priority *policy);
+const struct cluster_priority *peer_policy(const struct cluster_peer *peer) __attribute__ ((pure));
+extern struct cluster_priority local_policy;
+extern bool compatible_policy;
 
 bool cluster_start_thread(pthread_attr_t *attr);
 
@@ -303,6 +315,7 @@ bool cluster_running(void);
 // A peer read this node's status, which proves it alive where this node cannot
 // reach it, and said whether it serves nothing itself. Recorded by the web
 // server, read by the cluster thread
+void cluster_note_release(const char *from);
 void cluster_note_poll(const char *from, const bool idle);
 // ...when this member last did so, 0 if never
 double cluster_polled_by(const struct cluster_peer *peer, bool *idle);

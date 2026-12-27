@@ -22,6 +22,15 @@ components:
               type: boolean
             required: false
             example: false
+          - name: vip_released
+            in: query
+            description: |
+              A signed notice from the previous VIP holder requesting an early
+              poll after release. Normal elections and claim checks still apply.
+            schema:
+              type: boolean
+            required: false
+            example: true
           - name: vip
             in: query
             description: |
@@ -549,11 +558,9 @@ components:
             leader:
               type: string
               description: |
-                The node holding the virtual IP address, or else the reachable
-                node with the lowest identity. It anchors the virtual IP
-                address when DHCP failover does not; it does not
-                decide what the cluster's configuration is - every node may
-                publish a change, and the newest one wins.
+                The elected DNS leader. The VIP normally follows DHCP failover.
+                Enabling loadAware or avoidGravity allows the VIP to move
+                independently. Every node may publish configuration changes.
               example: "pi-hole-1"
             dhcp_owner:
               type: string
@@ -575,6 +582,64 @@ components:
               type: array
               items:
                 $ref: 'cluster.yaml#/components/schemas/peer'
+    election:
+      type: object
+      description: |
+        Snapshot at the last cluster poll. Absent before the first round and
+        on older or unreachable members. Highest priority wins a vacancy,
+        with the lowest node ID breaking ties. Current holders keep service
+        unless a confirmed successor qualifies for a voluntary handover.
+        Measurement fields are null when disabled or unavailable.
+      properties:
+        priority:
+          type: integer
+          description: Local preference used for DHCP and DNS.
+          example: 100
+        effective_priority:
+          type: integer
+          description: DNS preference after temporary demotion. Demoted nodes rank below ordinary nodes even at priority zero.
+          example: 100
+        preempt:
+          type: boolean
+          description: Allow a higher-priority node to reclaim the role.
+        load_aware:
+          type: boolean
+          description: Monitor local resource pressure and DNS latency.
+        avoid_gravity:
+          type: boolean
+          description: Yield the VIP during gravity if a healthy peer can take over.
+        gravity:
+          type: boolean
+          description: The node has lowered DNS priority for a gravity run.
+        overloaded:
+          type: boolean
+          description: Sustained pressure and slow DNS responses have lowered DNS priority.
+        healthy:
+          type: boolean
+          description: A recent local DNS probe succeeded and, when monitored, load and latency are low.
+        cooldown:
+          type: boolean
+          description: Temporarily avoid load-driven moves and failback after acquiring the VIP.
+        load_per_cpu:
+          type: number
+          nullable: true
+          description: One-minute load average divided by CPU count.
+        cpu_pressure:
+          type: number
+          nullable: true
+          description: CPU stall time over ten seconds, in percent.
+        memory_pressure:
+          type: number
+          nullable: true
+          description: Memory stall time over ten seconds, in percent.
+        io_pressure:
+          type: number
+          nullable: true
+          description: I/O stall time over ten seconds, in percent.
+        dns_ms:
+          type: number
+          nullable: true
+          description: Local pi.hole lookup time in milliseconds. A timed-out probe reports 250 after a successful probe.
     node:
       type: object
       description: This node, as the peers see it
@@ -639,6 +704,8 @@ components:
             peers see a node that is reachable, healthy and eligible to anchor
             the address its clients resolve at - and elect it.
           example: true
+        election:
+          $ref: 'cluster.yaml#/components/schemas/election'
         vip_capable:
           type: boolean
           description: |
@@ -851,6 +918,8 @@ components:
             reachable and healthy from the outside, and would otherwise be
             elected to anchor the address its clients resolve at.
           example: true
+        election:
+          $ref: 'cluster.yaml#/components/schemas/election'
         vip_capable:
           type: boolean
           description: Whether this peer would answer on the virtual address

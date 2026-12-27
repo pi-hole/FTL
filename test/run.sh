@@ -166,6 +166,9 @@ fi
 if [[ "${1}" == "cluster" ]]; then
   # Switching clustering on restarts FTL, which would reset what the other
   # tests count, so the cluster tests get an instance of their own
+  echo "Testing cluster elections..."
+  cc -std=c11 -Wall -Wextra -Werror -Isrc test/cluster_election.c -o /tmp/cluster_election || exit 1
+  /tmp/cluster_election || exit 1
   echo "Running pytest cluster tests..."
   python3 -m pytest test/api/test_y_cluster.py -v
   RET=$?

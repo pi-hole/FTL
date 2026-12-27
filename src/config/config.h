@@ -267,6 +267,10 @@ struct config {
 		struct conf_item enabled;
 		struct conf_item name;
 		struct conf_item members;
+		struct conf_item priority;
+		struct conf_item preempt;
+		struct conf_item loadAware;
+		struct conf_item avoidGravity;
 		struct conf_item interval;
 		struct {
 			struct conf_item ca;

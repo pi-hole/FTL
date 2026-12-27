@@ -815,8 +815,8 @@
 
   # Name of this node inside the cluster. If left empty, the system's hostname is used.
   # It is what the logs and /api/cluster/status call this node, and nothing else:
-  # elections are settled by node identity, which is unique even where names collide -
-  # two Pi-holes imaged from the same card are both "raspberrypi".
+  # election ties are settled by node identity, which is unique even where names collide
+  # - two Pi-holes imaged from the same card are both "raspberrypi".
   #
   # Allowed values are:
   #     A name for this node, or an empty string to use the hostname
@@ -852,6 +852,35 @@
   #     Array of http:// or https:// URLs, one per node of the cluster, e.g.
   #     "https://192.168.0.5"
   members = []
+
+  # Local preference for the virtual IP and DHCP failover (0 to 65535). Higher values win
+  # vacancies. The lowest node ID breaks ties. Upgrade all nodes before using
+  # priorities.
+  priority = 100
+
+  # Allow a higher-priority node to reclaim the virtual IP and DHCP after several healthy
+  # polls. Moving DHCP restarts both servers. This setting is synchronized.
+  #
+  # Allowed values are:
+  #     true or false
+  preempt = false
+
+  # Elect the virtual IP independently of DHCP. A minute of sustained host pressure and
+  # slow local DNS answers lowers the node's DNS priority until five minutes of
+  # recovery. Only yield to a healthy peer. Allow ten minutes between voluntary moves.
+  # This setting is synchronized.
+  #
+  # Allowed values are:
+  #     true or false
+  loadAware = false
+
+  # Move the virtual IP away from a node running gravity when another healthy node can
+  # answer. DHCP and DNS on individual node addresses stay available. This setting is
+  # synchronized.
+  #
+  # Allowed values are:
+  #     true or false
+  avoidGravity = false
 
   # How often should the peers be contacted [seconds]? This is also the granularity of
   # DHCP failover decisions.
@@ -908,11 +937,10 @@
 
   [cluster.dhcp]
     # Hand DHCP over to another node when this one fails? One node serves DHCP and the
-    # others keep their DHCP server switched off until they are needed. The node that
-    # serves keeps it, also when a node with a lower identity joins or comes back, and
-    # when none serves the node identities decide, so every node reaches the same answer
-    # on its own and there is nothing to configure. Only enable this when Pi-hole is your
-    # DHCP server on all cluster nodes.
+    # others keep their DHCP server switched off until they are needed. By default the
+    # current server keeps serving. See cluster.priority and cluster.preempt for choosing
+    # a preferred server. Only enable this when Pi-hole is your DHCP server on all cluster
+    # nodes.
     #
     # With three or more members, a node only serves DHCP while it reaches a majority of
     # them, so a node cut off from the others does not start a second DHCP server. A
@@ -2052,7 +2080,7 @@
   all = true ### CHANGED, default = false
 
 # Configuration statistics:
-# 185 total entries out of which 123 entries are default
+# 189 total entries out of which 127 entries are default
 # --> 62 entries are modified
 # 3 entries are forced through environment:
 #   - misc.nice

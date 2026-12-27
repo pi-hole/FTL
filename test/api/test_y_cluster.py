@@ -192,6 +192,8 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
     down = False
     # The token of its running FTL, which a stopping notice names
     run = "1" * 32
+    election = {}
+    vip_held = False
     # An HTTP status to refuse every poll with, and how far its clock is off
     refuse = 0
     bad_gateway_once = False
@@ -259,10 +261,11 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
                 "name": "fake", "id": FAKE_NODE, "run": _FakePeer.run,
                 "time": time.time(), "interval": 10,
                 "resolving": True, "vip_capable": False,
+                "election": _FakePeer.election,
                 "dhcp": {"active": _FakePeer.leases is not None, "failover": False,
                          "capable": False, "configured": False,
                          "leases": _leases_hash(_FakePeer.leases)},
-                "vip": {"address": "", "held": False},
+                "vip": {"address": "", "held": _FakePeer.vip_held},
                 "sync": {
                     "config": {"changed": 0, "hash": confhash, "credentials": "",
                                "accepts_credentials": False, "wants_credentials": False,
@@ -563,6 +566,43 @@ class TestClusterStatus:
         assert isinstance(conf["refused"], str)
         assert "wants_credentials" in conf
         assert "accepts_credentials" in conf
+
+    def test_cluster_priority(self, signed, api_session):
+        """A preference is local. The policy switches travel to other members."""
+        if signed["fake"] is None:
+            pytest.skip("requires a stand-in peer")
+        settings = _j(api_session.get(f"{FTL_URL}/api/config/cluster", timeout=10))["config"]["cluster"]
+        keys = ("priority", "preempt", "loadAware", "avoidGravity", "interval")
+        original = {key: settings[key] for key in keys}
+        assert original["priority"] == 100
+        assert not any(original[k] for k in keys[1:4])
+        try:
+            _FakePeer.election = {"priority": 50, "load_aware": True, "preempt": True,
+                                  "avoid_gravity": True, "gravity": True}
+            _patch(api_session, {"cluster": {"priority": 120, "preempt": True,
+                                             "loadAware": True, "avoidGravity": True, "interval": 1}})
+            deadline = time.time() + 40
+            while time.time() < deadline:
+                status = _j(api_session.get(f"{FTL_URL}/api/cluster/status", timeout=10))["cluster"]
+                local = status["node"].get("election", {})
+                remote = next((p.get("election", {}) for p in status["peers"]
+                               if p["url"] == _FakePeer.url), {})
+                if local.get("priority") == 120 and remote.get("priority") == 50:
+                    break
+                time.sleep(1)
+            else:
+                pytest.fail("new election settings never reached cluster status")
+            assert local["preempt"] and local["load_aware"] and local["avoid_gravity"]
+            assert local["dns_ms"] is not None
+            assert local["load_per_cpu"] is not None
+            assert remote["gravity"] and remote["effective_priority"] == 0
+            assert status["leader"] == status["node"]["name"]
+            assert all(key in status["node"]["sync"]["config"].get("items", {})
+                       for key in ("cluster.preempt", "cluster.loadAware", "cluster.avoidGravity"))
+            assert "cluster.priority" not in status["node"]["sync"]["config"].get("items", {})
+        finally:
+            _FakePeer.election = {}
+            _patch(api_session, {"cluster": original})
 
     def test_node_reports_conflicts(self, cluster, api_session):
         """Two DHCP servers or two holders of the virtual IP are shown on the
@@ -1258,6 +1298,31 @@ def _poll(secret, sender, query=""):
 
 
 class TestClusterPollIdentity:
+
+    def test_vip_release_prompts_two_polls(self, signed):
+        """A planned handover can confirm the vacancy without waiting two intervals."""
+        if signed["fake"] is None:
+            pytest.skip("requires a stand-in peer")
+        secret = signed["secret"]
+        try:
+            _FakePeer.vip_held = True
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                status = _poll(secret, OTHER_NODE)
+                if any(p["url"] == _FakePeer.url and p["vip"]["held"] for p in status["peers"]):
+                    break
+                time.sleep(0.25)
+            else:
+                pytest.fail("the peer never reported holding the VIP")
+            _FakePeer.vip_held = False
+            before = _FakePeer.polls
+            _poll(secret, FAKE_NODE, "?vip_released=true")
+            deadline = time.monotonic() + status["node"]["interval"] / 2
+            while time.monotonic() < deadline and _FakePeer.polls < before + 2:
+                time.sleep(0.1)
+            assert _FakePeer.polls >= before + 2
+        finally:
+            _FakePeer.vip_held = False
 
     def test_only_the_member_proves_itself_alive(self, signed):
         """In a pair, the other member counts against this node while it polls

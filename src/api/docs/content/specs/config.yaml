@@ -551,6 +551,24 @@ components:
                   type: array
                   items:
                     type: string
+                priority:
+                  type: integer
+                  minimum: 0
+                  maximum: 65535
+                  default: 100
+                  description: Local election preference. Higher values win vacancies.
+                preempt:
+                  type: boolean
+                  default: false
+                  description: Allow a recovered higher-priority node to reclaim service.
+                loadAware:
+                  type: boolean
+                  default: false
+                  description: Elect the VIP independently of DHCP and yield under sustained DNS and host pressure.
+                avoidGravity:
+                  type: boolean
+                  default: false
+                  description: Elect the VIP independently of DHCP and yield to an available peer during gravity.
                 interval:
                   type: integer
                 tls:
@@ -1106,6 +1124,10 @@ components:
             enabled: false
             name: ""
             members: []
+            priority: 100
+            preempt: false
+            loadAware: false
+            avoidGravity: false
             interval: 10
             tls:
               ca: ""

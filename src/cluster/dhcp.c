@@ -82,6 +82,11 @@ bool cluster_dhcp_restarting(void)
 	return restarting;
 }
 
+bool cluster_dhcp_handing_over(void)
+{
+	return handing_over;
+}
+
 // Set by a process that re-executes itself, read by the one that follows
 #define CLUSTER_RESTART_ENV "FTL_CLUSTER_RESTART"
 // ...and its value while DHCP is held back, which the next process keeps
@@ -525,11 +530,8 @@ static bool peer_competes(const struct cluster_peer *peer)
 	return peer->relayed_seen && peer->relayed_failover && peer->relayed_capable;
 }
 
-// Who should be serving DHCP? The node that does, or else the reachable node
-// with the lowest identity. Arbitrary but stable, and every node reaches the
-// same answer without asking anybody - which is what matters: two nodes
-// disagreeing is two DHCP servers.
-// Returns whether that node is us, and names the winner
+// Only static priority and explicit preemption move DHCP. DNS pressure and
+// gravity should not restart two lease servers.
 static bool elect_dhcp(struct cluster_peer *peers, const unsigned int num_peers,
                        char owner[CLUSTER_STRLEN], char owner_id[CLUSTER_HASHLEN])
 {
@@ -544,43 +546,31 @@ static bool elect_dhcp(struct cluster_peer *peers, const unsigned int num_peers,
 	// identity, and stopped deferring to the peer that was about to serve
 	const bool i_compete = config.cluster.dhcp.failover.v.b && cluster_dhcp_capable();
 
-	// The node that serves keeps DHCP, identity only decides among the nodes
-	// that serve or, when none does, among all of them. A node that returns
-	// is a standby, and moving DHCP to it costs a restart on both
-	bool anybody_serves = i_compete && config.dhcp.active.v.b;
-	for(unsigned int i = 0; i < num_peers; i++)
-		if(peer_competes(&peers[i]) && peers[i].reachable && peers[i].dhcp_active)
-			anybody_serves = true;
-
-	const char *best_name = myname;
-	const char *best_id = cluster_node_id();
-	bool best_is_me = i_compete && (config.dhcp.active.v.b || !anybody_serves);
-	bool have_best = best_is_me;
-
+	struct cluster_candidate nodes[CLUSTER_MAX_PEERS + 1];
+	const char *names[CLUSTER_MAX_PEERS + 1];
+	unsigned int count = 0;
+	const bool serving = i_compete && config.dhcp.active.v.b;
+	if(i_compete)
+	{
+		names[count] = myname;
+		nodes[count++] = (struct cluster_candidate){ cluster_node_id(), &local_policy, serving, false };
+	}
 	for(unsigned int i = 0; i < num_peers; i++)
 	{
 		const struct cluster_peer *peer = &peers[i];
 		if(!peer_competes(peer))
 			continue;
-		if(anybody_serves && !(peer->reachable && peer->dhcp_active))
-			continue;
-
-		// By identity, never by name: two Pi-holes imaged from the same
-		// card are both "raspberrypi", and a comparison neither of them
-		// wins is two DHCP servers on one network
-		if(!have_best || strcmp(peer_identity(peer), best_id) < 0)
-		{
-			// A member known only through a bystander has never told
-			// this node its name, and an empty one reads as "nobody
-			// owns DHCP" on the page - during a hand-over, which is
-			// the one moment somebody is watching it
-			best_name = strlen(peer->name) > 0 ? peer->name :
-			            (peer->url != NULL ? peer->url : "");
-			best_id = peer_identity(peer);
-			best_is_me = false;
-			have_best = true;
-		}
+		names[count] = peer->name[0] ? peer->name : (peer->url ? peer->url : "");
+		nodes[count++] = (struct cluster_candidate){
+			peer_identity(peer), peer_policy(peer), peer->reachable && peer->dhcp_active,
+			serving && peer->reachable && peer->dhcp_ready >= 3
+		};
 	}
+	const unsigned int best = cluster_elect(nodes, count, compatible_policy, local_policy.preempt,
+	                                        false, false);
+	const char *best_name = count ? names[best] : "";
+	const char *best_id = count ? nodes[best].id : "";
+	const bool best_is_me = i_compete && best == 0;
 
 	strncpy(owner, best_name, CLUSTER_STRLEN - 1);
 	owner[CLUSTER_STRLEN - 1] = '\0';
@@ -1052,20 +1042,24 @@ void cluster_dhcp_round(struct cluster_peer *peers, const unsigned int num_peers
 		return;
 	}
 
+	// Only after the membership, refusal and quorum guards. A node running
+	// gravity can still serve leases while a peer handles the DNS traffic.
+	const bool independent = compatible_policy && (local_policy.load_aware || local_policy.avoid_gravity);
+
 	// Without failover here, DHCP stays exactly as the administrator set it.
 	// The address still follows whoever hands out leases, and falls back to
 	// the leader when nobody does - the same rule the failover branch below
 	// uses, so two nodes cannot answer it differently and place it twice or
 	// not at all.
 	//
-	// A node serving DHCP stands aside for a peer that is serving *and* could
+	// In coupled mode a node serving DHCP defers to a serving peer that could
 	// hold the address, which is the question every other branch asks. Standing
 	// aside for any peer that serves gives the address to a node that cannot
 	// place it, and this node - which can - declines it as well
 	if(!config.cluster.dhcp.failover.v.b)
 	{
 		intent->serve = serving;
-		intent->hold_vip = failover_anywhere ?
+		intent->hold_vip = failover_anywhere && !independent ?
 		                   mine_to_hold ||
 		                   (!serving && !serving_peer_anchors && !peer_capable_anchors && leader_is_us) :
 		                   leader_is_us;
@@ -1092,7 +1086,8 @@ void cluster_dhcp_round(struct cluster_peer *peers, const unsigned int num_peers
 		// With nobody serving and nobody able to, the address follows the
 		// leader instead, or it sits on no node at all
 		intent->serve = serving;
-		intent->hold_vip = mine_to_hold || (!serving_peer_anchors && !peer_capable_anchors && leader_is_us);
+		intent->hold_vip = independent ? leader_is_us :
+		                   mine_to_hold || (!serving_peer_anchors && !peer_capable_anchors && leader_is_us);
 		forget_rounds();
 		return;
 	}
@@ -1109,11 +1104,11 @@ void cluster_dhcp_round(struct cluster_peer *peers, const unsigned int num_peers
 		   strcmp(peers[i].id, owner_id) == 0)
 			owner_serving = true;
 
-	// The address follows whoever is actually handing out leases. Where that
+	// In coupled mode the address follows the active DHCP server. Where that
 	// is nobody - during a hand-over, or with no node able to serve - it
 	// follows the node that is about to, so it is never on nothing
 	intent->serve = serving;
-	intent->hold_vip = mine_to_hold || (mine && !peer_serving) ||
+	intent->hold_vip = independent ? leader_is_us : mine_to_hold || (mine && !peer_serving) ||
 	                   (!serving_peer_anchors && !peer_capable_anchors && leader_is_us);
 
 	if(mine == serving)
@@ -1177,7 +1172,7 @@ void cluster_dhcp_round(struct cluster_peer *peers, const unsigned int num_peers
 		rounds_wanting = 0;
 		intent->change_dhcp = true;
 		intent->serve = true;
-		intent->hold_vip = true;
+		intent->hold_vip = !independent || leader_is_us;
 		return;
 	}
 
@@ -1225,7 +1220,7 @@ void cluster_dhcp_round(struct cluster_peer *peers, const unsigned int num_peers
 
 	// Held until the node taking over says it is serving, so the address is
 	// never on nobody in the middle of a planned hand-over
-	intent->hold_vip = !owner_serving;
+	intent->hold_vip = independent ? leader_is_us : !owner_serving;
 }
 
 // Apply what the round decided. Split from the decision so that a hand-over
@@ -1287,7 +1282,8 @@ void cluster_vip_round(bool mine)
 	// An address the previous run left here, across a restart, is held already
 	static unsigned int rounds_wanting_vip = 0;
 	const bool left_here = vip_was_placed(address) && vip_present(address);
-	if(mine && !vip_claimed() && !left_here && !config.dhcp.active.v.b &&
+	if(mine && !vip_claimed() && !left_here &&
+	   (!config.dhcp.active.v.b || (compatible_policy && (local_policy.load_aware || local_policy.avoid_gravity))) &&
 	   !cluster_holder_stopped())
 	{
 		if(++rounds_wanting_vip < CLUSTER_DHCP_ACTIVATE_ROUNDS)

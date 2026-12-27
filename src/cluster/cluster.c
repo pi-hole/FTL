@@ -280,6 +280,8 @@ static void mark_unreachable(struct cluster_peer *peer, const char *err)
 		peer->down_since = double_time();
 
 	peer->reachable = false;
+	peer->policy = (struct cluster_priority){ 0 };
+	peer->vip_ready = peer->dhcp_ready = 0;
 	peer->rounds_down++;
 
 	// A peer we have pinned to an identity refuses everything we send if it
@@ -406,6 +408,8 @@ static void poll_peer(struct cluster_peer *peer)
 	// one has been downgraded to an FTL that does not, and last week's token
 	// would answer for it
 	const cJSON *run = cJSON_GetObjectItem(node, "run");
+	if(!cJSON_IsString(run) || strcmp(run->valuestring, peer->run) != 0)
+		peer->vip_ready = peer->dhcp_ready = 0;
 	peer->run[0] = '\0';
 	if(cJSON_IsString(run) && strlen(run->valuestring) < sizeof(peer->run))
 	{
@@ -779,6 +783,7 @@ static void poll_peer(struct cluster_peer *peer)
 				if(cJSON_IsString(pid) && strlen(pid->valuestring) > 0 &&
 				   strlen(pid->valuestring) < sizeof(about->relayed_id))
 				{
+					cluster_priority_read(p, &about->relayed_policy);
 					strncpy(about->relayed_id, pid->valuestring,
 					        sizeof(about->relayed_id) - 1);
 					about->relayed_id[sizeof(about->relayed_id) - 1] = '\0';
@@ -866,6 +871,39 @@ static void poll_peer(struct cluster_peer *peer)
 	// nothing at all, which is worth one line rather than silence
 	peer->sees = sees;
 	peer->knows_us = knows_us;
+
+	// A relay counts in a vacancy, but only a peer we have actually reached
+	// for three consecutive rounds can persuade us to give up a working service.
+	struct cluster_priority policy;
+	cluster_priority_read(node, &policy);
+	if(policy.priority != peer->policy.priority || policy.load_aware != peer->policy.load_aware ||
+	   policy.avoid_gravity != peer->policy.avoid_gravity || policy.preempt != peer->policy.preempt)
+		peer->vip_ready = peer->dhcp_ready = 0;
+	peer->policy = policy;
+	// A live web server alone is insufficient if its cluster thread stopped
+	// polling. Use the peer's clock for both ends of this interval.
+	const cJSON *last = status_item(json, "cluster", "last_round");
+	const cJSON *period = cJSON_GetObjectItem(node, "interval");
+	const bool fresh_round = cJSON_IsNumber(last) && cJSON_IsNumber(period) &&
+	                         cJSON_IsNumber(peer_time) && period->valuedouble >= 1 &&
+	                         period->valuedouble <= CLUSTER_MAX_INTERVAL &&
+	                         peer_time->valuedouble >= last->valuedouble &&
+	                         peer_time->valuedouble - last->valuedouble <= 3 * period->valuedouble;
+	const bool ready = fresh_round && policy.supported && knows_us && !peer->identity_shared &&
+	                   peer->resolving && cJSON_IsTrue(cJSON_GetObjectItem(node, "quorum"));
+	char vip_address[CLUSTER_STRLEN] = "";
+	cluster_vip_address(vip_address);
+	const cJSON *their_address = status_item(node, "vip", "address");
+	if(!ready || !peer->vip_capable || policy.gravity || !cJSON_IsString(their_address) ||
+	   strcmp(their_address->valuestring, vip_address) != 0 ||
+	   ((policy.load_aware || policy.avoid_gravity) && !policy.healthy))
+		peer->vip_ready = 0;
+	else if(peer->vip_ready < 3)
+		peer->vip_ready++;
+	if(!ready || !peer->failover || !peer->dhcp_capable)
+		peer->dhcp_ready = 0;
+	else if(peer->dhcp_ready < 3)
+		peer->dhcp_ready++;
 	if(knows_us)
 	{
 		if(peer->unknown_warned)
@@ -932,8 +970,7 @@ static void poll_peer(struct cluster_peer *peer)
 	peer->error[0] = '\0';
 }
 
-// The reachable node every node picks, by identity rather than by name - names
-// collide, identities cannot
+// The elected VIP leader. Configuration changes can originate on any node.
 static char leader[CLUSTER_STRLEN] = "";
 // Index of that node, or -1 if it is this one
 static int leader_idx = -1;
@@ -1174,6 +1211,23 @@ static volatile bool leaving = false;
 
 // Set when something wants a round without waiting for the next one
 static volatile bool round_now = false;
+
+// Only a scheduling hint. A signed notification after a voluntary release
+// prompts two ordinary polls, retaining the usual VIP activation checks.
+static atomic_bool released = false;
+
+void cluster_note_release(const char *from)
+{
+	if(from == NULL || !cluster_plain_id(from))
+		return;
+
+	cluster_lock();
+	for(unsigned int i = 0; i < state.num_peers; i++)
+		if(!state.peers[i].is_self && state.peers[i].vip_held &&
+		   strcmp(state.peers[i].id, from) == 0)
+			atomic_store(&released, true);
+	cluster_unlock();
+}
 // ...and set once it has happened. Everything this thread does from here on
 // would talk about a cluster this node is no longer in - including the push
 // that runs between rounds, which would otherwise hand the peers the empty
@@ -1329,18 +1383,20 @@ bool cluster_holder_stopped(void)
 	const unsigned int interval = cluster_interval();
 	const double window = CLUSTER_DHCP_DEACTIVATE_ROUNDS * interval;
 	for(unsigned int i = 0; i < num_peers; i++)
-		if(strlen(peers[i].stopped_run) > 0 && peers[i].stopped_held &&
-		   double_time() - peers[i].stopped_at <= window)
+		// ...also once it is back, unless it holds either of them again
+		if(peers[i].stopped_held && double_time() - peers[i].stopped_at <= window &&
+		   (strlen(peers[i].stopped_run) > 0 || (!peers[i].dhcp_active && !peers[i].vip_held)))
 			return true;
 
 	return false;
 }
 
 // Sent by this thread on its way out: the peers take over now rather than after
-// missed polls. Not on a restart, which is back before anybody would
+// missed polls. Not on a restart, which is back before anybody would, unless it
+// hands DHCP to one of them
 static void say_goodbye(void)
 {
-	if(exit_code == RESTART_FTL_CODE || left || strlen(cluster_run_token()) == 0)
+	if((exit_code == RESTART_FTL_CODE && !cluster_dhcp_handing_over()) || left || strlen(cluster_run_token()) == 0)
 		return;
 
 	char path[128] = "";
@@ -1689,11 +1745,6 @@ static void restart_due(void)
 	restart_ftl(restart_reason != NULL ? restart_reason : "cluster: config synchronized");
 }
 
-// The node holding the virtual IP, or else the reachable node with the lowest
-// identity. It decides nothing about the content -
-// with every node able to publish a change, there is no such thing as a
-// configuration master - but the virtual IP address needs an anchor when DHCP
-// failover is not what places it
 // A member this node reaches, or one a member it reaches still reaches. Both
 // elections have to rank over the same set on every node or two of them reach
 // different answers, and one broken polling direction is enough to shrink the
@@ -1760,46 +1811,40 @@ static void elect_leader(void)
 
 	const bool i_qualify = !anybody_resolves || cluster_vip_capable();
 
-	// The node holding the address keeps it. Identities are random, so moving
-	// it to a lower one that comes back gains nothing and costs the clients
-	// the rounds it is on nobody. Two holders after a partition keep the lower
 	char address[CLUSTER_STRLEN] = "";
 	cluster_vip_address(address);
 	const bool i_hold = strlen(address) > 0 && vip_present(address);
-	bool anybody_holds = i_qualify && i_hold;
-	for(unsigned int i = 0; i < num_peers && !anybody_holds; i++)
-		if(!peers[i].is_self && peer_answers(&peers[i]) &&
-		   (!anybody_resolves || peer_anchors(&peers[i])) &&
-		   (peers[i].reachable ? peers[i].vip_held : peers[i].relayed_vip_held))
-			anybody_holds = true;
-
-	const char *best_name = myname;
-	const char *best_id = cluster_node_id();
-	bool have_best = i_qualify && (i_hold || !anybody_holds);
-
-	int best_idx = -1;
+	struct cluster_candidate nodes[CLUSTER_MAX_PEERS + 1];
+	int indices[CLUSTER_MAX_PEERS + 1];
+	unsigned int count = 0;
+	if(i_qualify)
+	{
+		indices[count] = -1;
+		nodes[count++] = (struct cluster_candidate){ cluster_node_id(), &local_policy, i_hold, false };
+	}
 
 	for(unsigned int i = 0; i < num_peers; i++)
 	{
 		const struct cluster_peer *peer = &peers[i];
-		if(peer->is_self || !peer_answers(peer))
+		if(peer->is_self || !peer_answers(peer) || (anybody_resolves && !peer_anchors(peer)))
 			continue;
 
-		if(anybody_resolves && !peer_anchors(peer))
-			continue;
-
-		if(anybody_holds && !(peer->reachable ? peer->vip_held : peer->relayed_vip_held))
-			continue;
-
-		const char *name = strlen(peer->name) > 0 ? peer->name : peer->url;
-		if(!have_best || strcmp(peer_identity(peer), best_id) < 0)
-		{
-			best_name = name;
-			best_id = peer_identity(peer);
-			best_idx = (int)i;
-			have_best = true;
-		}
+		indices[count] = (int)i;
+		nodes[count++] = (struct cluster_candidate){
+			peer_identity(peer), peer_policy(peer),
+			peer->reachable ? peer->vip_held : peer->relayed_vip_held,
+			i_hold && peer->reachable && peer->vip_ready >= 3
+		};
 	}
+
+	// Only the incumbent initiates a voluntary handover. The successor
+	// waits for the vacancy and still observes the normal claim safeguards.
+	const unsigned int best = cluster_elect(nodes, count, compatible_policy,
+	                                        local_policy.preempt, local_policy.load_aware,
+	                                        local_policy.avoid_gravity);
+	const int best_idx = count ? indices[best] : -1;
+	const char *best_name = best_idx < 0 ? myname :
+	                        (peers[best_idx].name[0] ? peers[best_idx].name : peers[best_idx].url);
 
 	if(strcmp(leader, best_name) != 0)
 		log_info("cluster: %s leads", best_name);
@@ -3120,6 +3165,7 @@ static void publish_state(void)
 		status->dhcp_capable = peer->dhcp_capable;
 		status->resolving = peer->resolving;
 		status->vip_capable = peer->vip_capable;
+		status->policy = peer->policy;
 		status->dhcp_configured = peer->dhcp_configured;
 		status->dhcp_active = peer->dhcp_active;
 		status->vip_held = peer->vip_held;
@@ -3221,6 +3267,7 @@ void cluster_local_status(cJSON *node)
 	// never sees a version next to a fingerprint it does not belong to
 	cluster_lock();
 	const bool vip_held = state.vip_held;
+	const struct cluster_priority policy = state.policy;
 	const struct cluster_sync_state published = sync_state;
 	char confhash[CLUSTER_HASHLEN] = "";
 	memcpy(confhash, published_confhash, sizeof(confhash));
@@ -3242,6 +3289,7 @@ void cluster_local_status(cJSON *node)
 	char address[CLUSTER_STRLEN] = "";
 	cluster_vip_address(address);
 
+	cluster_priority_json(node, &policy);
 	cJSON *vip = cJSON_CreateObject();
 	cJSON_AddStringToObject(vip, "address", address);
 	cJSON_AddBoolToObject(vip, "held", vip_held);
@@ -3701,6 +3749,11 @@ static void cluster_round(void)
 	update_peers();
 	take_stopping_notes();
 
+	cluster_priority_sample(&local_policy, cluster_interval(), vip_claimed());
+	cluster_lock();
+	state.policy = local_policy;
+	cluster_unlock();
+
 	// Every entry, including the one that turned out to be this node: what
 	// that costs is one request per round, and it means a single answer -
 	// one of ours handed back to us by somebody on the path - cannot take a
@@ -3710,6 +3763,7 @@ static void cluster_round(void)
 	for(unsigned int i = 0; i < num_peers; i++)
 	{
 		peers[i].relayed_seen = false;
+		peers[i].relayed_policy = (struct cluster_priority){ 0 };
 		peers[i].relayed_id[0] = '\0';
 		peers[i].relayed_failover = false;
 		peers[i].relayed_capable = false;
@@ -3809,6 +3863,20 @@ static void cluster_round(void)
 	else
 		warned_twin = true;
 
+	// While an older node participates, or a synchronized switch is still
+	// propagating, use the existing identity order and VIP placement rules.
+	compatible_policy = true;
+	for(unsigned int i = 0; i < num_peers; i++)
+	{
+		if(peers[i].is_self || !peer_answers(&peers[i]))
+			continue;
+		const struct cluster_priority *p = peer_policy(&peers[i]);
+		if(!p->supported || (!peers[i].reachable && strcmp(peer_identity(&peers[i]), peers[i].relayed_id) != 0) ||
+		   p->load_aware != local_policy.load_aware ||
+		   p->avoid_gravity != local_policy.avoid_gravity || p->preempt != local_policy.preempt)
+			compatible_policy = false;
+	}
+
 	elect_leader();
 
 	// Asked while the peers were being polled, so their reachability is as
@@ -3825,8 +3893,7 @@ static void cluster_round(void)
 	if(stopping())
 		return;
 
-	// Who serves DHCP, and where the address the clients use belongs - one
-	// decision, so the two can never contradict each other
+	// Placement and DHCP share the same membership and quorum guards.
 	const bool member = a_member();
 
 	// ...and the leases of whoever is handing out addresses, so this node
@@ -3839,12 +3906,15 @@ static void cluster_round(void)
 	if(stopping())
 		return;
 
-	struct cluster_intent intent = { { 0 }, false, false, false };
+	struct cluster_intent intent = { 0 };
 	cluster_dhcp_round(peers, num_peers, member, leader_idx < 0, &intent);
 
 	// The address is placed before DHCP changes hands: handing over takes
 	// FTL down with it, and the address would otherwise be left wherever it
 	// happened to be until this node has restarted
+	const bool yielding = vip_claimed() && !intent.hold_vip && leader_idx >= 0 &&
+	                      peers[leader_idx].vip_ready >= 3 && compatible_policy &&
+	                      (local_policy.preempt || local_policy.load_aware || local_policy.avoid_gravity);
 	cluster_vip_round(intent.hold_vip);
 
 	cluster_dhcp_apply(&intent);
@@ -3860,6 +3930,20 @@ static void cluster_round(void)
 	publish_state();
 	if(stopping())
 		return;
+
+	// Tell the elected peer only after publishing the release. Otherwise
+	// clients wait one or two entire poll intervals for the next claim.
+	if(yielding && !vip_claimed())
+	{
+		cJSON *answer = NULL;
+		char err[CLUSTER_STRLEN] = "";
+		struct cluster_peer *peer = &peers[leader_idx];
+		if(cluster_http_json(peer, "/api/cluster/status?vip_released=true", &answer,
+		                     err, sizeof(err), NULL, 0))
+			cJSON_Delete(answer);
+		else
+			log_debug(DEBUG_CLUSTER, "cluster: cannot notify %s of VIP release: %s", peer->url, err);
+	}
 
 	// Last, because it is a whole database rather than an answer to a
 	// question: a peer taking its time over it would otherwise hold this
@@ -3914,11 +3998,12 @@ static void *run_cluster_thread(void *val)
 	{
 		const unsigned int interval = cluster_interval();
 
-		if(round_now || double_time() >= next_round)
+		const bool handover = atomic_exchange(&released, false);
+		if(handover || round_now || double_time() >= next_round)
 		{
 			round_now = false;
 			cluster_round();
-			next_round = double_time() + interval;
+			next_round = double_time() + (handover ? 0.1 : interval);
 		}
 		else if(next_round - double_time() > (double)interval + 1.0)
 		{

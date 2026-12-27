@@ -55,6 +55,8 @@ bool cluster_vip_capable(void);
 // in what it decides
 void cluster_vip_note_holder(const bool somebody_else_holds_it);
 bool cluster_dhcp_restarting(void) __attribute__ ((pure));
+// ...and whether another node takes DHCP over meanwhile
+bool cluster_dhcp_handing_over(void) __attribute__ ((pure));
 
 // Whether this node and another one both serve DHCP or hold the address
 void cluster_conflicts(bool *dhcp, bool *vip);

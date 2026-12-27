@@ -13,6 +13,8 @@ set(cluster_sources
         auth.h
         cluster.c
         cluster.h
+        election.h
+        priority.c
         discover.c
         discover.h
         http.c
