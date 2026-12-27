@@ -524,6 +524,7 @@ components:
           description: Hourly summaries by public endpoint. Pools differing only by private paths are grouped.
           properties:
             enabled: {type: boolean, description: History storage and import enabled}
+            configured: {type: boolean, description: Value of database.insightsHistory independent of database and privacy limits}
             restored: {type: boolean, description: Includes observations from an earlier FTL process}
             partial: {type: boolean, description: A checkpoint failed or some rows were omitted}
             hours: {type: integer, description: Maximum number of clock hours including the current hour}

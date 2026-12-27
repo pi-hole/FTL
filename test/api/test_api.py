@@ -1055,6 +1055,7 @@ class TestStatsUpstreams:
         assert 0 <= data["recent"]["optimized"] <= data["recent"]["cached"]
         assert data["recent"]["forwarded"] > 0
         history = data["insights"]
+        assert history["configured"] is True
         assert history["enabled"] and not history["partial"]
         assert 0 < history["hours"] <= 24
         assert history["upstreams"]

@@ -50,7 +50,8 @@ static bool loaded;
 
 static bool enabled(void)
 {
-	return config.database.maxDBdays.v.ui && config.database.DBimport.v.b &&
+	return config.database.insightsHistory.v.b && config.database.maxDBdays.v.ui &&
+	       config.database.DBimport.v.b &&
 	       config.misc.privacylevel.v.privacy_level < PRIVACY_MAXIMUM &&
 	       config.webserver.api.maxHistory.v.ui >= 3600;
 }
@@ -145,6 +146,21 @@ static bool trim(sqlite3 *db, const uint64_t hour)
 void load_dns_insights(sqlite3 *db)
 {
 	const uint64_t now = time(NULL) / 3600;
+	// This setting restarts FTL. Clear the two histories together before
+	// importing any counters, leaving the ordinary Query Log untouched.
+	if(!config.database.insightsHistory.v.b)
+	{
+		failed = dbquery(db, "BEGIN") != SQLITE_OK ||
+		         dbquery(db, "DELETE FROM upstream_attempts") != SQLITE_OK ||
+		         dbquery(db, "DELETE FROM dns_insights") != SQLITE_OK ||
+		         dbquery(db, "COMMIT") != SQLITE_OK;
+		if(failed)
+		{
+			log_warn("Could not clear DNS Insights history: %s", sqlite3_errmsg(db));
+			sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+		}
+		return;
+	}
 	failed = !trim(db, now);
 	if(!config.database.maxDBdays.v.ui || config.misc.privacylevel.v.privacy_level >= PRIVACY_MAXIMUM)
 		failed |= dbquery(db, "DELETE FROM upstream_attempts") != SQLITE_OK;
@@ -395,6 +411,7 @@ cJSON *dns_insights_history(const uint64_t hour)
 	cJSON *json = cJSON_CreateObject();
 	struct history *out = snapshot(hour);
 	cJSON_AddNumberToObject(json, "hours", history_hours());
+	cJSON_AddBoolToObject(json, "configured", config.database.insightsHistory.v.b);
 	cJSON_AddBoolToObject(json, "enabled", enabled() && !FTLDBerror());
 	cJSON_AddBoolToObject(json, "restored", out && out->restored);
 	cJSON_AddBoolToObject(json, "partial", !out || out->partial || failed);

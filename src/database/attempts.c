@@ -12,10 +12,10 @@
 #include <pthread.h>
 #include <time.h>
 
-// Only the UDP event loop submits sends. The proxy and database run in
+// The UDP event loop and proxy workers submit events. The database runs in
 // other threads. Never hold this lock during SQLite work, I/O or SHM lookup.
 #define ATTEMPT_CAPACITY 32768
-#define SETTLE_US 30000000ULL
+#define SETTLE_US (REPLY_TIMEOUT * 1000000ULL)
 struct attempt {
 	uint64_t ticket, previous, start, sent, exchange, duration;
 	sqlite3_int64 query;
@@ -131,7 +131,7 @@ uint64_t attempt_sent(const uint16_t wire, const sqlite3_int64 query, const int 
 		prev = NULL;
 	if(prev)
 		prev->parallel = prev->more = true;
-	if(a->ticket > saved)
+	if(a->ticket > saved && config.database.insightsHistory.v.b && config.database.maxDBdays.v.ui)
 		dropped++;
 	*a = (struct attempt){
 		.ticket = ticket, .previous = prev ? prev->ticket : 0,
@@ -251,7 +251,7 @@ uint64_t attempt_stream(const int index, const char *address, const int port)
 	}
 	const uint64_t ticket = ++issued;
 	struct attempt *a = &ring[ticket % ATTEMPT_CAPACITY];
-	if(a->ticket > saved)
+	if(a->ticket > saved && config.database.insightsHistory.v.b && config.database.maxDBdays.v.ui)
 		dropped++;
 	*a = (struct attempt){ .ticket = ticket, .query = -1, .kind = ATT_STREAM,
 	                       .exchange = sent, .sent = sent, .start = monotonic_us(), .upstream = upstream,

@@ -122,6 +122,28 @@ wait_for_blocking() {
          all(.upstreams[]; .replies == ([.history[].replies] | add))' <<< "$output"
 }
 
+@test "Disabling DNS Insights storage clears both histories and keeps the Query Log" {
+  local value i
+  for value in false true; do
+    run ./pihole-FTL --config database.insightsHistory "$value"
+    assert_success
+    for i in $(seq 1 150); do
+      if curl -fsS --max-time 2 "${FTL_URL}/api/stats/dns" 2>/dev/null |
+         jq -e --argjson value "$value" '.insights | .configured == $value and .enabled == $value and (.restored | not) and (.partial | not)' >/dev/null; then
+        break
+      fi
+      sleep 0.2
+    done
+    run curl -fsS "${FTL_URL}/api/stats/dns"
+    assert_success
+    jq -e --argjson value "$value" '.insights | .configured == $value and .enabled == $value and (.restored | not) and (.partial | not)' <<< "$output"
+    run ./pihole-FTL sqlite3 -readonly /etc/pihole/pihole-FTL.db \
+      "SELECT (SELECT COUNT(*) FROM dns_insights), (SELECT COUNT(*) FROM upstream_attempts), EXISTS(SELECT 1 FROM query_storage);"
+    assert_success
+    assert_output "0|0|1"
+  done
+}
+
 @test "A permanent blocking status survives an FTL restart" {
   run set_blocking '{"blocking":false}'
   assert_output --partial '"blocking":"disabled","timer":null'
