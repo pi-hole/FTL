@@ -22,7 +22,9 @@ import http.server
 import ipaddress
 import json
 import os
+import re
 import secrets
+import signal
 import socket
 import sqlite3
 import ssl
@@ -982,6 +984,43 @@ class TestClusterPush:
 
 LEASES_FILE = "/etc/pihole/dhcp.leases"
 
+TOML_FILE = "/etc/pihole/pihole.toml"
+PID_FILE = "/run/pihole-FTL.pid"
+# Where test/run.sh puts the binary it starts
+FTL_BINARY = "/home/pihole/pihole-FTL"
+
+# dhcp.active as pihole.toml has it, which is not what a node holding DHCP back
+# runs with and so not what the API says
+DHCP_ACTIVE = re.compile(r"(^\[dhcp\].*?^[ \t]*active[ \t]*=[ \t]*)(true|false)", re.M | re.S)
+
+
+def _saved_dhcp_active():
+    with open(TOML_FILE, encoding="utf-8") as handle:
+        return DHCP_ACTIVE.search(handle.read()).group(2)
+
+
+def _cold_start_with_dhcp(session, value):
+    """Stops FTL, sets dhcp.active in pihole.toml and starts it again, as a
+    reboot would. A restart FTL does by itself does not hold DHCP back."""
+    with open(PID_FILE, encoding="utf-8") as handle:
+        os.kill(int(handle.read().strip()), signal.SIGTERM)
+    deadline = time.time() + 60
+    while subprocess.run(["pidof", "-s", "pihole-FTL"], capture_output=True,
+                         check=False).returncode == 0:
+        assert time.time() < deadline, "FTL did not stop"
+        time.sleep(0.5)
+
+    with open(TOML_FILE, encoding="utf-8") as handle:
+        toml = handle.read()
+    with open(TOML_FILE, "w", encoding="utf-8") as handle:
+        handle.write(DHCP_ACTIVE.sub(lambda m: m.group(1) + value, toml, count=1))
+
+    starts = _starts()
+    subprocess.run(["su", "pihole", "-s", "/bin/sh", "-c", FTL_BINARY],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    assert _wait_for_restart(session, starts), "FTL did not come back"
+    assert _relogin(session), "could not log in after the restart"
+
 
 def _lease(address, name):
     mac = f"00:11:22:33:44:{int(address.rsplit('.', 1)[1]):02x}"
@@ -1056,6 +1095,22 @@ class TestClusterLeases:
         finally:
             _FakePeer.down = False
         _wait_for_answer(leases, kept)
+
+    def test_held_back_dhcp_is_written_down(self, standby, api_session):
+        """A node that served DHCP before it stopped and finds another serving
+        must not keep dhcp.active in pihole.toml: leaving the cluster or
+        switching clustering off would start a second DHCP server."""
+        if os.geteuid() != 0 or not os.path.exists(FTL_BINARY):
+            pytest.skip("needs to stop and start the FTL of test/run.sh")
+
+        assert _saved_dhcp_active() == "false"
+        _cold_start_with_dhcp(api_session, "true")
+        try:
+            _wait_for_answer(_saved_dhcp_active, "false")
+        finally:
+            # Left set, the next restart without the cluster would serve DHCP
+            if _saved_dhcp_active() != "false":
+                _cold_start_with_dhcp(api_session, "false")
 
 
 # ---------------------------------------------------------------------------

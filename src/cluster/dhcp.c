@@ -590,6 +590,27 @@ static bool elect_dhcp(struct cluster_peer *peers, const unsigned int num_peers,
 	return best_is_me;
 }
 
+// Another member is serving, so what pihole.toml still says is out of date.
+// Written down as a hand-over would have, or leaving the cluster or switching
+// clustering off brings a second DHCP server up. Nothing to restart, DHCP is
+// off in the running configuration already
+static void settle_held_back(const char *owner)
+{
+	if(!cluster_dhcp_held_back() || config.misc.readOnly.v.b)
+		return;
+
+	cluster_sync_lock();
+	held_back = false;
+	const bool written = writeFTLtoml(true, NULL);
+	// Tried again next round
+	if(!written)
+		held_back = true;
+	cluster_sync_unlock();
+
+	if(written)
+		log_info("cluster: %s serves DHCP, so it stays switched off here", owner);
+}
+
 // Switch the local DHCP server on or off. This is the same path a user takes
 // through the API, down to the restart the changed dnsmasq configuration needs
 // test_config is false on one path only: a node whose dnsmasq did not start.
@@ -974,6 +995,15 @@ void cluster_dhcp_round(struct cluster_peer *peers, const unsigned int num_peers
 			{
 				strncpy(intent->owner, peers[i].name, CLUSTER_STRLEN - 1);
 				intent->owner[CLUSTER_STRLEN - 1] = '\0';
+				break;
+			}
+
+	// Asked of the peers this node reaches itself, a relayed answer may be old
+	if(!serving)
+		for(unsigned int i = 0; i < num_peers; i++)
+			if(!peers[i].is_self && peers[i].reachable && peers[i].dhcp_active)
+			{
+				settle_held_back(peers[i].name);
 				break;
 			}
 
