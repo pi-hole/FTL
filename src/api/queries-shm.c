@@ -900,7 +900,8 @@ static bool validation_lookup(struct qlog_scan *s, const queriesData *q)
 		.source = up && (unsigned int)q->upstreamID < s->n_upstream_str ? (unsigned int)q->upstreamID + 1 : 0,
 		.host = up ? pool_str(s, up->namepos) : "", .internal = internal, .bogus = bogus,
 		.ede = query_get_ede(q), .insecure = q->flags.insecure_ds,
-		.missing = (q->reply == REPLY_NONE || q->reply == REPLY_UNKNOWN) && q->timestamp <= scope->until - 30,
+		.missing = (q->reply == REPLY_NONE || q->reply == REPLY_UNKNOWN) && q->dnssec != DNSSEC_TRUNCATED &&
+		           q->timestamp <= scope->until - 30,
 		.error = q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED,
 		.cached = is_cached(q->status) || query_get_ede(q) == 13 // Cached Error
 	};
@@ -1120,7 +1121,10 @@ static void measure_lookup(struct qlog_scan *s, const queriesData *q)
 	}
 
 	const bool failed = q->dnssec == DNSSEC_BOGUS || q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED;
-	const bool pending = q->reply == REPLY_UNKNOWN || q->reply == REPLY_NONE;
+	// A truncated UDP reply is followed by a TCP retry, and recent lookups
+	// may still be in flight. Neither is a missing reply.
+	const bool pending = (q->reply == REPLY_UNKNOWN || q->reply == REPLY_NONE) &&
+	                     q->dnssec != DNSSEC_TRUNCATED && q->timestamp <= s->req->until - 30;
 	m->failed += failed;
 	m->pending += pending;
 	m->negative += q->reply == REPLY_NXDOMAIN;

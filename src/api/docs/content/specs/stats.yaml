@@ -422,7 +422,7 @@ components:
         cached: {type: integer, description: Measured replies served from cache}
         optimized: {type: integer, description: Cached replies served by the cache optimizer}
         failed: {type: integer, description: Eligible SERVFAIL or REFUSED replies or DNSSEC failures counted once}
-        pending: {type: integer, description: Eligible lookups without a recorded reply}
+        pending: {type: integer, description: Eligible lookups without a recorded reply after 30 seconds}
         blocked: {type: integer, description: Blocked remote A or AAAA or HTTPS questions excluded from timings}
         negative: {type: integer, description: Eligible NXDOMAIN replies}
         addresses: {type: integer, description: Eligible A or AAAA replies recorded as IP}
