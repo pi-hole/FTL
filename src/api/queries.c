@@ -1138,9 +1138,10 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 	const bool count_in_sql = req->filtering && !exact_domain && !filter_in_c &&
 	                          (req->sort == QLOG_SORT_ID || req->sort == QLOG_SORT_TIME || limited_sort);
 	// Wide disk ranges without name filters check the IDs against bitmaps
-	// instead of joining the names into the count and the sorted page
-	const bool wide_range = (!req->has_from && !req->has_until) ||
-	                        (req->has_from && req->has_until && req->until - req->from > 86400.0);
+	// instead of joining the names into the count and the sorted page. A
+	// range without an end lasts until now, e.g., Last 7 Days
+	const double until = req->has_until ? req->until : api->now;
+	const bool wide_range = req->has_from ? until - req->from > 86400.0 : !req->has_until;
 	// The name filters of wide ranges are resolved to IDs on one snapshot
 	// with the count and the page, the private connection ends it on close
 	const bool resolve_ids = req->disk && wide_range && count_in_sql;
