@@ -27,6 +27,8 @@
 #include "dotdoh/registry.h"
 // directory_exists()
 #include "files.h"
+// gettid()
+#include "daemon.h"
 // trim_whitespace()
 #include "config/setupVars.h"
 // run_dnsmasq_main()
@@ -1328,20 +1330,25 @@ bool write_custom_list(void)
 		}
 	}
 
-	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing");
-	const int list_fd = create_new_file(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", 0666);
+	// pihole-FTL --config and the running FTL may write at the same time, a
+	// file per thread keeps each from installing or removing the other's
+	char tmpfile[sizeof(DNSMASQ_CUSTOM_LIST_LEGACY".tmp.") + 12];
+	snprintf(tmpfile, sizeof(tmpfile), DNSMASQ_CUSTOM_LIST_LEGACY".tmp.%d", (int)gettid());
+
+	log_debug(DEBUG_CONFIG, "Opening %s for writing", tmpfile);
+	const int list_fd = create_new_file(tmpfile, 0666);
 	FILE *custom_list = list_fd >= 0 ? fdopen(list_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!custom_list)
 	{
-		log_err("Cannot open "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing, unable to update custom.list: %s", strerror(errno));
+		log_err("Cannot open %s for writing, unable to update custom.list: %s", tmpfile, strerror(errno));
 		if(list_fd >= 0)
 			close(list_fd);
 		return false;
 	}
 
 	// Lock file, may block if the file is currently opened
-	const bool locked = lock_file(custom_list, DNSMASQ_CUSTOM_LIST_LEGACY".tmp");
+	const bool locked = lock_file(custom_list, tmpfile);
 
 	write_config_header(custom_list, "Custom DNS entries (HOSTS file)");
 	fputc('\n', custom_list);
@@ -1375,7 +1382,7 @@ bool write_custom_list(void)
 
 	// Unlock file
 	if(locked)
-		unlock_file(custom_list, DNSMASQ_CUSTOM_LIST_LEGACY".tmp");
+		unlock_file(custom_list, tmpfile);
 
 	// Close file
 	if(fclose(custom_list) != 0)
@@ -1387,7 +1394,7 @@ bool write_custom_list(void)
 	// Leave the half-written temporary file behind rather than installing it
 	if(write_failed)
 	{
-		if(remove(DNSMASQ_CUSTOM_LIST_LEGACY".tmp") != 0)
+		if(remove(tmpfile) != 0)
 			log_err("Cannot remove incomplete custom.list: %s", strerror(errno));
 
 		return false;
@@ -1395,9 +1402,9 @@ bool write_custom_list(void)
 
 	// Check if the new config file is different from the old one
 	// Skip the first 24 lines as they contain the header
-	if(files_different(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", DNSMASQ_CUSTOM_LIST, 24))
+	if(files_different(tmpfile, DNSMASQ_CUSTOM_LIST, 24))
 	{
-		if(rename(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", DNSMASQ_CUSTOM_LIST) != 0)
+		if(rename(tmpfile, DNSMASQ_CUSTOM_LIST) != 0)
 		{
 			log_err("Cannot install custom.list: %s", strerror(errno));
 			return false;
@@ -1408,7 +1415,7 @@ bool write_custom_list(void)
 	{
 		log_debug(DEBUG_CONFIG, "custom.list unchanged");
 		// Remove temporary config file
-		if(remove(DNSMASQ_CUSTOM_LIST_LEGACY".tmp") != 0)
+		if(remove(tmpfile) != 0)
 		{
 			log_err("Cannot remove temporary custom.list: %s", strerror(errno));
 			return false;

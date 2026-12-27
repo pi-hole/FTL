@@ -2310,16 +2310,17 @@ except socket.timeout:
   run cat /tmp/link-target
   assert_output "untouched"
 
-  # A valid one writes custom.list.tmp and the first config backup
-  ln -sf /tmp/link-target /etc/pihole/custom.list.tmp
+  # A valid one writes the first config backup and leaves the temporary
+  # custom.list of another writer alone
+  echo "in progress" > /etc/pihole/custom.list.tmp
   ln -sf /tmp/backup-target /etc/pihole/config_backups/pihole.toml.1
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
   run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de" ]'
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
-  run cat /tmp/link-target
-  assert_output "untouched"
+  run cat /etc/pihole/custom.list.tmp
+  assert_output "in progress"
   run test -e /tmp/backup-target
   assert_failure
   run test -L /etc/pihole/config_backups/pihole.toml.1
@@ -2331,7 +2332,7 @@ except socket.timeout:
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
-  rm -f /tmp/link-target /tmp/backup-target
+  rm -f /tmp/link-target /tmp/backup-target /etc/pihole/custom.list.tmp
 }
 
 @test "Config validation: --config -t does not require write permission" {
