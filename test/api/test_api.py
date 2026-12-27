@@ -974,6 +974,11 @@ class TestStatsUpstreams:
         assert "previous" not in empty and "comparison" not in empty
         waits = _j(api_session.get(url + "waiting?domain=absent.invalid", timeout=5))
         assert not waits["count"] and not waits["findings"]["waiting"]
+        for outcome in ("reply=NXDOMAIN", "reply=SERVFAIL", "reply=REFUSED", "dnssec=BOGUS"):
+            query = f"findings?{outcome}&upstream=192.0.2.1%2353"
+            filtered = _j(api_session.get(url + query + "&compare=false", timeout=5))
+            assert "visible" in filtered["findings"] and "previous" not in filtered
+            assert api_session.get(url + query + "&compare=true", timeout=5).status_code == 400
         for path in ("findings?compare=2", "findings?from=1&until=50000&compare=true",
                      "findings?reply=REFUSED&dnssec=BOGUS", "findings?reply=NOERROR",
                      "findings?upstream=127.0.0.1", "findings?dnssec=SECURE", "waiting?domain=*",

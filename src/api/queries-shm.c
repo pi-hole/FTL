@@ -1009,20 +1009,10 @@ static void add_resolver(cJSON *row, const char *addr)
 		cJSON_AddNullToObject(row, "upstream");
 }
 
-static void validation_results(struct qlog_scan *s)
+// These are incoming requests blocked locally, distinct from the internal
+// key checks that Pi-hole sends to a resolver when validating an answer.
+static void add_blocked_keys(cJSON *out, const struct qlog_scan *s)
 {
-	struct validation_source *sources = calloc((size_t)s->n_upstream_str + 1, sizeof(*sources));
-	if(!sources)
-	{
-		s->oom = true;
-		return;
-	}
-	cJSON *out = s->scope->impact->validation;
-	const bool scoped = s->scope->has_domain || s->scope->has_client_ip;
-	cJSON_AddBoolToObject(out, "related", scoped);
-	cJSON_AddNumberToObject(out, "servfail", s->servfail);
-	cJSON_AddNumberToObject(out, "refused", s->refused);
-	cJSON_AddNumberToObject(out, "nxdomain", s->nxdomain);
 	cJSON *blocks = cJSON_AddArrayToObject(out, "blocked");
 	for(unsigned int i = 0; i < 2; i++)
 	{
@@ -1040,6 +1030,68 @@ static void validation_results(struct qlog_scan *s)
 			cJSON_AddStringToObject(row, "client", b->client);
 		cJSON_AddItemToArray(blocks, row);
 	}
+}
+
+static void add_validation_sources(cJSON *out, const struct qlog_scan *s,
+                                   const struct validation_source *sources, struct ds_group *top)
+{
+	cJSON *rows = cJSON_AddArrayToObject(out, "sources");
+	for(unsigned int i = 0; i <= s->n_upstream_str; i++)
+	{
+		const struct validation_source *src = &sources[i];
+		if(!src->ds && !src->dnskey)
+			continue;
+		// Each resolver still has its last group when the sorted scan ends.
+		rank_ds(top, src->group);
+		cJSON *row = cJSON_CreateObject();
+		const char *addr = i ? s->upstream_str[i - 1] : NULL;
+		add_resolver(row, addr);
+		cJSON_AddStringToObject(row, "host", i ? src->host : "");
+		cJSON_AddStringToObject(row, "example", src->last_name ? src->last_name : "");
+#define ADD(field) cJSON_AddNumberToObject(row, #field, src->field)
+		ADD(ds);
+		ADD(dnskey);
+		ADD(ds_failed);
+		ADD(dnskey_failed);
+		ADD(names);
+		ADD(last);
+		ADD(missing);
+		ADD(errors);
+		ADD(insecure);
+#undef ADD
+		cJSON_AddItemToArray(rows, row);
+	}
+	cJSON *groups = cJSON_AddArrayToObject(out, "parents");
+	for(unsigned int i = 0; i < DS_GROUPS && top[i].checks; i++)
+	{
+		const struct ds_group *g = top + i;
+		cJSON *row = cJSON_CreateObject();
+		add_resolver(row, g->source ? s->upstream_str[g->source - 1] : NULL);
+		cJSON_AddStringToObject(row, "domain", g->domain);
+		cJSON_AddNumberToObject(row, "checks", g->checks);
+		cJSON_AddNumberToObject(row, "lookups", g->lookups);
+		cJSON_AddItemToArray(groups, row);
+	}
+}
+
+static void validation_results(struct qlog_scan *s)
+{
+	struct validation_source *sources = calloc((size_t)s->n_upstream_str + 1, sizeof(*sources));
+	if(!sources)
+	{
+		s->oom = true;
+		return;
+	}
+	cJSON *out = s->scope->impact->validation;
+	const bool scoped = s->scope->has_domain || s->scope->has_client_ip;
+	cJSON_AddBoolToObject(out, "related", scoped);
+	cJSON_AddNumberToObject(out, "servfail", s->servfail);
+	cJSON_AddNumberToObject(out, "refused", s->refused);
+	cJSON_AddNumberToObject(out, "nxdomain", s->nxdomain);
+	add_blocked_keys(out, s);
+
+	// Sort internal checks ahead of client failures. The index of the last
+	// failed DS check lets match_checks skip unrelated keys in a burst.
 	struct validation_event *events = s->validation;
 	if(s->n_validation)
 		qsort(events, s->n_validation, sizeof(*events), validation_order);
@@ -1071,6 +1123,8 @@ static void validation_results(struct qlog_scan *s)
 		if(events[i].ede >= 0 && events[i].ede < 30)
 			reasons[events[i].ede]++;
 	}
+	// For a client or domain filter, only include checks linked to a
+	// selected lookup. A check shared by several lookups still counts once.
 	for(size_t i = 0; i < checks; i++)
 	{
 		const struct validation_event *e = &events[i];
@@ -1118,42 +1172,7 @@ static void validation_results(struct qlog_scan *s)
 			cJSON_AddNumberToObject(code, "count", reasons[i]);
 			cJSON_AddItemToArray(codes, code);
 		}
-	cJSON *rows = cJSON_AddArrayToObject(out, "sources");
-	for(unsigned int i = 0; i <= s->n_upstream_str; i++)
-	{
-		const struct validation_source *src = &sources[i];
-		if(!src->ds && !src->dnskey)
-			continue;
-		rank_ds(top, src->group);
-		cJSON *row = cJSON_CreateObject();
-		const char *addr = i ? s->upstream_str[i - 1] : NULL;
-		add_resolver(row, addr);
-		cJSON_AddStringToObject(row, "host", i ? src->host : "");
-		cJSON_AddStringToObject(row, "example", src->last_name ? src->last_name : "");
-#define ADD(field) cJSON_AddNumberToObject(row, #field, src->field)
-		ADD(ds);
-		ADD(dnskey);
-		ADD(ds_failed);
-		ADD(dnskey_failed);
-		ADD(names);
-		ADD(last);
-		ADD(missing);
-		ADD(errors);
-		ADD(insecure);
-#undef ADD
-		cJSON_AddItemToArray(rows, row);
-	}
-	cJSON *groups = cJSON_AddArrayToObject(out, "parents");
-	for(unsigned int i = 0; i < DS_GROUPS && top[i].checks; i++)
-	{
-		const struct ds_group *g = top + i;
-		cJSON *row = cJSON_CreateObject();
-		add_resolver(row, g->source ? s->upstream_str[g->source - 1] : NULL);
-		cJSON_AddStringToObject(row, "domain", g->domain);
-		cJSON_AddNumberToObject(row, "checks", g->checks);
-		cJSON_AddNumberToObject(row, "lookups", g->lookups);
-		cJSON_AddItemToArray(groups, row);
-	}
+	add_validation_sources(out, s, sources, top);
 	free(sources);
 }
 

@@ -298,6 +298,61 @@ static bool read_bound(const char *qs, const char *name, uint64_t *value)
 	return true;
 }
 
+// These optional switches accept only the literal values true and false.
+static bool read_switch(const char *qs, const char *name, bool *value)
+{
+	char text[8];
+	const int n = GET_VAR(name, text, qs);
+	*value = n == 4 && !strcmp(text, "true");
+	return n == -1 || *value || (n == 5 && !strcmp(text, "false"));
+}
+
+// A table drill-down selects one outcome. An upstream can narrow that
+// selection, but on its own it does not identify which column was clicked.
+static bool read_correlation(const char *qs, struct qlog_request *req, const bool compare)
+{
+	char reply[16], dnssec[16];
+	const int r = GET_VAR("reply", reply, qs);
+	const int d = GET_VAR("dnssec", dnssec, qs);
+	const int up = GET_VAR("upstream", req->upstreamname, qs);
+	if(r == -1 && d == -1)
+		return up == -1;
+	if(compare || (r != -1 && d != -1))
+		return false;
+
+	if(up != -1)
+	{
+		if(up <= 0 || (size_t)up != strlen(req->upstreamname))
+			return false;
+		req->upstream = QLOG_UPSTREAM_NAME;
+	}
+	if(d != -1)
+	{
+		if(d != 5 || strcmp(dnssec, "BOGUS"))
+			return false;
+		req->has_dnssec = true;
+		req->dnssec = DNSSEC_BOGUS;
+	}
+	else
+	{
+		if(r <= 0 || (size_t)r != strlen(reply))
+			return false;
+		if(!strcmp(reply, "NXDOMAIN"))
+			req->reply = REPLY_NXDOMAIN;
+		else if(!strcmp(reply, "REFUSED"))
+			req->reply = REPLY_REFUSED;
+		else if(!strcmp(reply, "SERVFAIL"))
+			req->reply = REPLY_SERVFAIL;
+		else
+			return false;
+		req->has_reply = true;
+	}
+
+	req->findings->mode = CORRELATE;
+	req->impact = NULL;
+	return true;
+}
+
 // Use the recent Query Log, including imported rows. Bounds are Unix seconds,
 // inclusive at the start and exclusive at the end so adjacent windows never overlap.
 static int measure_dns(struct ftl_conn *api, struct dns_findings *f)
@@ -323,6 +378,8 @@ static int measure_dns(struct ftl_conn *api, struct dns_findings *f)
 		.has_from = true, .from = from, .has_until = true, .until = until
 	};
 	req.findings = f;
+	// Live polling only needs unresolved forwards from the last 30 seconds.
+	// Skip the impact histograms and database history check on this path.
 	if(live)
 	{
 		req.from = f->now - 30;
@@ -337,8 +394,6 @@ static int measure_dns(struct ftl_conn *api, struct dns_findings *f)
 	{
 		const int ip = GET_VAR("client_ip", req.client_ip, qs);
 		const int domain = GET_VAR("domain", req.domain, qs);
-		char details[8] = { 0 };
-		const int len = GET_VAR("clients", details, qs);
 		struct in6_addr address;
 		if(ip != -1)
 		{
@@ -353,51 +408,20 @@ static int measure_dns(struct ftl_conn *api, struct dns_findings *f)
 				return send_json_error(api, 400, "bad_request", "Expected an exact domain", NULL);
 			req.has_domain = true;
 		}
-		if(len != -1 && (len < 0 || (size_t)len != strlen(details) ||
-		   (strcmp(details, "true") != 0 && strcmp(details, "false") != 0)))
+		if(!read_switch(qs, "clients", &clients))
 			return send_json_error(api, 400, "bad_request", "Expected a boolean clients parameter", NULL);
-		clients = len == 4;
-		const int val = GET_VAR("validation", details, qs);
-		if(val != -1 && (val < 0 || (size_t)val != strlen(details) ||
-		   (strcmp(details, "true") != 0 && strcmp(details, "false") != 0)))
+		if(!read_switch(qs, "validation", &validation))
 			return send_json_error(api, 400, "bad_request", "Expected a boolean validation parameter", NULL);
-		validation = val == 4;
-		const int inc = GET_VAR("incidents", details, qs);
-		if(inc != -1 && (inc < 0 || (size_t)inc != strlen(details) ||
-		   (strcmp(details, "true") != 0 && strcmp(details, "false") != 0)))
+		if(!read_switch(qs, "incidents", &incidents))
 			return send_json_error(api, 400, "bad_request", "Expected a boolean incidents parameter", NULL);
-		incidents = inc == 4;
 		if(f && !live)
 		{
-			char reply[16] = { 0 }, dnssec[16] = { 0 };
-			const int r = GET_VAR("reply", reply, qs);
-			const int d = GET_VAR("dnssec", dnssec, qs);
-			const int up = GET_VAR("upstream", req.upstreamname, qs);
-			const int cmp = GET_VAR("compare", details, qs);
-			if(cmp != -1 && (cmp < 0 || (size_t)cmp != strlen(details) ||
-			   (strcmp(details, "true") && strcmp(details, "false"))))
+			if(!read_switch(qs, "compare", &compare))
 				return send_json_error(api, 400, "bad_request", "Expected a boolean compare parameter", NULL);
-			compare = cmp == 4;
 			if(compare && (until - from > 43200 || from < until - from))
 				return send_json_error(api, 400, "bad_request", "Expected two periods of at most 12 hours each", NULL);
-			if(r != -1 || d != -1 || up != -1)
-			{
-				if(compare || (r != -1 && d != -1) || (r == -1 && d == -1) ||
-				   (d != -1 && (d != 5 || strcmp(dnssec, "BOGUS"))) ||
-				   (r != -1 && (r <= 0 || (size_t)r != strlen(reply) ||
-				    (strcmp(reply, "NXDOMAIN") && strcmp(reply, "REFUSED") && strcmp(reply, "SERVFAIL")))) ||
-				   (up != -1 && (up <= 0 || (size_t)up != strlen(req.upstreamname))))
-					return send_json_error(api, 400, "bad_request", "Expected a single response or validation filter", NULL);
-				f->mode = CORRELATE;
-				req.impact = NULL;
-				req.has_dnssec = d != -1;
-				req.dnssec = DNSSEC_BOGUS;
-				req.has_reply = r != -1;
-				req.reply = !strcmp(reply, "NXDOMAIN") ? REPLY_NXDOMAIN :
-				            !strcmp(reply, "REFUSED") ? REPLY_REFUSED : REPLY_SERVFAIL;
-				if(up != -1)
-					req.upstream = QLOG_UPSTREAM_NAME;
-			}
+			if(!read_correlation(qs, &req, compare))
+				return send_json_error(api, 400, "bad_request", "Expected a single response or validation filter", NULL);
 		}
 	}
 	if(f)
@@ -434,6 +458,8 @@ static int measure_dns(struct ftl_conn *api, struct dns_findings *f)
 			ret = queries_from_shm(api, &req, NULL, &records);
 		if(ret == 0 && compare)
 		{
+			// Reuse the same filters for the preceding interval. PRIOR only
+			// collects totals, so examples stay in the current interval.
 			struct qlog_request prior = req;
 			struct dns_findings cap = { .mode = PRIOR };
 			prior.findings = &cap;
@@ -457,6 +483,8 @@ static int measure_dns(struct ftl_conn *api, struct dns_findings *f)
 		}
 	}
 
+	// A window reaching past startup is complete only if the imported
+	// Query Log covers its start. Suppress deltas if either window has gaps.
 	const double startup = double_time() - timer_elapsed_msec(EXIT_TIMER) / 1000.0;
 	const bool partial = hidden || (f && f->limited) || now - from > config.webserver.api.maxHistory.v.ui ||
 	                     (from < startup && (earliest <= 0 || earliest > from));

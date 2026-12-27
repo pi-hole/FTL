@@ -825,6 +825,34 @@ static void correlate(struct analysis *a, cJSON *out)
 	cJSON_AddNumberToObject(out, "dnskey", dnskey);
 }
 
+// Site analysis needs the surrounding traffic. Once it is complete,
+// retain only the selected names, key checks and successful lookups
+// that could explain a search suffix in either direction.
+static void filter_site(struct analysis *a, cJSON *out)
+{
+	site(a, out);
+	const char *domain = a->req->domain;
+	const size_t len = strlen(domain);
+	const bool single = !strchr(domain, '.');
+	unsigned int keep = 0;
+	for(unsigned int i = 0; i < a->n; i++)
+	{
+		const event *q = a->rows + i;
+		if(!q->selected && !internal(q))
+		{
+			if(!positive(q))
+				continue;
+			const size_t n = strlen(q->name);
+			const bool shorter = n < len && domain[n] == '.' && !strncasecmp(q->name, domain, n);
+			const bool longer = single && n > len && q->name[len] == '.' && !strncasecmp(q->name, domain, len);
+			if(!shorter && !longer)
+				continue;
+		}
+		a->rows[keep++] = *q;
+	}
+	a->n = keep;
+}
+
 bool dns_findings_results(const struct qlog_request *req)
 {
 	struct dns_findings *f = req->findings;
@@ -875,21 +903,7 @@ bool dns_findings_results(const struct qlog_request *req)
 	if(a.nrules > 1)
 		qsort(rules, a.nrules, sizeof(*rules), route_order);
 	if(req->has_domain && f->mode == INVESTIGATE)
-	{
-		site(&a, out);
-		unsigned int keep = 0;
-		const size_t len = strlen(req->domain);
-		for(unsigned int i = 0; i < a.n; i++)
-		{
-			const event *q = a.rows+i;
-			if(q->selected || internal(q) || (positive(q) &&
-			   ((strlen(q->name) < len && req->domain[strlen(q->name)] == '.' &&
-			     !strncasecmp(q->name, req->domain, strlen(q->name))) ||
-			    (!strchr(req->domain, '.') && !strncasecmp(q->name, req->domain, len) && q->name[len] == '.'))))
-				a.rows[keep++] = *q;
-		}
-		a.n = keep;
-	}
+		filter_site(&a, out);
 	if(a.n)
 		qsort(a.rows, a.n, sizeof(event), identity);
 	if(f->mode == CORRELATE)
@@ -905,6 +919,8 @@ bool dns_findings_results(const struct qlog_request *req)
 	const bool ok = index && a.times;
 	if(ok)
 	{
+		// Successful answers and forwarded key checks are disjoint, so
+		// both indexes fit in one array. Only the keys need time ordering.
 		unsigned int hits = 0, keys = 0;
 		for(unsigned int i = 0; i < a.n; i++)
 		{
