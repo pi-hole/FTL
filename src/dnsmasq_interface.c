@@ -2709,7 +2709,8 @@ const unsigned int dns_ttl_limits[] = { 0, 30, 60, 300, 3600 };
 struct pending_forward {
 	uint64_t ticket;
 	int id, upstream_id;
-	bool refresh, bogus, abandoned, multiple, upstream_servfail;
+	bool refresh, bogus, abandoned, secure, multiple, upstream_servfail;
+	union mysockaddr candidate;
 	struct timespec start;
 };
 static struct pending_forward pending[4096];
@@ -2769,21 +2770,40 @@ static size_t __attribute__((pure)) question_length(const unsigned char *q, cons
 // Called from reply_query() before dnsmasq releases the other sockets
 static void watch_late_replies(const struct dns_header *header, const size_t n, const struct server *server)
 {
-	if(late_wake < 0 || daemon->max_port || n < sizeof(*header) || ntohs(header->qdcount) != 1)
+	if(n < sizeof(*header) || ntohs(header->qdcount) != 1)
 		return;
 	const unsigned short wire = ntohs(header->id);
 	const struct frec *f = daemon->frec_list;
 	for(; f; f = f->next)
-		if(f->sentto && f->new_id == wire && f->rfds && !(f->flags & (FREC_DNSKEY_QUERY | FREC_DS_QUERY)))
+		if(f->sentto && f->new_id == wire && !(f->flags & (FREC_DNSKEY_QUERY | FREC_DS_QUERY)))
 			break;
-	if(!f || !f->rfds->next)
+	if(!f)
 		return;
 	const int id = f->frec_src.log_id;
-	const struct pending_forward *slot = &pending[id % ArraySize(pending)];
+	struct pending_forward *slot = &pending[id % ArraySize(pending)];
+	// The first reply of a round goes to validation. A different final
+	// server in the same round is evidence of an actual switch.
+	if(slot->id == id && slot->multiple && !slot->refresh && !(f->flags & FREC_CHECKING_DISABLED) &&
+	   !(header->hb3 & HB3_TC) && slot->candidate.sa.sa_family == 0)
+		slot->candidate = server->addr;
+	if(late_wake < 0 || daemon->max_port || !f->rfds || !f->rfds->next)
+		return;
 	const unsigned char *question = (const unsigned char *)(header + 1);
 	const size_t length = question_length(question, (const unsigned char *)header + n);
 	if(slot->id != id || !slot->ticket || !slot->multiple || length < 5 || length > sizeof(late[0].question))
 		return;
+
+	// Upstream may restore the client's spelling before this hook. Match a
+	// late echo against the randomized question actually sent.
+	unsigned char sent[sizeof(*header) + sizeof(late[0].question)];
+	if(f->frec_src.encode_bitmap)
+	{
+		const size_t bytes = sizeof(*header) + length;
+		if(!f->stash || f->stash_len < bytes)
+			return;
+		blockdata_retrieve(f->stash, bytes, sent);
+		question = sent + sizeof(*header);
+	}
 
 	// Scale down on systems with a small descriptor budget
 	const unsigned int limit = MIN(ArraySize(late), (unsigned int)daemon->numrrand / 4);
@@ -2934,6 +2954,7 @@ static void observe_forward(const int upstream_id, const int id, const bool refr
 	up->stats.refresh_sent += refresh;
 	struct pending_forward *slot = start_forward(id);
 	slot->refresh = refresh;
+	slot->candidate.sa.sa_family = 0;
 	slot->multiple |= slot->upstream_id >= 0 && slot->upstream_id != upstream_id;
 	slot->upstream_id = upstream_id;
 }
@@ -3074,12 +3095,28 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 				assign_reply_upstream(query, id, upstream_id, ip, port);
 		}
 	}
+	uint64_t first = 0;
 	if(slot->ticket && getpid() == main_pid())
-		attempt_selected(slot->ticket, upstream_id, rejected);
+		first = attempt_selected(slot->ticket, upstream_id, rejected);
 	upstreamsData *up = getUpstream(upstream_id, true);
 	if(up != NULL)
 	{
 		struct dns_stats *s = &up->stats;
+		// Pair the two measurements on the same successful client lookups.
+		// The first packet can be from a different server in a parallel round.
+		if(!slot->refresh && !rejected && !truncated && (rcode == NOERROR || rcode == NXDOMAIN))
+		{
+			const uint64_t start = (uint64_t)slot->start.tv_sec * 1000000 + slot->start.tv_nsec / 1000;
+			if(first && first >= start && (first - start) <= ms * 1000.0)
+			{
+				s->paired++;
+				s->first_ms += (first - start) / 1000.0;
+				s->result_ms += ms;
+			}
+			if(slot->secure && slot->candidate.sa.sa_family &&
+			   !sockaddr_isequal(&slot->candidate, &last_server))
+				s->secure_fallbacks++;
+		}
 		s->replies++;
 		s->last_at = now;
 		s->last_ms = ms;
@@ -5360,6 +5397,7 @@ static void _query_set_dnssec(queriesData *query, const enum dnssec_status dnsse
 	{
 		slot->bogus = dnssec == DNSSEC_BOGUS;
 		slot->abandoned = dnssec == DNSSEC_ABANDONED;
+		slot->secure = dnssec == DNSSEC_SECURE;
 	}
 }
 

@@ -90,7 +90,8 @@ struct dns_stats {
 	double refresh_ms;
 	uint64_t latency[DNS_LATENCY_BUCKETS], ttl[DNS_TTL_BUCKETS];
 	struct dns_hour history[DNS_HISTORY_HOURS];
-	uint64_t abandoned;
+	uint64_t abandoned, paired, secure_fallbacks;
+	double first_ms, result_ms;
 };
 
 typedef struct {

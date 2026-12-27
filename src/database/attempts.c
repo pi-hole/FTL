@@ -235,17 +235,27 @@ uint64_t attempt_late_ticket(const uint64_t ticket, const int fd)
 	return match;
 }
 
-void attempt_selected(const uint64_t ticket, const int upstream, const bool rejected)
+// Return the first observed packet time of this round only when we can
+// also match its selected reply. Proxy timeouts are not packets.
+uint64_t attempt_selected(const uint64_t ticket, const int upstream, const bool rejected)
 {
 	pthread_mutex_lock(&guard);
+	uint64_t first = 0;
+	bool selected = false;
 	for(struct attempt *a = find(ticket); a; a = previous(a))
-		if(a->upstream == upstream && a->code >= 0)
+	{
+		if(a->code < 0 || a->ended)
+			continue;
+		if(!first || first > a->start + a->duration)
+			first = a->start + a->duration;
+		if(!selected && a->upstream == upstream)
 		{
-			a->selected = true;
+			a->selected = selected = true;
 			a->rejected = rejected;
-			break;
 		}
+	}
 	pthread_mutex_unlock(&guard);
+	return selected ? first : 0;
 }
 
 // Bind the ticket before the exchange. A later wire ID reuse cannot
