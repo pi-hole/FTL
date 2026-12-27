@@ -19,6 +19,7 @@
 #include "shmem.h"
 #include "overTime.h"
 #include "database/common.h"
+#include "database/attempts.h"
 #include "database/database-thread.h"
 #include "datastructure.h"
 #include "database/gravity-db.h"
@@ -72,7 +73,7 @@ static void _query_set_reply(const unsigned int flags, const enum reply_type rep
 static bool FTL_check_blocking(const char *domainstr, queriesData *query, clientsData *client, domainsData *domain, DNSCacheData *dns_cache);
 static void query_blocked(queriesData *query, domainsData *domain, clientsData *client, const enum query_status new_status);
 static enum query_status detect_blocked_IP(const unsigned short flags, const union all_addr *addr);
-static void FTL_forwarded(const unsigned int flags, const char *name, const union all_addr *addr, unsigned short port, const int id, const char *file, const int line);
+static void FTL_forwarded(const bool udp, const unsigned int flags, const char *name, const union all_addr *addr, unsigned short port, const int id, const char *file, const int line);
 static void FTL_reply(const unsigned int flags, const char *name, const union all_addr *addr, const char *arg, const int id, const char *file, const int line);
 static void FTL_upstream_error(const union all_addr *addr, const unsigned int flags, const int id, const char *file, const int line);
 static void FTL_dnssec(const char *result, const union all_addr *addr, const int id, const char *file, const int line);
@@ -298,7 +299,8 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 		print_flags(flags);
 	}
 
-	// The query ID may be negative if this is a TCP query
+	// TCP logs the forward after tcp_talk() returns, too late to time it.
+	const bool udp = id >= 0;
 	if(id < 0)
 		id = -id;
 
@@ -310,7 +312,7 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 		; // New query, handled by FTL_new_query via separate call
 	else if(flags & F_FORWARD && flags & F_SERVER)
 		// forwarded upstream (type is used to store the upstream port)
-		FTL_forwarded(flags, name, addr, type, id, path, line);
+		FTL_forwarded(udp, flags, name, addr, type, id, path, line);
 	else if(flags == F_SECSTAT)
 		// DNSSEC validation result
 		FTL_dnssec(arg, addr, id, path, line);
@@ -353,7 +355,7 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 
 		_FTL_new_query(flags, name, NULL, arg, qtype, id, INTERNAL, file, line);
 		// forwarded upstream (type is used to store the upstream port)
-		FTL_forwarded(flags, name, addr, type, id, path, line);
+		FTL_forwarded(udp, flags, name, addr, type, id, path, line);
 	}
 	else if(flags & F_AUTH)
 		; // Ignored
@@ -2704,6 +2706,7 @@ const unsigned int dns_ttl_limits[] = { 0, 30, 60, 300, 3600 };
 // of the first forward per log ID, even in all-servers mode. A collision
 // drops an old sample, never attributing its time to a different ID.
 struct pending_forward {
+	uint64_t ticket;
 	int id, upstream_id;
 	bool refresh, bogus, multiple, upstream_servfail;
 	struct timespec start;
@@ -2869,6 +2872,8 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 				assign_reply_upstream(query, id, upstream_id, ip, port);
 		}
 	}
+	if(slot->ticket && getpid() == main_pid())
+		attempt_selected(slot->ticket, upstream_id);
 	upstreamsData *up = getUpstream(upstream_id, true);
 	if(up != NULL)
 	{
@@ -2957,7 +2962,7 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 	unlock_shm();
 }
 
-static void FTL_forwarded(const unsigned int flags, const char *name, const union all_addr *addr,
+static void FTL_forwarded(const bool udp, const unsigned int flags, const char *name, const union all_addr *addr,
                           unsigned short port, const int id, const char *file, const int line)
 {
 	// Save that this query got forwarded to an upstream server
@@ -3021,8 +3026,22 @@ static void FTL_forwarded(const unsigned int flags, const char *name, const unio
 
 	const int upstreamID = findUpstreamID(dest, upstreamPort);
 	// Internal validation fetches do not pass through process_reply.
-	if(!(flags & F_NOEXTRA && flags & F_DNSSEC))
-		observe_forward(upstreamID, id, query->status == QUERY_CACHE_STALE);
+	const bool internal = flags & F_NOEXTRA && flags & F_DNSSEC;
+	const bool refresh = query->status == QUERY_CACHE_STALE;
+	uint64_t ticket = 0;
+	if(udp && query->privacylevel < PRIVACY_MAXIMUM && getpid() == main_pid())
+	{
+		uint16_t wire;
+		memcpy(&wire, daemon->packet, sizeof(wire));
+		ticket = attempt_sent(ntohs(wire), query->db, upstreamID,
+		                      internal ? ATT_VALIDATION : refresh ? ATT_REFRESH : ATT_CLIENT,
+		                      dest, upstreamPort, internal ? -1 : daemon->fd_save, now);
+	}
+	if(!internal)
+	{
+		observe_forward(upstreamID, id, refresh);
+		start_forward(id)->ticket = ticket;
+	}
 
 	// Check if this query is already marked as complete
 	// This can happen when multiple upstream servers respond to the same
@@ -4132,8 +4151,15 @@ int _FTL_check_reply(const unsigned int rcode, const unsigned short flags,
 }
 
 void _FTL_header_analysis(struct dns_header *header, const struct server *server,
-                          const int id, const size_t length, const char *file, const int line)
+                          const int id, const size_t length, const bool received, const char *file, const int line)
 {
+	if(received && server)
+	{
+		char address[ADDRSTRLEN+1];
+		in_port_t port;
+		mysockaddr_extract_ip_port(&server->addr, address, &port);
+		attempt_received(ntohs(header->id), address, port, RCODE(header), header->hb3 & HB3_TC);
+	}
 	// Analyze DNS header bits
 
 	// Check if AD bit is set in DNS header
@@ -4596,6 +4622,7 @@ static char *get_ptrname(const struct in_addr *addr)
 void FTL_forwarding_retried(struct frec *forward, const int newID, const bool dnssec)
 {
 	// Forwarding to upstream server failed
+	attempt_retry(forward->new_id);
 	const struct server *serv = forward->sentto;
 	const int oldID = forward->frec_src.log_id;
 	// In a race sentto alone cannot identify a failing upstream.

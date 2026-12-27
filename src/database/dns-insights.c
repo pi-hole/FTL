@@ -77,6 +77,14 @@ bool create_dns_insights(sqlite3 *db)
 	             "compared INTEGER NOT NULL, changed INTEGER NOT NULL, reused INTEGER NOT NULL, "
 	             "timeouts INTEGER NOT NULL, latency TEXT NOT NULL, ttl TEXT NOT NULL, "
 	             "PRIMARY KEY(hour,endpoint,port,transport,name)) WITHOUT ROWID");
+	// A send is an observation in its own right. Late or missing replies
+	// cannot be represented by the single forward column of a client query.
+	SQL_bool(db, "CREATE TABLE upstream_attempts ("
+	             "sent_us INTEGER NOT NULL, query_id INTEGER NOT NULL, attempt INTEGER NOT NULL, "
+	             "exchange_id INTEGER NOT NULL, upstream TEXT NOT NULL, port INTEGER NOT NULL, "
+	             "purpose TEXT NOT NULL, parallel INTEGER NOT NULL, selected INTEGER NOT NULL, "
+	             "result TEXT NOT NULL, duration_us INTEGER, rcode INTEGER, "
+	             "PRIMARY KEY(sent_us,query_id,attempt)) WITHOUT ROWID");
 	if(!db_set_FTL_property(db, DB_VERSION, 23))
 		return false;
 	SQL_bool(db, "COMMIT");
@@ -138,6 +146,8 @@ void load_dns_insights(sqlite3 *db)
 {
 	const uint64_t now = time(NULL) / 3600;
 	failed = !trim(db, now);
+	if(!config.database.maxDBdays.v.ui || config.misc.privacylevel.v.privacy_level >= PRIVACY_MAXIMUM)
+		failed |= dbquery(db, "DELETE FROM upstream_attempts") != SQLITE_OK;
 	if(failed || !enabled())
 		return;
 	sqlite3_stmt *stmt = NULL;

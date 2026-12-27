@@ -11,6 +11,7 @@
 #include "FTL.h"
 #include "database/query-table.h"
 #include "database/dns-insights.h"
+#include "database/attempts.h"
 #include "database/sqlite3.h"
 #include "log.h"
 #include "config/config.h"
@@ -2044,6 +2045,8 @@ bool export_queries_to_disk(const bool final)
 	pthread_mutex_lock(&export_lock);
 	const bool okay = store_ready_queries(final);
 	// A failed statistics checkpoint must never roll back the Query Log.
+	if(okay && !save_attempts(querydb, final))
+		log_warn("Could not save upstream attempts: %s", sqlite3_errmsg(querydb));
 	if(okay && !save_dns_insights(querydb))
 		log_warn("Could not save DNS Insights: %s", sqlite3_errmsg(querydb));
 	pthread_mutex_unlock(&export_lock);
