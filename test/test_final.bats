@@ -88,6 +88,7 @@ load 'bats_helper.bash'
   # restart.bats: 6x pihole.toml writes (blocking disabled permanently + enabled again, three times)
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
+  # restart.bats: 2x pihole.toml writes (database.DBimport disabled + enabled again)
   # pytest: 2x pihole.toml writes (auth workflow test 07k debug.api enable + restore)
   run bash -c 'grep -c "INFO: Config file written to /etc/pihole/pihole.toml" /var/log/pihole/FTL.log'
   printf "pihole.toml write count: %s\n" "${lines[0]}"
@@ -98,9 +99,9 @@ load 'bats_helper.bash'
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "40"
+    assert_line --index 0 "42"
   else
-    [[ ${lines[0]} == "155" ]]
+    [[ ${lines[0]} == "157" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches

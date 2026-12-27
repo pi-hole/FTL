@@ -28,6 +28,17 @@ restart_ftl() {
   ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
 }
 
+# Poll GET /api/stats/dns until .insights.enabled is $1, for at most 30 seconds
+wait_for_insights() {
+  local i
+  for i in $(seq 1 150); do
+    curl -fsS --max-time 2 "${FTL_URL}/api/stats/dns" 2>/dev/null |
+      jq -e --argjson value "$1" '.insights.enabled == $value' >/dev/null && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
 # Poll GET /api/dns/blocking until it matches $1, for at most 30 seconds
 wait_for_blocking() {
   local i
@@ -147,6 +158,27 @@ wait_for_blocking() {
     assert_success
     assert_output "0|0|1"
   done
+}
+
+@test "DNS Insights history is saved after enabling the database import at runtime" {
+  local before
+  curl -s -o /dev/null -X PATCH -d '{"config":{"database":{"DBimport":false}}}' "${FTL_URL}/api/config"
+  run restart_ftl
+  assert_success
+  run wait_for_insights false
+  assert_success
+  # The API applies this without a restart. The shutdown save must load
+  # the stored hours first instead of failing on every database interval.
+  curl -s -o /dev/null -X PATCH -d '{"config":{"database":{"DBimport":true}}}' "${FTL_URL}/api/config"
+  run wait_for_insights true
+  assert_success
+  before=$(stat -c%s "$FTL_LOG")
+  run restart_ftl
+  assert_success
+  run wait_for_insights true
+  assert_success
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -c 'Could not save DNS Insights' || true"
+  assert_output "0"
 }
 
 @test "A permanent blocking status survives an FTL restart" {

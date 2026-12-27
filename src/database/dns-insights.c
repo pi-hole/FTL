@@ -41,9 +41,10 @@ struct history {
 	struct source rows[128];
 };
 
-// Written once before starting workers. Always add this process's absolute
+// Written at most once, before the first save. Always add this process's absolute
 // counters to the same baseline, never to the last periodic checkpoint.
 static struct history prior;
+static pthread_mutex_t prior_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool failed;
 // Never replace the database with an incomplete baseline on a read error.
 static bool loaded;
@@ -176,6 +177,7 @@ void load_dns_insights(sqlite3 *db)
 		log_warn("Could not open DNS Insights: %s", sqlite3_errmsg(db));
 		return;
 	}
+	pthread_mutex_lock(&prior_lock);
 	while((rc = sqlite3_step(stmt)) == SQLITE_ROW)
 	{
 		const uint64_t t = sqlite3_column_int64(stmt, 0);
@@ -213,6 +215,7 @@ void load_dns_insights(sqlite3 *db)
 		b->reused = sqlite3_column_int64(stmt, 14);
 		b->timeouts = sqlite3_column_int64(stmt, 15);
 	}
+	pthread_mutex_unlock(&prior_lock);
 	sqlite3_finalize(stmt);
 	loaded = rc == SQLITE_DONE;
 	failed = !loaded;
@@ -303,6 +306,7 @@ static struct history *snapshot(const uint64_t now)
 			merge(out, &part, now, uri.connect_host, uri.port, transport, uri.verify_name);
 		}
 	}
+	pthread_mutex_lock(&prior_lock);
 	out->partial |= prior.partial;
 	for(unsigned int i = 0; i < prior.count && enabled(); i++)
 	{
@@ -316,6 +320,7 @@ static struct history *snapshot(const uint64_t now)
 			merge(out, b, now, s->endpoint, s->port, s->transport, s->name);
 		}
 	}
+	pthread_mutex_unlock(&prior_lock);
 	return out;
 }
 
@@ -366,6 +371,10 @@ bool save_dns_insights(sqlite3 *db)
 	const uint64_t now = time(NULL) / 3600;
 	if(!enabled())
 		return trim(db, now);
+	// The history can be enabled at runtime. Read the stored hours before
+	// the first write so they are added to, not replaced.
+	if(!loaded)
+		load_dns_insights(db);
 	if(!loaded)
 		return false;
 	struct history *out = snapshot(now);
