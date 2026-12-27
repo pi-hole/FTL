@@ -2393,6 +2393,9 @@ sessions_stop_ftl() {
   tail -c +$((pos + 1)) "$log" > /tmp/FTL.stop.log
   run grep -Fc 'Finished final database update' /tmp/FTL.stop.log
   assert_output '1'
+  # An idle timer must return through its own cleanup path.
+  run grep -Fc 'Terminating timer thread' /tmp/FTL.stop.log
+  assert_output '1'
   run grep -Fc 'All threads joined' /tmp/FTL.stop.log
   assert_output '1'
   run grep -Fc 'query[A] a.ftl from ' "$dnslog"

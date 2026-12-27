@@ -333,7 +333,7 @@ static bool join_thread(const int i, const time_t timeout)
 	return pthread_timedjoin_np(threads[i], NULL, &ts) == 0;
 }
 
-// The database thread and encrypted DNS listeners poll this descriptor.
+// Idle workers and encrypted DNS listeners poll this descriptor.
 // Leave it readable so they all wake even if they enter poll() later.
 static void wake_shutdown_waiters(void)
 {
@@ -374,7 +374,8 @@ static void terminate_threads(void)
 	// query import) so its thread can see the flag above and return
 	interrupt_import();
 
-	// Try to join threads to ensure cancellation has succeeded
+	// Idle workers are awake by now and return on their own. Cancelling is
+	// the last resort, as the thread may hold a lock
 	log_info("Waiting for threads to join");
 	bool all_joined = true;
 	for(int i = 0; i < THREADS_MAX; i++)
@@ -388,24 +389,12 @@ static void terminate_threads(void)
 			continue;
 		}
 
-		// Cancel thread if it is idle
-		if(thread_cancellable[i])
-		{
-			log_info("Thread %s (%d) is idle, terminating it.",
-			         thread_names[i], i);
-			pthread_cancel(threads[i]);
-		}
-		else if(join_thread(i, 2))
-		{
-			// Thread terminated on its own
+		if(join_thread(i, 2))
 			continue;
-		}
-		else
-		{
-			log_info("Thread %s (%d) is still busy, cancelling it.",
-			         thread_names[i], i);
-			pthread_cancel(threads[i]);
-		}
+
+		log_info("Thread %s (%d) is still busy, cancelling it.",
+		         thread_names[i], i);
+		pthread_cancel(threads[i]);
 
 		// Wait for the cancelled thread as well: the caller closes the
 		// databases and removes the shared memory right afterwards
