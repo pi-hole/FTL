@@ -37,7 +37,6 @@ load 'bats_helper.bash'
 @test "Expected number of config file rotations" {
   # BATS:   1x pihole.toml write (dns.reply.host API PATCH)
   # BATS:   2x pihole.toml writes (webserver.interface.boxed PATCH + restore around a TCP worker fork)
-  # BATS:   2x pihole.toml writes (CLI password set/remove processes)
   # BATS:   1x pihole.toml write (invalid dns.hosts entry removed on reload)
   # BATS:   4x pihole.toml writes (CLI password vs. API PATCH race, three rounds + restore)
   # pytest: 3x pihole.toml writes (password, app_pwhash, serve_all via API)
@@ -77,7 +76,8 @@ load 'bats_helper.bash'
   printf "pihole.toml write count: %s\n" "${lines[0]}"
   # On RISCV64, pytest AND both encrypted-DNS suites are skipped (too
   # slow), leaving the dns.reply.host PATCH, the boxed PATCH + restore, the
-  # removed dns.hosts entry, the CLI password race and webserver_acl.bats.
+  # removed dns.hosts entry, the CLI password race, webserver_acl.bats,
+  # webserver_tls_ports.bats and restart.bats without its certificate renewal.
   # The CLI password set/remove do not write: the in-memory config already
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
