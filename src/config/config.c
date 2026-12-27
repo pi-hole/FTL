@@ -1074,7 +1074,7 @@ void initConfig(struct config *conf)
 	conf->database.DBimport.c = validate_stub; // Only type-based checking
 
 	conf->database.insightsHistory.k = "database.insightsHistory";
-	conf->database.insightsHistory.h = "Save DNS Insights history for up to 24 hours? Turning it off deletes the saved history. The Query Log is not affected.";
+	conf->database.insightsHistory.h = "Save DNS Insights history for up to 24 hours? Turning it off deletes it.";
 	conf->database.insightsHistory.t = CONF_BOOL;
 	conf->database.insightsHistory.d.b = true;
 	conf->database.insightsHistory.f = FLAG_RESTART_FTL;
