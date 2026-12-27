@@ -830,6 +830,14 @@ static int forwarded_client(const struct mg_request_info *ri, char client[INET6_
 static int dns_query_guard(struct mg_connection *conn, void *cbdata)
 {
 	(void)cbdata;
+	// Registered only with dns.doh enabled, so answer a disabled dns.doh like the
+	// missing handler after the restart, whatever the request
+	if(!dotdoh_doh_enabled())
+	{
+		mg_send_http_error(conn, 404, "%s", "DoH is disabled");
+		return 404;
+	}
+
 	const struct mg_request_info *ri = mg_get_request_info(conn);
 	char client[INET6_ADDRSTRLEN] = "";
 	int st = 426;
@@ -862,21 +870,17 @@ static int dns_query_guard(struct mg_connection *conn, void *cbdata)
 		mg_write(conn, msg, sizeof(msg) - 1);
 		return 426;
 	}
-	if(st == 0 && !ri->is_ssl && acl_per_request && !request_acl_allows(client))
-	{
-		log_web_debug(DEBUG_WEBSERVER, "Rejecting request from %s (webserver.acl)", client);
-		mg_send_http_error(conn, 403, "Forbidden");
-		return 403;
-	}
-	if(!dotdoh_doh_enabled())
-	{
-		mg_send_http_error(conn, 404, "%s", "DoH is disabled");
-		return 404;
-	}
+	// The ACL needs the client the header names
 	if(st != 0)
 	{
 		mg_send_http_error(conn, st, "%s", "malformed X-Forwarded-For");
 		return st;
+	}
+	if(!ri->is_ssl && acl_per_request && !request_acl_allows(client))
+	{
+		log_web_debug(DEBUG_WEBSERVER, "Rejecting request from %s (webserver.acl)", client);
+		mg_send_http_error(conn, 403, "Forbidden");
+		return 403;
 	}
 	return dns_query_plain(conn, ri, client);
 }

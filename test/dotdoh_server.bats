@@ -535,6 +535,18 @@ doh_via_trusted_proxy() {
   assert_success
 }
 
+@test "dotdoh-server: a plaintext DoH request gets 404 while dns.doh is disabled without a restart" {
+  # The same as once the restart leaves /dns-query without a handler
+  local malformed plain
+  curl -s -o /dev/null -X PATCH "${FTL_URL}/api/config?restart=false" -d '{"config":{"dns":{"doh":false}}}'
+  malformed=$(doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+                  -H 'X-Forwarded-For: not-an-address')
+  plain=$(doh_via_trusted_proxy --interface "$CLIENT")
+  curl -s -o /dev/null -X PATCH "${FTL_URL}/api/config?restart=false" -d '{"config":{"dns":{"doh":true}}}'
+  [[ "$malformed" == "404" ]]
+  [[ "$plain" == "404" ]]
+}
+
 @test "dotdoh-server: DoH rejects a non-POST/GET method (405)" {
   local ca; ca="$(pwd)/test/test_ca.crt"
   run curl -s -o /dev/null -w '%{http_code}' --cacert "$ca" \
