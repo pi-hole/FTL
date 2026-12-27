@@ -23,7 +23,8 @@ struct attempt {
 	// A previous send can only be linked while it is still in the ring.
 	uint32_t back, number;
 	uint16_t source, udp_fd;
-	uint8_t upstream, kind;
+	uint8_t upstream;
+	uint8_t kind:7, rejected:1;
 	int8_t code; // Four-bit header RCODE or -1
 	bool parallel:1, selected:1, truncated:1, failed:1, ended:1, timeout:1, claimed:1, more:1;
 };
@@ -234,13 +235,14 @@ uint64_t attempt_late_ticket(const uint64_t ticket, const int fd)
 	return match;
 }
 
-void attempt_selected(const uint64_t ticket, const int upstream)
+void attempt_selected(const uint64_t ticket, const int upstream, const bool rejected)
 {
 	pthread_mutex_lock(&guard);
 	for(struct attempt *a = find(ticket); a; a = previous(a))
 		if(a->upstream == upstream && a->code >= 0)
 		{
 			a->selected = true;
+			a->rejected = rejected;
 			break;
 		}
 	pthread_mutex_unlock(&guard);
@@ -434,7 +436,9 @@ static void compare_pair(const struct attempt *a, const struct attempt *b, struc
 	struct totals *t = &rows[chosen->upstream];
 	if(other->code >= 0 && chosen->code != other->code)
 		t->different++;
-	else if(chosen->code == 0 || chosen->code == 3)
+	// Keep wire-code differences visible. A reply rejected by local
+	// validation cannot establish a timing benefit for the client.
+	else if(!chosen->rejected && (chosen->code == 0 || chosen->code == 3))
 	{
 		if(other->failed)
 			t->peer_failed++;

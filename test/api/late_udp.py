@@ -86,3 +86,20 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM)
             failure = request[:2] + struct.pack("!5H", 0x8182, 1, 0, 0, 0) + question
             stream.sendall(len(failure).to_bytes(2, "big") + failure)
             assert client.recv(4096)[3] & 15 == 2
+
+    # The recursor and authoritative fixture both return NOERROR for
+    # a.bogus. Neither answer validates against the test trust anchor.
+    os.environ.update(FTLCONF_misc_etc_dnsmasq_d="true",
+                      FTLCONF_dns_upstreams="127.0.0.1#5555;127.0.0.1#5554")
+    with dns_findings.serve():
+        query = struct.pack("!6H", 7, 256, 1, 0, 0, 0) + b"\x01a\x05bogus\0\0\1\0\1"
+        client.sendto(query, ("127.0.0.1", 53))
+        assert client.recv(4096)[3] & 15 == 2
+        for _ in range(50):
+            rows = attempts()
+            if all(rows.get(p, {}).get("replies") for p in (5554, 5555)):
+                break
+            time.sleep(.02)
+        assert all(rows[p]["replies"] for p in (5554, 5555)), rows
+        assert sum(r["selected"] for r in rows.values()) == 1, rows
+        assert not any(r["compared"] or r["different"] for r in rows.values()), rows

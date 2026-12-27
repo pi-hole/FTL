@@ -866,10 +866,10 @@ components:
                   timeouts: {type: integer}
                   total_ms: {type: number, description: Sum of measured reply times in milliseconds}
                   max_ms: {type: number}
-                  compared: {type: integer, description: Selected client replies with a second full reply and matching NOERROR or NXDOMAIN code}
+                  compared: {type: integer, description: Selected client replies with a second full reply and matching NOERROR or NXDOMAIN code. Excludes replies rejected by DNSSEC validation}
                   earlier: {type: integer, description: Subset observed more than 100 ms before the other reply}
                   different: {type: integer, description: Two complete client replies with different header response codes}
-                  peer_failed: {type: integer, description: Selected complete NOERROR or NXDOMAIN replies with a confirmed competing transport failure}
+                  peer_failed: {type: integer, description: Selected complete NOERROR or NXDOMAIN replies with a confirmed competing transport failure. Excludes replies rejected by DNSSEC validation}
                   tcp: {type: boolean, description: Separate encrypted TCP proxy leg with no client attribution}
         links:
           type: array

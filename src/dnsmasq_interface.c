@@ -3074,7 +3074,7 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 		}
 	}
 	if(slot->ticket && getpid() == main_pid())
-		attempt_selected(slot->ticket, upstream_id);
+		attempt_selected(slot->ticket, upstream_id, slot->bogus);
 	upstreamsData *up = getUpstream(upstream_id, true);
 	if(up != NULL)
 	{
