@@ -1,4 +1,5 @@
 """A slower parallel UDP reply can update statistics only."""
+import errno
 import json
 import os
 import socket
@@ -7,6 +8,7 @@ import struct
 import tempfile
 import time
 import urllib.request
+from contextlib import contextmanager
 
 import dns_findings
 
@@ -22,9 +24,27 @@ def answer(sock, query, dest, address):
     sock.sendto(query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + question + record, dest)
 
 
+@contextmanager
+def upstream_pair():
+    # A port assigned to UDP can still be in use by TCP after the API tests.
+    for _ in range(16):
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", 0))
+            try:
+                udp.bind(tcp.getsockname())
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            udp.settimeout(3)
+            yield udp, tcp
+            return
+    raise RuntimeError("No matching UDP and TCP fixture port available")
+
+
 with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM) as client, \
-        socket.socket(type=socket.SOCK_DGRAM) as fast, socket.socket(type=socket.SOCK_DGRAM) as slow:
-    for s in (fast, slow, client):
+        upstream_pair() as (fast, tcp), socket.socket(type=socket.SOCK_DGRAM) as slow:
+    for s in (slow, client):
         s.bind(("127.0.0.1", 0))
         s.settimeout(3)
     ports = [s.getsockname()[1] for s in (fast, slow)]
@@ -67,8 +87,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM)
     # Truncation starts a DNSSEC TCP worker. Keep that worker waiting and
     # verify it cannot hold the observation socket past its deadline.
     os.environ["FTLCONF_dns_dnssec"] = "true"
-    with socket.socket() as tcp, dns_findings.serve():
-        tcp.bind(fast.getsockname())
+    with dns_findings.serve():
         tcp.listen()
         tcp.settimeout(4)
         client.sendto(first, ("127.0.0.1", 53))
