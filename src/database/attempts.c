@@ -14,16 +14,18 @@
 
 // The UDP event loop and proxy workers submit events. The database runs in
 // other threads. Never hold this lock during SQLite work, I/O or SHM lookup.
-#define ATTEMPT_CAPACITY 32768
+#define INITIAL_CAPACITY 32768
+#define MAX_CAPACITY (UINT16_MAX + 1U)
 #define SETTLE_US (REPLY_TIMEOUT * 1000000ULL)
 struct attempt {
-	uint64_t ticket, previous, start, sent, exchange, duration;
+	uint64_t ticket, start, sent, exchange, duration;
 	sqlite3_int64 query;
-	int upstream, code;
-	unsigned int number;
-	enum attempt_kind kind;
+	// A previous send can only be linked while it is still in the ring.
+	uint32_t back, number;
 	uint16_t source;
-	bool parallel, selected, truncated, failed, ended, timeout, claimed, more;
+	uint8_t upstream, kind;
+	int8_t code; // Four-bit header RCODE or -1
+	bool parallel:1, selected:1, truncated:1, failed:1, ended:1, timeout:1, claimed:1, more:1;
 };
 
 struct destination {
@@ -33,7 +35,12 @@ struct destination {
 
 #define MAX_RESOLVERS 128
 static struct destination destinations[MAX_RESOLVERS + DOTDOH_MAX_UPSTREAMS];
-static struct attempt ring[ATTEMPT_CAPACITY];
+_Static_assert(ArraySize(destinations) <= UINT8_MAX + 1U, "Upstream index too small");
+// Linux backs the extra slots on first use. A ticket-to-slot index lets
+// the ring grow after wrapping without copying live entries under guard.
+static struct attempt ring[MAX_CAPACITY];
+static uint16_t slots[MAX_CAPACITY];
+static unsigned int capacity = INITIAL_CAPACITY;
 static uint64_t latest[UINT16_MAX + 1U], issued, saved, dropped;
 static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
 
@@ -46,8 +53,35 @@ static uint64_t monotonic_us(void)
 
 static struct attempt *find(const uint64_t ticket)
 {
-	struct attempt *a = &ring[ticket % ATTEMPT_CAPACITY];
+	struct attempt *a = &ring[slots[ticket % MAX_CAPACITY]];
 	return ticket && a->ticket == ticket ? a : NULL;
+}
+
+static struct attempt *previous(const struct attempt *a)
+{
+	return a->back ? find(a->ticket - a->back) : NULL;
+}
+
+// Called with guard held. Reuse an exported slot whenever possible. A
+// burst can grow the live window, but ordinary turnover never does.
+static struct attempt *reserve_attempt(const uint64_t ticket)
+{
+	unsigned int index = ticket - 1;
+	if(ticket > capacity)
+	{
+		const uint64_t oldest = ticket - capacity;
+		index = slots[oldest % MAX_CAPACITY];
+		if(oldest > saved && config.database.insightsHistory.v.b && config.database.maxDBdays.v.ui &&
+		   config.misc.privacylevel.v.privacy_level < PRIVACY_MAXIMUM)
+		{
+			if(capacity < MAX_CAPACITY)
+				index = capacity++;
+			else
+				dropped++;
+		}
+	}
+	slots[ticket % MAX_CAPACITY] = index;
+	return &ring[index];
 }
 
 // The proxy can wake before the post-send logging hook. Retain the
@@ -125,16 +159,14 @@ uint64_t attempt_sent(const uint16_t wire, const sqlite3_int64 query, const int 
 	const uint64_t start = monotonic_us();
 	pthread_mutex_lock(&guard);
 	const uint64_t ticket = ++issued;
-	struct attempt *a = &ring[ticket % ATTEMPT_CAPACITY];
+	struct attempt *a = reserve_attempt(ticket);
 	struct attempt *prev = find(latest[wire]);
 	if(prev == a || (prev && (prev->query != query || prev->ended)))
 		prev = NULL;
 	if(prev)
 		prev->parallel = prev->more = true;
-	if(a->ticket > saved && config.database.insightsHistory.v.b && config.database.maxDBdays.v.ui)
-		dropped++;
 	*a = (struct attempt){
-		.ticket = ticket, .previous = prev ? prev->ticket : 0,
+		.ticket = ticket, .back = prev ? ticket - prev->ticket : 0,
 		.query = query, .exchange = prev ? prev->exchange : sent,
 		.sent = sent, .start = start, .upstream = upstream, .kind = kind,
 		.source = ntohs(local.sin_port),
@@ -166,7 +198,7 @@ void attempt_received(const uint16_t wire, const char *address, const int port,
 {
 	const uint64_t now = monotonic_us();
 	pthread_mutex_lock(&guard);
-	for(struct attempt *a = find(latest[wire]); a; a = find(a->previous))
+	for(struct attempt *a = find(latest[wire]); a; a = previous(a))
 	{
 		const struct destination *d = &destinations[a->upstream];
 		if(d->port == port && !strcmp(d->address, address))
@@ -186,7 +218,7 @@ void attempt_received(const uint16_t wire, const char *address, const int port,
 void attempt_selected(const uint64_t ticket, const int upstream)
 {
 	pthread_mutex_lock(&guard);
-	for(struct attempt *a = find(ticket); a; a = find(a->previous))
+	for(struct attempt *a = find(ticket); a; a = previous(a))
 		if(a->upstream == upstream && a->code >= 0)
 		{
 			a->selected = true;
@@ -202,7 +234,7 @@ uint64_t attempt_proxy_start(const uint16_t wire, const char *address, const int
 {
 	uint64_t ticket = 0;
 	pthread_mutex_lock(&guard);
-	for(struct attempt *a = find(latest[wire]); a; a = find(a->previous))
+	for(struct attempt *a = find(latest[wire]); a; a = previous(a))
 	{
 		const struct destination *d = &destinations[a->upstream];
 		if(d->port == port && !strcmp(d->address, address) && a->source == source &&
@@ -250,9 +282,7 @@ uint64_t attempt_stream(const int index, const char *address, const int port)
 		d->port = port;
 	}
 	const uint64_t ticket = ++issued;
-	struct attempt *a = &ring[ticket % ATTEMPT_CAPACITY];
-	if(a->ticket > saved && config.database.insightsHistory.v.b && config.database.maxDBdays.v.ui)
-		dropped++;
+	struct attempt *a = reserve_attempt(ticket);
 	*a = (struct attempt){ .ticket = ticket, .query = -1, .kind = ATT_STREAM,
 	                       .exchange = sent, .sent = sent, .start = monotonic_us(), .upstream = upstream,
 	                       .code = -1, .number = 1 };
@@ -336,8 +366,8 @@ bool save_attempts(sqlite3 *db, const bool final)
 		size_t n = 0;
 		bool wait = false;
 		pthread_mutex_lock(&guard);
-		if(issued - pos > ATTEMPT_CAPACITY)
-			pos = issued - ATTEMPT_CAPACITY;
+		if(issued - pos > capacity)
+			pos = issued - capacity;
 		while(pos < end && n < ArraySize(batch))
 		{
 			const struct attempt *a = find(pos + 1);
@@ -408,8 +438,9 @@ cJSON *attempt_snapshot(void)
 	const uint64_t now = monotonic_us();
 	pthread_mutex_lock(&guard);
 	const uint64_t end = issued, lost = dropped;
+	const unsigned int limit = capacity;
 	pthread_mutex_unlock(&guard);
-	const uint64_t first = end > ATTEMPT_CAPACITY ? end - ATTEMPT_CAPACITY : 0;
+	const uint64_t first = end > limit ? end - limit : 0;
 	bool partial = first || lost;
 	for(uint64_t pos = first; pos < end; )
 	{
@@ -443,12 +474,12 @@ cJSON *attempt_snapshot(void)
 				t->pending++;
 			else
 				t->unobserved++;
-			if(a->number == 2 && !a->more && a->previous > first)
-				compare_pair(a, find(a->previous), totals);
+			if(a->number == 2 && !a->more && a->back && a->ticket - a->back > first)
+				compare_pair(a, previous(a), totals);
 		}
 		pthread_mutex_unlock(&guard);
 	}
-	cJSON_AddNumberToObject(out, "capacity", ATTEMPT_CAPACITY);
+	cJSON_AddNumberToObject(out, "capacity", limit);
 	cJSON_AddNumberToObject(out, "dropped", lost);
 	cJSON_AddBoolToObject(out, "partial", partial);
 	for(unsigned int i = 0; i < ArraySize(destinations); i++)

@@ -578,7 +578,7 @@ components:
           type: object
           description: Recent observations from this process. Timings stop at receipt or encrypted transport completion, before local DNSSEC validation.
           properties:
-            capacity: {type: integer}
+            capacity: {type: integer, description: Live window size in sends. Grows from 32768 to at most 65536 to protect unsaved observations.}
             dropped: {type: integer, description: Capacity losses before export since startup}
             partial: {type: boolean}
             servers:
