@@ -319,7 +319,7 @@ jobs:
       -
         name: Attach binaries to release # zizmor: ignore[superfluous-actions] the action handles the asset glob and upload
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 #v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 #v3.1.0
         with:
           tag_name: ${{ github.event.release.tag_name }}
           files: |
