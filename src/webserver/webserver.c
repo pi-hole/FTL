@@ -401,6 +401,20 @@ static int acl_match_net(const char *ptr, const size_t len, const struct sockadd
 	int n = 0;
 	unsigned int a = 0, b = 0, c = 0, d = 0, slash = 0;
 
+	// A dual-stack socket or a PROXY header reports IPv4 clients as
+	// ::ffff:a.b.c.d, match them as the IPv4 clients they are
+	struct sockaddr_storage v4;
+	const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+	if(sa->ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr))
+	{
+		struct sockaddr_in *s4 = (struct sockaddr_in *)&v4;
+		memset(&v4, 0, sizeof(v4));
+		s4->sin_family = AF_INET;
+		s4->sin_port = s6->sin6_port;
+		memcpy(&s4->sin_addr, s6->sin6_addr.s6_addr + 12, 4);
+		sa = &v4;
+	}
+
 	// Like CivetWeb, sscanf() may read past len, up to the end of the list
 	if(sscanf(ptr, "%u.%u.%u.%u/%u%n", &a, &b, &c, &d, &slash, &n) != 5)
 	{
@@ -515,20 +529,6 @@ bool webserver_acl_allows(const struct sockaddr_storage *sa)
 	if(web_acl == NULL)
 		return false;
 
-	// A dual-stack socket or a PROXY header reports IPv4 clients as
-	// ::ffff:a.b.c.d, match them as the IPv4 clients they are
-	struct sockaddr_storage v4;
-	const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
-	if(sa->ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr))
-	{
-		struct sockaddr_in *s4 = (struct sockaddr_in *)&v4;
-		memset(&v4, 0, sizeof(v4));
-		s4->sin_family = AF_INET;
-		s4->sin_port = s6->sin6_port;
-		memcpy(&s4->sin_addr, s6->sin6_addr.s6_addr + 12, 4);
-		sa = &v4;
-	}
-
 	int allowed = '-';
 	const char *list = web_acl;
 	while(*list != '\0')
@@ -558,28 +558,34 @@ bool webserver_acl_allows(const struct sockaddr_storage *sa)
 	return allowed == '+';
 }
 
-// Apply webserver.acl to the client CivetWeb reports for this request (the
-// address from a trusted PROXY header, else the transport peer)
-static bool request_acl_allows(const char *remote_addr)
+// Parse the numeric address remote_addr into ss for acl_match_net(). ss stays
+// AF_UNSPEC, which no entry matches, if the address does not parse
+static void parse_client_addr(const char *remote_addr, struct sockaddr_storage *ss)
 {
-	struct sockaddr_storage ss;
-	memset(&ss, 0, sizeof(ss));
+	memset(ss, 0, sizeof(*ss));
 
 	// Drop a zone index ("fe80::1%eth0"), the ACL never matches on it
 	char addr[INET6_ADDRSTRLEN];
 	const size_t alen = strcspn(remote_addr, "%");
 	if(alen >= sizeof(addr))
-		return webserver_acl_allows(&ss);
+		return;
 	memcpy(addr, remote_addr, alen);
 	addr[alen] = '\0';
 
-	struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
-	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+	struct sockaddr_in *sin = (struct sockaddr_in *)ss;
+	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ss;
 	if(inet_pton(AF_INET, addr, &sin->sin_addr) == 1)
 		sin->sin_family = AF_INET;
 	else if(inet_pton(AF_INET6, addr, &sin6->sin6_addr) == 1)
 		sin6->sin6_family = AF_INET6;
+}
 
+// Apply webserver.acl to the client CivetWeb reports for this request (the
+// address from a trusted PROXY header, else the transport peer)
+static bool request_acl_allows(const char *remote_addr)
+{
+	struct sockaddr_storage ss;
+	parse_client_addr(remote_addr, &ss);
 	return webserver_acl_allows(&ss);
 }
 
@@ -731,54 +737,15 @@ static int dns_query_plain(struct mg_connection *conn, const struct mg_request_i
 	return 200;
 }
 
-// Whether the numeric address ip lies in net, an address or CIDR subnet
-static bool addr_in_net(const char *ip, const char *net)
-{
-	// Drop the zone CivetWeb appends to a link-local peer ("fe80::4%eth0")
-	char addr[INET6_ADDRSTRLEN];
-	const size_t alen = strcspn(ip, "%");
-	if(alen >= sizeof(addr))
-		return false;
-	memcpy(addr, ip, alen);
-	addr[alen] = '\0';
-	ip = addr;
-
-	char base[INET6_ADDRSTRLEN];
-	const char *slash = strchr(net, '/');
-	const size_t blen = slash != NULL ? (size_t)(slash - net) : strlen(net);
-	if(blen >= sizeof(base))
-		return false;
-	memcpy(base, net, blen);
-	base[blen] = '\0';
-
-	// An IPv4 peer on a dual-stack socket is reported IPv4-mapped
-	if(strncasecmp(ip, "::ffff:", 7) == 0 && strchr(ip, '.') != NULL)
-		ip += 7;
-
-	const int af = strchr(base, ':') != NULL ? AF_INET6 : AF_INET;
-	unsigned char a[16], n[16];
-	if(inet_pton(af, ip, a) != 1 || inet_pton(af, base, n) != 1)
-		return false;
-	const int max = af == AF_INET6 ? 128 : 32;
-	// The prefix has to be plain digits, an entry like "10.0.0.0/8x" matches nothing
-	const char *prefix = slash != NULL ? slash + 1 : NULL;
-	if(prefix != NULL && (*prefix == '\0' || strlen(prefix) > 3 || strspn(prefix, "0123456789") != strlen(prefix)))
-		return false;
-	const int bits = prefix != NULL ? atoi(prefix) : max;
-	if(bits > max)
-		return false;
-	if(memcmp(a, n, (size_t)(bits / 8)) != 0)
-		return false;
-	const unsigned char mask = (unsigned char)(0xFF << (8 - bits % 8));
-	return bits % 8 == 0 || (a[bits / 8] & mask) == (n[bits / 8] & mask);
-}
-
-// Whether ip is in webserver.trustedProxies. The caller holds lock_shm().
+// Whether ip is in webserver.trustedProxies, matched like CivetWeb matches a
+// PROXY v2 peer against them. The caller holds lock_shm().
 static bool trusted_proxy(const char *ip)
 {
+	struct sockaddr_storage ss;
+	parse_client_addr(ip, &ss);
 	const cJSON *list = config.webserver.trustedProxies.v.json;
 	for(const cJSON *e = list != NULL ? list->child : NULL; e != NULL; e = e->next)
-		if(cJSON_IsString(e) && addr_in_net(ip, e->valuestring))
+		if(cJSON_IsString(e) && acl_match_net(e->valuestring, strlen(e->valuestring), &ss) == 1)
 			return true;
 	return false;
 }

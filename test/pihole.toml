@@ -1087,7 +1087,9 @@
   # Allowed values are:
   #     Array of IP addresses and/or subnets in CIDR notation
   trustedProxies = [
-    "127.0.0.4"
+    "127.0.0.4",
+    "::ffff:127.0.0.13",
+    "::ffff:7f00:e"
   ] ### CHANGED, default = []
 
   [webserver.session]

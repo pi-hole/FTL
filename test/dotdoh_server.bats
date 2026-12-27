@@ -509,6 +509,32 @@ doh_via_trusted_proxy() {
   assert_output "400"
 }
 
+@test "dotdoh-server: an IPv4-mapped webserver.trustedProxies entry trusts that IPv4 proxy with either header" {
+  # test/pihole.toml lists 127.0.0.13 as ::ffff:127.0.0.13 and 127.0.0.14 as ::ffff:7f00:e
+  local src
+  for src in 127.0.0.13 127.0.0.14; do
+    run python3 test/dotdoh_query.py dohproxy 127.0.0.1 80 "$DOMAIN" 127.0.0.3 "$src" "$EXPECT_IP"
+    assert_output "OK"
+    run doh_via_trusted_proxy --interface "$src" -H 'X-Forwarded-Proto: https' \
+            -H 'X-Forwarded-For: 127.0.0.5'
+    assert_output "200"
+  done
+}
+
+@test "dotdoh-server: IPv4-mapped X-Forwarded-For hops of trusted proxies are skipped" {
+  local out i
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: 127.0.0.12, ::ffff:7f00:4, ::ffff:127.0.0.13'
+  assert_output "200"
+  for i in $(seq 1 10); do
+    out=$(curl -s "${FTL_URL}/api/queries?client_ip=127.0.0.12")
+    grep -qF "$DOMAIN" <<< "$out" && break
+    sleep 0.3
+  done
+  run bash -c 'grep -F "$1" <<< "$2"' _ "$DOMAIN" "$out"
+  assert_success
+}
+
 @test "dotdoh-server: DoH rejects a non-POST/GET method (405)" {
   local ca; ca="$(pwd)/test/test_ca.crt"
   run curl -s -o /dev/null -w '%{http_code}' --cacert "$ca" \
