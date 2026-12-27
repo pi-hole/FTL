@@ -54,7 +54,7 @@ enum qlog_upstream {
 struct dns_impact {
 	unsigned int count, slow, failed, cached, optimized, pending;
 	unsigned int blocked, negative, addresses, cached_slow;
-	double p95, cached_p95, forwarded_p95;
+	double p95, cached_p95, forwarded_p95, maximum;
 	cJSON *clients; // Only requested for an interactive investigation
 	cJSON *validation; // Optional DNSSEC evidence
 	cJSON *incidents; // Overlapping forwarded lookups, no client or domain names
@@ -65,6 +65,7 @@ struct dns_impact {
 // with '\' as escape character
 struct qlog_request {
 	struct dns_impact *impact;
+	struct dns_findings *findings;
 	bool disk;
 	int draw;
 	int length;

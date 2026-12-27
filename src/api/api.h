@@ -27,6 +27,8 @@ int __attribute__((pure)) cmpdesc(const void *a, const void *b);
 unsigned int get_active_clients(void);
 int api_stats_summary(struct ftl_conn *api);
 int api_stats_query_types(struct ftl_conn *api);
+int api_stats_dns_findings(struct ftl_conn *api);
+int api_stats_dns_waiting(struct ftl_conn *api);
 int api_stats_dns_impact(struct ftl_conn *api);
 int api_stats_dns(struct ftl_conn *api);
 int api_stats_upstreams(struct ftl_conn *api);

@@ -955,6 +955,31 @@ class TestStatsTopClients:
 
 class TestStatsUpstreams:
 
+    def test_dns_findings(self, api_session):
+        url = f"{FTL_URL}/api/stats/dns/"
+        end = int(time.time()) - 1
+        bounds = {"from": end - 1800, "until": end}
+        report = _j(api_session.get(url + "findings", params={**bounds, "compare": "true"}, timeout=5))
+        assert not report["limited"] and not report["hidden"]
+        for current, period in ((report, bounds), (report["previous"], {"from": end - 3600, "until": end - 1800})):
+            impact = _j(api_session.get(url + "impact", params=period, timeout=5))
+            for field in ("from", "until", "count", "slow", "failed", "cached", "optimized", "pending", "p95"):
+                assert current[field] == impact[field]
+        details = report["findings"]
+        assert len(details["timeline"]) <= 12
+        assert len(details["recurring"]) <= 3
+        assert all(g["count"] >= len(g["examples"]) for g in details["groups"])
+        empty = _j(api_session.get(url + "findings?domain=absent.invalid", timeout=5))
+        assert not empty["records"] and not empty["findings"]["groups"]
+        assert "previous" not in empty and "comparison" not in empty
+        waits = _j(api_session.get(url + "waiting?domain=absent.invalid", timeout=5))
+        assert not waits["count"] and not waits["findings"]["waiting"]
+        for path in ("findings?compare=2", "findings?from=1&until=50000&compare=true",
+                     "findings?reply=REFUSED&dnssec=BOGUS", "findings?reply=NOERROR",
+                     "findings?upstream=127.0.0.1", "findings?dnssec=SECURE", "waiting?domain=*",
+                     "waiting?client_ip=not-an-ip"):
+            assert api_session.get(url + path, timeout=5).status_code == 400, path
+
     def test_dns_impact(self, api_session):
         url = f"{FTL_URL}/api/stats/dns/impact"
         end = int(time.time()) - 1

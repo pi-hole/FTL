@@ -11,6 +11,7 @@
 #include "FTL.h"
 #include "api/api.h"
 #include "api/queries.h"
+#include "api/dns_findings.h"
 #include "database/query-table.h"
 #include "database/dns-insights.h"
 #include "database/attempts.h"
@@ -294,8 +295,12 @@ static bool read_bound(const char *qs, const char *name, uint64_t *value)
 
 // Use the recent Query Log, including imported rows. Bounds are Unix seconds,
 // inclusive at the start and exclusive at the end so adjacent windows never overlap.
-int api_stats_dns_impact(struct ftl_conn *api)
+static int measure_dns(struct ftl_conn *api, struct dns_findings *f)
 {
+	const bool live = f && f->mode == WAITING;
+	bool compare = false;
+	if(f)
+		f->now = double_time();
 	const uint64_t now = time(NULL);
 	uint64_t until = now, from = 0;
 	const char *qs = api->request->query_string;
@@ -312,6 +317,16 @@ int api_stats_dns_impact(struct ftl_conn *api)
 		.impact = &impact, .cursor = INT64_MAX, .length = 1, .filtering = true,
 		.has_from = true, .from = from, .has_until = true, .until = until
 	};
+	req.findings = f;
+	if(live)
+	{
+		req.from = f->now - 30;
+		req.until = f->now;
+		req.has_status = req.has_reply = true;
+		req.status = QUERY_FORWARDED;
+		req.reply = REPLY_UNKNOWN;
+		req.impact = NULL;
+	}
 	bool clients = false, validation = false, incidents = false;
 	if(qs != NULL)
 	{
@@ -347,7 +362,48 @@ int api_stats_dns_impact(struct ftl_conn *api)
 		   (strcmp(details, "true") != 0 && strcmp(details, "false") != 0)))
 			return send_json_error(api, 400, "bad_request", "Expected a boolean incidents parameter", NULL);
 		incidents = inc == 4;
+		if(f && !live)
+		{
+			char reply[16] = { 0 }, dnssec[16] = { 0 };
+			const int r = GET_VAR("reply", reply, qs);
+			const int d = GET_VAR("dnssec", dnssec, qs);
+			const int up = GET_VAR("upstream", req.upstreamname, qs);
+			const int cmp = GET_VAR("compare", details, qs);
+			if(cmp != -1 && (cmp < 0 || (size_t)cmp != strlen(details) ||
+			   (strcmp(details, "true") && strcmp(details, "false"))))
+				return send_json_error(api, 400, "bad_request", "Expected a boolean compare parameter", NULL);
+			compare = cmp == 4;
+			if(compare && (until - from > 43200 || from < until - from))
+				return send_json_error(api, 400, "bad_request", "Expected two periods of at most 12 hours each", NULL);
+			if(r != -1 || d != -1 || up != -1)
+			{
+				if(compare || (r != -1 && d != -1) || (r == -1 && d == -1) ||
+				   (d != -1 && (d != 5 || strcmp(dnssec, "BOGUS"))) ||
+				   (r != -1 && (r <= 0 || (size_t)r != strlen(reply) ||
+				    (strcmp(reply, "NXDOMAIN") && strcmp(reply, "REFUSED") && strcmp(reply, "SERVFAIL")))) ||
+				   (up != -1 && (up <= 0 || (size_t)up != strlen(req.upstreamname))))
+					return send_json_error(api, 400, "bad_request", "Expected a single response or validation filter", NULL);
+				f->mode = CORRELATE;
+				req.impact = NULL;
+				req.has_dnssec = d != -1;
+				req.dnssec = DNSSEC_BOGUS;
+				req.has_reply = r != -1;
+				req.reply = !strcmp(reply, "NXDOMAIN") ? REPLY_NXDOMAIN :
+				            !strcmp(reply, "REFUSED") ? REPLY_REFUSED : REPLY_SERVFAIL;
+				if(up != -1)
+					req.upstream = QLOG_UPSTREAM_NAME;
+			}
+		}
 	}
+	if(f)
+	{
+		clients = validation = incidents = f->mode == INVESTIGATE;
+		f->out = cJSON_CreateObject();
+		if(!f->out)
+			return send_http_internal_error(api);
+	}
+	struct dns_impact previous = { 0 };
+	unsigned int prior_records = 0;
 	if(clients)
 		impact.clients = cJSON_CreateArray();
 
@@ -355,14 +411,15 @@ int api_stats_dns_impact(struct ftl_conn *api)
 	int ret = 0;
 	double earliest = 0;
 	const bool hidden = config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS_CLIENTS ||
-	                    (req.has_domain && config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS);
+	                    ((req.has_domain || f) && config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS);
 	if(incidents && config.misc.privacylevel.v.privacy_level < PRIVACY_HIDE_DOMAINS)
 		impact.incidents = cJSON_CreateArray();
 	if(validation && !hidden && config.misc.privacylevel.v.privacy_level < PRIVACY_HIDE_DOMAINS)
 		impact.validation = cJSON_CreateObject();
 	if(!hidden)
 	{
-		get_db_info(false, NULL, &earliest);
+		if(!live)
+			get_db_info(false, NULL, &earliest);
 		compile_filter_regex(api, &config.webserver.api.excludeDomains,
 		                     &req.regex_domains, &req.N_regex_domains, &ret);
 		if(ret == 0)
@@ -370,10 +427,24 @@ int api_stats_dns_impact(struct ftl_conn *api)
 			                     &req.regex_clients, &req.N_regex_clients, &ret);
 		if(ret == 0)
 			ret = queries_from_shm(api, &req, NULL, &records);
+		if(ret == 0 && compare)
+		{
+			struct qlog_request prior = req;
+			struct dns_findings cap = { .mode = PRIOR };
+			prior.findings = &cap;
+			prior.impact = &previous;
+			prior.from = from - (until - from);
+			prior.until = from;
+			ret = queries_from_shm(api, &prior, NULL, &prior_records);
+			if(cap.limited)
+				f->limited = true;
+		}
 		free_filter_regex(req.regex_domains, req.N_regex_domains);
 		free_filter_regex(req.regex_clients, req.N_regex_clients);
 		if(ret != 0)
 		{
+			if(f)
+				cJSON_Delete(f->out);
 			cJSON_Delete(impact.clients);
 			cJSON_Delete(impact.validation);
 			cJSON_Delete(impact.incidents);
@@ -382,13 +453,60 @@ int api_stats_dns_impact(struct ftl_conn *api)
 	}
 
 	const double startup = double_time() - timer_elapsed_msec(EXIT_TIMER) / 1000.0;
-	const bool partial = hidden || now - from > config.webserver.api.maxHistory.v.ui ||
+	const bool partial = hidden || (f && f->limited) || now - from > config.webserver.api.maxHistory.v.ui ||
 	                     (from < startup && (earliest <= 0 || earliest > from));
 	cJSON *json = JSON_NEW_OBJECT();
+	if(f)
+	{
+		JSON_ADD_ITEM_TO_OBJECT(json, "findings", f->out);
+		cJSON_AddBoolToObject(json, "limited", f->limited);
+		cJSON_AddBoolToObject(json, "hidden", hidden);
+		JSON_ADD_NUMBER_TO_OBJECT(json, "now", f->now);
+		if(live)
+		{
+			JSON_ADD_NUMBER_TO_OBJECT(json, "count", f->waiting);
+			cJSON_AddBoolToObject(json, "partial", hidden || f->limited);
+			JSON_SEND_OBJECT(json);
+		}
+	}
 	JSON_ADD_NUMBER_TO_OBJECT(json, "from", from);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "until", until);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "records", records);
 	cJSON_AddBoolToObject(json, "partial", partial);
+	if(f && f->mode == CORRELATE)
+		JSON_SEND_OBJECT(json);
+	if(f)
+		JSON_ADD_NUMBER_TO_OBJECT(json, "max_ms", impact.maximum * 1000);
+	if(compare)
+	{
+		const uint64_t start = from - (until - from);
+		cJSON *p = cJSON_AddObjectToObject(json, "previous");
+		cJSON_AddNumberToObject(p, "from", start);
+		cJSON_AddNumberToObject(p, "until", from);
+		const bool incomplete = hidden || f->limited || now - start > config.webserver.api.maxHistory.v.ui ||
+		                        (start < startup && (earliest <= 0 || earliest > start));
+		cJSON_AddBoolToObject(p, "partial", incomplete);
+		if(!partial && !incomplete && impact.count && previous.count)
+		{
+			cJSON *delta = cJSON_AddObjectToObject(json, "comparison");
+			cJSON_AddNumberToObject(delta, "slow_points", 100.0 *
+			    ((double)impact.slow / impact.count - (double)previous.slow / previous.count));
+			cJSON_AddNumberToObject(delta, "cache_points", 100.0 *
+			    ((double)impact.cached / impact.count - (double)previous.cached / previous.count));
+			cJSON_AddNumberToObject(delta, "volume_ratio", (double)impact.count / previous.count);
+		}
+		cJSON_AddNumberToObject(p, "records", prior_records);
+		cJSON_AddNumberToObject(p, "count", previous.count);
+		cJSON_AddNumberToObject(p, "slow", previous.slow);
+		cJSON_AddNumberToObject(p, "cached", previous.cached);
+		cJSON_AddNumberToObject(p, "optimized", previous.optimized);
+		cJSON_AddNumberToObject(p, "failed", previous.failed);
+		cJSON_AddNumberToObject(p, "pending", previous.pending);
+		if(previous.count)
+			cJSON_AddNumberToObject(p, "p95", previous.p95);
+		else
+			cJSON_AddNullToObject(p, "p95");
+	}
 	JSON_ADD_NUMBER_TO_OBJECT(json, "count", impact.count);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "slow", impact.slow);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "failed", impact.failed);
@@ -418,4 +536,21 @@ int api_stats_dns_impact(struct ftl_conn *api)
 	else
 		JSON_ADD_NULL_TO_OBJECT(json, "p95");
 	JSON_SEND_OBJECT(json);
+}
+
+int api_stats_dns_impact(struct ftl_conn *api)
+{
+	return measure_dns(api, NULL);
+}
+
+int api_stats_dns_findings(struct ftl_conn *api)
+{
+	struct dns_findings f = { .mode = INVESTIGATE };
+	return measure_dns(api, &f);
+}
+
+int api_stats_dns_waiting(struct ftl_conn *api)
+{
+	struct dns_findings f = { .mode = WAITING };
+	return measure_dns(api, &f);
 }

@@ -1,6 +1,124 @@
 openapi: 3.0.2
 components:
   paths:
+    dns_findings:
+      get:
+        summary: Analyze recent DNS failures and repeated lookups
+        tags: [Metrics]
+        operationId: get_metrics_dns_findings
+        description: |
+          Analyze the retained Query Log using the same exclusions as /queries.
+          Without a response filter the result includes client measurements,
+          DNSSEC evidence, incidents and groups of observations. Domain filters
+          select matching names. Context for those matches can include related
+          names and nearby requests from the same client. Routing evidence
+          uses the current configuration. Groups are possible explanations.
+          The count in each group covers the scanned period. Only examples
+          are capped. A reply or dnssec filter selects a compact correlation
+          summary instead of the full analysis. The filters are mutually exclusive.
+          Each interval scans at most 524288 positions. Disregard conclusions
+          if limited is true. Hidden names and excluded clients are never examples.
+          Internal key checks can explain a matching client lookup without
+          increasing the selected client count. A conditional_servfail is a
+          SERVFAIL marked BOGUS from a matching conditional resolver.
+          Routine negative DS, DNSKEY, PTR and service discovery replies
+          remain in response totals. Failure groups omit these replies and
+          address misses already listed in the short name table.
+        parameters:
+          - name: client_ip
+            in: query
+            required: false
+            description: Exact client IP address
+            schema: {type: string}
+          - name: domain
+            in: query
+            required: false
+            description: Exact domain without wildcards
+            schema: {type: string, maxLength: 253}
+          - name: from
+            in: query
+            required: false
+            description: Inclusive Unix second. Defaults to one hour before until. Maximum interval 24 hours.
+            schema: {type: integer, minimum: 0}
+          - name: until
+            in: query
+            required: false
+            description: Exclusive Unix second. Defaults to the current second.
+            schema: {type: integer, minimum: 1}
+          - name: compare
+            in: query
+            required: false
+            description: Include the immediately preceding equal period. Maximum 12 hours each. Cannot be combined with a response filter.
+            schema: {type: boolean, default: false}
+          - name: reply
+            in: query
+            required: false
+            description: Summarize matches for one response code
+            schema: {type: string, enum: [NXDOMAIN, SERVFAIL, REFUSED]}
+          - name: dnssec
+            in: query
+            required: false
+            description: Summarize failed validation
+            schema: {type: string, enum: [BOGUS]}
+          - name: upstream
+            in: query
+            required: false
+            description: Exact upstream including port. Requires reply or dnssec.
+            schema: {type: string, maxLength: 255}
+        responses:
+          '200':
+            description: Analysis of visible queries
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'stats.yaml#/components/schemas/dns_impact'
+                    - $ref: 'stats.yaml#/components/schemas/dns_findings'
+                    - $ref: 'common.yaml#/components/schemas/took'
+          '400':
+            description: Invalid measurement parameters
+          '401':
+            description: Unauthorized
+          '503':
+            description: Query Log import in progress
+
+    dns_waiting:
+      get:
+        summary: List client lookups still waiting for a recorded reply
+        tags: [Metrics]
+        operationId: get_metrics_dns_waiting
+        description: |
+          Return the number and up to five examples of forwarded A, AAAA
+          and HTTPS client lookups with UNKNOWN replies aged at least four
+          and less than 30 seconds. Excludes truncated responses. Uses the server clock. A missing reply
+          alone cannot establish packet loss.
+        parameters:
+          - name: client_ip
+            in: query
+            required: false
+            description: Exact client IP address
+            schema: {type: string}
+          - name: domain
+            in: query
+            required: false
+            description: Exact domain without wildcards
+            schema: {type: string, maxLength: 253}
+        responses:
+          '200':
+            description: Analysis of visible queries
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'stats.yaml#/components/schemas/dns_waiting'
+                    - $ref: 'common.yaml#/components/schemas/took'
+          '400':
+            description: Invalid measurement parameters
+          '401':
+            description: Unauthorized
+          '503':
+            description: Query Log import in progress
+
     dns_impact:
       get:
         summary: Measure client DNS performance over a rolling interval
@@ -415,6 +533,156 @@ components:
                     - $ref: 'common.yaml#/components/schemas/took'
 
   schemas:
+    dns_observation:
+      type: object
+      properties:
+        time: {type: number, description: Query start in Unix seconds}
+        domain: {type: string}
+        type: {type: string}
+        status: {type: string}
+        dnssec: {type: string}
+        upstream: {type: string, description: Recorded destination without encrypted URL paths}
+        client:
+          type: object
+          properties:
+            ip: {type: string}
+        reply:
+          type: object
+          properties:
+            type: {type: string}
+            time: {type: number, description: Duration in seconds}
+        zone: {type: string, description: Matching conditional suffix or the single configured suffix suggested for an unqualified name}
+        target: {type: string, description: Current configured destination}
+        base: {type: string, description: Successful shorter name for a search suffix pair}
+    dns_waiting:
+      type: object
+      properties:
+        now: {type: number, description: Fractional Unix seconds}
+        count: {type: integer}
+        hidden: {type: boolean}
+        limited: {type: boolean}
+        partial: {type: boolean}
+        findings:
+          type: object
+          properties:
+            waiting:
+              type: array
+              maxItems: 5
+              items: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+    dns_findings:
+      type: object
+      properties:
+        now: {type: number}
+        hidden: {type: boolean, description: Privacy settings prevent this analysis}
+        limited: {type: boolean, description: Resource limit reached. Results may be incomplete.}
+        max_ms: {type: number, description: Maximum measured client reply time in milliseconds}
+        previous:
+          $ref: 'stats.yaml#/components/schemas/dns_impact'
+        comparison:
+          type: object
+          description: Available for complete adjacent periods with timed replies in both.
+          properties:
+            slow_points: {type: number, description: Change in slow reply share in percentage points}
+            cache_points: {type: number, description: Change in cache share in percentage points}
+            volume_ratio: {type: number, description: Current timed replies divided by previous timed replies}
+        findings:
+          type: object
+          properties:
+            domain_needed: {type: boolean}
+            forwarded: {type: integer}
+            checks: {type: integer}
+            incomplete: {type: integer}
+            patterns: {type: integer}
+            groups:
+              type: array
+              items:
+                type: object
+                properties:
+                  kind:
+                    type: string
+                    enum: [search_suffix, internal_dnssec, dnssec, no_upstream, ptr_error, conditional_missing, conditional_error, conditional_servfail, multicast, short_external, short_name, route_mismatch, local_external, nxdomain, resolver_error]
+                  count: {type: integer}
+                  examples:
+                    type: array
+                    maxItems: 3
+                    items: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+            misses:
+              type: array
+              maxItems: 5
+              items:
+                type: object
+                properties:
+                  first: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+                  count: {type: integer}
+                  attempts: {type: integer}
+                  interval: {type: integer, description: Typical gap in seconds or zero for irregular traffic}
+            repeats:
+              type: array
+              maxItems: 5
+              items:
+                type: object
+                properties:
+                  ip: {type: string}
+                  count: {type: integer}
+                  names: {type: integer}
+            recurring:
+              type: array
+              maxItems: 3
+              items:
+                type: object
+                properties:
+                  kind: {type: string, enum: [missing, failure, nxdomain, slow]}
+                  first: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+                  last: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+                  recovery: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+                  count: {type: integer}
+                  interval: {type: integer}
+                  zone: {type: string}
+                  target: {type: string}
+                  related:
+                    type: object
+                    properties:
+                      keys:
+                        type: array
+                        maxItems: 4
+                        items: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+                      matches: {type: integer}
+                      nearby: {type: integer}
+                      missing: {type: integer}
+                      within_ten_seconds: {type: integer}
+            timeline:
+              type: array
+              maxItems: 12
+              items:
+                type: object
+                properties:
+                  start: {type: number}
+                  end: {type: number}
+                  count: {type: integer}
+                  missing: {type: integer}
+                  slow: {type: integer}
+                  failed: {type: integer}
+                  negative: {type: integer}
+            anchor: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+            latest:
+              type: array
+              maxItems: 10
+              items: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+            nearby:
+              type: array
+              maxItems: 12
+              items: {$ref: 'stats.yaml#/components/schemas/dns_observation'}
+            visible: {type: integer}
+            clients: {type: integer}
+            names: {type: integer}
+            reverse: {type: integer}
+            overlap: {type: integer}
+            ds: {type: integer}
+            dnskey: {type: integer}
+            majority: {type: string}
+            hits: {type: integer}
+            zone: {type: string}
+            target: {type: string}
     dns_impact:
       type: object
       properties:
@@ -427,7 +695,7 @@ components:
         cached: {type: integer, description: Measured replies served from cache}
         optimized: {type: integer, description: Cached replies served by the cache optimizer}
         failed: {type: integer, description: Eligible SERVFAIL or REFUSED replies or DNSSEC failures counted once}
-        pending: {type: integer, description: Eligible lookups without a recorded reply after 30 seconds}
+        pending: {type: integer, description: Eligible lookups without a recorded reply after 30 seconds and excluding truncated UDP responses}
         blocked: {type: integer, description: Blocked remote A or AAAA or HTTPS questions excluded from timings}
         negative: {type: integer, description: Eligible NXDOMAIN replies}
         addresses: {type: integer, description: Eligible A or AAAA replies recorded as IP}

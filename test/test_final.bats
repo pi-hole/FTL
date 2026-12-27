@@ -2491,3 +2491,8 @@ with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
   run ./pihole-FTL sqlite3 "$db" "SELECT forward FROM queries WHERE domain = 'a.bogus' AND type = 1;"
   assert_output '127.0.0.1#5555'
 }
+
+@test "DNS findings cover busy logs, scoped evidence, adjacent periods and live waits" {
+  run su pihole -s /bin/sh -c "python3 test/api/dns_findings.py"
+  assert_success
+}

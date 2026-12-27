@@ -10,6 +10,7 @@
 
 #include "FTL.h"
 #include "api/queries.h"
+#include "api/dns_findings.h"
 #include "datastructure.h"
 #include "shmem.h"
 // get_queries_removed()
@@ -1092,6 +1093,10 @@ static void validation_results(struct qlog_scan *s)
 // and privacy masking are applied by the same code as for the Query Log.
 static void measure_lookup(struct qlog_scan *s, const queriesData *q)
 {
+	// A truncated UDP reply can prompt a separate TCP lookup. Only the
+	// latter can tell us how the lookup finished.
+	if(q->dnssec == DNSSEC_TRUNCATED)
+		return;
 	if(q->type != TYPE_A && q->type != TYPE_AAAA && q->type != TYPE_HTTPS)
 		return;
 
@@ -1149,6 +1154,8 @@ static void measure_lookup(struct qlog_scan *s, const queriesData *q)
 	const unsigned int slot = cached ? m->cached : s->capacity - 1 - (m->count - m->cached);
 	s->timings[slot] = q->response;
 	m->count++;
+	if(q->response > m->maximum)
+		m->maximum = q->response;
 	m->slow += slow;
 	m->cached_slow += slow && cached;
 	m->cached += cached;
@@ -1340,13 +1347,58 @@ static double percentile95(double *times, const unsigned int n)
 	return times[n - n / 20 - 1] * 1000.0;
 }
 
+// Only retain visible evidence. When an exact domain is selected, keep
+// neighboring lookups for the same client as context, never as matches.
+static void capture_finding(struct qlog_scan *s, const queriesData *q, const bool selected)
+{
+	const struct qlog_request *req = s->scope ? s->scope : s->req;
+	struct dns_findings *f = req->findings;
+	size_t ippos, pos;
+	const char *ip = query_client_ip(q, &ippos);
+	const char *name = query_domain(q, &pos);
+	if(!pos || !ippos || !*ip || !*name || !strcmp(ip, HIDDEN_CLIENT) ||
+	   !strcmp(name, HIDDEN_DOMAIN) || strchr(name, '*'))
+		return;
+	// Parent-zone checks belong to Pi-hole, even in a device-specific
+	// investigation. Keep them as context without changing client totals.
+	const bool key = q->status == QUERY_FORWARDED && (q->type == TYPE_DS || q->type == TYPE_DNSKEY) &&
+	                 !strcmp(ip, "::");
+	if(!selected && !key && (!req->has_domain || (req->has_client_ip && strcmp(ip, req->client_ip))))
+		return;
+	if(f->mode == WAITING)
+	{
+		if(q->dnssec == DNSSEC_TRUNCATED || (q->type != TYPE_A && q->type != TYPE_AAAA && q->type != TYPE_HTTPS) ||
+		   !strcmp(ip, "::") || !strcmp(ip, "::1") || !strncmp(ip, "127.", 4) ||
+		   f->now - q->timestamp < 4 || f->now - q->timestamp >= 30)
+			return;
+		// Count every match but copy only five examples.
+		if(++f->waiting > 5)
+			return;
+	}
+	if(f->n >= f->capacity)
+	{
+		f->limited = true;
+		return;
+	}
+	f->rows[f->n++] = (struct observation){
+		.ip = pool_str(s, ippos), .name = pool_str(s, pos),
+		.up = f->mode == WAITING ? NULL : query_upstream(s, q),
+		.time = q->timestamp, .duration = q->flags.response_calculated ? q->response : 0,
+		.type = query_type(q), .status = q->status, .reply = q->reply,
+		.dnssec = q->dnssec, .selected = selected
+	};
+}
+
 // One position of the scan. Called with the SHM lock held
 static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsigned int pos)
 {
 	const queriesData *query = getQuery(idx, true);
 	if(query == NULL || !query_matches(s, query))
 		return;
-	if(s->scope && !validation_lookup(s, query))
+	const bool selected = !s->scope || validation_lookup(s, query);
+	if(s->req->findings && s->req->findings->mode != PRIOR)
+		capture_finding(s, query, selected);
+	if(!selected)
 		return;
 	s->counted++;
 
@@ -1355,7 +1407,7 @@ static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsign
 		measure_lookup(s, query);
 		return;
 	}
-	if(s->count_only)
+	if(s->count_only || s->req->findings)
 		return;
 	if(s->heap_mode)
 	{
@@ -1455,7 +1507,11 @@ static void scan(struct qlog_scan *s, const unsigned int lo, const unsigned int 
 		if(s->desc)
 		{
 			if(next == lo || (int)(next - removed) <= 0)
+			{
+				if(next != lo && s->req->findings)
+					s->req->findings->limited = true;
 				break;
+			}
 			next--;
 		}
 		else
@@ -1549,9 +1605,27 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 	const unsigned int removed = get_queries_removed();
 	lo += removed;
 	hi += removed;
-	const unsigned int n_domains = counters->domains, n_clients = counters->clients,
-	                   n_upstreams = counters->upstreams;
+	// Waiting needs only a few examples. Skip the ID-sized match caches
+	// and evaluate filters on the outstanding candidates directly.
+	const bool live = req->findings && req->findings->mode == WAITING;
+	const unsigned int n_domains = live ? 0 : counters->domains, n_clients = live ? 0 : counters->clients,
+	                   n_upstreams = live ? 0 : counters->upstreams;
 	unlock_shm();
+
+	if(req->findings && hi != lo)
+	{
+		struct dns_findings *f = req->findings;
+		if(hi - lo > MAX_FINDING_ROWS)
+		{
+			lo = hi - MAX_FINDING_ROWS;
+			f->limited = true;
+		}
+		f->capacity = f->mode == WAITING ? 5 : hi - lo;
+		if(f->mode != PRIOR)
+			f->rows = calloc(f->capacity, sizeof(*f->rows));
+		if(f->mode != PRIOR && !f->rows)
+			s.oom = true;
+	}
 
 	// Each absolute position is visited at most once. Allocate outside the
 	// resolver lock, inside the query log gate, only for aggregate requests.
@@ -1576,10 +1650,10 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 	}
 
 	// Caches for the IDs that exist now, newer ones are evaluated each time
-	if(!cache_init(&s.domains, n_domains, false) || !cache_init(&s.clients, n_clients, true) ||
+	if(!live && (!cache_init(&s.domains, n_domains, false) || !cache_init(&s.clients, n_clients, true) ||
 	   !cache_init(&s.upstreams, n_upstreams, false) ||
 	   (s.upstream_str = calloc(n_upstreams, sizeof(*s.upstream_str))) == NULL ||
-	   (s.page = calloc(req->length, sizeof(*s.page))) == NULL)
+	   (s.page = calloc(req->length, sizeof(*s.page))) == NULL))
 		s.oom = true;
 	else
 		s.n_upstream_str = n_upstreams;
@@ -1671,6 +1745,15 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 		validation_results(&s);
 	if(s.validation != NULL)
 		free(s.validation);
+	// The scan gate bounds concurrent scratch space. No resolver lock
+	// is held during sorting, grouping, or JSON generation.
+	if(req->findings)
+	{
+		if(!s.oom && req->findings->mode != PRIOR && !dns_findings_results(req))
+			s.oom = true;
+		if(req->findings->rows)
+			free(req->findings->rows);
+	}
 	pthread_mutex_unlock(&qlog_gate);
 	if(s.impact_clients != NULL)
 	{

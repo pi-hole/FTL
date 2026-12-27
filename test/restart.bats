@@ -123,9 +123,14 @@ wait_for_blocking() {
 }
 
 @test "Disabling DNS Insights storage clears both histories and keeps the Query Log" {
-  local value i
+  local value i before
   for value in false true; do
+    before=$(stat -c%s "$FTL_LOG")
     run ./pihole-FTL --config database.insightsHistory "$value"
+    assert_success
+    # The outgoing process can report the new setting before the new
+    # process has opened the database and cleared the histories.
+    run ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
     assert_success
     for i in $(seq 1 150); do
       if curl -fsS --max-time 2 "${FTL_URL}/api/stats/dns" 2>/dev/null |
