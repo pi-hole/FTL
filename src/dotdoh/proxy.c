@@ -103,8 +103,8 @@ static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, const size
 	exchange_timed_out = false;
 	const ssize_t n = pool_exchange(up, query, qlen, answer, answer_sz);
 	if(ticket)
-		attempt_proxy_finish(ticket, n >= 12 ? answer[3] & 15 : -1,
-		                     n >= 12 && (answer[2] & 2), exchange_timed_out);
+		attempt_finish(ticket, n >= 12 ? answer[3] & 15 : -1,
+		               n >= 12 && (answer[2] & 2), exchange_timed_out);
 	return n;
 }
 

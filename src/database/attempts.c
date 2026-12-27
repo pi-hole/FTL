@@ -22,7 +22,7 @@ struct attempt {
 	sqlite3_int64 query;
 	// A previous send can only be linked while it is still in the ring.
 	uint32_t back, number;
-	uint16_t source;
+	uint16_t source, udp_fd;
 	uint8_t upstream, kind;
 	int8_t code; // Four-bit header RCODE or -1
 	bool parallel:1, selected:1, truncated:1, failed:1, ended:1, timeout:1, claimed:1, more:1;
@@ -151,7 +151,8 @@ uint64_t attempt_sent(const uint16_t wire, const sqlite3_int64 query, const int 
 	// request. No extra system call for ordinary plaintext DNS.
 	struct sockaddr_in local = { 0 };
 	socklen_t len = sizeof(local);
-	if(fd >= 0 && strstr(d->endpoint, "://") &&
+	const bool encrypted = strstr(d->endpoint, "://") != NULL;
+	if(fd >= 0 && encrypted &&
 	   getsockname(fd, (struct sockaddr *)&local, &len) != 0)
 		local.sin_port = 0;
 
@@ -170,6 +171,7 @@ uint64_t attempt_sent(const uint16_t wire, const sqlite3_int64 query, const int 
 		.query = query, .exchange = prev ? prev->exchange : sent,
 		.sent = sent, .start = start, .upstream = upstream, .kind = kind,
 		.source = ntohs(local.sin_port),
+		.udp_fd = fd >= 0 && fd < UINT16_MAX && !encrypted ? fd : UINT16_MAX,
 		.number = prev ? prev->number + 1 : 1, .parallel = prev != NULL, .code = -1
 	};
 	if(a->source)
@@ -213,6 +215,23 @@ void attempt_received(const uint16_t wire, const char *address, const int port,
 		}
 	}
 	pthread_mutex_unlock(&guard);
+}
+
+// Only the current round can own a socket. Bind the observation to the
+// send now, before dnsmasq can reuse either the wire ID or the descriptor.
+uint64_t attempt_late_ticket(const uint64_t ticket, const int fd)
+{
+	uint64_t match = 0;
+	pthread_mutex_lock(&guard);
+	for(struct attempt *a = find(ticket); a && a->parallel && !a->ended; a = previous(a))
+		if(a->udp_fd == fd && fd < UINT16_MAX)
+		{
+			if(a->code < 0 && a->ticket > saved)
+				match = a->ticket;
+			break;
+		}
+	pthread_mutex_unlock(&guard);
+	return match;
 }
 
 void attempt_selected(const uint64_t ticket, const int upstream)
@@ -290,7 +309,7 @@ uint64_t attempt_stream(const int index, const char *address, const int port)
 	return ticket;
 }
 
-void attempt_proxy_finish(const uint64_t ticket, const int code, const bool truncated, const bool timeout)
+void attempt_finish(const uint64_t ticket, const int code, const bool truncated, const bool timeout)
 {
 	const uint64_t now = monotonic_us();
 	pthread_mutex_lock(&guard);
@@ -404,8 +423,7 @@ struct totals {
 	uint64_t total, max;
 };
 
-// Only compare two distinct destinations in one forwarding round. An
-// encrypted peer can report a result even after dnsmasq chose an answer.
+// Only compare two distinct destinations in one forwarding round.
 static void compare_pair(const struct attempt *a, const struct attempt *b, struct totals *rows)
 {
 	if(!b || a->kind != ATT_CLIENT || b->kind != ATT_CLIENT || a->upstream == b->upstream ||

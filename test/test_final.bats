@@ -2496,3 +2496,8 @@ with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
   run su pihole -s /bin/sh -c "python3 test/api/dns_findings.py"
   assert_success
 }
+
+@test "Late parallel UDP replies update only the matching upstream attempt" {
+  run su pihole -s /bin/sh -c "python3 test/api/late_udp.py"
+  assert_success
+}

@@ -861,7 +861,7 @@ components:
                   selected: {type: integer, description: Replies selected for processing including DNS errors}
                   parallel: {type: integer}
                   pending: {type: integer, description: No reply observed in the first 30 seconds so far}
-                  unobserved: {type: integer, description: No observation after 30 seconds without a confirmed timeout}
+                  unobserved: {type: integer, description: No observed result after 30 seconds. This does not prove packet loss}
                   failed: {type: integer, description: Confirmed encrypted transport failures including timeouts}
                   timeouts: {type: integer}
                   total_ms: {type: number, description: Sum of measured reply times in milliseconds}

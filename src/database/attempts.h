@@ -12,10 +12,11 @@ uint64_t attempt_sent(uint16_t wire, sqlite3_int64 query, int upstream, enum att
                       const char *address, int port, int fd, double now);
 void attempt_retry(uint16_t wire);
 void attempt_received(uint16_t wire, const char *address, int port, int code, bool truncated);
+uint64_t attempt_late_ticket(uint64_t ticket, int fd);
 void attempt_selected(uint64_t ticket, int upstream);
 uint64_t attempt_proxy_start(uint16_t wire, const char *address, int port, uint16_t source);
 uint64_t attempt_stream(int index, const char *address, int port);
-void attempt_proxy_finish(uint64_t ticket, int code, bool truncated, bool timeout);
+void attempt_finish(uint64_t ticket, int code, bool truncated, bool timeout);
 cJSON *attempt_snapshot(void);
 bool save_attempts(sqlite3 *db, bool final);
 #endif

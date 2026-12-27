@@ -40,6 +40,7 @@
 #include "signals.h"
 // atomic_flag_test_and_set()
 #include <stdatomic.h>
+#include <sys/eventfd.h>
 // Eventqueue routines
 #include "events.h"
 #include <netinet/in.h>
@@ -2713,6 +2714,206 @@ struct pending_forward {
 };
 static struct pending_forward pending[4096];
 
+// dnsmasq closes the other sockets of a parallel UDP forward as soon as it
+// has selected a reply. Keep a duplicate of up to 16 of them for one second
+// and read only the header and question to complete the saved attempt.
+// Nothing read here reaches the answer, the cache or DNSSEC validation.
+static struct late_reply {
+	uint64_t ticket, deadline;
+	dev_t dev;
+	ino_t inode;
+	int fd, orig;
+	uint16_t id, length;
+	unsigned char question[MAXDNAME + 4];
+} late[16];
+static unsigned int nlate;
+static int late_wake = -1;
+static pthread_mutex_t late_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t late_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void late_prepare(void)
+{
+	pthread_mutex_lock(&late_lock);
+}
+
+static void late_parent(void)
+{
+	pthread_mutex_unlock(&late_lock);
+}
+
+// TCP workers and DNSSEC TCP retries must not keep these ports bound
+static void late_child(void)
+{
+	while(nlate)
+		close(late[--nlate].fd);
+	pthread_mutex_unlock(&late_lock);
+}
+
+// The first name in a reply is never compressed
+static size_t __attribute__((pure)) question_length(const unsigned char *q, const unsigned char *end)
+{
+	const unsigned char *p = q;
+	while(p < end && *p && (*p & 0xc0) == 0)
+		p += *p + 1;
+	if(p >= end || *p)
+		return 0;
+	return p + 5 <= end ? (size_t)(p + 5 - q) : 0;
+}
+
+// Called from reply_query() before dnsmasq releases the other sockets
+static void watch_late_replies(const struct dns_header *header, const size_t n, const struct server *server)
+{
+	if(late_wake < 0 || daemon->max_port || n < sizeof(*header) || ntohs(header->qdcount) != 1)
+		return;
+	const unsigned short wire = ntohs(header->id);
+	const struct frec *f = daemon->frec_list;
+	for(; f; f = f->next)
+		if(f->sentto && f->new_id == wire && f->rfds && !(f->flags & (FREC_DNSKEY_QUERY | FREC_DS_QUERY)))
+			break;
+	if(!f || !f->rfds->next)
+		return;
+	const int id = f->frec_src.log_id;
+	const struct pending_forward *slot = &pending[id % ArraySize(pending)];
+	const unsigned char *question = (const unsigned char *)(header + 1);
+	const size_t length = question_length(question, (const unsigned char *)header + n);
+	if(slot->id != id || !slot->ticket || !slot->multiple || length < 5 || length > sizeof(late[0].question))
+		return;
+
+	// Scale down on systems with a small descriptor budget
+	const unsigned int limit = MIN(ArraySize(late), (unsigned int)daemon->numrrand / 4);
+	bool added = false;
+	pthread_mutex_lock(&late_lock);
+	for(const struct randfd_list *r = f->rfds; r && nlate < limit; r = r->next)
+	{
+		// Leave shared and overflow sockets to dnsmasq
+		if(r->rfd->refcount != 1 || r->rfd->serv == server)
+			continue;
+		const uint64_t ticket = attempt_late_ticket(slot->ticket, r->rfd->fd);
+		bool known = false;
+		for(unsigned int i = 0; i < nlate && !known; i++)
+			known = late[i].ticket == ticket;
+		if(!ticket || known)
+			continue;
+		const int copy = fcntl(r->rfd->fd, F_DUPFD_CLOEXEC, 3);
+		struct stat st;
+		if(copy == -1)
+			break;
+		if(fstat(copy, &st) != 0)
+		{
+			close(copy);
+			continue;
+		}
+		struct late_reply *l = &late[nlate++];
+		*l = (struct late_reply){
+			.ticket = ticket, .deadline = late_ms() + 1000, .dev = st.st_dev, .inode = st.st_ino,
+			.fd = copy, .orig = r->rfd->fd, .id = header->id, .length = length
+		};
+		memcpy(l->question, question, length);
+		added = true;
+	}
+	pthread_mutex_unlock(&late_lock);
+	if(added && eventfd_write(late_wake, 1) != 0)
+		log_debug(DEBUG_EXTRA, "Cannot wake late reply thread: %s", strerror(errno));
+}
+
+// dnsmasq may still read the socket until it closes its own descriptor
+static bool late_owned(const struct late_reply *l)
+{
+	struct stat st;
+	return fstat(l->orig, &st) == 0 && st.st_dev == l->dev && st.st_ino == l->inode;
+}
+
+static void *late_thread(void *arg)
+{
+	(void)arg;
+	prctl(PR_SET_NAME, "late-udp", 0, 0, 0);
+	for(;;)
+	{
+		struct pollfd fds[ArraySize(late) + 1] = { { .fd = late_wake, .events = POLLIN } };
+		nfds_t nfds = 1;
+		int timeout = -1;
+		pthread_mutex_lock(&late_lock);
+		const uint64_t now = late_ms();
+		for(unsigned int i = nlate; i-- > 0;)
+		{
+			struct late_reply *l = &late[i];
+			const int left = l->deadline > now ? (int)(l->deadline - now) : 0;
+			if(left > 0 && late_owned(l))
+			{
+				timeout = timeout < 0 ? MIN(left, 10) : MIN(timeout, MIN(left, 10));
+				continue;
+			}
+			if(left > 0)
+			{
+				struct {
+					struct dns_header header;
+					unsigned char question[MAXDNAME + 4];
+				} reply;
+				// An empty queue or an ICMP error from a silent peer is expected
+				const ssize_t n = FTLrecv(l->fd, &reply, sizeof(reply), MSG_DONTWAIT, false,
+				                          __FILE__, __FUNCTION__, __LINE__);
+				if(n < 0 && errno == EAGAIN)
+				{
+					fds[nfds++] = (struct pollfd){ .fd = l->fd, .events = POLLIN };
+					timeout = timeout < 0 ? left : MIN(timeout, left);
+					continue;
+				}
+				if(n >= (ssize_t)(sizeof(reply.header) + l->length) &&
+				   reply.header.id == l->id && (reply.header.hb3 & HB3_QR) && OPCODE(&reply.header) == QUERY &&
+				   ntohs(reply.header.qdcount) == 1 && !memcmp(reply.question, l->question, l->length))
+					attempt_finish(l->ticket, RCODE(&reply.header), reply.header.hb3 & HB3_TC, false);
+			}
+			// The first datagram, error or expiry releases the duplicate
+			close(l->fd);
+			*l = late[--nlate];
+			memset(&late[nlate], 0, sizeof(late[nlate]));
+		}
+		pthread_mutex_unlock(&late_lock);
+		if(poll(fds, nfds, timeout) > 0 && (fds[0].revents & POLLIN))
+		{
+			eventfd_t value;
+			eventfd_read(late_wake, &value);
+		}
+	}
+	return NULL;
+}
+
+static void start_late_replies(void)
+{
+	const int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if(wake < 0)
+	{
+		log_warn("Cannot observe late UDP replies: %s", strerror(errno));
+		return;
+	}
+	pthread_atfork(late_prepare, late_parent, late_child);
+
+	// This thread never handles process signals
+	sigset_t all, old;
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	pthread_t tid;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	const int ret = pthread_create(&tid, &attr, late_thread, NULL);
+	pthread_attr_destroy(&attr);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if(ret == 0)
+		late_wake = wake;
+	else
+	{
+		log_warn("Cannot observe late UDP replies: %s", strerror(ret));
+		close(wake);
+	}
+}
+
 static struct pending_forward *start_forward(const int id)
 {
 	struct pending_forward *slot = &pending[id % ArraySize(pending)];
@@ -4165,7 +4366,7 @@ int _FTL_check_reply(const unsigned int rcode, const unsigned short flags,
 }
 
 void _FTL_header_analysis(struct dns_header *header, const struct server *server,
-                          const int id, const size_t length, const bool received, const char *file, const int line)
+                          const int id, const size_t length, const size_t received, const char *file, const int line)
 {
 	if(received && server)
 	{
@@ -4173,6 +4374,7 @@ void _FTL_header_analysis(struct dns_header *header, const struct server *server
 		in_port_t port;
 		mysockaddr_extract_ip_port(&server->addr, address, &port);
 		attempt_received(ntohs(header->id), address, port, RCODE(header), header->hb3 & HB3_TC);
+		watch_late_replies(header, received, server);
 	}
 	// Analyze DNS header bits
 
@@ -4388,6 +4590,9 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 	// Make sure a crash cannot leave this process hanging in its shutdown.
 	// No earlier: this thread would not survive the fork in go_daemon()
 	start_crash_watchdog();
+
+	// Observe slower parallel UDP replies for the attempt statistics
+	start_late_replies();
 
 	// Initialize query database (pihole-FTL.db)
 	db_init();
