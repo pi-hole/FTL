@@ -2386,6 +2386,32 @@ sessions_stop_ftl() {
   assert_output '1'
 }
 
+@test "A pending client name lookup does not delay the shutdown" {
+  log=/var/log/pihole/FTL.log
+  dnslog=/var/log/pihole/stop-ptr.log
+  upstream="${BATS_TEST_TMPDIR}/ptr.out"
+  python3 test/slow_upstream.py 5559 5 > "$upstream" 2>&1 3>&- &
+  pid=$!
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_database_DBimport=false FTLCONF_files_log_dnsmasq=${dnslog} FTLCONF_resolver_resolveIPv4=true FTLCONF_dns_revServers='true,127.0.0.46/32,127.0.0.1#5559' /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  dig +short +tries=1 +time=2 -b 127.0.0.46 @127.0.0.1 a.ftl A >/dev/null
+  # Stop while FTL waits for the name of 127.0.0.46
+  run ./pihole-FTL wait-for 'forwarded 46.0.0.127.in-addr.arpa to 127.0.0.1#5559' "$dnslog" 10 0
+  forwarded=$status
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  kill "$pid"
+  assert_success
+  assert_equal "$forwarded" "0"
+  run tail -c +$((pos + 1)) "$log"
+  assert_output --partial 'Terminating resolver thread'
+  refute_output --partial 'Timed out after'
+}
+
 @test "An internal restart reaps the open TCP worker and saves its query" {
   db=/etc/pihole/stop-tcp.db
   log=/var/log/pihole/FTL.log
