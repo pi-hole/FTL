@@ -389,7 +389,9 @@ bool save_attempts(sqlite3 *db, const bool final)
 	bool ok = dbquery(db, "DELETE FROM upstream_attempts WHERE sent_us < %lld",
 	                  enabled ? cutoff : (long long)INT64_MAX) == SQLITE_OK;
 	if(ok && enabled && pos < end)
-		ok = sqlite3_prepare_v2(db, "INSERT INTO upstream_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+		// Proxy rows share query and attempt numbers. A rare duplicate
+		// send time must not stall the export cursor.
+		ok = sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO upstream_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
 		                        -1, &stmt, NULL) == SQLITE_OK;
 	while(ok && enabled && pos < end)
 	{
