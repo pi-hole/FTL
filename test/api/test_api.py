@@ -1025,6 +1025,22 @@ class TestStatsUpstreams:
             assert api_session.get(url, params={"from": start, "until": end},
                                    timeout=5).status_code == 400
 
+    def test_dns_connectivity(self, api_session):
+        url = f"{FTL_URL}/api/stats/dns"
+        data = _j(api_session.get(url, timeout=5))
+        assert all({"name", "running", "wifi"} <= link.keys() for link in data["links"])
+        assert all(u["upstream_servfail"] <= u["bogus"] for u in data["upstreams"])
+        for pool in data["encryption"]:
+            events = pool["failure_seconds"]
+            assert len(events) <= 32
+            assert sum(e["setup"] for e in events) <= pool["setup_failed"]
+            assert sum(e["exchanges"] for e in events) <= pool["failed"]
+        assert api_session.get(url + "/impact?incidents=x", timeout=5).status_code == 400
+        sample = _j(api_session.get(url + "/impact?incidents=true&domain=absent.invalid",
+                                    timeout=5))
+        assert sample["incidents"] == []
+        assert "clients" not in sample
+
     def test_dns_statistics(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/dns", timeout=5))
         assert data["uptime"] > 0
