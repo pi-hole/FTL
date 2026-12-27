@@ -8,6 +8,7 @@ components:
         parameters:
           - $ref: 'lists.yaml#/components/parameters/list'
           - $ref: 'lists.yaml#/components/parameters/listtype_optional'
+          - $ref: 'common.yaml#/components/parameters/item'
         tags:
           - "List management"
         operationId: "get_lists"
@@ -37,11 +38,12 @@ components:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
                     - $ref: 'common.yaml#/components/schemas/took'
-      put:
+      put: &list_put
         summary: Replace list
         parameters:
           - $ref: 'lists.yaml#/components/parameters/list'
           - $ref: 'lists.yaml#/components/parameters/listtype'
+          - $ref: 'common.yaml#/components/parameters/item'
         tags:
           - "List management"
         operationId: "replace_lists"
@@ -77,6 +79,8 @@ components:
                 examples:
                   item_missing:
                     $ref: 'lists.yaml#/components/examples/errors/uri_error/item_missing'
+                  item_mismatch:
+                    $ref: 'lists.yaml#/components/examples/errors/bad_request/item_mismatch'
                   no_payload:
                     $ref: 'lists.yaml#/components/examples/errors/bad_request/no_payload'
                   duplicate:
@@ -89,11 +93,12 @@ components:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
                     - $ref: 'common.yaml#/components/schemas/took'
-      delete:
+      delete: &list_delete
         summary: Delete list
         parameters:
           - $ref: 'lists.yaml#/components/parameters/list'
           - $ref: 'lists.yaml#/components/parameters/listtype'
+          - $ref: 'common.yaml#/components/parameters/item'
         tags:
           - "List management"
         operationId: "delete_lists"
@@ -120,6 +125,8 @@ components:
                 examples:
                   item_missing:
                     $ref: 'lists.yaml#/components/examples/errors/uri_error/item_missing'
+                  item_mismatch:
+                    $ref: 'lists.yaml#/components/examples/errors/bad_request/item_mismatch'
           '401':
             description: Unauthorized
             content:
@@ -133,6 +140,7 @@ components:
         summary: List all lists
         parameters:
           - $ref: 'lists.yaml#/components/parameters/listtype_optional'
+          - $ref: 'common.yaml#/components/parameters/item_filter'
         tags:
           - "List management"
         operationId: "list_lists"
@@ -141,6 +149,7 @@ components:
 
           This is the collection form of `GET /api/lists/{list}` (see `get_lists`)
           and returns the same array schema without requiring a `{list}` path parameter.
+          With the `item` query parameter, only that item is returned.
         responses:
           '200':
             description: OK
@@ -220,6 +229,26 @@ components:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
                     - $ref: 'common.yaml#/components/schemas/took'
+      put:
+        <<: *list_put
+        operationId: "replace_lists_by_item"
+        parameters:
+          - $ref: 'common.yaml#/components/parameters/item_required'
+          - $ref: 'lists.yaml#/components/parameters/listtype'
+        description: |
+          Identical to `PUT /api/lists/{list}`, except that the list is named by the `item` query parameter instead of by a path segment. `{listtype}` stays required. The `Location` header of the reply uses the `item` query parameter as well.
+
+          This is the only way to reach a list address that is literally `.` or `..`, as browsers remove such a path segment while they resolve a URL.
+      delete:
+        <<: *list_delete
+        operationId: "delete_lists_by_item"
+        parameters:
+          - $ref: 'common.yaml#/components/parameters/item_required'
+          - $ref: 'lists.yaml#/components/parameters/listtype'
+        description: |
+          Identical to `DELETE /api/lists/{list}`, except that the list is named by the `item` query parameter instead of by a path segment. `{listtype}` stays required.
+
+          *Note:* There will be no content on success.
     batchDelete:
       post:
         summary: Delete lists
@@ -248,9 +277,9 @@ components:
                         - "block"
                       description: Type of list
                 example:
-                  - item: "https://hosts-file.net/ad_servers.txt"
+                  - item: "https://example.com/adlist.txt"
                     type: "block"
-                  - item: "https://hosts-file.net/ad_servers2.txt"
+                  - item: "https://example.org/adlist.txt"
                     type: "block"
         responses:
           '204':
@@ -311,13 +340,13 @@ components:
     address:
       description: Address of the list
       type: string
-      example: https://hosts-file.net/ad_servers.txt
+      example: https://example.com/adlist.txt
     address_array:
       description: array of list addresses
       type: array
       items:
         type: string
-      example: ["https://hosts-file.net/ad_servers.txt"]
+      example: ["https://example.com/adlist.txt"]
     address_maybe_array:
       type: object
       properties:
@@ -445,16 +474,16 @@ components:
                     type: string
           example:
             success:
-              - item: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
-              - item: "https://mirror1.malwaredomains.com/files/justdomains"
+              - item: "https://example.com/adlist.txt"
+              - item: "https://example.org/adlist.txt"
             errors:
-              - item: "https://raw.githubusercontent.com/abc/def/master/hosts"
+              - item: "https://example.net/adlist.txt"
                 error: "The item is already present"
   examples:
     lists:
       value:
         lists:
-          - address: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+          - address: "https://example.com/adlist.txt"
             comment: "Migrated from @PIHOLE_INSTALL_DIR@/adlists.list"
             groups:
               - 0
@@ -462,7 +491,7 @@ components:
             id: 1
             date_added: 1594670974
             date_modified: 1595279300
-          - address: "https://mirror1.malwaredomains.com/files/justdomains"
+          - address: "https://example.org/adlist.txt"
             comment: "Migrated from @PIHOLE_INSTALL_DIR@/adlists.list"
             groups:
               - 0
@@ -491,6 +520,14 @@ components:
               message: "Invalid request body data (no valid JSON)"
               hint: null
             took: 0.003
+        item_mismatch:
+          summary: URI path and "item" query parameter name different lists
+          value:
+            error:
+              key: "bad_request"
+              message: 'Invalid request: The item in the URI path and the "item" query parameter disagree'
+              hint: "/api/lists/https://example.com/list.txt"
+            took: 0.003
       database_error:
         duplicate:
           summary: Database error
@@ -508,7 +545,7 @@ components:
         type: string
       required: true
       description: Address of the list
-      example: https://hosts-file.net/ad_servers.txt
+      example: https://example.com/adlist.txt
     listtype:
       in: query
       name: type

@@ -16,7 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-// le32toh and friends
+// htole32()
 #ifndef __USE_MISC
 #define __USE_MISC
 #endif
@@ -97,10 +97,10 @@ static bool deflate_buffer(const unsigned char *buffer_uncompressed, const mz_ul
 	//        the ISO 3309 standard and in section 8.1.1.6.2 of ITU-T
 	//        recommendation V.42.  (See http://www.iso.ch for ordering ISO
 	//        documents. See gopher://info.itu.ch for an online version of
-	//        ITU-T V.42.)
+	//        ITU-T V.42.) (little endian)
 	// isize: This contains the size of the original (uncompressed) input
 	//        data modulo 2^32 (little endian).
-	const uint32_t crc = (uint32_t)mz_crc32(MZ_CRC32_INIT, buffer_uncompressed, size_uncompressed);
+	const uint32_t crc = htole32((uint32_t)mz_crc32(MZ_CRC32_INIT, buffer_uncompressed, size_uncompressed));
 	memcpy(*buffer_compressed + *size_compressed, &crc, sizeof(crc));
 	*size_compressed += sizeof(crc);
 	const uint32_t isize = htole32(size_uncompressed);
@@ -162,7 +162,6 @@ bool inflate_buffer(unsigned char *buffer_compressed, mz_ulong size_compressed,
 		uint16_t xlen = 0u;
 		for(unsigned int i = 0; i < 2; i++)
 			xlen |= buffer_compressed[GZIP_HEADER_SIZE + i] << (i * 8);
-		xlen = le16toh(xlen);
 
 		const size_t extra_offset = GZIP_HEADER_SIZE + 2u;
 
@@ -261,11 +260,11 @@ bool inflate_buffer(unsigned char *buffer_compressed, mz_ulong size_compressed,
 	}
 
 	// Get the size of the uncompressed file from the GZIP footer (last 4
-	// bytes of the file)
+	// bytes of the file). Assembling the little-endian bytes already yields
+	// host byte order.
 	 *size_uncompressed = 0u;
 	for(unsigned int i = 0; i < 4; i++)
 		*size_uncompressed |= (mz_ulong)buffer_compressed[size_compressed - 4 + i] << (i * 8);
-	*size_uncompressed = le32toh(*size_uncompressed);
 	if(*size_uncompressed == 0 || *size_uncompressed > 0x10000000)
 	{
 		log_warn("File is empty or too large");
@@ -281,7 +280,6 @@ bool inflate_buffer(unsigned char *buffer_compressed, mz_ulong size_compressed,
 	uint32_t crc = 0u;
 	for(unsigned int i = 0; i < 4; i++)
 		crc |= (uint32_t)buffer_compressed[size_compressed - GZIP_FOOTER_SIZE + i] << (i * 8);
-	crc = le32toh(crc);
 
 	// ZLIB trailer/footer is an Adler-32 checksum of the uncompressed data.
 	// We have to strip the uncompressed size from the GZIP footer.

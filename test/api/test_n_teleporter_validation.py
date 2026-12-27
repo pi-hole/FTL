@@ -25,6 +25,7 @@ Usage:
 """
 
 import io
+import os
 import re
 import tarfile
 import time
@@ -35,6 +36,7 @@ import pytest
 from libs.FTLAPI import AuthenticationMethods
 
 PIHOLE_TOML = "/etc/pihole/pihole.toml"
+BACKUP_DIR = "/etc/pihole/config_backups"
 FTL_LOG = "/var/log/pihole/FTL.log"
 RESTART_MARKER = "CLI password set and stored in file"
 STARTED_MARKER = "########## FTL started on"
@@ -259,6 +261,22 @@ def _import_v5(ftl, ftl_conf: str):
                               "application/gzip")})
 
 
+def _v5_archive_with_files(ftl_conf: str, extra: dict[str, str]) -> bytes:
+    """Pack a pihole-FTL.conf plus extra files into a v5 Teleporter tar.gz archive."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        data = ftl_conf.encode("utf-8")
+        info = tarfile.TarInfo("pihole-FTL.conf")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+        for name, content in extra.items():
+            data = content.encode("utf-8")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
 # A v5 archive carries the legacy pihole-FTL.conf instead of a pihole.toml and
 # is migrated rather than parsed, but the same items are locked. The values
 # are ordinary directories that every validator accepts, so only the lock can
@@ -291,3 +309,120 @@ def test_v5_archive_locked_item_is_not_carried_over(ftl, line, dotted):
         response = _import(ftl, _replace(toml_before, "hosts", "[]"))
         assert "error" not in response, f"restoring the configuration failed: {response}"
         _wait_for_restart(pos)
+
+
+def test_v5_archive_oversized_custom_list_is_truncated(ftl):
+    """A v5 archive with a custom.list larger than tomlc17 allows is imported,
+    but the oversized array is truncated during migration instead of breaking
+    the next config reload."""
+    limit = 1 << 14
+    lines = [f"10.0.{i // 256}.{i % 256} host{i}.example.com" for i in range(limit + 5)]
+    archive = _v5_archive_with_files("PRIVACYLEVEL=0\n", {"custom.list": "\n".join(lines) + "\n"})
+
+    toml_before = _current_toml()
+    pos = _log_end()
+    response = ftl.POST("/api/teleporter", None, AuthenticationMethods.HEADER,
+                        {"file": ("teleporter.tar.gz", archive, "application/gzip")})
+    assert "error" not in response, f"refused: {response}"
+    _wait_for_v5_restart(ftl, pos)
+
+    try:
+        hosts = _config_value(ftl, "dns.hosts")
+        assert len(hosts) == limit, f"expected {limit} entries, got {len(hosts)}"
+        assert hosts[0] == lines[0]
+        assert hosts[-1] == lines[limit - 1]
+    finally:
+        pos = _log_end()
+        response = _import(ftl, _replace(toml_before, "hosts", "[]"))
+        assert "error" not in response, f"restoring the configuration failed: {response}"
+        _wait_for_restart(pos)
+
+
+def _set_read_only(ftl, toml_text: str, expected: bool, timeout=30):
+    """Write pihole.toml and wait until FTL runs with misc.readOnly = expected.
+
+    The API cannot set misc.readOnly, only the file can, and an edit of the
+    file is taken in without a restart.
+    """
+    with open(PIHOLE_TOML, "w", encoding="utf-8") as fp:
+        fp.write(toml_text)
+    deadline = time.monotonic() + timeout
+    while _config_value(ftl, "misc.readOnly") is not expected:
+        assert time.monotonic() < deadline, \
+            f"FTL did not pick up misc.readOnly = {expected} within {timeout}s"
+        time.sleep(0.25)
+
+
+def _backups():
+    """Contents of the rotated pihole.toml copies."""
+    found = {}
+    for name in sorted(os.listdir(BACKUP_DIR)):
+        with open(os.path.join(BACKUP_DIR, name), "rb") as fp:
+            found[name] = fp.read()
+    return found
+
+
+def test_import_refused_in_read_only_mode(ftl, ftl_url, api_session):
+    """In read-only mode an archive is refused before anything in it is
+    installed, as PATCH /api/config refuses a change. Exporting still works."""
+    before = _current_toml()
+    was_read_only = _config_value(ftl, "misc.readOnly")
+    read_only = _replace(before, "readOnly", "true")
+    _set_read_only(ftl, read_only, True)
+
+    pos = _log_end()
+    accepted = False
+    try:
+        r = api_session.get(f"{ftl_url}/api/teleporter", timeout=30)
+        assert r.status_code == 200, f"export refused: {r.text}"
+        assert r.content[:4] == b"PK\x03\x04", "export is not a ZIP archive"
+
+        theme = _config_value(ftl, "webserver.interface.theme")
+        backups = _backups()
+        archives = [
+            ("teleporter.zip", "application/zip",
+             _archive(_replace(_replace(before, "hosts", "[]"), "theme", '"lcars"'))),
+            ("teleporter.tar.gz", "application/gzip",
+             _v5_archive("PRIVACYLEVEL=0\n")),
+        ]
+        for name, mimetype, data in archives:
+            r = api_session.post(f"{ftl_url}/api/teleporter",
+                                 files={"file": (name, data, mimetype)}, timeout=30)
+            accepted = accepted or r.status_code == 200
+            assert r.status_code == 403, f"{name}: got {r.status_code}: {r.text}"
+            assert r.json()["error"]["message"] == "The config is currently in read-only mode"
+
+            assert _current_toml() == read_only, f"{name}: pihole.toml was changed"
+            assert _backups() == backups, f"{name}: config backups were changed"
+            assert _config_value(ftl, "webserver.interface.theme") == theme, \
+                f"{name}: running configuration was changed"
+    finally:
+        # An accepted import restarts FTL, the file is put back afterwards
+        if accepted:
+            _wait_for_restart(pos)
+        _set_read_only(ftl, before, was_read_only)
+
+
+# ---------------------------------------------------------------------------
+# tomlc17 parser robustness
+# ---------------------------------------------------------------------------
+
+TOMLC17_PARSE_ERRORS = [
+    # tomlc17 ARRAY_MAX is 16384
+    ("hosts", "[" + ", ".join(['"127.0.0.1 h%d.invalid"' % i for i in range((1 << 14) + 1)]) + "]",
+     "oversized-array"),
+    # tomlc17 LITBUF_SIZE is 120; a number literal that fills it is rejected
+    ("blockTTL", "1" * 200, "number-too-long"),
+]
+
+
+@pytest.mark.parametrize("key,value,case", TOMLC17_PARSE_ERRORS,
+                         ids=[c[2] for c in TOMLC17_PARSE_ERRORS])
+def test_tomlc17_parse_robustness_is_refused(ftl, key, value, case):
+    """Malformed/oversized TOML rejected by tomlc17 must not be imported."""
+    before = _current_toml()
+    response = _import(ftl, _replace(before, key, value))
+
+    assert "error" in response, f"{case}: archive was accepted, response: {response}"
+    assert _current_toml() == before, f"{case}: configuration was modified by a refused import"
+

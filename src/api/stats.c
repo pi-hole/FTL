@@ -325,18 +325,13 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 		}
 	}
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort the small heap array descending
+	// Sort the small heap array descending. The lock stays held, the string
+	// positions in it are only valid until the string pool is compacted
 	if(heap_size > 1)
 		qsort(top_domains, heap_size, sizeof(*top_domains), cmpdesc_te);
 
 	int n = 0;
 	cJSON *jtop_domains = cJSON_CreateArray();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(unsigned int i = 0; i < heap_size; i++)
 	{
@@ -536,18 +531,13 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 
 	log_web_debug(DEBUG_API, "Found %u clients (heap selected from %u)", heap_size, clients);
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort the small heap array descending
+	// Sort the small heap array descending. The lock stays held, the string
+	// positions in it are only valid until the string pool is compacted
 	if(heap_size > 1)
 		qsort(top_clients, heap_size, sizeof(*top_clients), cmpdesc_te);
 
 	int n = 0;
 	cJSON *jtop_clients = JSON_NEW_ARRAY();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(unsigned int i = 0; i < heap_size; i++)
 	{
@@ -667,17 +657,12 @@ cJSON *get_top_upstreams(struct ftl_conn *api, const bool upstreams_only)
 		added_upstreams++;
 	}
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort temporary array in descending order
+	// Sort temporary array in descending order. The lock stays held, the
+	// string positions in it are only valid until the string pool is compacted
 	qsort(top_upstreams, added_upstreams, sizeof(*top_upstreams), cmpdesc_te);
 
 	// Loop over available forward destinations
 	cJSON *jtop_upstreams = JSON_NEW_ARRAY();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(int i = -2; i < (int)added_upstreams; i++)
 	{

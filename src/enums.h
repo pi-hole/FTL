@@ -276,6 +276,7 @@ enum message_type {
 	GRAVITY_RESTORED_MESSAGE,
 	TELEPORTER_SKIPPED_MESSAGE,
 	QUERY_DATABASE_MESSAGE,
+	CAPABILITY_MESSAGE,
 	MAX_MESSAGE,
 } __attribute__ ((packed));
 
@@ -314,6 +315,12 @@ enum temp_unit {
 	TEMP_UNIT_F,
 	TEMP_UNIT_K,
 	TEMP_UNIT_MAX
+} __attribute__ ((packed));
+
+enum tls_version {
+	TLS_VERSION_1_2 = 0,
+	TLS_VERSION_1_3,
+	TLS_VERSION_MAX
 } __attribute__ ((packed));
 
 enum edns_mode {

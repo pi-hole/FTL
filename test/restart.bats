@@ -22,7 +22,9 @@ toml_active() {
 restart_ftl() {
   local before
   before=$(stat -c%s "$FTL_LOG")
-  curl -s -o /dev/null --max-time 10 -X POST "${FTL_URL}/api/action/restartdns" || true
+  # A prompt restart must still finish the request that triggered it
+  curl -fsS --max-time 10 -X POST "${FTL_URL}/api/action/restartdns" |
+    jq -e '.status == "success"' >/dev/null || return 1
   ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
 }
 
@@ -124,4 +126,86 @@ wait_for_blocking() {
 
   run set_blocking '{"blocking":true}'
   assert_output --partial '"blocking":"enabled","timer":null'
+}
+
+@test "A config change while FTL starts does not break the TLS certificate" {
+  # Each change restarts FTL, the next one arrives while the new process loads
+  # the certificate and installs the changed config at the same time
+  before=$(stat -c%s "$FTL_LOG")
+  for value in true false true false; do
+    logsize=$(stat -c%s "$FTL_LOG")
+    run ./pihole-FTL --config dns.expandHosts "$value"
+    assert_success
+    run ./pihole-FTL wait-for "Parsed config file /etc/pihole/pihole.toml successfully" "$FTL_LOG" 30 "$logsize"
+    assert_success
+  done
+  run ./pihole-FTL wait-for "dotdoh: DoQ server listening" "$FTL_LOG" 30 "$logsize"
+  assert_success
+  run ./pihole-FTL wait-for "dotdoh: DoT server listening" "$FTL_LOG" 30 "$logsize"
+  assert_success
+
+  # Every restart must let the listeners leave their waits and join cleanly.
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -cE 'Thread dotdoh-do[tq] .* (is still busy, cancelling it|did not terminate)' || true"
+  assert_output "0"
+
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -cE 'dotdoh: could not load|Terminator: loading' || true"
+  assert_output "0"
+}
+
+@test "The webserver comes back after renewing its certificate while a TCP worker is alive" {
+  # dnsmasq forks a worker for every TCP DNS connection. If it keeps a copy of
+  # the webserver's listening sockets, the restart after the renewal cannot
+  # bind the ports again (#3368)
+  # Under QEMU on riscv64, dnsmasq only answers after the restart, so the
+  # worker cannot be forked in time
+  if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
+    skip "too timing-dependent on ${CI_ARCH}"
+  fi
+  run bash -c "python3 test/webserver_renew_fork.py"
+  printf "%s\n" "${lines[@]}"
+  # A timing outcome, not a regression: the worker came too late or too early
+  if [[ "${output}" == "SKIP: "* ]]; then
+    skip "${output#SKIP: }"
+  fi
+  assert_output "up"
+}
+
+@test "A stop wins over a delayed restart that falls due at the same time" {
+  # FTL is frozen until the restart is due and the stop is pending, so the
+  # housekeeping thread meets both in the same round
+  local pid before
+  # The test before restarts FTL, which takes a while on slow runners
+  for _ in $(seq 1 150); do
+    curl -s -o /dev/null --max-time 2 "${FTL_URL}/api/auth" && break
+    sleep 0.2
+  done
+  pid=$(cat /run/pihole-FTL.pid)
+  curl -s -o /dev/null -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config"
+  before=$(stat -c%s "$FTL_LOG")
+  curl -s -o /dev/null -X PATCH -d '{"config":{"dns":{"cache":{"size":10001}}}}' "${FTL_URL}/api/config"
+  run ./pihole-FTL wait-for "Restart requested" "$FTL_LOG" 10 "$before"
+  assert_success
+  kill -STOP "$pid"
+  sleep 3
+  kill -TERM "$pid"
+  kill -CONT "$pid"
+
+  run ./pihole-FTL wait-for "########## FTL terminated" "$FTL_LOG" 30 "$before"
+  assert_success
+  for _ in $(seq 1 100); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  run kill -0 "$pid"
+  assert_failure
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -c 'internal restart' || true"
+  assert_output "0"
+
+  # Start FTL again for the remaining suites, with the settings from before
+  ./pihole-FTL --config misc.restart_delay 0 >/dev/null
+  ./pihole-FTL --config dns.cache.size 10000 >/dev/null
+  before=$(stat -c%s "$FTL_LOG")
+  su pihole -s /bin/sh -c /home/pihole/pihole-FTL >/dev/null 2>&1 3>&-
+  run ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
+  assert_success
 }

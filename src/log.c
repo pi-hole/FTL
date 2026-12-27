@@ -45,6 +45,9 @@ struct log_fd {
 static struct log_fd ftl_log = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
 static struct log_fd webserver_log = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
 static struct log_fd dnsmasq_log = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
+// files.log.dnsmasq is empty: dnsmasq lines go to syslog instead of pihole.log
+static bool dnsmasq_log_syslog = false;
+static int dnsmasq_syslog_fd = -1;
 
 // dnsmasq forks per TCP query while FTL threads may be mid-write; without
 // atfork handling the child would inherit a locked log mutex and hang on the
@@ -72,7 +75,8 @@ static void log_atfork_child(void)
 // dnsmasq closing it during initialization
 int __attribute__((pure)) is_log_fd(const int fd)
 {
-	return fd == ftl_log.fd || fd == webserver_log.fd || fd == dnsmasq_log.fd;
+	return fd == ftl_log.fd || fd == webserver_log.fd || fd == dnsmasq_log.fd ||
+	       fd == dnsmasq_syslog_fd;
 }
 
 // Reopen the log if requested.  Must be called with log->lock held.
@@ -174,6 +178,70 @@ static void set_log_path(struct log_fd *log, const char *path)
 	log->path = path != NULL ? strdup(path) : NULL;
 }
 
+// Without pihole.log, send a dnsmasq line to syslog in the format dnsmasq
+// itself sends: at daemon facility, tagged dnsmasq[pid], dnsmasq-dhcp[pid], ...
+// The socket is non-blocking, so a line is dropped rather than waited for when
+// syslog cannot keep up. Returns false if pihole.log is used
+bool FTL_syslog_dnsmasq(const int priority, const char *func, const char *message)
+{
+	if(!dnsmasq_log_syslog)
+		return false;
+
+	// dnsmasq may read errno after logging
+	const int saved_errno = errno;
+
+	time_t now = time(NULL);
+	char ctime_buf[26];
+	const char *ctime_str = ctime_r(&now, ctime_buf);
+	if(ctime_str == NULL)
+		ctime_str = "Thu Jan  1 00:00:00 1970\n";
+
+	// Cut at the length dnsmasq uses for its own syslog lines
+	char line[1024];
+	int len = snprintf(line, sizeof(line), "<%d>%.15s dnsmasq%s[%d]: %s", LOG_DAEMON | priority,
+	                   ctime_str + 4, func ? func : "", getpid(), message ? message : "");
+	if(len < 0)
+	{
+		errno = saved_errno;
+		return true;
+	}
+	if(len >= (int)sizeof(line))
+		len = sizeof(line) - 1;
+
+	// Under the pihole.log lock, which the atfork handlers already cover
+	pthread_mutex_lock(&dnsmasq_log.lock);
+	for(unsigned int attempt = 0; attempt < 2; attempt++)
+	{
+		if(dnsmasq_syslog_fd == -1)
+		{
+			dnsmasq_syslog_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+			const struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "/dev/log" };
+			if(dnsmasq_syslog_fd != -1 &&
+			   connect(dnsmasq_syslog_fd, (const struct sockaddr *)&addr, sizeof(addr)) == -1)
+			{
+				close(dnsmasq_syslog_fd);
+				dnsmasq_syslog_fd = -1;
+			}
+			if(dnsmasq_syslog_fd == -1)
+				break;
+		}
+
+		if(send(dnsmasq_syslog_fd, line, len, MSG_NOSIGNAL) != -1)
+			break;
+
+		// Reconnect once if the syslog daemon was restarted, drop the line
+		// otherwise (EAGAIN: syslog is not keeping up)
+		if(errno != ECONNREFUSED && errno != ENOTCONN && errno != ENOENT)
+			break;
+		close(dnsmasq_syslog_fd);
+		dnsmasq_syslog_fd = -1;
+	}
+	pthread_mutex_unlock(&dnsmasq_log.lock);
+
+	errno = saved_errno;
+	return true;
+}
+
 // Open cached log fds from config paths.
 // open_log_fds(true):  open FTL.log only (called early, before full config)
 // open_log_fds(false): open webserver.log + pihole.log (called after config)
@@ -212,13 +280,16 @@ void open_log_fds(bool ftl)
 
 	// pihole.log (dnsmasq) - FTL owns this file from now on.  A stray "-"
 	// sentinel (previously selected stderr) is healed by the config migration.
+	// An empty path writes no pihole.log, every dnsmasq line goes to syslog
 	if(config.files.log.dnsmasq.v.s != NULL)
 	{
-		set_log_path(&dnsmasq_log, config.files.log.dnsmasq.v.s);
+		const bool no_file = config.files.log.dnsmasq.v.s[0] == '\0';
+		dnsmasq_log_syslog = no_file;
+		set_log_path(&dnsmasq_log, no_file ? NULL : config.files.log.dnsmasq.v.s);
 		if(dnsmasq_log.fd >= 0)
 			close(dnsmasq_log.fd);
-		dnsmasq_log.fd = open(dnsmasq_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
-		if(dnsmasq_log.fd == -1)
+		dnsmasq_log.fd = no_file ? -1 : open(dnsmasq_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+		if(dnsmasq_log.fd == -1 && !no_file)
 		{
 			// misc.hide_dnsmasq_warn hides dnsmasq warnings from FTL.log and
 			// the web diagnosis, not from pihole.log or syslog
@@ -452,31 +523,42 @@ const char *debugstr(const enum debug_flag flag)
 // bits extracted in my_syslog().
 bool FTL_write_dnsmasq_log(const char *message, const char *func)
 {
-	// Locale-independent and thread-safe (unlike ctime()), and keeps the
-	// on-disk format byte-identical to what dnsmasq wrote before.
+	// The prefix changes at most once a second, so format it only then:
+	// ctime_r() costs more than everything else on this path together.
+	// func is always one of my_syslog()'s string literals
+	static _Thread_local char prefix[64];
+	static _Thread_local size_t prefix_len = 0;
+	static _Thread_local time_t prefix_time = 0;
+	static _Thread_local pid_t prefix_pid = 0;
+	static _Thread_local const char *prefix_func = NULL;
 	time_t now = time(NULL);
-	char ctime_buf[26];
-	const char *ctime_str = ctime_r(&now, ctime_buf);
-	if(ctime_str == NULL)
-		ctime_str = "Thu Jan  1 00:00:00 1970\n";
-	char ts_buf[16];
-	snprintf(ts_buf, sizeof(ts_buf), "%.15s", ctime_str + 4);
+	const pid_t pid = getpid();
+	if(func == NULL)
+		func = "";
+	if(prefix_len == 0 || now != prefix_time || pid != prefix_pid || func != prefix_func)
+	{
+		// Locale-independent and thread-safe (unlike ctime()), and keeps the
+		// on-disk format byte-identical to what dnsmasq wrote before.
+		char ctime_buf[26];
+		const char *ctime_str = ctime_r(&now, ctime_buf);
+		if(ctime_str == NULL)
+			ctime_str = "Thu Jan  1 00:00:00 1970\n";
+		const int len = snprintf(prefix, sizeof(prefix), "%.15s dnsmasq%s[%d]: ", ctime_str + 4, func, pid);
+		prefix_len = len > 0 && len < (int)sizeof(prefix) ? (size_t)len : 0;
+		prefix_time = now;
+		prefix_pid = pid;
+		prefix_func = func;
+	}
 
 	char line[2048];
-	int off = snprintf(line, sizeof(line), "%s dnsmasq%s[%d]: ", ts_buf, func ? func : "", getpid());
+	size_t off = prefix_len;
+	memcpy(line, prefix, off);
 
-	// Clamp before using off as an offset - snprintf returns the would-be
-	// length on truncation and sizeof(line) - off would underflow otherwise;
-	// it may also return negative on an encoding error
-	if(off < 0 || off >= (int)sizeof(line))
-		off = sizeof(line) - 1;
-
+	// Truncate so that the newline below still fits
 	const char *msg = message ? message : "";
-	off += snprintf(line + off, sizeof(line) - off, "%s", msg);
-
-	// Clamp to buffer end - snprintf returns would-be length on truncation
-	if(off < 0 || off >= (int)sizeof(line))
-		off = sizeof(line) - 1;
+	const size_t len = strnlen(msg, sizeof(line) - 1 - off);
+	memcpy(line + off, msg, len);
+	off += len;
 
 	if(off > 0 && line[off - 1] != '\n')
 		line[off++] = '\n';
@@ -1116,7 +1198,9 @@ bool flush_dnsmasq_log(void)
 	// fd still points at.
 	reopen_log_fd(&dnsmasq_log);
 
-	if(dnsmasq_log.fd == -1)
+	if(dnsmasq_log.path == NULL)
+		trunc_err = 0;           // files.log.dnsmasq is empty, no pihole.log
+	else if(dnsmasq_log.fd == -1)
 		trunc_err = -1;          // no log file open
 	else if(ftruncate(dnsmasq_log.fd, 0) == -1)
 		trunc_err = errno;       // the fd stays usable for future writes

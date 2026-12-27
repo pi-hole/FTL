@@ -29,7 +29,7 @@
 #include "version.h"
 // sanitize_dns_hosts()
 #include "config/validator.h"
-// restart_ftl()
+// request_restart()
 #include "signals.h"
 
 // defined in config/config.c
@@ -235,13 +235,13 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 		// Write value
 		indentTOML(fp, level-1);
 		fprintf(fp, "%s = ", conf_item->p[level-1]);
-		
+
 		// Sanitize dns.hosts entries before writing them to TOML
 		if(conf_item == &config.dns.hosts)
 		{
 			sanitize_dns_hosts(&conf_item->v);
 		}
-		
+
 		writeTOMLvalue(fp, level-1, conf_item->t, &conf_item->v);
 
 		// Compare with default value and add a comment on difference
@@ -382,10 +382,11 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 
 bool writeFTLtoml(const bool verbose, FILE *fp)
 {
-	// Restart only once the change at hand is written and the lock is released
+	// Restart only once the change at hand is written and the lock is released.
+	// The file may be written setting by setting, so collect these like API changes
 	bool restart = false;
 	const bool ok = write_config_file(verbose, fp, &restart);
 	if(restart)
-		restart_ftl("pihole.toml change");
+		request_restart("pihole.toml change");
 	return ok;
 }

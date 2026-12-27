@@ -2,6 +2,9 @@ refused_ede15 = newDN("refused.ede15.ftl")
 nxdomain_ede15 = newDN("nxdomain.ede15.ftl")
 null_ede15 = newDN("null.ede15.ftl")
 slow_blocked = newDN("slow-blocked.ftl")
+cname_inspect = newDN("cname-inspect.ftl")
+ede_answer = newDN("ede-answer.ftl")
+ede_nxdomain = newDN("ede-nxdomain.ftl")
 
 
 -- this hook is called before doing any resolving
@@ -36,6 +39,20 @@ function preresolve(dq)
                 return true
         end
 
+        if dq.qname == ede_answer then
+                pdnslog("Answering with an address and EDE 18 for "..dq.qname:toString())
+                dq.extendedErrorCode = 18
+                dq:addAnswer(pdns.A, "192.0.2.18")
+                return true
+        end
+
+        if dq.qname == ede_nxdomain then
+                pdnslog("Answering NXDOMAIN with EDE 18 for "..dq.qname:toString())
+                dq.extendedErrorCode = 18
+                dq.rcode = pdns.NXDOMAIN
+                return true
+        end
+
         if dq.qname:isPartOf(slow_blocked) then
                 pdnslog("Holding back a large answer with a blocking address for "..dq.qname:toString())
                 -- Hold the answer back for half a second so an identical
@@ -49,6 +66,14 @@ function preresolve(dq)
                 end
                 -- Do not answer the next query from the packet cache
                 dq.variable = true
+                return true
+        end
+
+        if dq.qname:isPartOf(cname_inspect) then
+                -- A CNAME to a long name of its own under cname-reply.ftl
+                local label = dq.qname:toString():match("^[^.]+")
+                local long = string.rep("x", 60)
+                dq:addAnswer(pdns.CNAME, label.."."..long.."."..long.."."..long..".inspected.cname-reply.ftl.")
                 return true
         end
 

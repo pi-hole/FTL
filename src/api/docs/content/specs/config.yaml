@@ -581,6 +581,10 @@ components:
                       type: string
                     validity:
                       type: integer
+                    minVersion:
+                      type: string
+                    groups:
+                      type: string
                 paths:
                   type: object
                   properties:
@@ -669,6 +673,8 @@ components:
                 nice:
                   type: integer
                 delay_startup:
+                  type: integer
+                restart_delay:
                   type: integer
                 addr2line:
                   type: boolean
@@ -1066,6 +1072,8 @@ components:
             tls:
               cert: "@PIHOLE_INSTALL_DIR@/tls.pem"
               validity: 47
+              minVersion: "1.2"
+              groups: ""
             paths:
               webroot: "/var/www/html"
               webhome: "/admin/"
@@ -1104,6 +1112,7 @@ components:
           misc:
             nice: -10
             delay_startup: 10
+            restart_delay: 0
             addr2line: true
             privacylevel: 0
             etc_dnsmasq_d: false

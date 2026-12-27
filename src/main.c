@@ -14,6 +14,8 @@
 // uintmax_t
 #include <inttypes.h>
 #include "daemon.h"
+// api_requests_active()
+#include "api/api.h"
 #include "log.h"
 #include "config/setupVars.h"
 #include "args.h"
@@ -159,8 +161,9 @@ int main (int argc, char *argv[])
 	// prints is behind DEBUG_CAPS, but the warnings about the ones FTL needs
 	// and does not have are not, and they are the reason to run this at all:
 	// hiding them behind a debug flag means nobody sees them until they
-	// already suspect the problem
-	check_capabilities();
+	// already suspect the problem. The database is not ready yet, the first
+	// reload repeats the check for the web interface
+	check_capabilities(false);
 
 	// Initialize pseudo-random number generator
 	srand(time(NULL) + getpid());
@@ -211,10 +214,21 @@ int main (int argc, char *argv[])
 			sleepms(100);
 	}
 
-	log_info("Shutting down (exit code %d, jmpret %d)", exit_code, jmpret);
-	// Extra grace time is needed as dnsmasq script-helpers and the API may not
-	// be terminating immediately
-	sleepms(250);
+	// Decided once, so the messages, cleanup() and the restart below agree
+	const int code = decide_exit_code();
+
+	log_info("Shutting down (exit code %d, jmpret %d)", code, jmpret);
+	// Clean stops and internal restarts wait for open API requests and dnsmasq
+	// children, up to the same limit. Failures keep the full grace
+	if((code != EXIT_SUCCESS && code != RESTART_FTL_CODE) || jmpret != 0 || !forked)
+		sleepms(250);
+	else
+		for(unsigned int waited = 0; waited < 250; waited += 5)
+		{
+			if(!FTL_has_dnsmasq_children() && !api_requests_active())
+				break;
+			sleepms(5);
+		}
 
 	// Save new queries to database. There is nothing to export before the
 	// initial import is done, terminate_threads() aborts it
@@ -239,10 +253,13 @@ int main (int argc, char *argv[])
 		crash_watchdog_progress();
 	}
 
-	cleanup(exit_code);
+	cleanup(code);
 
-	if(exit_code == RESTART_FTL_CODE)
+#ifndef FTL_EXIT_ON_RESTART
+	if(code == RESTART_FTL_CODE)
 	{
+		pass_on_late_stop();
+
 		// A binary without file capabilities only keeps the ambient set
 		// across execvp(). All threads are gone and nothing else is
 		// executed from here, the restarted FTL withholds it again
@@ -253,6 +270,7 @@ int main (int argc, char *argv[])
 		alarm(0);
 		execvp(argv[0], argv);
 	}
+#endif
 
-	return exit_code;
+	return code;
 }
