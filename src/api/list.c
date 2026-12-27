@@ -756,7 +756,7 @@ static int api_list_write(struct ftl_conn *api,
 	// deadlock. The batch would fail instantly with "database is locked"
 	// during a gravity run, where every item used to get the full
 	// DATABASE_BUSY_TIMEOUT to itself
-	bool in_transaction = sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", NULL, NULL, NULL) == SQLITE_OK;
+	const bool in_transaction = gravityDB_write_begin(db);
 	if(!in_transaction)
 		log_warn("Could not start transaction for gravity batch add: %s",
 		         sqlite3_errmsg(db));
