@@ -161,6 +161,9 @@ def check(now):
     assert all(q["client"]["ip"] == "192.0.2.4" for q in detail["findings"]["nearby"])
     assert api(scope + "&domain=end.example")["records"] == 0
     assert api(scope + "&domain=first.example")["records"] == 1
+    groups = api(scope + "&domain=signed.example")["validation"]["parents"]
+    assert groups == [{"domain": "signed.example", "upstream": "192.168.1.1#53",
+                       "checks": 3, "lookups": 3}], groups
     signed = api(scope + "&domain=signed.example")["findings"]["recurring"][0]
     assert signed["related"]["matches"] == 3 and signed["related"]["nearby"] == 3
     assert signed["recovery"]["time"] == now - 330
@@ -205,6 +208,7 @@ def review_cases(now):
     assert child["records"] == child["failed"] == child["findings"]["forwarded"] == 3
     related = child["findings"]["recurring"][0]["related"]
     assert related["matches"] == related["nearby"] == 3 and related["keys"][0]["domain"] == "parent.test"
+    assert not child["validation"]["parents"]
     assert child["validation"]["sources"][0]["dnskey_failed"] == 3
     assert report("srv.office.test")["findings"]["groups"][0]["kind"] == "conditional_servfail"
     assert report("tail.office.test")["findings"]["groups"][0]["kind"] == "dnssec"

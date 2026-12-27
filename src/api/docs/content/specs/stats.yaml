@@ -748,6 +748,17 @@ components:
                 properties:
                   ede: {type: integer}
                   count: {type: integer}
+            parents:
+              type: array
+              maxItems: 5
+              description: Repeated failed internal DS checks grouped by name and resolver. Each non-internal failed lookup is matched at most once to a check for the same name or closest parent starting within the next second. Timing cannot establish causation.
+              items:
+                type: object
+                properties:
+                  upstream: {type: string, nullable: true}
+                  domain: {type: string}
+                  checks: {type: integer}
+                  lookups: {type: integer}
             sources:
               type: array
               description: Internal DS and DNSKEY checks by recorded upstream including unknown outcomes in totals

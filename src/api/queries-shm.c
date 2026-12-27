@@ -127,7 +127,7 @@ struct slow_lookup {
 struct validation_event {
 	const char *domain, *host;
 	double time;
-	unsigned int source;
+	unsigned int source, lookups, last_ds;
 	int ede;
 	enum query_type type;
 	bool internal, bogus, insecure, missing, error, cached, matched;
@@ -925,6 +925,7 @@ static int validation_order(const void *a, const void *b)
 
 static void match_checks(struct validation_event *events, const size_t checks, const struct validation_event *q)
 {
+	bool linked = false;
 	for(const char *name = q->domain; name && *name; )
 	{
 		const struct validation_event target = { .domain = name, .internal = true, .time = q->time + 1 };
@@ -936,6 +937,17 @@ static void match_checks(struct validation_event *events, const size_t checks, c
 				lo = mid + 1;
 			else
 				hi = mid;
+		}
+		// Prefer the most specific parent. Attribute each failed lookup
+		// at most once, even when several checks overlap in a burst.
+		if(!linked && lo && events[lo-1].last_ds)
+		{
+			struct validation_event *ds = events + events[lo-1].last_ds - 1;
+			if(ds->time >= q->time && !strcasecmp(ds->domain, name))
+			{
+				ds->lookups++;
+				linked = true;
+			}
 		}
 		while(lo)
 		{
@@ -950,7 +962,29 @@ static void match_checks(struct validation_event *events, const size_t checks, c
 	}
 }
 
+struct ds_group {
+	const char *domain;
+	unsigned int source, checks, lookups;
+};
+
+// Keep only repeated failures. The output is bounded even when every
+// query has a different parent. Ties retain the existing order.
+#define DS_GROUPS 5
+static void rank_ds(struct ds_group *top, struct ds_group g)
+{
+	if(g.checks < 2 || !g.lookups)
+		return;
+	for(unsigned int i = 0; i < DS_GROUPS; i++)
+		if(g.lookups > top[i].lookups)
+		{
+			const struct ds_group old = top[i];
+			top[i] = g;
+			g = old;
+		}
+}
+
 struct validation_source {
+	struct ds_group group;
 	const char *host, *last_name;
 	unsigned int ds, dnskey, ds_failed, dnskey_failed, names, missing, errors, insecure;
 	double last;
@@ -1010,8 +1044,20 @@ static void validation_results(struct qlog_scan *s)
 	if(s->n_validation)
 		qsort(events, s->n_validation, sizeof(*events), validation_order);
 	size_t checks = 0;
+	unsigned int last_ds = 0;
+	bool has_ds = false;
 	while(checks < s->n_validation && events[checks].internal)
+	{
+		struct validation_event *e = events + checks;
+		if(e->bogus && e->type == TYPE_DS)
+		{
+			last_ds = checks + 1;
+			has_ds = true;
+		}
+		e->last_ds = last_ds;
 		checks++;
+	}
+	struct ds_group top[DS_GROUPS] = { 0 };
 
 	// Keep the defined Extended DNS Errors separate from the internal
 	// failure counts. One failed check can affect many original lookups.
@@ -1019,7 +1065,7 @@ static void validation_results(struct qlog_scan *s)
 	const char *last = NULL;
 	for(size_t i = checks; i < s->n_validation; i++)
 	{
-		if(scoped)
+		if(scoped || has_ds)
 			match_checks(events, checks, &events[i]);
 		cached += events[i].cached;
 		if(events[i].ede >= 0 && events[i].ede < 30)
@@ -1038,6 +1084,16 @@ static void validation_results(struct qlog_scan *s)
 		src->errors += e->error && !e->bogus;
 		if(!e->bogus)
 			continue;
+		if(e->type == TYPE_DS)
+		{
+			if(!src->group.domain || strcasecmp(src->group.domain, e->domain))
+			{
+				rank_ds(top, src->group);
+				src->group = (struct ds_group){ .domain = e->domain, .source = e->source };
+			}
+			src->group.checks++;
+			src->group.lookups += e->lookups;
+		}
 		src->ds_failed += e->type == TYPE_DS;
 		src->dnskey_failed += e->type == TYPE_DNSKEY;
 		src->insecure += e->insecure;
@@ -1068,6 +1124,7 @@ static void validation_results(struct qlog_scan *s)
 		const struct validation_source *src = &sources[i];
 		if(!src->ds && !src->dnskey)
 			continue;
+		rank_ds(top, src->group);
 		cJSON *row = cJSON_CreateObject();
 		const char *addr = i ? s->upstream_str[i - 1] : NULL;
 		add_resolver(row, addr);
@@ -1085,6 +1142,17 @@ static void validation_results(struct qlog_scan *s)
 		ADD(insecure);
 #undef ADD
 		cJSON_AddItemToArray(rows, row);
+	}
+	cJSON *groups = cJSON_AddArrayToObject(out, "parents");
+	for(unsigned int i = 0; i < DS_GROUPS && top[i].checks; i++)
+	{
+		const struct ds_group *g = top + i;
+		cJSON *row = cJSON_CreateObject();
+		add_resolver(row, g->source ? s->upstream_str[g->source - 1] : NULL);
+		cJSON_AddStringToObject(row, "domain", g->domain);
+		cJSON_AddNumberToObject(row, "checks", g->checks);
+		cJSON_AddNumberToObject(row, "lookups", g->lookups);
+		cJSON_AddItemToArray(groups, row);
 	}
 	free(sources);
 }
