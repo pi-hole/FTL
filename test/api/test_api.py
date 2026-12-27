@@ -1055,6 +1055,7 @@ class TestStatsUpstreams:
         data = _j(api_session.get(url, timeout=5))
         assert all({"name", "running", "wifi"} <= link.keys() for link in data["links"])
         assert all(u["upstream_servfail"] <= u["bogus"] for u in data["upstreams"])
+        assert all(u["abandoned"] + u["bogus"] <= u["replies"] for u in data["upstreams"])
         for pool in data["encryption"]:
             events = pool["failure_seconds"]
             assert len(events) <= 32

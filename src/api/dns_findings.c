@@ -20,12 +20,12 @@ static bool internal(const event *q)
 
 static bool missing(const event *q)
 {
-	return q->dnssec != DNSSEC_TRUNCATED && (q->reply == REPLY_UNKNOWN || q->reply == REPLY_NONE);
+	return lookup_unanswered(q->dnssec, q->reply);
 }
 
 static bool failed(const event *q)
 {
-	return q->dnssec == DNSSEC_BOGUS || q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED;
+	return validation_failed(q->dnssec) || q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED;
 }
 
 // A missing key, reverse record or service label is often a normal
@@ -233,13 +233,13 @@ static void add_route(cJSON *o, const struct route *r)
 enum reason {
 	SEARCH_SUFFIX, KEY_FAILURE, VALIDATION, NO_UPSTREAM, PTR_ERROR,
 	LOCAL_MISS, LOCAL_ERROR, LOCAL_SERVFAIL, MULTICAST, SHORT_EXTERNAL, SHORT_NAME, WRONG_ROUTE,
-	MISSING_ROUTE, NEGATIVE, RESOLVER_ERROR, REASONS
+	MISSING_ROUTE, NEGATIVE, RESOLVER_ERROR, ABANDONED, REASONS
 };
 
 static const char *const codes[REASONS] = {
 	"search_suffix", "internal_dnssec", "dnssec", "no_upstream", "ptr_error",
 	"conditional_missing", "conditional_error", "conditional_servfail", "multicast", "short_external", "short_name",
-	"route_mismatch", "local_external", "nxdomain", "resolver_error"
+	"route_mismatch", "local_external", "nxdomain", "resolver_error", "validation_abandoned"
 };
 
 struct failure {
@@ -321,6 +321,8 @@ static bool has_answer(const event **answers, unsigned int n, const event *q, co
 static enum reason classify(const event *q, const struct route *r, bool hit)
 {
 	const bool nx = q->reply == REPLY_NXDOMAIN;
+	if(q->dnssec == DNSSEC_ABANDONED)
+		return ABANDONED;
 	// SERVFAIL from a conditional resolver can also carry BOGUS.
 	// Keep the recorded validation status without assigning it as the cause.
 	if(hit && !internal(q) && q->reply == REPLY_SERVFAIL && q->dnssec == DNSSEC_BOGUS)
@@ -350,7 +352,7 @@ static void failure(struct analysis *a, const event *q, const event *forward,
                     const event **answers, unsigned int n)
 {
 	if(routine(q) ||
-	   (!strcmp(q->ip, "::") && !(internal(q) && q->dnssec == DNSSEC_BOGUS)) ||
+	   (!strcmp(q->ip, "::") && !(internal(q) && validation_failed(q->dnssec))) ||
 	   (!failed(q) && q->reply != REPLY_NXDOMAIN) ||
 	   (!resolved(q) && q->status != QUERY_IN_PROGRESS && q->status != QUERY_SPECIAL_DOMAIN && q->status != QUERY_UNKNOWN))
 		return;
@@ -359,7 +361,7 @@ static void failure(struct analysis *a, const event *q, const event *forward,
 	enum reason reason = classify(q, r, hit);
 	if(q->status == QUERY_IN_PROGRESS && !q->up && forward && q->time - forward->time <= 1)
 		r = match(forward, a->rules, a->nrules, &hit);
-	if(hit && remote(q) && q->dnssec != DNSSEC_BOGUS && (address(q) || q->type == TYPE_HTTPS) &&
+	if(hit && remote(q) && !validation_failed(q->dnssec) && (address(q) || q->type == TYPE_HTTPS) &&
 	   (q->status == QUERY_FORWARDED || q->status == QUERY_IN_PROGRESS))
 	{
 		char base[254];

@@ -116,6 +116,8 @@ def seed(now):
         add(t, "4.2.0.192.in-addr.arpa", 2, kind=6)
         add(t, "child.parent.test", 7, dnssec=3)
         add(t+.2, "parent.test", 7, kind=12, client="::", dnssec=3)
+    add(-85, "rejected.test", 12, dnssec=3)
+    add(-84, "abandoned.test", 12, dnssec=4)
     add(-8, "none.example", 12, duration=0)
     add(-8, "txt.example", 0, kind=7, duration=0)
     add(-31, "old.example", 0, duration=0)
@@ -145,7 +147,7 @@ def check(now):
     groups = {g["kind"]: g for g in report["groups"]}
     assert groups["search_suffix"]["count"] == 14, groups
     assert groups["conditional_missing"]["count"] == 3
-    assert groups["internal_dnssec"]["count"] == groups["dnssec"]["count"] == 7
+    assert groups["internal_dnssec"]["count"] == 7 and groups["dnssec"]["count"] == 8
     assert groups["nxdomain"]["count"] == 1601
     assert all(groups[k]["count"] == 1 for k in ("local_external", "multicast", "conditional_servfail"))
     assert all(len(g["examples"]) <= 3 for g in groups.values())
@@ -183,6 +185,12 @@ def review_cases(now):
     udp = report("udp.test")
     assert (udp["records"], udp["count"], udp["pending"]) == (6, 3, 0)
     assert not udp["findings"]["timeline"] and not udp["findings"]["patterns"]
+    for domain, reason in (("rejected.test", "dnssec"), ("abandoned.test", "validation_abandoned")):
+        terminal = report(domain)
+        assert terminal["pending"] == 0 and terminal["failed"] == 1
+        assert terminal["findings"]["groups"][0]["kind"] == reason
+        bucket = terminal["findings"]["timeline"][0]
+        assert bucket["missing"] == 0 and bucket["failed"] == 1
     unanswered = report("unanswered.test")
     assert unanswered["pending"] == 3 and unanswered["findings"]["recurring"][0]["kind"] == "missing"
 

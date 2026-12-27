@@ -2709,7 +2709,7 @@ const unsigned int dns_ttl_limits[] = { 0, 30, 60, 300, 3600 };
 struct pending_forward {
 	uint64_t ticket;
 	int id, upstream_id;
-	bool refresh, bogus, multiple, upstream_servfail;
+	bool refresh, bogus, abandoned, multiple, upstream_servfail;
 	struct timespec start;
 };
 static struct pending_forward pending[4096];
@@ -3034,7 +3034,8 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 	struct address_set fresh;
 	if(compare)
 		fresh = (struct address_set){ 0 };
-	const bool positive = rcode == NOERROR && !slot->bogus && !truncated &&
+	const bool rejected = slot->bogus || slot->abandoned;
+	const bool positive = rcode == NOERROR && !rejected && !truncated &&
 	                      address_ttl(header, length, &ttl, compare ? &fresh : NULL);
 	const bool compared = positive && compare && !fresh.skip && old->size == fresh.size;
 	bool changed = false;
@@ -3065,7 +3066,7 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 		// Validation records REPLY_NONE before process_reply() tells us
 		// which server answered. A rejected answer can skip FTL_reply()
 		// entirely. Keep the Query Log and the reply counters together.
-		if(slot->bogus && !slot->refresh && upstream_id >= 0)
+		if(rejected && !slot->refresh && upstream_id >= 0)
 		{
 			const int index = findQueryID(id);
 			queriesData *query = index >= 0 ? getQuery(index, true) : NULL;
@@ -3074,7 +3075,7 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 		}
 	}
 	if(slot->ticket && getpid() == main_pid())
-		attempt_selected(slot->ticket, upstream_id, slot->bogus);
+		attempt_selected(slot->ticket, upstream_id, rejected);
 	upstreamsData *up = getUpstream(upstream_id, true);
 	if(up != NULL)
 	{
@@ -3106,6 +3107,7 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 		h->changed += changed;
 		s->stale += stale;
 		s->bogus += slot->bogus;
+		s->abandoned += slot->abandoned;
 		s->upstream_servfail += slot->bogus && slot->upstream_servfail;
 		s->truncated += truncated;
 		// Optimizer refreshes run after the client has its answer. Keep
@@ -3118,7 +3120,9 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 			s->refresh_changed += changed;
 			s->refresh_ms += ms;
 			s->refresh_slow += ms > 100;
-			if(slot->bogus)
+			if(slot->abandoned)
+				s->refresh_errors++;
+			else if(slot->bogus)
 				s->refresh_bogus++;
 			else if(rcode != NOERROR && rcode != NXDOMAIN)
 				s->refresh_errors++;
@@ -5353,7 +5357,10 @@ static void _query_set_dnssec(queriesData *query, const enum dnssec_status dnsse
 	query->dnssec = dnssec;
 	struct pending_forward *slot = &pending[abs(query->id) % ArraySize(pending)];
 	if(slot->id == abs(query->id))
+	{
 		slot->bogus = dnssec == DNSSEC_BOGUS;
+		slot->abandoned = dnssec == DNSSEC_ABANDONED;
+	}
 }
 
 size_t FTL_dnsmasq_query_max(void)

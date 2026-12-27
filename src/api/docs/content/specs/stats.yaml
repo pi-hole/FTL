@@ -600,7 +600,7 @@ components:
                 properties:
                   kind:
                     type: string
-                    enum: [search_suffix, internal_dnssec, dnssec, no_upstream, ptr_error, conditional_missing, conditional_error, conditional_servfail, multicast, short_external, short_name, route_mismatch, local_external, nxdomain, resolver_error]
+                    enum: [search_suffix, internal_dnssec, dnssec, no_upstream, ptr_error, conditional_missing, conditional_error, conditional_servfail, multicast, short_external, short_name, route_mismatch, local_external, nxdomain, resolver_error, validation_abandoned]
                   count: {type: integer}
                   examples:
                     type: array
@@ -695,7 +695,7 @@ components:
         cached: {type: integer, description: Measured replies served from cache}
         optimized: {type: integer, description: Cached replies served by the cache optimizer}
         failed: {type: integer, description: Eligible SERVFAIL or REFUSED replies or DNSSEC failures counted once}
-        pending: {type: integer, description: Eligible lookups without a recorded reply after 30 seconds and excluding truncated UDP responses}
+        pending: {type: integer, description: Eligible lookups without a recorded reply after 30 seconds excluding truncated UDP responses and terminal validation results}
         blocked: {type: integer, description: Blocked remote A or AAAA or HTTPS questions excluded from timings}
         negative: {type: integer, description: Eligible NXDOMAIN replies}
         addresses: {type: integer, description: Eligible A or AAAA replies recorded as IP}
@@ -932,6 +932,11 @@ components:
               nxdomain: {type: integer}
               other_error: {type: integer, description: Other nonzero header response codes}
               bogus: {type: integer, description: Local DNSSEC BOGUS results may overlap response codes}
+              paired: {type: integer, description: Successful client lookups with matched UDP packet and result times since startup}
+              first_ms: {type: number, description: Sum from first send to first observed reply of the selected round across paired lookups. Includes earlier retries.}
+              result_ms: {type: number, description: Sum from first send through validation for the same lookups in milliseconds}
+              secure_fallbacks: {type: integer, description: Client lookups that switched parallel candidates and finished SECURE on this server since startup}
+              abandoned: {type: integer, description: Validation stopped before a verdict. Excluded from parallel timing benefits.}
               upstream_servfail: {type: integer, description: Subset of BOGUS where the validator explicitly reported upstream SERVFAIL}
               truncated: {type: integer}
               retries: {type: integer, description: Retry events with a single previous destination}

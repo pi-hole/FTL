@@ -902,7 +902,7 @@ static bool validation_lookup(struct qlog_scan *s, const queriesData *q)
 		.source = up && (unsigned int)q->upstreamID < s->n_upstream_str ? (unsigned int)q->upstreamID + 1 : 0,
 		.host = up ? pool_str(s, up->namepos) : "", .internal = internal, .bogus = bogus,
 		.ede = query_get_ede(q), .insecure = q->flags.insecure_ds,
-		.missing = (q->reply == REPLY_NONE || q->reply == REPLY_UNKNOWN) && q->dnssec != DNSSEC_TRUNCATED &&
+		.missing = lookup_unanswered(q->dnssec, q->reply) &&
 		           q->timestamp <= scope->until - 30,
 		.error = q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED,
 		.cached = is_cached(q->status) || query_get_ede(q) == 13 // Cached Error
@@ -1131,11 +1131,10 @@ static void measure_lookup(struct qlog_scan *s, const queriesData *q)
 		return;
 	}
 
-	const bool failed = q->dnssec == DNSSEC_BOGUS || q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED;
+	const bool failed = validation_failed(q->dnssec) || q->reply == REPLY_SERVFAIL || q->reply == REPLY_REFUSED;
 	// A truncated UDP reply is followed by a TCP retry, and recent lookups
 	// may still be in flight. Neither is a missing reply.
-	const bool pending = (q->reply == REPLY_UNKNOWN || q->reply == REPLY_NONE) &&
-	                     q->dnssec != DNSSEC_TRUNCATED && q->timestamp <= s->req->until - 30;
+	const bool pending = lookup_unanswered(q->dnssec, q->reply) && q->timestamp <= s->req->until - 30;
 	m->failed += failed;
 	m->pending += pending;
 	m->negative += q->reply == REPLY_NXDOMAIN;
@@ -1367,7 +1366,7 @@ static void capture_finding(struct qlog_scan *s, const queriesData *q, const boo
 		return;
 	if(f->mode == WAITING)
 	{
-		if(q->dnssec == DNSSEC_TRUNCATED || (q->type != TYPE_A && q->type != TYPE_AAAA && q->type != TYPE_HTTPS) ||
+		if(!lookup_unanswered(q->dnssec, q->reply) || (q->type != TYPE_A && q->type != TYPE_AAAA && q->type != TYPE_HTTPS) ||
 		   !strcmp(ip, "::") || !strcmp(ip, "::1") || !strncmp(ip, "127.", 4) ||
 		   f->now - q->timestamp < 4 || f->now - q->timestamp >= 30)
 			return;

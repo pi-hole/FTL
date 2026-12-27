@@ -5,6 +5,19 @@
 #include "api/queries.h"
 #include "datastructure.h"
 
+// A terminal validation result can leave REPLY_NONE in the Query Log
+// even though the client received SERVFAIL.
+static inline bool validation_failed(const enum dnssec_status status)
+{
+	return status == DNSSEC_BOGUS || status == DNSSEC_ABANDONED;
+}
+
+static inline bool lookup_unanswered(const enum dnssec_status status, const enum reply_type reply)
+{
+	return status != DNSSEC_TRUNCATED && !validation_failed(status) &&
+	       (reply == REPLY_NONE || reply == REPLY_UNKNOWN);
+}
+
 // One request owns these copies until the Query Log releases its string pool.
 struct observation {
 	const char *ip, *name, *up;
