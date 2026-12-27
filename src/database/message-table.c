@@ -105,6 +105,8 @@ static const char *get_message_type_str(const enum message_type type)
 			return "GRAVITY_RESTORED";
 		case TELEPORTER_SKIPPED_MESSAGE:
 			return "TELEPORTER_SKIPPED";
+		case LOG_FILE_MESSAGE:
+			return "LOG_FILE";
 		case MAX_MESSAGE:
 		default:
 			return "UNKNOWN";
@@ -147,6 +149,8 @@ static enum message_type get_message_type_from_string(const char *typestr)
 		return GRAVITY_RESTORED_MESSAGE;
 	else if (strcmp(typestr, "TELEPORTER_SKIPPED") == 0)
 		return TELEPORTER_SKIPPED_MESSAGE;
+	else if (strcmp(typestr, "LOG_FILE") == 0)
+		return LOG_FILE_MESSAGE;
 	else
 		return MAX_MESSAGE;
 }
@@ -274,6 +278,14 @@ static unsigned char message_blob_types[MAX_MESSAGE][5] =
 		{
 			// TELEPORTER_SKIPPED_MESSAGE: The message column contains the config key
 			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL // not used
+		},
+		{
+			// LOG_FILE_MESSAGE: The message column contains the log file path
+			SQLITE_TEXT, // error
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
@@ -1082,6 +1094,39 @@ static void format_gravity_restored_message(char *plain, const int sizeof_plain,
 	}
 }
 
+static void format_log_file_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
+                                    const char *path, const char *error)
+{
+	if(snprintf(plain, sizeof_plain, "Writing to %s failed: %s", path, error) >= sizeof_plain)
+		log_warn("format_log_file_message(): Buffer too small to hold plain message, warning truncated");
+
+	// Return early if HTML text is not required
+	if(sizeof_html < 1 || html == NULL)
+		return;
+
+	char *escaped_path = escape_html(path);
+	char *escaped_error = escape_html(error);
+
+	// Return early if memory allocation failed
+	if(escaped_path == NULL || escaped_error == NULL)
+	{
+		if(escaped_path != NULL)
+			free(escaped_path);
+		if(escaped_error != NULL)
+			free(escaped_error);
+		return;
+	}
+
+	if(snprintf(html, sizeof_html,
+	            "Writing to <code>%s</code> failed: <code>%s</code><br><br>"
+	            "Queries are missing from this log until it can be written again.",
+	            escaped_path, escaped_error) >= sizeof_html)
+		log_warn("format_log_file_message(): Buffer too small to hold HTML message, warning truncated");
+
+	free(escaped_path);
+	free(escaped_error);
+}
+
 int count_messages(void)
 {
 	int count = 0;
@@ -1390,6 +1435,17 @@ bool format_messages(cJSON *array)
 
 				format_teleporter_skipped_message(plain, sizeof(plain), html, sizeof(html),
 				                                  key);
+
+				break;
+			}
+
+			case LOG_FILE_MESSAGE:
+			{
+				const char *path = (const char*)sqlite3_column_text(stmt, 3);
+				const char *error = (const char*)sqlite3_column_text(stmt, 4);
+
+				format_log_file_message(plain, sizeof(plain), html, sizeof(html),
+				                        path, error);
 
 				break;
 			}
@@ -1726,4 +1782,18 @@ void log_gravity_restored(const char *status)
 	// Log to database
 	add_message_no_args(GRAVITY_RESTORED_MESSAGE, status);
 
+}
+
+// Returns false if the message could not be stored
+bool log_logfile_error(const char *path, const char *error)
+{
+	// Create message
+	char buf[2048];
+	format_log_file_message(buf, sizeof(buf), NULL, 0, path, error);
+
+	// Log to FTL.log
+	log_warn("%s", buf);
+
+	// Log to database so it is visible from the web interface
+	return add_message(LOG_FILE_MESSAGE, path, error) >= 0;
 }

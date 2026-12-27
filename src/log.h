@@ -57,6 +57,8 @@ void log_web(const char *format, ...) __attribute__ ((format (printf, 1, 2)));
 const char *get_ordinal_suffix(unsigned int number) __attribute__ ((const));
 void print_FTL_version(void);
 void dnsmasq_diagnosis_warning(char *message);
+void dnsmasq_log_failed(const char *error);
+void report_dnsmasq_log_error(void);
 
 // The actual logging routine can take extra options for specialized logging
 // The more general interfaces can be defined here as appropriate shortcuts
