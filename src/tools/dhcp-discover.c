@@ -432,11 +432,11 @@ static void print_dhcp_offer(struct in_addr source, struct dhcp_packet_data *off
 					uint32_t number = 0;
 					if(optlen <= 4)
 					{
-						memcpy(&number, &offer_packet->options[x], optlen);
-						if(optlen == 2)
-							number = ntohs(number);
-						else if(optlen == 4)
-							number = ntohl(number);
+						// Numbers are sent in network byte order,
+						// assemble them byte by byte so this works
+						// for any length and host byte order
+						for(unsigned int n = 0; n < optlen; n++)
+							number = (number << 8) | offer_packet->options[x+n];
 						printf("%s: %u\n", opttab[i].name, number);
 					}
 				}

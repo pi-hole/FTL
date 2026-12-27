@@ -205,6 +205,7 @@ struct myoption {
 #define LOPT_LEASEQUERY    389
 #define LOPT_SPLIT_RELAY   390
 #define LOPT_LOG_MALLOC    391
+#define LOPT_SANDBOX       392
 
 #ifdef HAVE_GETOPT_LONG
 static const struct option opts[] =  
@@ -407,6 +408,7 @@ static const struct myoption opts[] =
     { "max-tcp-connections", 1, 0, LOPT_MAX_PROCS },
     { "leasequery", 2, 0, LOPT_LEASEQUERY },
     { "log-malloc", 0, 0, LOPT_LOG_MALLOC },
+    { "sandbox", 0, 0, LOPT_SANDBOX },
     { NULL, 0, 0, 0 }
   };
 
@@ -428,7 +430,7 @@ static struct {
   { 'b', OPT_BOGUSPRIV, NULL, gettext_noop("Fake reverse lookups for RFC1918 private address ranges."), NULL },
   { 'B', ARG_DUP, "<ipaddr>", gettext_noop("Treat ipaddr as NXDOMAIN (defeats Verisign wildcard)."), NULL }, 
   { 'c', ARG_ONE, "<integer>", gettext_noop("Specify the size of the cache in entries (defaults to %s)."), "$" },
-  { 'C', ARG_DUP, "<path>", gettext_noop("Specify configuration file (defaults to %s)."), CONFFILE },
+  { 'C', ARG_DUP, "[<path>]", gettext_noop("Specify configuration file (defaults to %s)."), CONFFILE },
   { 'd', OPT_DEBUG, NULL, gettext_noop("Do NOT fork into the background: run in debug mode."), NULL },
   { 'D', OPT_NODOTS_LOCAL, NULL, gettext_noop("Do NOT forward queries with no domain part."), NULL }, 
   { 'e', OPT_SELFMX, NULL, gettext_noop("Return self-pointing MX records for local hosts."), NULL },
@@ -616,6 +618,7 @@ static struct {
   { LOPT_CACHE_RR, ARG_DUP, "<RR-type>", gettext_noop("Cache this DNS resource record type."), NULL },
   { LOPT_MAX_PROCS, ARG_ONE, "<integer>", gettext_noop("Maximum number of concurrent tcp connections."), NULL },
   { LOPT_LOG_MALLOC, OPT_LOG_MALLOC, NULL, gettext_noop("Log memory allocation for debugging."), NULL },
+  { LOPT_SANDBOX, OPT_SANDBOX, NULL, gettext_noop("Restrict file access of the running daemon with Landlock."), NULL },
   { 0, 0, NULL, NULL, NULL }
 }; 
 
@@ -5988,8 +5991,8 @@ void read_opts(int argc, char **argv, char *compile_opts)
 {
   size_t argbuf_size = 300;
   char *argbuf = safe_malloc(argbuf_size);
-  int option, testmode = 0;
-  char *arg, *conffile = NULL;
+  int option, testmode = 0, conf_read = 0;
+  char *arg;
   
   opterr = 0;
   
@@ -6098,13 +6101,15 @@ void read_opts(int argc, char **argv, char *compile_opts)
         }
       else if (option == 'C')
 	{
-          if (!conffile)
-	    conffile = opt_string_alloc(arg);
-	  else
+          char *conffile = opt_string_alloc(arg);
+
+	  /* Inhibit /etc/dnsmasq.conf even if no file given */
+	  conf_read = 1;
+
+	  if (conffile)
 	    {
-	      char *extra = opt_string_alloc(arg);
-	      one_file(extra, 0);
-	      free(extra);
+	      one_file(conffile, 0);
+	      free(conffile);
 	    }
 	}
       else
@@ -6120,12 +6125,7 @@ void read_opts(int argc, char **argv, char *compile_opts)
 
   free(argbuf);
 
-  if (conffile)
-    {
-      one_file(conffile, 0);
-      free(conffile);
-    }
-  else
+  if (!conf_read)
     one_file(CONFFILE, LOPT_CONF_OPT);
 
   /* Add TXT records if wanted */

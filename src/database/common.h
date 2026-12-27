@@ -20,7 +20,8 @@
 enum ftl_table_props {
 	DB_VERSION,
 	DB_LASTTIMESTAMP,
-	DB_FIRSTCOUNTERTIMESTAMP
+	DB_FIRSTCOUNTERTIMESTAMP,
+	DB_SESSIONS_CREDENTIALS
 } __attribute__ ((packed));
 
 // Database table "counters"

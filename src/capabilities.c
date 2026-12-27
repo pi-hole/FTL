@@ -18,6 +18,8 @@
 // DOT_PORT, DOQ_PORT
 #include "dotdoh/server.h"
 #include "log.h"
+// log_capability_warning()
+#include "database/message-table.h"
 // prctl(), PR_CAP_AMBIENT
 #include <sys/prctl.h>
 
@@ -302,7 +304,8 @@ static bool binds_privileged_port(void)
 // only in that case: a capability the running configuration does not use is
 // not reported at all
 static bool warn_missing_cap(const cap_user_data_t data, const unsigned int capid,
-                             const char *name, const bool needed, const char *what)
+                             const char *name, const bool needed, const char *what,
+                             const bool store)
 {
 	if(!needed)
 		return true;
@@ -310,11 +313,12 @@ static bool warn_missing_cap(const cap_user_data_t data, const unsigned int capi
 	if((data->permitted & (1u << capid)) && (data->effective & (1u << capid)))
 		return true;
 
-	log_warn("Linux capability %s is not available, needed for %s", name, what);
+	log_capability_warning(name, what, store);
 	return false;
 }
 
-bool check_capabilities(void)
+// store: also add the warnings to the message table shown in the web interface
+bool check_capabilities(const bool store)
 {
 	cap_user_data_t data = NULL;
 	if(!get_caps(&data, NULL))
@@ -339,23 +343,23 @@ bool check_capabilities(void)
 	bool capabilities_okay = true;
 	capabilities_okay &= warn_missing_cap(data, CAP_NET_ADMIN, "CAP_NET_ADMIN",
 	                                      config.dhcp.active.v.b,
-	                                      "ARP injection while acting as the DHCP server");
+	                                      "ARP injection while acting as the DHCP server", store);
 	capabilities_okay &= warn_missing_cap(data, CAP_NET_BIND_SERVICE, "CAP_NET_BIND_SERVICE",
 	                                      binds_privileged_port(),
-	                                      "binding a privileged port");
+	                                      "binding a privileged port", store);
 	capabilities_okay &= warn_missing_cap(data, CAP_SYS_NICE, "CAP_SYS_NICE",
 	                                      config.misc.nice.v.i < 0,
-	                                      "raising the process priority set in misc.nice");
+	                                      "raising the process priority set in misc.nice", store);
 	capabilities_okay &= warn_missing_cap(data, CAP_SYS_TIME, "CAP_SYS_TIME",
 	                                      config.ntp.sync.active.v.b,
-	                                      "setting the system time from the NTP client");
+	                                      "setting the system time from the NTP client", store);
 
 	// Always needed: FTL chowns the files it creates to the pihole user. It
 	// takes the capability out of use once startup is done, so only the
 	// permitted set tells whether it was granted
 	if(!(data->permitted & (1u << CAP_CHOWN)))
 	{
-		log_warn("Linux capability CAP_CHOWN is not available, needed for taking ownership of the files FTL creates");
+		log_capability_warning("CAP_CHOWN", "taking ownership of the files FTL creates", store);
 		capabilities_okay = false;
 	}
 

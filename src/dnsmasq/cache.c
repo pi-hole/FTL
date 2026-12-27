@@ -889,6 +889,7 @@ void cache_end_insert(void)
   if (daemon->pipe_to_parent != -1)
     {
       unsigned char op = PIPE_OP_INSERT;
+      pipe_hold_alarm(1);
       read_write(daemon->pipe_to_parent, &op, sizeof(op), RW_WRITE);
     }
 
@@ -952,6 +953,7 @@ void cache_end_insert(void)
     {
       ssize_t m = -1;
       read_write(daemon->pipe_to_parent, (unsigned char *)&m, sizeof(m), RW_WRITE);
+      pipe_hold_alarm(0);
     }
 }
 
@@ -2388,11 +2390,9 @@ char *querystr(char *desc, unsigned short type)
 	break;
       }
 
+  len += 2; /* braces or angle brackets */
   if (desc)
-    {
-       len += 2; /* braces */
-       len += strlen(desc);
-    }
+    len += strlen(desc);
   len++; /* terminator */
 
   if (!expand_buf(&buff, len))

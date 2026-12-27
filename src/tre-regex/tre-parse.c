@@ -216,9 +216,7 @@ struct {
 #ifdef tre_isascii
   { "ascii", &tre_isascii_func },
 #endif /* tre_isascii */
-#ifdef tre_isblank
   { "blank", &tre_isblank_func },
-#endif /* tre_isblank */
   { "cntrl", &tre_iscntrl_func },
   { "digit", &tre_isdigit_func },
   { "graph", &tre_isgraph_func },
@@ -272,18 +270,22 @@ tre_parse_bracket_items(tre_parse_ctx_t *ctx, int negate,
       skip = 0;
       if (re == ctx->re_end)
 	{
+	  /* We've reached the end of the regex without encountering a
+	     closing bracket. */
 	  return REG_EBRACK;
 	}
       if (*re == CHAR_RBRACKET && re > ctx->re)
 	{
+	  /* Closing bracket. */
 	  DPRINT(("tre_parse_bracket:	done: '%.*" STRF "'\n", REST(re)));
 	  re++;
 	  break;
 	}
       class = (tre_ctype_t)0;
-      if (re + 2 < ctx->re_end
-	  && *(re + 1) == CHAR_MINUS && *(re + 2) != CHAR_RBRACKET)
+      if (re + 2 < ctx->re_end &&
+	  *(re + 1) == CHAR_MINUS && *(re + 2) != CHAR_RBRACKET)
 	{
+	  /* Range. */
 	  DPRINT(("tre_parse_bracket:  range: '%.*" STRF "'\n", REST(re)));
 	  min = *re;
 	  max = *(re + 2);
@@ -293,69 +295,80 @@ tre_parse_bracket_items(tre_parse_ctx_t *ctx, int negate,
 	  if (min > max)
 	    return REG_ERANGE;
 	}
-      else if (re + 1 < ctx->re_end
-	       && *re == CHAR_LBRACKET && *(re + 1) == CHAR_PERIOD)
-	return REG_ECOLLATE;
-      else if (re + 1 < ctx->re_end
-	       && *re == CHAR_LBRACKET && *(re + 1) == CHAR_EQUAL)
-	return REG_ECOLLATE;
-      else if (re + 1 < ctx->re_end
-	       && *re == CHAR_LBRACKET && *(re + 1) == CHAR_COLON)
+      else if (re + 1 < ctx->re_end &&
+	       *re == CHAR_LBRACKET && *(re + 1) == CHAR_PERIOD)
 	{
-	  char tmp_str[64];
-	  const tre_char_t *endptr = re + 2;
+	  /* Collating symbol.  Not supported. */
+	  return REG_ECOLLATE;
+	}
+      else if (re + 1 < ctx->re_end &&
+	       *re == CHAR_LBRACKET && *(re + 1) == CHAR_EQUAL)
+	{
+	  /* Equivalence class.  Not supported. */
+	  return REG_ECOLLATE;
+	}
+      else if (re + 1 < ctx->re_end &&
+	       *re == CHAR_LBRACKET && *(re + 1) == CHAR_COLON)
+	/* Character class. */
+	{
+	  char tmp_str[TRE_MAX_NAME + 1];
+	  const tre_char_t *beg = re + 2, *end = beg;
 	  size_t len;
 	  DPRINT(("tre_parse_bracket:  class: '%.*" STRF "'\n", REST(re)));
-	  while (endptr < ctx->re_end && *endptr != CHAR_COLON)
-	    endptr++;
-	  if (endptr != ctx->re_end)
-	    {
-	      len = MIN(endptr - re - 2, 63);
-#ifdef TRE_WCHAR
-	      {
-		tre_char_t tmp_wcs[64];
-		wcsncpy(tmp_wcs, re + 2, len);
-		tmp_wcs[len] = L'\0';
-#if defined HAVE_WCSRTOMBS
-		{
-		  mbstate_t state;
-		  const tre_char_t *src = tmp_wcs;
-		  memset(&state, '\0', sizeof(state));
-		  len = wcsrtombs(tmp_str, &src, sizeof(tmp_str), &state);
-		}
-#elif defined HAVE_WCSTOMBS
-		len = wcstombs(tmp_str, tmp_wcs, 63);
-#endif /* defined HAVE_WCSTOMBS */
-		if (len == (size_t)-1)
-		  return REG_ECTYPE;
-	      }
-#else /* !TRE_WCHAR */
-	      strncpy(tmp_str, (const char*)re + 2, len);
-#endif /* !TRE_WCHAR */
-	      tmp_str[len] = '\0';
-	      DPRINT(("  class name: %s\n", tmp_str));
-	      class = tre_ctype(tmp_str);
-	      if (!class)
-		return REG_ECTYPE;
-	      /* Optimize character classes for 8 bit character sets. */
-	      if (ctx->mb_cur_max == 1)
-		{
-		  status = tre_expand_ctype(ctx->mem, class, items,
-					    &i, &max_i, ctx->cflags);
-		  if (status != REG_OK)
-		    return status;
-		  class = (tre_ctype_t)0;
-		  skip = 1;
-		}
-	      re = endptr + 2;
-	    }
-	  else
+	  /* Find the colon at the end of the name. */
+	  while (end < ctx->re_end && *end != CHAR_COLON)
+	    end++;
+	  if (end >= ctx->re_end || *end != CHAR_COLON ||
+	      (len = end - beg) > TRE_MAX_NAME)
 	    return REG_ECTYPE;
+	  /* Check for the closing bracket. */
+	  if (end + 1 >= ctx->re_end || *(end + 1) != CHAR_RBRACKET)
+	    return REG_EBRACK;
+	  /* Now we can deal with the name. */
+#ifdef TRE_WCHAR
+	  {
+	    tre_char_t tmp_wcs[TRE_MAX_NAME + 1];
+	    wmemcpy(tmp_wcs, beg, len);
+	    tmp_wcs[len] = L'\0';
+#if defined HAVE_WCSRTOMBS
+	    {
+	      mbstate_t state;
+	      const tre_char_t *src = tmp_wcs;
+	      memset(&state, 0, sizeof(state));
+	      len = wcsrtombs(tmp_str, &src, TRE_MAX_NAME, &state);
+	    }
+#elif defined HAVE_WCSTOMBS
+	    len = wcstombs(tmp_str, tmp_wcs, TRE_MAX_NAME);
+#endif /* defined HAVE_WCSTOMBS */
+	    if (len == (size_t)-1)
+	      return REG_ECTYPE;
+	  }
+#else /* !TRE_WCHAR */
+	  memcpy(tmp_str, (const char *)beg, len);
+#endif /* !TRE_WCHAR */
+	  tmp_str[len] = '\0';
+	  DPRINT(("  class name: %s\n", tmp_str));
+	  class = tre_ctype(tmp_str);
+	  if (!class)
+	    return REG_ECTYPE;
+	  /* Optimize character classes for 8 bit character sets. */
+	  if (ctx->mb_cur_max == 1)
+	    {
+	      status = tre_expand_ctype(ctx->mem, class, items,
+					&i, &max_i, ctx->cflags);
+	      if (status != REG_OK)
+		return status;
+	      class = (tre_ctype_t)0;
+	      skip = 1;
+	    }
+	  /* Skip past the closing bracket. */
+	  re = end + 2;
 	  min = 0;
 	  max = TRE_CHAR_MAX;
 	}
       else
 	{
+	  /* Single character. */
 	  DPRINT(("tre_parse_bracket:   char: '%.*" STRF "'\n", REST(re)));
 	  if (*re == CHAR_MINUS)
 	    {
@@ -760,13 +773,12 @@ tre_parse_bound(tre_parse_ctx_t *ctx, tre_ast_node_t **result)
 	    case L'<':
 	      DPRINT(("tre_parse:    max cost: '%.*" STRF "'\n", REST(r)));
 	      r++;
-	      while (*r == L' ')
+	      while (r < ctx->re_end && *r == L' ')
 		r++;
 	      cost_max = tre_parse_int(&r, ctx->re_end);
 	      if (cost_max < 0)
-		cost_max = INT_MAX;
-	      else
-		cost_max--;
+		return REG_BADBR;
+	      cost_max--;
 	      approx = 1;
 	      break;
 	    case CHAR_COMMA:
@@ -780,7 +792,8 @@ tre_parse_bound(tre_parse_ctx_t *ctx, tre_ast_node_t **result)
 		  const tre_char_t *sr = r;
 #endif /* TRE_DEBUG */
 		  int cost = tre_parse_int(&r, ctx->re_end);
-		  /* XXX - make sure r is not past end. */
+		  if (cost < 0 || r >= ctx->re_end)
+		    return REG_EBRACE;
 		  switch (*r)
 		    {
 		    case L'i':	/* Insert cost */
@@ -1408,7 +1421,7 @@ tre_parse(tre_parse_ctx_t *ctx)
 
 	      /* If a macro is used, parse the expanded macro recursively. */
 	      {
-		tre_char_t buf[64];
+		tre_char_t buf[TRE_MAX_NAME + 1];
 		tre_expand_macro(ctx->re + 1, ctx->re_end,
 				 buf, elementsof(buf));
 		if (buf[0] != 0)
@@ -1640,22 +1653,21 @@ tre_parse(tre_parse_ctx_t *ctx)
 	      /* We are expecting an atom.  If the subexpression (or the whole
 		 regexp) ends here, we interpret it as an empty expression
 		 (which matches an empty string).  */
-	      if (
+	      if (ctx->re >= ctx->re_end || (
 #ifdef REG_LITERAL
-		  !(ctx->cflags & REG_LITERAL) &&
+		  (ctx->cflags & REG_LITERAL) ? 0 :
 #endif /* REG_LITERAL */
-		  (ctx->re >= ctx->re_end
-		   || *ctx->re == CHAR_STAR
-		   || (ctx->cflags & REG_EXTENDED
-		       && (*ctx->re == CHAR_PIPE
-			   || *ctx->re == CHAR_LBRACE
-			   || *ctx->re == CHAR_PLUS
-			   || *ctx->re == CHAR_QUESTIONMARK))
-		   /* Test for "\)" in BRE mode. */
-		   || (!(ctx->cflags & REG_EXTENDED)
-		       && ctx->re + 1 < ctx->re_end
-		       && *ctx->re == CHAR_BACKSLASH
-		       && *(ctx->re + 1) == CHAR_LBRACE)))
+		  (*ctx->re == CHAR_STAR ||
+		   ((ctx->cflags & REG_EXTENDED) ?
+		    (*ctx->re == CHAR_PIPE ||
+		     *ctx->re == CHAR_LBRACE ||
+		     *ctx->re == CHAR_PLUS ||
+		     *ctx->re == CHAR_QUESTIONMARK)
+		    :
+		    /* Test for "\{" in BRE mode. */
+		    (ctx->re + 1 < ctx->re_end &&
+		     *ctx->re == CHAR_BACKSLASH &&
+		     *(ctx->re + 1) == CHAR_LBRACE)))))
 		{
 		  DPRINT(("tre_parse:	    empty: '%.*" STRF "'\n",
 			  REST(ctx->re)));

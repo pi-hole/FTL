@@ -30,7 +30,16 @@ tre_regncomp(regex_t *preg, const char *regex, size_t n, int cflags)
   tre_char_t *wregex;
   size_t wlen;
 
-  wregex = xmalloc(sizeof(tre_char_t) * (n + 1));
+  /* Special case for n == 0 to avoid zero-length malloc below. */
+  if (n == 0)
+    return tre_compile(preg, (tre_char_t *)regex, n, cflags);
+
+  /* We need to convert the regex from its original single- or multi-byte
+     encoding to a wide character string.  We deliberately leave this
+     unterminated since the parser relies on length checks rather than
+     termination to locate the end of the input, and adding an unused
+     terminator would interfere with our ability to detect overruns. */
+  wregex = xmalloc(sizeof(tre_char_t) * n);
   if (wregex == NULL)
     return REG_ESPACE;
 
@@ -93,7 +102,6 @@ tre_regncomp(regex_t *preg, const char *regex, size_t n, int cflags)
     }
 #endif /* TRE_MULTIBYTE */
 
-  wregex[wlen] = L'\0';
   ret = tre_compile(preg, wregex, wlen, cflags);
   xfree(wregex);
 #else /* !TRE_WCHAR */

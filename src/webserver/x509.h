@@ -22,4 +22,9 @@ enum cert_check read_certificate(const char *certfile, const char *domain, const
 enum cert_check cert_currently_valid(const char *certfile, const time_t valid_for_at_least_days);
 bool is_pihole_certificate(const char *certfile);
 
+// Apply webserver.tls.minVersion and webserver.tls.groups to a server SSL_CTX.
+// Returns false if OpenSSL refuses either, so the caller fails closed.
+struct ssl_ctx_st;
+bool tls_apply_server_policy(struct ssl_ctx_st *ctx, const bool quic, const char *what);
+
 #endif // X509_H

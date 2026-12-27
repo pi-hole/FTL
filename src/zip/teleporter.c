@@ -1000,6 +1000,13 @@ bool write_teleporter_zip_to_disk(void)
 
 bool read_teleporter_zip_from_disk(const char *filename)
 {
+	// Refused like pihole-FTL --config, the archive replaces the configuration
+	if(config.misc.readOnly.v.b)
+	{
+		log_err("Config is in read-only mode, changes are not allowed (misc.readOnly = true)");
+		return false;
+	}
+
 	// Open ZIP archive
 	FILE *fp = fopen(filename, "r");
 	if(fp == NULL)

@@ -19,6 +19,7 @@
 #include "config/config.h"
 
 // API router
+bool api_requests_active(void);
 int api_handler(struct mg_connection *conn, void *ignored);
 
 // Statistic methods
@@ -113,9 +114,10 @@ enum totp_status {
 	TOTP_INVALID,
 	TOTP_CORRECT,
 	TOTP_REUSED,
-	TOTP_RATE_LIMIT
+	TOTP_RATE_LIMIT,
+	TOTP_LOCKED
 } __attribute__ ((packed));
-enum totp_status verifyTOTP(const uint32_t code);
+enum totp_status verifyTOTP(const uint32_t code, const char *remote_addr);
 int generateTOTP(struct ftl_conn *api);
 int printTOTP(void);
 int generateAppPw(struct ftl_conn *api);

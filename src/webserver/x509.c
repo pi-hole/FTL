@@ -11,6 +11,10 @@
 #include "FTL.h"
 #include "log.h"
 #include "x509.h"
+// validate_tls_groups()
+#include "config/validator.h"
+// lock_shm(), unlock_shm()
+#include "shmem.h"
 
 #ifdef HAVE_TLS
 # include <openssl/opensslv.h>
@@ -20,6 +24,8 @@
 # include <openssl/pem.h>
 # include <openssl/x509.h>
 # include <openssl/x509v3.h>
+# include <openssl/ssl.h>
+# include <openssl/err.h>
 // open(), O_* flags for the atomic 0600 key-file creation
 #include <fcntl.h>
 
@@ -741,7 +747,87 @@ bool is_pihole_certificate(const char *certfile)
 	return strcasecmp(issuer_cn, PIHOLE_ISSUER_CN) == 0 && strcasecmp(issuer_o, PIHOLE_ISSUER_O) == 0;
 }
 
+bool tls_apply_server_policy(SSL_CTX *ctx, const bool quic, const char *what)
+{
+	char errbuf[256];
+
+	// QUIC always negotiates TLS 1.3, so the minimum only matters over TCP
+	if(!quic)
+	{
+		const int min = config.webserver.tls.minVersion.v.tls_version == TLS_VERSION_1_3 ?
+		                TLS1_3_VERSION : TLS1_2_VERSION;
+		if(SSL_CTX_set_min_proto_version(ctx, min) != 1)
+		{
+			ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+			ERR_clear_error();
+			log_err("%s: could not set the minimum TLS version: %s", what, errbuf);
+			return false;
+		}
+	}
+
+	// replace_config() frees the config strings under the SHM lock, so copy it
+	// under the same lock. Empty means OpenSSL's default groups.
+	lock_shm();
+	const char *conf_groups = config.webserver.tls.groups.v.s;
+	char *groups = conf_groups != NULL && conf_groups[0] != '\0' ? strdup(conf_groups) : NULL;
+	unlock_shm();
+	const char *version = quic ? "1.3 (QUIC)" : get_tls_version_str(config.webserver.tls.minVersion.v.tls_version);
+	if(groups == NULL)
+	{
+		log_info("%s: TLS minimum %s, groups: OpenSSL defaults", what, version);
+		return true;
+	}
+
+	// validate_tls_groups() has already accepted this list, so this is not
+	// expected to fail; if it does, fail closed rather than serve the defaults
+	const bool ok = SSL_CTX_set1_groups_list(ctx, groups) == 1;
+	if(!ok)
+	{
+		ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+		ERR_clear_error();
+		log_err("%s: OpenSSL rejected webserver.tls.groups \"%s\": %s", what, groups, errbuf);
+	}
+	else
+		log_info("%s: TLS minimum %s, groups: %s", what, version, groups);
+	free(groups);
+	return ok;
+}
+
+bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	// Empty: use the OpenSSL defaults
+	if(val->s == NULL || val->s[0] == '\0')
+		return true;
+
+	// Let OpenSSL itself judge the list, on a context that is thrown away, so a
+	// list it would refuse is rejected here, when it is set, rather than when a
+	// server starts with it
+	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+	if(ctx == NULL)
+	{
+		ERR_clear_error();
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: could not create a TLS context to check the list", key);
+		return false;
+	}
+	const bool ok = SSL_CTX_set1_groups_list(ctx, val->s) == 1;
+	SSL_CTX_free(ctx);
+	ERR_clear_error();
+
+	if(!ok)
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a list of key exchange groups this OpenSSL supports (separate names with colons, e.g. \"X25519MLKEM768:secp384r1\")", key);
+	return ok;
+}
+
 #else
+
+bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	// Without TLS support there is no server the list could apply to
+	(void)val;
+	(void)key;
+	(void)err;
+	return true;
+}
 
 enum cert_check read_certificate(const char* certfile, const char *domain, const bool private_key)
 {

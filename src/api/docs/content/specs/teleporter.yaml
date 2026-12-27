@@ -46,6 +46,7 @@ components:
         description: |
           Upload a Pi-hole Teleporter archive to (partially) restore from it. Note that this will overwrite your current configuration.
           Authentication via header or cookie is required for the endpoint.
+          Imports are refused while the configuration is in read-only mode (`misc.readOnly`).
         requestBody:
           content:
             multipart/form-data:
@@ -146,6 +147,8 @@ components:
                     $ref: 'teleporter.yaml#/components/examples/errors/forbidden/app_session'
                   cli_session:
                     $ref: 'teleporter.yaml#/components/examples/errors/forbidden/cli_session'
+                  read_only:
+                    $ref: 'teleporter.yaml#/components/examples/errors/forbidden/read_only'
   schemas:
     teleporter:
       post:
@@ -216,4 +219,12 @@ components:
               key: "forbidden"
               message: "Unable to change configuration (read-only)"
               hint: "The current CLI session is not allowed to modify Pi-hole config settings"
+            took: 0.003
+        read_only:
+          summary: Configuration is in read-only mode
+          value:
+            error:
+              key: "forbidden"
+              message: "The config is currently in read-only mode"
+              hint: null
             took: 0.003

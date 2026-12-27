@@ -28,6 +28,22 @@ bool __attribute__((const)) validate_stub(union conf_value *val, const char *key
 	return true;
 }
 
+// Returns true when a JSON string array exceeds the hard size limit enforced by
+// the vendored tomlc17 parser (ARRAY_MAX). Such arrays can be built in memory
+// but cannot be parsed back from pihole.toml, so they must be rejected before
+// they are applied.
+bool config_array_too_large(const struct conf_item *item, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(item->t != CONF_JSON_STRING_ARRAY || item->v.json == NULL)
+		return false;
+
+	if(cJSON_GetArraySize(item->v.json) <= CONF_ARRAY_MAX)
+		return false;
+
+	snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: array too large", item->k);
+	return true;
+}
+
 static void set_error(char err[VALIDATOR_ERRBUF_LEN], const char *key, const int i,
                       const char *reason, const char *value, const char *detail)
 {
@@ -650,25 +666,44 @@ static size_t normalize_path(const char *path, char *out, const size_t outlen)
 	return o;
 }
 
-// Where a path exists, follow its symbolic links and return the target in the
-// same normalized spelling, so a comparison can be repeated on what the name
+// Follow the symbolic links of a path and return the target in the same
+// normalized spelling, so a comparison can be repeated on what the name
 // actually leads to. Not every link needs access to the host to plant it: the
 // kernel provides /proc/self/root, which leads to "/" for any process.
 //
-// Returns 0 if the path does not exist or the target does not fit, which
-// callers treat as "nothing to follow": the lexical check stands on its own.
+// Components that do not exist yet are appended to where the existing part
+// leads, as that is where a file created later ends up.
+//
+// Returns 0 if the path is not absolute or the target does not fit.
 static size_t resolve_path(const char *path, char *out, const size_t outlen)
 {
-	char resolved[PATH_MAX];
-	if(realpath(path, resolved) == NULL)
+	char head[PATH_MAX], resolved[PATH_MAX];
+	const size_t len = strlen(path);
+	if(path[0] != '/' || len >= sizeof(head))
+		return 0;
+	memcpy(head, path, len + 1);
+
+	// Cut components off the end until the rest resolves, "/" always does
+	size_t keep = len;
+	while(realpath(head, resolved) == NULL)
+	{
+		if(keep <= 1)
+			return 0;
+		const char *slash = strrchr(head, '/');
+		keep = slash > head ? (size_t)(slash - head) : 1;
+		head[keep] = '\0';
+	}
+
+	// normalize_path() collapses the extra slash
+	if((size_t)snprintf(head, sizeof(head), "%s/%s", resolved, path + keep) >= sizeof(head))
 		return 0;
 
-	return normalize_path(resolved, out, outlen);
+	return normalize_path(head, out, outlen);
 }
 
 // Whether the document root stays clear of "/" and of Pi-hole's configuration
 // directory, both as written and where its links lead. On success, norm and
-// real hold the two spellings (rlen is 0 if the path does not exist yet) for
+// real hold the two spellings (rlen is 0 if the path cannot be resolved) for
 // the caller's further checks.
 static bool webroot_confined(const char *key, const char *webroot,
                              char norm[NORMALIZED_PATH_LEN], size_t *nlen,
@@ -765,10 +800,10 @@ bool validate_config_paths(struct config *conf, char err[VALIDATOR_ERRBUF_LEN],
 
 		char pnorm[NORMALIZED_PATH_LEN], preal[NORMALIZED_PATH_LEN];
 		const size_t plen = normalize_path(path, pnorm, sizeof(pnorm));
-		const char *peff = resolve_path(path, preal, sizeof(preal)) > 0 ? preal : pnorm;
-		if(plen == 0 ||
+		const size_t prlen = resolve_path(path, preal, sizeof(preal));
+		if(plen == 0 || prlen == 0 ||
 		   paths_overlap(wnorm, wlen, pnorm) ||
-		   paths_overlap(weff, strlen(weff), peff))
+		   paths_overlap(weff, strlen(weff), preal))
 		{
 			snprintf(err, VALIDATOR_ERRBUF_LEN,
 			         "%s (\"%s\") must not be inside %s (\"%s\")",
@@ -1111,6 +1146,17 @@ bool validate_max_history(union conf_value *val, const char *key, char err[VALID
 	if(val->ui > MAXLOGAGE*3600)
 	{
 		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than %u", key, MAXLOGAGE*3600);
+		return false;
+	}
+
+	return true;
+}
+
+bool validate_restart_delay(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->ui > 60)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than 60", key);
 		return false;
 	}
 
