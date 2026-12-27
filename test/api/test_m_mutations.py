@@ -1381,6 +1381,42 @@ class TestRegexArrayValidation:
 
 
 # ---------------------------------------------------------------------------
+# Regexes TRE would need too much memory for are refused before compiling
+# ---------------------------------------------------------------------------
+
+class TestRegexTooComplex:
+    """Repetitions expanding too much are answered with a 400 in time."""
+
+    PATTERNS = ["(((){255}){255}){255}", "(x?{127}){127}",
+                "x?{5}{5}{5}{5}{5}{5}{5}{5}"]
+    HINT = "Repetitions expand too much"
+
+    @pytest.mark.parametrize("pattern", PATTERNS)
+    def test_domain_regex_returns_400(self, api_session, pattern):
+        r = api_session.post(f"{FTL_URL}/api/domains/deny/regex",
+                             json={"domain": pattern}, timeout=5)
+        assert r.status_code == 400, f"Expected 400, got {r.status_code} {r.text}"
+        error = _j(r)["error"]
+        assert error["key"] == "regex_error"
+        assert error["hint"] == self.HINT
+
+        r = api_session.get(f"{FTL_URL}/api/domains/deny/regex", timeout=5)
+        assert r.status_code == 200, f"FTL did not answer: {r.status_code}"
+
+    @pytest.mark.parametrize("pattern", PATTERNS)
+    def test_filter_regex_returns_400(self, api_session, pattern):
+        base = f"{FTL_URL}/api/config/webserver/api/excludeDomains"
+        before = _j(api_session.get(base, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+
+        r = api_session.put(f"{base}/{quote(pattern, safe='')}?restart=false", timeout=5)
+        assert r.status_code == 400, f"Expected 400, got {r.status_code} {r.text}"
+        assert self.HINT in (_j(r)["error"].get("hint") or "")
+
+        after = _j(api_session.get(base, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+        assert after == before
+
+
+# ---------------------------------------------------------------------------
 # Config array size limit (tomlc17 ARRAY_MAX)
 # ---------------------------------------------------------------------------
 
