@@ -6,6 +6,9 @@
 #include "config/config.h"
 #include "datastructure.h"
 #include "shmem.h"
+#include "dotdoh/proxy.h"
+#include "dotdoh/registry.h"
+#include "log.h"
 #include <pthread.h>
 #include <time.h>
 
@@ -19,7 +22,8 @@ struct attempt {
 	int upstream, code;
 	unsigned int number;
 	enum attempt_kind kind;
-	bool parallel, selected, truncated, failed, ended;
+	uint16_t source;
+	bool parallel, selected, truncated, failed, ended, timeout, claimed;
 };
 
 struct destination {
@@ -27,7 +31,8 @@ struct destination {
 	int port, real_port;
 };
 
-static struct destination destinations[128];
+#define MAX_RESOLVERS 128
+static struct destination destinations[MAX_RESOLVERS + DOTDOH_MAX_UPSTREAMS];
 static struct attempt ring[ATTEMPT_CAPACITY];
 static uint64_t latest[UINT16_MAX + 1U], issued, saved, dropped;
 static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
@@ -43,6 +48,29 @@ static struct attempt *find(const uint64_t ticket)
 {
 	struct attempt *a = &ring[ticket % ATTEMPT_CAPACITY];
 	return ticket && a->ticket == ticket ? a : NULL;
+}
+
+// The proxy can wake before the post-send logging hook. Retain the
+// worker's observation briefly in that case, even if it already finished.
+// Never wait for the other thread. A collision discards the observation.
+#define EARLY (UINT64_C(1) << 63)
+static struct early_exchange {
+	uint64_t token, ticket, start, end;
+	char address[INET_ADDRSTRLEN];
+	uint16_t wire, source;
+	int port, code;
+	bool truncated, timeout;
+} early[512];
+static uint64_t generation;
+
+static void complete(struct attempt *a, const uint64_t now, const int code,
+                     const bool truncated, const bool timeout)
+{
+	a->duration = now - a->start;
+	a->code = code;
+	a->truncated = truncated;
+	a->failed = code < 0;
+	a->timeout = a->failed && timeout;
 }
 
 // dnsmasq allocates a unique wire ID among outstanding UDP forwards.
@@ -62,8 +90,7 @@ uint64_t attempt_sent(const uint16_t wire, const sqlite3_int64 query, const int 
                       const enum attempt_kind kind, const char *address, const int port,
                       const int fd, const double now)
 {
-	(void)fd;
-	if(upstream < 0 || (unsigned int)upstream >= ArraySize(destinations))
+	if(upstream < 0 || upstream >= MAX_RESOLVERS)
 	{
 		pthread_mutex_lock(&guard);
 		dropped++;
@@ -86,6 +113,14 @@ uint64_t attempt_sent(const uint16_t wire, const sqlite3_int64 query, const int 
 		d->port = port;
 	}
 
+	// Only encrypted forwards need a source port to pair the loopback
+	// request. No extra system call for ordinary plaintext DNS.
+	struct sockaddr_in local = { 0 };
+	socklen_t len = sizeof(local);
+	if(fd >= 0 && strstr(d->endpoint, "://") &&
+	   getsockname(fd, (struct sockaddr *)&local, &len) != 0)
+		local.sin_port = 0;
+
 	const uint64_t sent = (uint64_t)(now * 1000000);
 	const uint64_t start = monotonic_us();
 	pthread_mutex_lock(&guard);
@@ -102,8 +137,23 @@ uint64_t attempt_sent(const uint16_t wire, const sqlite3_int64 query, const int 
 		.ticket = ticket, .previous = prev ? prev->ticket : 0,
 		.query = query, .exchange = prev ? prev->exchange : sent,
 		.sent = sent, .start = start, .upstream = upstream, .kind = kind,
+		.source = ntohs(local.sin_port),
 		.number = prev ? prev->number + 1 : 1, .parallel = prev != NULL, .code = -1
 	};
+	if(a->source)
+	{
+		struct early_exchange *e = &early[(wire ^ a->source ^ port) % ArraySize(early)];
+		if(e->token && !e->ticket && e->wire == wire && e->source == a->source &&
+		   e->port == port && !strcmp(e->address, address) && start <= e->start + 100000)
+		{
+			a->claimed = true;
+			if(e->start < start)
+				a->start = e->start;
+			e->ticket = ticket;
+			if(e->end)
+				complete(a, e->end, e->code, e->truncated, e->timeout);
+		}
+	}
 	latest[wire] = ticket;
 	pthread_mutex_unlock(&guard);
 	return ticket;
@@ -145,12 +195,102 @@ void attempt_selected(const uint64_t ticket, const int upstream)
 	pthread_mutex_unlock(&guard);
 }
 
+// Bind the ticket before the exchange. A later wire ID reuse cannot
+// redirect completion to a new request after a different server won.
+uint64_t attempt_proxy_start(const uint16_t wire, const char *address, const int port,
+                             const uint16_t source)
+{
+	uint64_t ticket = 0;
+	pthread_mutex_lock(&guard);
+	for(struct attempt *a = find(latest[wire]); a; a = find(a->previous))
+	{
+		const struct destination *d = &destinations[a->upstream];
+		if(d->port == port && !strcmp(d->address, address) && a->source == source &&
+		   source && !a->claimed && !a->ended && a->code < 0 && a->ticket > saved)
+		{
+			a->claimed = true;
+			ticket = a->ticket;
+			break;
+		}
+	}
+	if(!ticket && source)
+	{
+		const unsigned int index = (wire ^ source ^ port) % ArraySize(early);
+		ticket = EARLY | (++generation * ArraySize(early)) | index;
+		struct early_exchange *e = &early[index];
+		*e = (struct early_exchange){ .token = ticket, .wire = wire, .port = port,
+		                              .source = source, .start = monotonic_us() };
+		snprintf(e->address, sizeof(e->address), "%s", address);
+	}
+	pthread_mutex_unlock(&guard);
+	return ticket;
+}
+
+// TCP forwards are logged by dnsmasq after the exchange. Keep the
+// measured proxy leg separate, with no guessed client or selection.
+uint64_t attempt_stream(const int index, const char *address, const int port)
+{
+	if(index < 0 || index >= DOTDOH_MAX_UPSTREAMS ||
+	   config.misc.privacylevel.v.privacy_level >= PRIVACY_MAXIMUM)
+		return 0;
+	const unsigned int upstream = MAX_RESOLVERS + index;
+	struct destination *d = &destinations[upstream];
+	const uint64_t sent = (uint64_t)(double_time() * 1000000);
+	pthread_mutex_lock(&guard);
+	if(!d->port)
+	{
+		if(!dotdoh_uri_for_listener(address, port, d->endpoint, sizeof(d->endpoint), &d->real_port))
+		{
+			pthread_mutex_unlock(&guard);
+			return 0;
+		}
+		char *scheme = strstr(d->endpoint, "://");
+		if(scheme)
+			scheme[3 + strcspn(scheme + 3, "/?#")] = '\0';
+		d->port = port;
+	}
+	const uint64_t ticket = ++issued;
+	struct attempt *a = &ring[ticket % ATTEMPT_CAPACITY];
+	if(a->ticket > saved)
+		dropped++;
+	*a = (struct attempt){ .ticket = ticket, .query = -1, .kind = ATT_STREAM,
+	                       .exchange = sent, .sent = sent, .start = monotonic_us(), .upstream = upstream,
+	                       .code = -1, .number = 1 };
+	pthread_mutex_unlock(&guard);
+	return ticket;
+}
+
+void attempt_proxy_finish(const uint64_t ticket, const int code, const bool truncated, const bool timeout)
+{
+	const uint64_t now = monotonic_us();
+	pthread_mutex_lock(&guard);
+	uint64_t linked = ticket;
+	if(ticket & EARLY)
+	{
+		struct early_exchange *e = &early[ticket % ArraySize(early)];
+		linked = 0;
+		if(e->token == ticket)
+		{
+			e->end = now;
+			e->code = code;
+			e->truncated = truncated;
+			e->timeout = timeout;
+			linked = e->ticket;
+		}
+	}
+	struct attempt *a = find(linked);
+	if(a && linked > saved)
+		complete(a, now, code, truncated, timeout);
+	pthread_mutex_unlock(&guard);
+}
+
 static bool write_attempt(sqlite3_stmt *stmt, const struct attempt *a)
 {
 	const struct destination *d = &destinations[a->upstream];
 	const char *purpose = a->kind == ATT_REFRESH ? "refresh" :
-	                      a->kind == ATT_VALIDATION ? "validation" : "client";
-	const char *result = a->failed ? "transport" : a->code < 0 ? "unobserved" :
+	                      a->kind == ATT_VALIDATION ? "validation" :
+	                      a->kind == ATT_STREAM ? "proxy_tcp" : "client";
+	const char *result = a->timeout ? "timeout" : a->failed ? "transport" : a->code < 0 ? "unobserved" :
 	                     a->truncated ? "truncated" : "reply";
 	return sqlite3_reset(stmt) == SQLITE_OK && sqlite3_clear_bindings(stmt) == SQLITE_OK &&
 	       sqlite3_bind_int64(stmt, 1, a->sent) == SQLITE_OK &&

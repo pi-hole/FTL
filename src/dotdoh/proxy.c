@@ -22,6 +22,7 @@
 #include "signals.h"
 
 #include "proxy.h"
+#include "database/attempts.h"
 // dotdoh_fd_track(), dotdoh_fd_close()
 #include "server.h"
 #include "registry.h"
@@ -76,7 +77,7 @@ static const char *ustype_name(enum ustype t)
 
 // Route one exchange to this upstream's transport: DoH3 and DoQ over QUIC, else
 // the TCP TLS pool. Returns the answer length or -1.
-static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, size_t qlen,
+static ssize_t pool_exchange(struct proxy_up *up, const uint8_t *query, size_t qlen,
                            uint8_t *answer, size_t answer_sz)
 {
 	if(up->uri.type == UST_DOH3)
@@ -87,6 +88,26 @@ static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, size_t qle
 }
 
 static struct proxy_up g_ups[DOTDOH_MAX_UPSTREAMS];
+
+// Capture the original ID before a transport rewrites it. Observe the
+// result before sending it back to a possibly closed dnsmasq socket.
+static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, const size_t qlen,
+                           uint8_t *answer, const size_t answer_sz, const uint16_t source)
+{
+	uint64_t ticket = 0;
+	if(!source)
+		ticket = attempt_stream((int)(up - g_ups), up->listener.ip, up->listener.port);
+	else if(qlen >= 12)
+		ticket = attempt_proxy_start((uint16_t)((query[0] << 8) | query[1]),
+		                             up->listener.ip, up->listener.port, source);
+	exchange_timed_out = false;
+	const ssize_t n = pool_exchange(up, query, qlen, answer, answer_sz);
+	if(ticket)
+		attempt_proxy_finish(ticket, n >= 12 ? answer[3] & 15 : -1,
+		                     n >= 12 && (answer[2] & 2), exchange_timed_out);
+	return n;
+}
+
 static pthread_mutex_t g_summary_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_published = 0;
 static int g_nups = 0;       // number of encrypted upstreams recorded
@@ -516,7 +537,7 @@ static void handle_udp(struct proxy_up *up)
 	// ciphertext size no longer leaks the query. Only this encrypted leg is
 	// padded; the plaintext dnsmasq spoke to us over loopback is left untouched.
 	const size_t qlen = edns_pad_query(query, (size_t)n, DNS_MSG_MAX);
-	const ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX);
+	const ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX, ntohs(src.sin_port));
 	if(a < 0)
 		return; // drop -> dnsmasq times out and fails over
 
@@ -700,7 +721,7 @@ static void handle_tcp(struct proxy_up *up)
 
 		// Pad before encrypting (see handle_udp()); the loopback leg stays plain.
 		const size_t plen = edns_pad_query(query, qlen, DNS_MSG_MAX);
-		const ssize_t a = up_exchange(up, query, plen, answer, DNS_MSG_MAX);
+		const ssize_t a = up_exchange(up, query, plen, answer, DNS_MSG_MAX, 0);
 		if(a < 0)
 			break; // drop: closing the connection makes dnsmasq retry/fail over
 

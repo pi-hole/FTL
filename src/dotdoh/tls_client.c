@@ -24,6 +24,8 @@
 #include "log.h"
 #include "tls_client.h"
 
+_Thread_local bool exchange_timed_out;
+
 #ifdef HAVE_TLS
 
 #include "framing.h"

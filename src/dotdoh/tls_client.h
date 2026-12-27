@@ -81,10 +81,15 @@ static inline void record_setup_failure(struct dotdoh_stats *stats)
 	failure_second(stats, time(NULL))->setup++;
 }
 
+// A worker handles one exchange at a time. Pool counters cannot identify
+// which worker hit its deadline when exchanges overlap.
+extern _Thread_local bool exchange_timed_out;
+
 // Called with the pool locked, once per exchange, after any internal retries.
 static inline void record_exchange(struct dotdoh_stats *stats, const bool success,
                                    const bool reused, const bool timeout)
 {
+	exchange_timed_out = timeout;
 	const time_t now = time(NULL);
 	if(!success)
 		failure_second(stats, now)->exchanges++;

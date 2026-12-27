@@ -3033,9 +3033,23 @@ static void FTL_forwarded(const bool udp, const unsigned int flags, const char *
 	{
 		uint16_t wire;
 		memcpy(&wire, daemon->packet, sizeof(wire));
+		int fd = daemon->fd_save;
+		// Internal validation sends do not update fd_save. Only use
+		// a socket that belongs to this outstanding subquery.
+		if(internal)
+		{
+			fd = -1;
+			for(const struct frec *f = daemon->frec_list; f; f = f->next)
+				if(f->sentto && f->new_id == ntohs(wire) && f->frec_src.log_id == (unsigned int)id)
+				{
+					if(f->rfds && !f->rfds->next)
+						fd = f->rfds->rfd->fd;
+					break;
+				}
+		}
 		ticket = attempt_sent(ntohs(wire), query->db, upstreamID,
 		                      internal ? ATT_VALIDATION : refresh ? ATT_REFRESH : ATT_CLIENT,
-		                      dest, upstreamPort, internal ? -1 : daemon->fd_save, now);
+		                      dest, upstreamPort, fd, now);
 	}
 	if(!internal)
 	{
