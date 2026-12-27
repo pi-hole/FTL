@@ -1372,7 +1372,10 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			continue;
 		}
 
-		if(res != RESOLVE_OK)
+		// An inherited name nothing provides any longer is dropped
+		if(res == RESOLVE_NO_NAME && client->flags.nameFromDB)
+			newnamepos = 0;
+		else if(res != RESOLVE_OK)
 		{
 			// We could not resolve the hostname, so we keep the old one
 			// and mark the entry as not new - it will be retried later

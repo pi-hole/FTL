@@ -457,10 +457,14 @@ static bool update_netDB_numQueries(sqlite3 *db, const int dbID, const int numQu
  * @param db Pointer to the SQLite database connection.
  * @param network_id The ID of the network to which the IP address belongs.
  * @param ip The IP address to be added or updated in the database.
+ * @param moved Set to true if the address belonged to another device (may be NULL).
  * @return true if the operation was successful or if there was nothing to be done, false otherwise.
  */
-static bool add_netDB_network_address(sqlite3 *db, const int network_id, const char *ip)
+static bool add_netDB_network_address(sqlite3 *db, const int network_id, const char *ip, bool *moved)
 {
+	if(moved != NULL)
+		*moved = false;
+
 	// Return early if database is known to be broken
 	if(FTLDBerror())
 		return false;
@@ -482,7 +486,8 @@ static bool add_netDB_network_address(sqlite3 *db, const int network_id, const c
 	// or refresh lastSeen in place. Assigning a column rewrites its index
 	// entries even when the value stays the same
 	const char *querystrs[] = {
-		"UPDATE network_addresses SET network_id = ?1 "
+		// The name belongs to the previous owner and stays behind
+		"UPDATE network_addresses SET network_id = ?1, name = NULL, nameUpdated = NULL "
 		"WHERE ip = ?2 AND network_id IS NOT ?1;",
 		"INSERT INTO network_addresses (network_id,ip,lastSeen) "
 		"VALUES (?1,?2,(cast(strftime('%s', 'now') as int))) "
@@ -526,6 +531,9 @@ static bool add_netDB_network_address(sqlite3 *db, const int network_id, const c
 			goto add_netDB_network_address_end;
 		}
 
+		if(i == 0 && moved != NULL)
+			*moved = sqlite3_changes(db) > 0;
+
 		sqlite3_finalize(query_stmt);
 		query_stmt = NULL;
 	}
@@ -541,6 +549,25 @@ add_netDB_network_address_end:
 		sqlite3_finalize(query_stmt);
 
 	return success;
+}
+
+// The address changed hands, so the name FTL holds for it is the previous
+// owner's. It is not written back and stays only if the resolver confirms it
+static void recheck_client_name(const char *ip)
+{
+	lock_shm();
+	const int clientID = findClientID(ip, false, false, 0.0);
+	clientsData *client = clientID < 0 ? NULL : getClient(clientID, true);
+	const bool named = client != NULL && client->namepos != 0;
+	if(named)
+	{
+		client->flags.nameFromDB = true;
+		client->flags.new = true;
+	}
+	unlock_shm();
+
+	if(named)
+		set_event(RESOLVE_NEW_HOSTNAMES);
 }
 
 /**
@@ -925,7 +952,7 @@ static bool add_FTL_clients_to_network_table(sqlite3 *db, const enum arp_status 
 		// Variant 3: Try to find MAC address from DHCP leases file
 		// if DHCP server is enabled
 		//
-		bool dhcp_lease = false;
+		bool dhcp_lease = false, lease_named = false;
 		if (snap_hwlen != 6 && dbID == DB_NODATA && config.dhcp.active.v.b)
 		{
 			log_debug(DEBUG_ARP, "Network table: DHCP server enabled, checking leases for IP %s", ipaddr);
@@ -967,7 +994,9 @@ static bool add_FTL_clients_to_network_table(sqlite3 *db, const enum arp_status 
 						// Check if lease has a hostname recorded
 						if(strcmp(lease_name, "*") != 0) {
 							strncpy(hostname, lease_name, sizeof(hostname) -1);
-						hostname[sizeof(hostname) -1] = '\0';}
+							hostname[sizeof(hostname) -1] = '\0';
+							lease_named = true;
+						}
 
 						log_debug(DEBUG_ARP, "Network table: Found MAC %s for IP %s in DHCP leases file",
 						          hwaddr, ipaddr);
@@ -1078,8 +1107,17 @@ static bool add_FTL_clients_to_network_table(sqlite3 *db, const enum arp_status 
 
 		// Add unique IP address / mock-MAC pair to network_addresses table
 		// ipaddr is a local copy
-		if(!add_netDB_network_address(db, dbID, ipaddr))
+		bool moved = false;
+		if(!add_netDB_network_address(db, dbID, ipaddr, &moved))
 			break;
+
+		// Unlike a lease name, the name in memory is the previous owner's
+		if(moved)
+		{
+			recheck_client_name(ipaddr);
+			if(!lease_named)
+				hostname[0] = '\0';
+		}
 
 		// Update hostname if available
 		// hostname is a local copy
@@ -1216,7 +1254,7 @@ static bool add_local_interfaces_to_network_table(sqlite3 *db, time_t now, unsig
 			}
 
 			// Add unique IP address / mock-MAC pair to network_addresses table
-			if(!add_netDB_network_address(db, dbID, ipaddr))
+			if(!add_netDB_network_address(db, dbID, ipaddr, NULL))
 				break;
 
 			// Update interface if available
@@ -1699,8 +1737,13 @@ void parse_neighbor_cache(sqlite3 *db)
 				break;
 
 			// Add unique IP address / mock-MAC pair to network_addresses table
-			if(dbID > DB_NODATA && !add_netDB_network_address(db, dbID, ip))
+			bool moved = false;
+			if(dbID > DB_NODATA && !add_netDB_network_address(db, dbID, ip, &moved))
 				break;
+
+			// The move dropped the name stored above, if any
+			if(moved)
+				recheck_client_name(ip);
 
 			// Count number of processed ARP cache entries
 			entries++;

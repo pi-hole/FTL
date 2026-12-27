@@ -2501,17 +2501,25 @@ finally:
   assert_equal "$versions" "misc.check.shmem 13"
 }
 
-@test "Host names inherited from the network table expire and stay gone after a flush" {
+@test "Host names inherited from the network table expire, do not follow a moved address and stay gone after a flush" {
   # The resolver is off for the main suite. With it on and no PTR record, a
-  # new client takes the name its address has in network_addresses
+  # new client takes the name its address has in network_addresses.
+  # 127.0.0.94 passes from device A0:94 to B0:94, which also has 127.0.0.95.
+  # 127.0.0.98 shows when the resolver has handled 127.0.0.95
   now=$(date +%s)
   db=/etc/pihole/pihole-FTL.db
-  run ./pihole-FTL sqlite3 "${db}" ".timeout 5000" "DELETE FROM network_addresses WHERE ip IN ('127.0.0.92', '127.0.0.93'); DELETE FROM network WHERE hwaddr IN ('ip-127.0.0.92', 'ip-127.0.0.93'); DELETE FROM aliasclient WHERE id = 9001;
+  run ./pihole-FTL sqlite3 "${db}" ".timeout 5000" "DELETE FROM network_addresses WHERE ip IN ('127.0.0.92', '127.0.0.93', '127.0.0.94', '127.0.0.95', '127.0.0.98'); DELETE FROM network WHERE hwaddr IN ('ip-127.0.0.92', 'ip-127.0.0.93', '02:00:00:00:A0:94', '02:00:00:00:B0:94', 'ip-127.0.0.98'); DELETE FROM aliasclient WHERE id = 9001;
     INSERT INTO aliasclient (id, name) VALUES (9001, 'flush-alias');
     INSERT INTO network (hwaddr, interface, firstSeen, lastQuery, numQueries, macVendor) VALUES ('ip-127.0.0.92', 'lo', ${now}, ${now}, 0, '');
     INSERT INTO network_addresses (network_id, ip, lastSeen, name, nameUpdated) VALUES (last_insert_rowid(), '127.0.0.92', ${now}, 'stale-name.lan', $((now - 3600)));
     INSERT INTO network (hwaddr, interface, firstSeen, lastQuery, numQueries, macVendor, aliasclient_id) VALUES ('ip-127.0.0.93', 'lo', ${now}, ${now}, 0, '', 9001);
-    INSERT INTO network_addresses (network_id, ip, lastSeen) VALUES (last_insert_rowid(), '127.0.0.93', ${now});"
+    INSERT INTO network_addresses (network_id, ip, lastSeen) VALUES (last_insert_rowid(), '127.0.0.93', ${now});
+    INSERT INTO network (hwaddr, interface, firstSeen, lastQuery, numQueries, macVendor) VALUES ('02:00:00:00:A0:94', 'lo', ${now}, ${now}, 0, '');
+    INSERT INTO network_addresses (network_id, ip, lastSeen, name, nameUpdated) VALUES (last_insert_rowid(), '127.0.0.94', ${now}, 'old-owner.lan', ${now});
+    INSERT INTO network (hwaddr, interface, firstSeen, lastQuery, numQueries, macVendor) VALUES ('02:00:00:00:B0:94', 'lo', ${now}, ${now}, 0, '');
+    INSERT INTO network_addresses (network_id, ip, lastSeen) VALUES (last_insert_rowid(), '127.0.0.95', ${now});
+    INSERT INTO network (hwaddr, interface, firstSeen, lastQuery, numQueries, macVendor) VALUES ('ip-127.0.0.98', 'lo', ${now}, ${now}, 0, '');
+    INSERT INTO network_addresses (network_id, ip, lastSeen, name, nameUpdated) VALUES (last_insert_rowid(), '127.0.0.98', ${now}, 'marker.lan', ${now});"
   assert_success
 
   # pihole.toml keeps values set via the environment, restore them below
@@ -2528,18 +2536,23 @@ finally:
   assert_success
   dig +short +tries=3 +time=2 -b 127.0.0.92 stale-name.ftl @127.0.0.1 > /dev/null
   dig +short +tries=3 +time=2 -b 127.0.0.93 flush-alias.ftl @127.0.0.1 > /dev/null
+  dig +short +tries=3 +time=2 -b 127.0.0.94 moved-name.ftl @127.0.0.1 > /dev/null
 
-  # Wait until the resolver has picked up the inherited name
+  # Wait until the resolver has picked up the inherited names
   top_name() {
     curl -s "127.0.0.1/api/stats/top_clients?count=10000" | jq -r --arg ip "$1" '.clients[] | select(.ip == $ip) | .name'
   }
   for i in $(seq 1 60); do
     name="$(top_name 127.0.0.92)"
-    [[ "${name}" == "stale-name.lan" ]] && break
+    moved_before="$(top_name 127.0.0.94)"
+    [[ "${name}" == "stale-name.lan" && "${moved_before}" == "old-owner.lan" ]] && break
     kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)"
     sleep 1
   done
   alias_before="$(top_name aliasclient-9001)"
+
+  # 127.0.0.94 is now used by B0:94
+  dig +short +tries=3 +time=2 -b 127.0.0.94 +ednsopt=65001:02000000b094 moved-name.ftl @127.0.0.1 > /dev/null
 
   # Two network table updates must not refresh the inherited name
   for round in 1 2; do
@@ -2553,6 +2566,22 @@ finally:
   done
   sleep 1
   updated="$(./pihole-FTL sqlite3 "${db}" "SELECT nameUpdated FROM network_addresses WHERE ip = '127.0.0.92';")"
+
+  # These updates moved 127.0.0.94 to B0:94. Its name stays behind, in the
+  # table and in memory, and does not reach B0:94's other address either
+  for i in $(seq 1 30); do
+    [[ "$(top_name 127.0.0.94)" != "old-owner.lan" ]] && break
+    sleep 1
+  done
+  moved_after="$(top_name 127.0.0.94)"
+  moved_row="$(./pihole-FTL sqlite3 "${db}" "SELECT n.hwaddr || ' ' || quote(a.name) FROM network_addresses a JOIN network n ON n.id = a.network_id WHERE a.ip = '127.0.0.94';")"
+  dig +short +tries=3 +time=2 -b 127.0.0.95 +ednsopt=65001:02000000b094 moved-name.ftl @127.0.0.1 > /dev/null
+  dig +short +tries=3 +time=2 -b 127.0.0.98 moved-name.ftl @127.0.0.1 > /dev/null
+  for i in $(seq 1 30); do
+    [[ "$(top_name 127.0.0.98)" == "marker.lan" ]] && break
+    sleep 1
+  done
+  next_address="$(curl -s "127.0.0.1/api/stats/top_clients?count=10000" | jq -c '[.clients[] | select(.ip == "127.0.0.95") | .name]')"
 
   # A flush drops the name for good, but keeps the alias-client's own name
   curl -s -X POST 127.0.0.1/api/action/flush/network > /dev/null
@@ -2579,8 +2608,13 @@ finally:
   done
 
   printf "name: %s, nameUpdated: %s (seeded %s), named after flush: %s, kept in the query log: %s, alias: %s -> %s\n" "${name}" "${updated}" "$((now - 3600))" "${flushed}" "${kept}" "${alias_before}" "${alias_after}"
+  printf "moved address: %s -> %s, row: %s, next address: %s\n" "${moved_before}" "${moved_after}" "${moved_row}" "${next_address}"
   [[ "${name}" == "stale-name.lan" ]]
   [[ "${updated}" == "$((now - 3600))" ]]
+  [[ "${moved_before}" == "old-owner.lan" ]]
+  [[ "${moved_after}" == "" ]]
+  [[ "${moved_row}" == "02:00:00:00:B0:94 NULL" ]]
+  [[ "${next_address}" == '[""]' ]]
   [[ "${flushed}" == "0" ]]
   [[ "${kept}" -ge 2 ]]
   [[ "${alias_before}" == "flush-alias" ]]
