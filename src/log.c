@@ -97,6 +97,21 @@ static _Atomic unsigned int log_queue_generation = 0;
 // Lines are queued only once pihole.log was written successfully. Otherwise,
 // they are written directly so the caller can relay warnings to syslog
 static _Atomic bool dnsmasq_log_ok = false;
+// errno of a failing pihole.log, 0 again after the next successful write
+static _Atomic int dnsmasq_log_error = 0;
+// errno of a failure not stored as a diagnosis message yet
+static _Atomic int dnsmasq_log_unreported = 0;
+
+// Only the first error of a failure is kept, a later one may have found no
+// open fd and carry a stale errno
+static void dnsmasq_log_failed(const int err)
+{
+	if(dnsmasq_log.path == NULL)
+		return;
+	int expected = 0;
+	if(atomic_compare_exchange_strong(&dnsmasq_log_error, &expected, err))
+		atomic_store(&dnsmasq_log_unreported, err);
+}
 
 // dnsmasq forks per TCP query while FTL threads may be mid-write; without
 // atfork handling the child would inherit a locked log mutex and hang on the
@@ -370,6 +385,7 @@ void open_log_fds(bool ftl)
 		dnsmasq_log.fd = no_file ? -1 : open(dnsmasq_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
 		if(dnsmasq_log.fd == -1 && !no_file)
 		{
+			dnsmasq_log_failed(errno);
 			// misc.hide_dnsmasq_warn hides dnsmasq warnings from FTL.log and
 			// the web diagnosis, not from pihole.log or syslog
 			log_warn("pihole.log is unavailable (%s); dnsmasq warnings are relayed to syslog",
@@ -710,8 +726,33 @@ bool FTL_write_dnsmasq_log(const char *message, const char *func, const int prio
 	wait_for_parent_log();
 	const bool written = write_log_line(&dnsmasq_log, line, off);
 	if(written)
+	{
 		atomic_store(&dnsmasq_log_ok, true);
+		atomic_store(&dnsmasq_log_error, 0);
+	}
+	else
+		dnsmasq_log_failed(errno);
 	return written;
+}
+
+// Store a failed pihole.log write as a diagnosis message, also when the log
+// is writable again by now. Called every second, stores at most once a minute
+void report_dnsmasq_log_error(void)
+{
+	static time_t last_try = 0;
+	int err = atomic_load(&dnsmasq_log_unreported);
+	if(err == 0)
+		return;
+
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if(last_try != 0 && now.tv_sec - last_try < 60)
+		return;
+	last_try = now.tv_sec;
+
+	// Retried if the database cannot be written either, e.g., on a full disk
+	if(log_logfile_error(dnsmasq_log.path, strerror(err)))
+		atomic_compare_exchange_strong(&dnsmasq_log_unreported, &err, 0);
 }
 
 // Wait until the writer thread is woken up, but at most ms milliseconds
@@ -842,6 +883,7 @@ void *dnsmasq_log_thread(void *val)
 		pthread_mutex_lock(&log_write_lock);
 		if(generation == log_queue_generation && !write_log_batch(batch))
 		{
+			dnsmasq_log_failed(errno);
 			atomic_store(&dnsmasq_log_ok, false);
 			failed = true;
 		}
@@ -1520,7 +1562,10 @@ bool flush_dnsmasq_log(void)
 	if(dnsmasq_log.path == NULL)
 		trunc_err = 0;           // files.log.dnsmasq is empty, no pihole.log
 	else if(dnsmasq_log.fd == -1)
+	{
+		dnsmasq_log_failed(errno);
 		trunc_err = -1;          // no log file open
+	}
 	else if(ftruncate(dnsmasq_log.fd, 0) == -1)
 		trunc_err = errno;       // the fd stays usable for future writes
 	pthread_mutex_unlock(&dnsmasq_log.lock);

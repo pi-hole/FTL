@@ -1633,6 +1633,17 @@ stop_ftl() {
   [[ "${status_warn}" == "status: NXDOMAIN" ]]
 }
 
+# The GC thread stores the message within a second
+wait_for_log_file_message() {
+  local message=""
+  for i in $(seq 1 50); do
+    message=$(curl -s -m 5 127.0.0.1/api/info/messages | jq -r '.messages[] | select(.type == "LOG_FILE") | .plain' || true)
+    [[ -n "${message}" ]] && break
+    sleep 0.1
+  done
+  printf "%s" "${message}"
+}
+
 @test "Warnings are relayed to syslog when pihole.log stops being writable" {
   rm -f /dev/log /tmp/ftl_syslog.txt
   python3 -c '
@@ -1664,6 +1675,7 @@ with open(sys.argv[1], "ab", buffering=0) as f:
   done
   sleep 0.5
   relayed=$(grep -c 'failed to load names from /nonexistent/hosts' /tmp/ftl_syslog.txt || true)
+  message=$(wait_for_log_file_message)
 
   stopped=0
   stop_ftl || stopped=$?
@@ -1673,8 +1685,52 @@ with open(sys.argv[1], "ab", buffering=0) as f:
   rm -f /dev/log /tmp/ftl_syslog.txt
 
   printf "relayed to syslog: %s\n" "${relayed}"
+  printf "diagnosis message: %s\n" "${message}"
   [[ ${started} == 0 && ${stopped} == 0 ]]
   [[ ${relayed} == 40 ]]
+  [[ "${message}" == "Writing to /var/log/pihole/pihole.log failed: Is a directory" ]]
+}
+
+@test "A full disk under pihole.log is shown once in the diagnosis messages" {
+  started=0
+  start_ftl_afresh || started=$?
+  logsize_ftl=$(stat -c%s /var/log/pihole/FTL.log)
+
+  # A copy of /dev/full in place of pihole.log fails every write with ENOSPC
+  # once SIGUSR2 has reopened it
+  mv /var/log/pihole/pihole.log /var/log/pihole/pihole.log.saved
+  mknod -m 0640 /var/log/pihole/pihole.log c 1 7
+  chown pihole:pihole /var/log/pihole/pihole.log
+  kill -USR2 "$(cat /run/pihole-FTL.pid)" || true
+  for i in $(seq 1 20); do
+    dig +short +tries=1 +time=2 "full-${i}.home.arpa" @127.0.0.1 > /dev/null || true
+  done
+  message=$(wait_for_log_file_message)
+  # Failing lines after the message add no further one
+  for i in $(seq 21 40); do
+    dig +short +tries=1 +time=2 "full-${i}.home.arpa" @127.0.0.1 > /dev/null || true
+  done
+  sleep 1.5
+  warnings=$(tail -c +$((logsize_ftl + 1)) /var/log/pihole/FTL.log | grep -c 'WARNING: Writing to /var/log/pihole/pihole.log failed' || true)
+
+  # Queries are logged again once pihole.log can be written
+  rm -f /var/log/pihole/pihole.log
+  mv /var/log/pihole/pihole.log.saved /var/log/pihole/pihole.log
+  logsize_dnsmasq=$(stat -c%s /var/log/pihole/pihole.log)
+  kill -USR2 "$(cat /run/pihole-FTL.pid)" || true
+  dig +short +tries=1 +time=2 recovered.home.arpa @127.0.0.1 > /dev/null || true
+  recovered=0
+  ./pihole-FTL wait-for 'query[A] recovered.home.arpa ' /var/log/pihole/pihole.log 5 "$logsize_dnsmasq" > /dev/null || recovered=$?
+
+  stopped=0
+  stop_ftl || stopped=$?
+
+  printf "diagnosis message: %s\n" "${message}"
+  printf "warnings in FTL.log: %s\n" "${warnings}"
+  [[ ${started} == 0 && ${stopped} == 0 ]]
+  [[ "${message}" == "Writing to /var/log/pihole/pihole.log failed: No space left on device" ]]
+  [[ ${warnings} == 1 ]]
+  [[ ${recovered} == 0 ]]
 }
 
 @test "Query IDs are kept across a restart and continue above the imported ones" {
