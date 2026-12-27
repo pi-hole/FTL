@@ -82,7 +82,7 @@ struct dns_stats {
 	double last_at, last_success;
 	uint64_t slow;
 	double total_ms, max_ms, last_ms;
-	uint64_t servfail, refused, nxdomain, other_error, bogus, truncated;
+	uint64_t servfail, refused, nxdomain, other_error, bogus, truncated, upstream_servfail;
 	uint64_t retries, connection_errors, consecutive, recoveries;
 	uint64_t refresh_sent, refresh_replies, refresh_positive, stale;
 	uint64_t refresh_zero, refresh_expired, refresh_errors, refresh_bogus, refresh_nxdomain;

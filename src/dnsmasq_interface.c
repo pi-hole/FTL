@@ -2705,7 +2705,7 @@ const unsigned int dns_ttl_limits[] = { 0, 30, 60, 300, 3600 };
 // drops an old sample, never attributing its time to a different ID.
 struct pending_forward {
 	int id, upstream_id;
-	bool refresh, bogus, multiple;
+	bool refresh, bogus, multiple, upstream_servfail;
 	struct timespec start;
 };
 static struct pending_forward pending[4096];
@@ -2900,6 +2900,7 @@ static void observe_reply(struct dns_header *header, const size_t length, const 
 		h->changed += changed;
 		s->stale += stale;
 		s->bogus += slot->bogus;
+		s->upstream_servfail += slot->bogus && slot->upstream_servfail;
 		s->truncated += truncated;
 		// Optimizer refreshes run after the client has its answer. Keep
 		// outcomes exclusive so a normal negative answer is never counted
@@ -3767,6 +3768,12 @@ static void query_blocked(queriesData *query, domainsData *domain, clientsData *
 
 static void FTL_dnssec(const char *arg, const union all_addr *addr, const int id, const char *file, const int line)
 {
+	// dnsmasq replaces its internal SERVFAIL diagnostic with generic EDE 6
+	// on the wire. Keep the distinction without changing validation or EDE.
+	struct pending_forward *slot = &pending[abs(id) % ArraySize(pending)];
+	if(slot->id == abs(id))
+		slot->upstream_servfail = addr && addr->log.ede == EDE_US_SERVFAIL;
+
 	// Process DNSSEC result for a domain
 	const double now = double_time();
 

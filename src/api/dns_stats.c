@@ -41,6 +41,7 @@ static cJSON *upstream_stats(const struct dns_stats *s, const uint64_t hour)
 	ADD(nxdomain);
 	ADD(other_error);
 	ADD(bogus);
+	ADD(upstream_servfail);
 	ADD(truncated);
 	ADD(retries);
 	ADD(connection_errors);

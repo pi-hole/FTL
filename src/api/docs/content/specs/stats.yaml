@@ -602,6 +602,7 @@ components:
               nxdomain: {type: integer}
               other_error: {type: integer, description: Other nonzero header response codes}
               bogus: {type: integer, description: Local DNSSEC BOGUS results may overlap response codes}
+              upstream_servfail: {type: integer, description: Subset of BOGUS where the validator explicitly reported upstream SERVFAIL}
               truncated: {type: integer}
               retries: {type: integer, description: Retry events with a single previous destination}
               connection_errors: {type: integer, description: Upstream socket errors}

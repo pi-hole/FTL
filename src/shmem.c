@@ -41,7 +41,7 @@
 #include "gc.h"
 
 /// The version of shared memory used
-#define SHARED_MEMORY_VERSION 26
+#define SHARED_MEMORY_VERSION 27
 
 // Every struct below is stored in shared memory, so a change to any of their
 // layouts makes a segment written by an older build unreadable and needs the
