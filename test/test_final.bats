@@ -1194,3 +1194,71 @@ sessions_stop_ftl() {
   [[ ${alive} == 0 ]]
   [[ ${results} =~ ^\ direct:300:[1-9][0-9]*\ inspect:300:[1-9][0-9]*$ ]]
 }
+
+# The GC thread stores the message within a second
+wait_for_log_file_message() {
+  local message=""
+  for i in $(seq 1 50); do
+    message=$(curl -s -m 5 127.0.0.1/api/info/messages | jq -r '.messages[] | select(.type == "LOG_FILE") | .plain' || true)
+    [[ -n "${message}" ]] && break
+    sleep 0.1
+  done
+  printf "%s" "${message}"
+}
+
+@test "A full disk under pihole.log is shown once in the diagnosis messages" {
+  logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 30 $logsize_restart"
+  assert_success
+  for i in $(seq 1 30); do
+    dig +short +tries=1 +time=1 full-ready.ftl @127.0.0.1 > /dev/null && break
+    sleep 1
+  done
+  logsize_ftl=$(stat -c%s /var/log/pihole/FTL.log)
+
+  # A copy of /dev/full in place of pihole.log fails every write with ENOSPC
+  # once SIGUSR2 has reopened it
+  mv /var/log/pihole/pihole.log /var/log/pihole/pihole.log.saved
+  mknod -m 0640 /var/log/pihole/pihole.log c 1 7
+  chown pihole:pihole /var/log/pihole/pihole.log
+  kill -USR2 "$(cat /run/pihole-FTL.pid)" || true
+  for i in $(seq 1 20); do
+    dig +short +tries=1 +time=2 "full-${i}.ftl" @127.0.0.1 > /dev/null || true
+  done
+  message=$(wait_for_log_file_message)
+  # Lines dnsmasq sends to syslog after giving up add no further message
+  for i in $(seq 21 40); do
+    dig +short +tries=1 +time=2 "full-${i}.ftl" @127.0.0.1 > /dev/null || true
+  done
+  sleep 1.5
+  warnings=$(tail -c +$((logsize_ftl + 1)) /var/log/pihole/FTL.log | grep -c 'WARNING: Writing to /var/log/pihole/pihole.log failed' || true)
+
+  # Queries are logged again once pihole.log is reopened
+  rm -f /var/log/pihole/pihole.log
+  mv /var/log/pihole/pihole.log.saved /var/log/pihole/pihole.log
+  logsize_dnsmasq=$(stat -c%s /var/log/pihole/pihole.log)
+  kill -USR2 "$(cat /run/pihole-FTL.pid)" || true
+  recovered=1
+  for i in $(seq 1 10); do
+    dig +short +tries=1 +time=2 recovered.ftl @127.0.0.1 > /dev/null || true
+    if tail -c +$((logsize_dnsmasq + 1)) /var/log/pihole/pihole.log | grep -q 'query\[A\] recovered\.ftl '; then
+      recovered=0
+      break
+    fi
+    sleep 0.2
+  done
+
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill "$(cat /run/pihole-FTL.pid)" || true
+  stopped=0
+  ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_before}" > /dev/null || stopped=$?
+
+  printf "diagnosis message: %s\n" "${message}"
+  printf "warnings in FTL.log: %s\n" "${warnings}"
+  printf "recovered: %s, stopped: %s\n" "${recovered}" "${stopped}"
+  [[ "${message}" == "Writing to /var/log/pihole/pihole.log failed: No space left on device" ]]
+  [[ ${warnings} == 1 ]]
+  [[ ${recovered} == 0 && ${stopped} == 0 ]]
+}

@@ -280,6 +280,7 @@ enum message_type {
 	VERIFY_MESSAGE,
 	GRAVITY_RESTORED_MESSAGE,
 	TELEPORTER_SKIPPED_MESSAGE,
+	LOG_FILE_MESSAGE,
 	MAX_MESSAGE,
 } __attribute__ ((packed));
 

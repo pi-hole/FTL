@@ -32,6 +32,8 @@
 #include <fcntl.h>
 // PATH_MAX
 #include <limits.h>
+// _Atomic
+#include <stdatomic.h>
 
 static bool print_log = true, print_stdout = true;
 static bool ftl_log_available = true;
@@ -822,6 +824,42 @@ void dnsmasq_diagnosis_warning(char *message)
 {
 	// Crop away any existing initial "warning: "
 	logg_warn_dnsmasq_message(skipStr("warning: ", message));
+}
+
+// Error of a pihole.log write dnsmasq gave up on, not stored as a diagnosis
+// message yet
+static _Atomic(char *) dnsmasq_log_unreported = NULL;
+
+// Only the first error is kept until it is stored
+void dnsmasq_log_failed(const char *error)
+{
+	char *copy = strdup(error);
+	char *expected = NULL;
+	if(copy != NULL && !atomic_compare_exchange_strong(&dnsmasq_log_unreported, &expected, copy))
+		free(copy);
+}
+
+// Store a failed pihole.log write as a diagnosis message, also when the log
+// was reopened by now. Called every second, stores at most once a minute
+void report_dnsmasq_log_error(void)
+{
+	static time_t last_try = 0;
+	char *err = atomic_load(&dnsmasq_log_unreported);
+	if(err == NULL)
+		return;
+
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if(last_try != 0 && now.tv_sec - last_try < 60)
+		return;
+	last_try = now.tv_sec;
+
+	// Retried if the database cannot be written either, e.g., on a full disk
+	if(log_logfile_error(config.files.log.dnsmasq.v.s, err))
+	{
+		atomic_store(&dnsmasq_log_unreported, NULL);
+		free(err);
+	}
 }
 
 void add_to_fifo_buffer(const enum fifo_logs which, const char *payload, const char *prio, const size_t length)

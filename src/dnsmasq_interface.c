@@ -4526,6 +4526,12 @@ static void _query_set_dnssec(queriesData *query, const enum dnssec_status dnsse
 // Add dnsmasq log line to internal FIFO buffer (can be queried via the API)
 void FTL_dnsmasq_log(const char *payload, const int length)
 {
+	// dnsmasq gives up on its log file with this line, and logs to syslog
+	// until the file is reopened
+	static const char failed[] = "log failed: ";
+	if(daemon->log_file != NULL && strncmp(payload, failed, sizeof(failed) - 1) == 0)
+		dnsmasq_log_failed(payload + sizeof(failed) - 1);
+
 	// Lock SHM
 	lock_shm();
 
