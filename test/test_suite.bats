@@ -2335,6 +2335,16 @@ except socket.timeout:
   rm -f /tmp/link-target /tmp/backup-target /etc/pihole/custom.list.tmp
 }
 
+@test "A config change that cannot be saved fails on the CLI" {
+  # A directory in place of the temporary file cannot be opened for writing
+  mkdir /etc/pihole/pihole.toml.tmp
+  run ./pihole-FTL --config ntp.sync.count 42
+  rmdir /etc/pihole/pihole.toml.tmp
+  assert_failure 1
+  run ./pihole-FTL --config ntp.sync.count
+  refute_output "42"
+}
+
 @test "Config validation: --config -t does not require write permission" {
   # Invalid values are rejected, even as nobody in read-only mode
   run su nobody -s /bin/sh -c \

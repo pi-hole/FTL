@@ -600,8 +600,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	}
 
 	putchar('\n');
-	writeFTLtoml(false, NULL);
-	return OKAY;
+	return writeFTLtoml(false, NULL) ? OKAY : FAIL;
 }
 
 int get_config_from_CLI(const char *key, const bool quiet)
