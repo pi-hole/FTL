@@ -573,6 +573,19 @@ components:
         now: {type: number, description: Snapshot time in fractional Unix seconds}
         uptime: {type: number, description: FTL uptime in seconds}
         all_servers: {type: boolean, description: Parallel forwarding enabled}
+        links:
+          type: array
+          description: Administratively enabled local hardware visible to FTL. Kernel counters can reset independently of FTL.
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              running: {type: boolean}
+              wifi: {type: boolean}
+              dbm: {type: integer, description: Local wireless signal in dBm when available}
+              carrier_changes: {type: integer}
+              rx_errors: {type: integer}
+              tx_errors: {type: integer}
         latency_limits:
           type: array
           description: Inclusive upper bounds in milliseconds followed by an implicit overflow bucket

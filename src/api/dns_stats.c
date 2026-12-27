@@ -23,6 +23,73 @@
 #include "dotdoh/proxy.h"
 #include "dotdoh/tls_client.h"
 
+#include <ifaddrs.h>
+#include <net/if.h>
+
+// Only local hardware exposed to this process. A bridge, VPN or container
+// interface cannot describe the physical link, let alone a client's radio.
+static cJSON *local_links(void)
+{
+	cJSON *links = cJSON_CreateArray();
+	struct ifaddrs *list = NULL;
+	if(getifaddrs(&list) != 0)
+		return links;
+
+	FILE *wireless = fopen("/proc/net/wireless", "r");
+	for(const struct ifaddrs *it = list; it; it = it->ifa_next)
+	{
+		if(!it->ifa_addr || it->ifa_addr->sa_family != AF_PACKET ||
+		   !(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK))
+			continue;
+		const char *name = it->ifa_name;
+		char path[128];
+		snprintf(path, sizeof(path), "/sys/class/net/%s/device", name);
+		if(access(path, F_OK) != 0)
+			continue;
+
+		cJSON *row = cJSON_CreateObject();
+		cJSON_AddStringToObject(row, "name", name);
+		cJSON_AddBoolToObject(row, "running", (it->ifa_flags & IFF_RUNNING) != 0);
+		snprintf(path, sizeof(path), "/sys/class/net/%s/wireless", name);
+		const bool wifi = access(path, F_OK) == 0;
+		cJSON_AddBoolToObject(row, "wifi", wifi);
+		const char *files[] = { "carrier_changes", "statistics/rx_errors", "statistics/tx_errors" };
+		for(size_t i = 0; i < ArraySize(files); i++)
+		{
+			snprintf(path, sizeof(path), "/sys/class/net/%s/%s", name, files[i]);
+			FILE *f = fopen(path, "r");
+			if(!f)
+				continue;
+			unsigned long long count;
+			if(fscanf(f, "%llu", &count) == 1)
+			{
+				const char *key = strrchr(files[i], '/');
+				cJSON_AddNumberToObject(row, key ? key + 1 : files[i], count);
+			}
+			fclose(f);
+		}
+		if(wifi && wireless)
+		{
+			rewind(wireless);
+			char line[512], iface[IFNAMSIZ];
+			while(fgets(line, sizeof(line), wireless))
+			{
+				int level;
+				// Some drivers report only a relative quality score. Never
+				// interpret a nonnegative score as a signal level in dBm.
+				if(sscanf(line, " %15[^:]: %*s %*s %d", iface, &level) == 2 &&
+				   strcmp(iface, name) == 0 && level < 0 && level >= -120)
+					cJSON_AddNumberToObject(row, "dbm", level);
+			}
+		}
+		cJSON_AddItemToArray(links, row);
+	}
+	if(wireless)
+		fclose(wireless);
+	freeifaddrs(list);
+	return links;
+}
+
 // Build the response outside the resolver lock. Each row is a coherent sample.
 static cJSON *upstream_stats(const struct dns_stats *s, const uint64_t hour)
 {
@@ -197,6 +264,7 @@ int api_stats_dns(struct ftl_conn *api)
 		cJSON_AddNumberToObject(row, "port", port);
 		cJSON_AddItemToArray(servers, row);
 	}
+	cJSON_AddItemToObject(json, "links", local_links());
 	cJSON_AddItemToObject(json, "encryption", encrypted_stats());
 	cJSON_AddItemToObject(json, "insights", dns_insights_history(now / 3600));
 	// Sample the clock after reading the rows so a concurrent reply
