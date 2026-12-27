@@ -2421,6 +2421,18 @@ except socket.timeout:
   assert_success
 }
 
+@test "dns.tcpLimit sets dnsmasq's TCP connection limit and rejects zero" {
+  run bash -c 'grep "^max-tcp-connections=" /etc/pihole/dnsmasq.conf'
+  assert_line --index 0 'max-tcp-connections=60'
+
+  # Checked with -t only, see the fast retry test above
+  run bash -c './pihole-FTL --config -t dns.tcpLimit 90'
+  assert_line --index 0 '90'
+  assert_success
+  run bash -c './pihole-FTL --config -t dns.tcpLimit 0'
+  assert_failure
+}
+
 @test "DNS hosts sanitization: Whitespace is normalized when saving" {
   # Set dns.hosts with various whitespace formatting issues
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
