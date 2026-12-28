@@ -414,6 +414,8 @@ components:
                   type: boolean
                 doq:
                   type: boolean
+                tcpLimit:
+                  type: integer
                 blocking:
                   type: object
                   properties:
@@ -1034,6 +1036,7 @@ components:
             dohReverseProxy: false
             dot: true
             doq: true
+            tcpLimit: 60
             CNAMEdeepInspect: true
             EDNS0ECS: true
             ignoreLocalhost: false

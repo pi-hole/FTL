@@ -41,7 +41,6 @@ load 'bats_helper.bash'
 @test "Expected number of config file rotations" {
   # BATS:   1x pihole.toml write (dns.reply.host API PATCH)
   # BATS:   2x pihole.toml writes (webserver.interface.boxed PATCH + restore around a TCP worker fork)
-  # BATS:   2x pihole.toml writes (CLI password set/remove processes)
   # BATS:   1x pihole.toml write (invalid dns.hosts entry removed on reload)
   # BATS:   4x pihole.toml writes (CLI password vs. API PATCH race, three rounds + restore)
   # pytest: 3x pihole.toml writes (password, app_pwhash, serve_all via API)
@@ -71,24 +70,6 @@ load 'bats_helper.bash'
   #              arm + reset around the two-request plaintext teardown)
   # dotdoh.bats: 2x pihole.toml writes (debug.dotdoh enable + disable)
   # dotdoh_server.bats: 1x pihole.toml write (reset dns.reply.host force to default)
-  # BATS:   1x pihole.toml write (dns.reply.host API PATCH)
-  # BATS:   2x pihole.toml writes (webserver.interface.boxed PATCH + restore around a TCP worker fork)
-  # BATS:   2x pihole.toml writes (CLI password set/remove processes)
-  # BATS:   1x pihole.toml write (invalid dns.hosts entry removed on reload)
-  # BATS:   4x pihole.toml writes (CLI password vs. API PATCH race, three rounds + restore)
-  # pytest: 3x pihole.toml writes (password, app_pwhash, serve_all via API)
-  # pytest: 2x pihole.toml writes (dns/hosts config array PUT + DELETE)
-  # pytest: 2x pihole.toml writes (excludeDomains config array PUT + DELETE)
-  # pytest: 2x pihole.toml writes (excludeDomains DEL character PATCH + restore)
-  # pytest: 2x pihole.toml writes (dns/blocking disable + enable)
-  # pytest: 4x pihole.toml writes (config PATCH round-trips: bool + int, change + restore each)
-  # pytest: 2x pihole.toml writes (auth stress test password set + remove)
-  # pytest: 2x pihole.toml writes (TOTP stress test secret set + remove)
-  # pytest: 2x pihole.toml writes (auth security test password set + remove)
-  # pytest: 2x pihole.toml writes (auth security test TOTP secret set + remove)
-  # pytest: 2x pihole.toml writes (top_domains exclude filter set + reset)
-  # pytest: 3x pihole.toml writes (v5 Teleporter import migration, restart + ZIP restore)
-  # pytest: 4x pihole.toml writes (v5 setupVars.conf import twice, migration + restart each)
   # pytest: 6x pihole.toml writes (v5 Teleporter import: migration, restart and restoring the config, twice)
   # webserver_acl.bats: 10x pihole.toml writes (five ACLs + restore, two proxy ACLs + restore each)
   # webserver_tls_ports.bats: 12x pihole.toml writes (ten port lists, two with another certificate, + two restores)
@@ -105,7 +86,8 @@ load 'bats_helper.bash'
   printf "pihole.toml write count: %s\n" "${lines[0]}"
   # On RISCV64, pytest AND both encrypted-DNS suites are skipped (too
   # slow), leaving the dns.reply.host PATCH, the boxed PATCH + restore, the
-  # removed dns.hosts entry, the CLI password race and webserver_acl.bats.
+  # removed dns.hosts entry, the CLI password race, webserver_acl.bats,
+  # webserver_tls_ports.bats and restart.bats without its certificate renewal.
   # The CLI password set/remove do not write: the in-memory config already
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.

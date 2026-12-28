@@ -116,6 +116,12 @@ static int field_found(const char *key,
 	memset(&data->field, false, sizeof(data->field));
 	if(strcasecmp(key, "file") == 0 && filename && *filename)
 	{
+		// Only the first file is imported, skip the content of any further one
+		if(data->filename != NULL)
+		{
+			log_web(LOG_WARNING, "Ignoring repeated file field in teleporter upload");
+			return MG_FORM_FIELD_STORAGE_SKIP;
+		}
 		data->filename = strdup(filename);
 		data->field.file = true;
 		return MG_FORM_FIELD_STORAGE_GET;

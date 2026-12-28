@@ -28,9 +28,11 @@ int api_logs(struct ftl_conn *api)
 	if(api->request->query_string != NULL)
 	{
 		// Does the user request an ID to sent from? An ID that is no longer
-		// in the buffer gets all of it, one not reached yet gets nothing
+		// in the buffer gets all of it, as does one ahead of next_id: a log
+		// flush or internal restart starts over at 0 with the same PID
 		unsigned int nextID;
-		if(get_uint_var(api->request->query_string, "nextID", &nextID) && nextID > first)
+		if(get_uint_var(api->request->query_string, "nextID", &nextID) &&
+		   nextID > first && nextID <= next_id)
 			first = nextID;
 	}
 
