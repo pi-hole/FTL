@@ -189,6 +189,8 @@
 #define JSON_DELETE(object) cJSON_Delete(object)
 
 #define JSON_SEND_OBJECT(object)({ \
+	if(api->capture != NULL) \
+		return capture_json(api, object, 200); \
 	cJSON_AddNumberToObject(object, "took", double_time() - api->now);\
 	char *json_string = json_formatter(object); \
 	if(json_string == NULL) \
@@ -205,6 +207,8 @@
 })
 
 #define JSON_SEND_OBJECT_CODE(object, code)({ \
+	if(api->capture != NULL) \
+		return capture_json(api, object, code); \
 	if((code) < 200 || (code) == 204 || (code) == 304) \
 	{ \
 		/* HTTP codes 1xx, 204 and 304 must not have a body */ \

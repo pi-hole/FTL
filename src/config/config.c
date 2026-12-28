@@ -1754,6 +1754,44 @@ void initConfig(struct config *conf)
 	conf->webserver.api.temp.unit.d.temp_unit = TEMP_UNIT_C;
 	conf->webserver.api.temp.unit.c = validate_stub; // Only type-based checking
 
+	// sub-struct webserver.api.mcp
+	conf->webserver.api.mcp.tokenHash.k = "webserver.api.mcp.tokenHash";
+	conf->webserver.api.mcp.tokenHash.h = "SHA-256 hash of the MCP bearer token. Empty disables MCP.";
+	conf->webserver.api.mcp.tokenHash.a = cJSON_CreateStringReference("An empty string or a SHA-256 digest in hexadecimal");
+	conf->webserver.api.mcp.tokenHash.t = CONF_STRING;
+	conf->webserver.api.mcp.tokenHash.f = FLAG_WRITE_ONLY | FLAG_API_READ_ONLY;
+	conf->webserver.api.mcp.tokenHash.d.s = (char*)"";
+	conf->webserver.api.mcp.tokenHash.c = validate_mcp_hash;
+
+	// The token stays on this node, so its permissions do as well
+	conf->webserver.api.mcp.blocking.k = "webserver.api.mcp.blocking";
+	conf->webserver.api.mcp.blocking.h = "Allow MCP to change blocking permanently or for a specified time.";
+	conf->webserver.api.mcp.blocking.t = CONF_BOOL;
+	conf->webserver.api.mcp.blocking.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.blocking.d.b = false;
+	conf->webserver.api.mcp.blocking.c = validate_stub;
+
+	conf->webserver.api.mcp.management.k = "webserver.api.mcp.management";
+	conf->webserver.api.mcp.management.h = "Allow MCP to edit domains, subscriptions, clients and groups.";
+	conf->webserver.api.mcp.management.t = CONF_BOOL;
+	conf->webserver.api.mcp.management.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.management.d.b = false;
+	conf->webserver.api.mcp.management.c = validate_stub;
+
+	conf->webserver.api.mcp.config.k = "webserver.api.mcp.config";
+	conf->webserver.api.mcp.config.h = "Allow MCP to change selected DNS, DHCP and resolver settings.";
+	conf->webserver.api.mcp.config.t = CONF_BOOL;
+	conf->webserver.api.mcp.config.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.config.d.b = false;
+	conf->webserver.api.mcp.config.c = validate_stub;
+
+	conf->webserver.api.mcp.maintenance.k = "webserver.api.mcp.maintenance";
+	conf->webserver.api.mcp.maintenance.h = "Allow MCP to update gravity and request maintenance actions.";
+	conf->webserver.api.mcp.maintenance.t = CONF_BOOL;
+	conf->webserver.api.mcp.maintenance.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.maintenance.d.b = false;
+	conf->webserver.api.mcp.maintenance.c = validate_stub;
+
 	// struct files
 	// Note: files.pid is hardcoded as FTL_PID_FILE — see GHSA-6w8x-p785-6pm4
 	conf->files.database.k = "files.database";

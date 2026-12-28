@@ -354,6 +354,13 @@ struct config {
 				struct conf_item limit;
 				struct conf_item unit;
 			} temp;
+			struct {
+				struct conf_item tokenHash;
+				struct conf_item blocking;
+				struct conf_item management;
+				struct conf_item config;
+				struct conf_item maintenance;
+			} mcp;
 		} api;
 	} webserver;
 

@@ -2092,7 +2092,7 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 			{
 				// Name is not to be changed
 				querystr = "INSERT INTO \"group\" (name,enabled,description) VALUES (:item,:enabled,:comment) "
-				           "ON CONFLICT(name) DO UPDATE SET enabled = :enabled, description = :comment;";
+				           "ON CONFLICT(name) DO UPDATE SET enabled = :enabled, description = CASE WHEN :keep THEN description ELSE :comment END;";
 			}
 			else
 			{
@@ -2103,10 +2103,10 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 		        listtype == GRAVITY_ADLISTS_BLOCK ||
 		        listtype == GRAVITY_ADLISTS_ALLOW)
 			querystr = "INSERT INTO adlist (address,enabled,comment,type) VALUES (:item,:enabled,:comment,:type) "\
-			           "ON CONFLICT(address,type) DO UPDATE SET enabled = :enabled, comment = :comment, type = :type;";
+			           "ON CONFLICT(address,type) DO UPDATE SET enabled = :enabled, comment = CASE WHEN :keep THEN comment ELSE :comment END, type = :type;";
 		else if(listtype == GRAVITY_CLIENTS)
 			querystr = "INSERT INTO client (ip,comment) VALUES (:item,:comment) "\
-			           "ON CONFLICT(ip) DO UPDATE SET comment = :comment;";
+			           "ON CONFLICT(ip) DO UPDATE SET comment = CASE WHEN :keep THEN comment ELSE :comment END;";
 		else // domainlist
 			// The row is inserted at the type named in the URI unless
 			// the request points at an existing row of another type,
@@ -2114,7 +2114,7 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 			querystr = "INSERT INTO domainlist (domain,type,enabled,comment) VALUES (:item,"\
 			           "CASE WHEN EXISTS (SELECT 1 FROM domainlist WHERE domain = :item AND type = :oldtype) THEN :oldtype ELSE :type END,"\
 			           ":enabled,:comment) "\
-			           "ON CONFLICT(domain,type) DO UPDATE SET type = :type, enabled = :enabled, comment = :comment;";
+			           "ON CONFLICT(domain,type) DO UPDATE SET type = :type, enabled = :enabled, comment = CASE WHEN :keep THEN comment ELSE :comment END;";
 	}
 
 	int rc = sqlite3_prepare_v2(db, querystr, -1, &stmt, NULL);
@@ -2229,6 +2229,16 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 		*message = sqlite3_errmsg(db);
 		log_err("gravityDB_addToTable(%d, %s): Failed to bind enabled (error %d) - %s",
 		        row->type_int, row->item, rc, *message);
+		sqlite3_finalize(stmt);
+		return false;
+	}
+
+	// Preserve an omitted comment atomically, without reading the old row.
+	// Ordinary REST PUTs still replace the comment, including with NULL.
+	const int keep_idx = sqlite3_bind_parameter_index(stmt, ":keep");
+	if(keep_idx > 0 && sqlite3_bind_int(stmt, keep_idx, row->keep_comment) != SQLITE_OK)
+	{
+		*message = sqlite3_errmsg(db);
 		sqlite3_finalize(stmt);
 		return false;
 	}

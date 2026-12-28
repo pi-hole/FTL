@@ -366,6 +366,7 @@ enum api_flags {
 	API_DOMAINS = 1 << 0,
 	API_PARSE_JSON = 1 << 1,
 	API_BATCHDELETE = 1 << 2,
+	API_MCP = 1 << 3,
 };
 
 enum verify_result {

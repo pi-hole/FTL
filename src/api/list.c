@@ -119,10 +119,36 @@ static int api_list_read(struct ftl_conn *api,
 	sqlite3 *namedb = NULL;
 	bool namedb_tried = false;
 
+	// MCP collection reads page the filtered rows before allocating JSON.
+	const bool paged = api->capture && api->method == HTTP_GET &&
+	                   (listtype == GRAVITY_ADLISTS || listtype == GRAVITY_DOMAINLIST_ALL_ALL);
+	const cJSON *args = paged ? api->payload.json : NULL;
+	const char *filter = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "filter"));
+	const cJSON *start = cJSON_GetObjectItemCaseSensitive(args, "offset");
+	const cJSON *limit = cJSON_GetObjectItemCaseSensitive(args, "limit");
+	const unsigned int offset = start ? start->valueint : 0;
+	const unsigned int size = limit ? limit->valueint : 50;
+	unsigned int matched = 0;
+	bool more = false;
+
 	tablerow table = { 0 };
 	cJSON *rows = JSON_NEW_ARRAY();
 	while(gravityDB_readTableGetRow(listtype, &table, &sql_msg, stmt))
 	{
+		if(paged)
+		{
+			const char *value = listtype == GRAVITY_ADLISTS ? table.address : table.domain;
+			if(filter && !(value && strcasestr(value, filter)) && !(table.comment && strcasestr(table.comment, filter)))
+				continue;
+			if(matched++ < offset)
+				continue;
+			if(matched > offset + size)
+			{
+				more = true;
+				break;
+			}
+		}
+
 		row = JSON_NEW_OBJECT();
 		if(row == NULL)
 			goto list_read_fail;
@@ -250,6 +276,10 @@ static int api_list_read(struct ftl_conn *api,
 		else // domainlists
 			objname = "domains";
 		JSON_ADD_ITEM_TO_OBJECT(json, objname, rows);
+		if(more)
+			JSON_ADD_NUMBER_TO_OBJECT(json, "next_offset", offset + size);
+		else if(paged)
+			JSON_ADD_NULL_TO_OBJECT(json, "next_offset");
 
 		// Add processed count (if applicable)
 		if(processed != NULL)
@@ -422,6 +452,7 @@ static int api_list_write(struct ftl_conn *api,
 	}
 
 	cJSON *json_comment = cJSON_GetObjectItemCaseSensitive(api->payload.json, "comment");
+	row.keep_comment = api->capture != NULL && json_comment == NULL;
 	if(cJSON_IsString(json_comment) && strlen(json_comment->valuestring) > 0)
 		row.comment = json_comment->valuestring;
 	else

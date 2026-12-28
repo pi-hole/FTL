@@ -279,6 +279,15 @@ int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed, cons
 		if(cluster && !encrypted && conf_item->f & FLAG_CREDENTIAL)
 			continue;
 
+		// Return only the MCP allowlist, keyed like the configuration tool.
+		// Never build a response containing credentials for an assistant.
+		if(api != NULL && api->capture != NULL)
+		{
+			if(mcp_setting_allowed(conf_item))
+				cJSON_AddItemToObject(config_j, conf_item->k, addJSONConfValue(conf_item->t, &conf_item->v));
+			continue;
+		}
+
 		// Get path depth
 		unsigned int level = config_path_depth(conf_item->p);
 
@@ -1222,6 +1231,8 @@ int api_config(struct ftl_conn *api)
 		lock_config();
 		const int ret = api_config_patch(api, &send_config, &refused);
 		unlock_config();
+		if(send_config && api->capture != NULL)
+			return send_json_success(api);
 		return send_config ? api_config_get(api, refused) : ret;
 	}
 	else if(api->method == HTTP_PUT || api->method == HTTP_DELETE)

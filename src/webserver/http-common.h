@@ -60,7 +60,11 @@ struct ftl_conn {
 	struct session session;
 
 	struct api_options opts;
+	// Optional output buffer for an in-process JSON request
+	char *capture;
 };
+
+int capture_json(struct ftl_conn *api, cJSON *object, int code);
 
 
 char *json_formatter(const cJSON *object);

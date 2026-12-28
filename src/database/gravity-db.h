@@ -20,6 +20,7 @@
 // Table row record, not all fields are used by all tables
 typedef struct {
 	bool enabled;
+	bool keep_comment;
 	int type_int;
 	int number;
 	int invalid_domains;

@@ -729,6 +729,29 @@ components:
                           type: number
                         unit:
                           type: string
+                    mcp:
+                      type: object
+                      properties:
+                        tokenHash:
+                          type: string
+                          readOnly: true
+                          description: Masked MCP token hash. Use /auth/mcp to create or remove the token.
+                        blocking:
+                          type: boolean
+                          default: false
+                          description: Allow MCP to change blocking permanently or for a specified time.
+                        management:
+                          type: boolean
+                          default: false
+                          description: Allow MCP to edit domains, subscriptions, clients and groups.
+                        config:
+                          type: boolean
+                          default: false
+                          description: Allow MCP to change selected DNS, DHCP and resolver settings.
+                        maintenance:
+                          type: boolean
+                          default: false
+                          description: Allow MCP to update gravity and request maintenance actions.
             files:
               type: object
               properties:
@@ -1204,6 +1227,12 @@ components:
               temp:
                 limit: 60.0
                 unit: "C"
+              mcp:
+                tokenHash: "********"
+                blocking: false
+                management: false
+                config: false
+                maintenance: false
           files:
             database: "@PIHOLE_INSTALL_DIR@/pihole-FTL.db"
             gravity: "@PIHOLE_INSTALL_DIR@/gravity.db"
