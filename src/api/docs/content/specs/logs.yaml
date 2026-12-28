@@ -153,7 +153,7 @@ components:
       dnsmasq:
         nextID:
           in: query
-          description: (Optional) ID of next line to return
+          description: (Optional) ID of next line to return. An ID larger than the current `nextID`, e.g., from before a log flush, returns all available lines.
           name: nextID
           schema:
             type: integer
