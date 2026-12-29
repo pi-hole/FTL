@@ -1802,6 +1802,68 @@ three.rename.ftl|new-rename.ftl"
   assert_equal "${upstreams}" "New upstream server: 10.0.201.54:53"
 }
 
+@test "The API counts only imported queries while the import is running" {
+  # A slot is reserved for each of the 60000 rows before the import starts.
+  # What the endpoints report has to lie between the sums over all status
+  # counts right before and right after them. Any later query only adds up
+  db=/etc/pihole/import-totals.db
+  run ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" ".backup ${db}"
+  assert_success
+  run ./pihole-FTL sqlite3 "${db}" "DELETE FROM query_storage; DELETE FROM aliasclient;
+    INSERT OR IGNORE INTO domain_by_id (domain) VALUES ('import-totals.ftl');
+    INSERT OR IGNORE INTO client_by_id (ip, name) VALUES ('10.0.203.1', '');
+    WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 60000)
+    INSERT INTO query_storage (timestamp, type, status, domain, client)
+      SELECT $(($(date +%s) - 60)), 1, 3, d.id, c.id FROM n, domain_by_id d, client_by_id c
+      WHERE d.domain = 'import-totals.ftl' AND c.ip = '10.0.203.1' AND c.name = '';"
+  assert_success
+  chown pihole:pihole "${db}"
+
+  logsize=$(stat -c%s /var/log/pihole/FTL.log)
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} /home/pihole/pihole-FTL"
+  assert_success
+  run python3 -c 'import json, time, urllib.request
+def get(path):
+    with urllib.request.urlopen("http://127.0.0.1/api/" + path, timeout=5) as reply:
+        return json.load(reply)
+
+def imported():
+    return sum(get("stats/summary")["queries"]["status"].values())
+
+totals = {
+    "stats/summary": lambda d: d["queries"]["total"],
+    "padd": lambda d: d["queries"]["total"],
+    "stats/top_domains": lambda d: d["total_queries"],
+    "stats/top_clients": lambda d: d["total_queries"],
+    "stats/upstreams": lambda d: d["total_queries"],
+    "queries?length=1": lambda d: d["recordsTotal"],
+}
+during, wrong, deadline = set(), set(), time.monotonic() + 30
+while time.monotonic() < deadline:
+    try:
+        before = imported()
+    except OSError:
+        time.sleep(0.01)
+        continue
+    for path, total in totals.items():
+        value, after = total(get(path)), imported()
+        if after < 300000:
+            during.add(path)
+        if not before <= value <= after:
+            wrong.add(path)
+        before = after
+    if before >= 300000:
+        break
+print("checked during the import:", len(during), "wrong:", sorted(wrong))'
+  result=${output}
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_before}"
+  assert_success
+  rm -f "${db}"*
+  assert_equal "${result}" "checked during the import: 6 wrong: []"
+}
+
 @test "A history import that cannot run leaves no reserved slots behind" {
   # The import reserves a slot for each query it counts on disk. A damaged
   # message table is found before the count, which is skipped then. A damaged

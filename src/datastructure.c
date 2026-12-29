@@ -1238,6 +1238,17 @@ const char * __attribute__ ((pure)) get_permitted_statuslist(void)
 	return permitted_list;
 }
 
+// During startup, counters->queries includes empty slots reserved for the
+// import. Only queries already in the statistics have a status.
+unsigned int __attribute__ ((pure)) get_query_count(void)
+{
+	unsigned int total = 0;
+	for(enum query_status status = 0; status < QUERY_STATUS_MAX; status++)
+		total += counters->status[status];
+
+	return total;
+}
+
 unsigned int __attribute__ ((pure)) get_blocked_count(void)
 {
 	int blocked = 0;

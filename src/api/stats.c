@@ -149,6 +149,7 @@ int api_stats_summary(struct ftl_conn *api)
 	// Lock shared memory
 	lock_shm();
 
+	const unsigned int total = get_query_count();
 	const int blocked = get_blocked_count();
 	const int forwarded = get_forwarded_count();
 	const int cached = get_cached_count();
@@ -159,12 +160,6 @@ int api_stats_summary(struct ftl_conn *api)
 
 	// Unlock shared memory
 	unlock_shm();
-
-	// During startup, counters->queries includes empty slots reserved for
-	// the import. Only queries already in the summary have a status.
-	unsigned int total = 0;
-	for(enum query_status status = 0; status < QUERY_STATUS_MAX; status++)
-		total += snapshot.status[status];
 
 	// Calculate percentage of blocked queries
 	float percent_blocked = 0.0f;
@@ -247,7 +242,7 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 	lock_shm();
 
 	const unsigned int domains = counters->domains;
-	const unsigned int total_queries = counters->queries;
+	const unsigned int total_queries = get_query_count();
 	const unsigned int blocked_count = get_blocked_count();
 
 	// Heap-based top-K selection: allocate only for the top entries
@@ -436,7 +431,7 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 	lock_shm();
 
 	const unsigned int clients = counters->clients;
-	const int total_queries = counters->queries;
+	const int total_queries = get_query_count();
 	const int blocked_count = get_blocked_count();
 
 	// Heap-based top-K selection: allocate only for the top entries
@@ -630,7 +625,7 @@ cJSON *get_top_upstreams(struct ftl_conn *api, const bool upstreams_only)
 {
 	const int upstreams = counters->upstreams;
 	const int forwarded_count = get_forwarded_count();
-	const int total_queries = counters->queries;
+	const int total_queries = get_query_count();
 	struct top_entries *top_upstreams = calloc(upstreams, sizeof(struct top_entries));
 	if(top_upstreams == NULL)
 	{
