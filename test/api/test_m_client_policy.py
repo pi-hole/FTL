@@ -14,6 +14,7 @@ Usage:
     pytest test/api/test_m_client_policy.py -v
 """
 
+import select
 import socket
 import struct
 import subprocess
@@ -204,6 +205,53 @@ def test_reply_across_reload(api_session, first_status):
             assert r.status_code == 200, r.text
             statuses = [q["status"] for q in r.json()["queries"]]
             assert statuses == ["DENYLIST", first_status]
+        finally:
+            api_session.delete(url, timeout=5)
+            _wait_for(api_session, "denied", before)
+
+
+def test_duplicate_across_reload(api_session):
+    """A client's retry after a reload keeps the custom reply of the CNAME."""
+    question = b"\x05retry\x07delayed\x03ftl\0" + struct.pack(">HH", 1, 1)
+    # Denied with a reply of 1.2.3.4 by a regex of the fixture
+    target = b"\x0dregex-REPLYv4\0"
+    answers = b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, 60, len(target)) + target
+    answers += target + struct.pack(">HHIHI", 1, 1, 60, 4, 0xc0000207)
+    url = f"{FTL_URL}/api/domains/deny/exact/reload.ftl"
+    before = _info_domains(api_session)["denied"]["enabled"]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        upstream.bind(("127.0.0.1", 5559))
+        upstream.settimeout(5)
+        client.settimeout(5)
+
+        def ask(qid):
+            client.sendto(struct.pack(">HHHHHH", qid, 0x0110, 1, 0, 0, 0) + question,
+                          ("127.0.0.1", 53))
+
+        def answer():
+            request, peer = upstream.recvfrom(4096)
+            upstream.sendto(request[:2] + struct.pack(">HHHHH", 0x8180, 1, 2, 0, 0) +
+                            question + answers, peer)
+
+        ask(1)
+        select.select([upstream], [], [], 5)
+        try:
+            r = api_session.put(url, json={"groups": [0], "enabled": True}, timeout=5)
+            assert r.status_code in (200, 201), r.text
+            _wait_for(api_session, "denied", before + 1)
+            ask(2)
+            time.sleep(0.2)
+            answer()
+            assert {client.recv(4096)[:2] for _ in range(2)} == {b"\0\x01", b"\0\x02"}
+
+            # Only asks upstream if the retry's verdict is not in the cache
+            ask(3)
+            if upstream in select.select([upstream, client], [], [], 5)[0]:
+                answer()
+            reply = client.recv(4096)
+            assert reply[:2] == b"\0\x03"
+            assert b"\x01\x02\x03\x04" in reply
         finally:
             api_session.delete(url, timeout=5)
             _wait_for(api_session, "denied", before)

@@ -2592,7 +2592,7 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 	// A reply to a query started before the last list reload must not change
 	// the DNS cache, check its CNAME target on a scratch entry instead
 	const bool cacheable = query->db >= counters->first_cacheable_query_id;
-	DNSCacheData scratch = { .query_type = query->type, .list_id = -1,
+	DNSCacheData scratch = { .query_type = query->type, .list_id = query->list_id,
 	                         .CNAME_domainID = (unsigned int)-1 };
 	if(!cacheable)
 		dns_cache = &scratch;
@@ -4751,7 +4751,16 @@ void FTL_multiple_replies(const int id, int *firstID)
 	if(source_query->status == QUERY_GRAVITY_CNAME ||
 	   source_query->status == QUERY_REGEX_CNAME ||
 	   source_query->status == QUERY_DENYLIST_CNAME)
+	{
 		duplicated_query->list_id = source_query->list_id;
+
+		// The list is unknown in the DNS cache if only the original query
+		// was checked, e.g., before a list reload. Check the next query
+		const int cacheID = findCacheID(duplicated_query->domainID, duplicated_query->clientID, duplicated_query->type, false);
+		DNSCacheData *dns_cache = cacheID < 0 ? NULL : getDNSCache(cacheID, true);
+		if(dns_cache != NULL && dns_cache->list_id == -1)
+			dns_cache->blocking_status = QUERY_UNKNOWN;
+	}
 
 	// Unlock shared memory
 	unlock_shm();
