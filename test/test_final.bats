@@ -2336,6 +2336,8 @@ sessions_stop_ftl() {
   kill "$(cat /run/pihole-FTL.pid)"
   run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize}"
   assert_success
+  # A failed statement only disables the bitmaps, the page looks the same
+  errors=$(tail -c "+$((logsize + 1))" /var/log/pihole/FTL.log | grep -a "ERROR: SQLite3" || true)
   assert_equal "${first}" '[2,"last.ftl"]'
   assert_equal "${second}" '[2,"first.ftl"]'
   assert_equal "${empty}" '[2,[]]'
@@ -2358,6 +2360,7 @@ sessions_stop_ftl() {
   assert_equal "${servers}" '[2,"192.0.2.54#53"]'
   assert_equal "${pair}" '[1,"old"]'
   assert_equal "${no_server}" '[0,[]]'
+  assert_equal "${errors}" ""
 }
 
 @test "Query log exclusions apply to the count and the page of wide ranges" {

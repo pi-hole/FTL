@@ -913,8 +913,9 @@ static void qlog_known(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 static bool prepare_qlog_ids(sqlite3 *db)
 {
 	// One snapshot for the bitmaps, the count and the page. The transaction
-	// of this read-only connection ends when it is closed
-	if(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
+	// of this read-only connection ends when it is closed. Resolving the
+	// name filters may have started it already
+	if(sqlite3_get_autocommit(db) && sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
 		return false;
 
 	struct qlog_ids *ids = sqlite3_malloc(sizeof(*ids));
