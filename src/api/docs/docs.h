@@ -20,11 +20,11 @@
 #include <hex/index_css.h>
 #include <hex/pi-hole_js.h>
 #include <hex/external/rapidoc-min_js.h>
-#include <hex/external/rapidoc-min_js_map.h>
 #include <hex/images/logo_svg.h>
 #include <hex/images/favicon_ico.h>
 #include <hex/specs/auth_yaml.h>
 #include <hex/specs/clients_yaml.h>
+#include <hex/specs/cluster_yaml.h>
 #include <hex/specs/common_yaml.h>
 #include <hex/specs/dhcp_yaml.h>
 #include <hex/specs/dns_yaml.h>
@@ -56,11 +56,11 @@ struct {
     {"index.css", "text/css", (const char*)index_css, index_css_len},
     {"pi-hole.js", "application/javascript", (const char*)pi_hole_js, pi_hole_js_len},
     {"external/rapidoc-min.js", "application/javascript", (const char*)external_rapidoc_min_js, external_rapidoc_min_js_len},
-    {"external/rapidoc-min.js.map", "text/plain", (const char*)external_rapidoc_min_js_map, external_rapidoc_min_js_map_len},
     {"images/logo.svg", "image/svg+xml", (const char*)images_logo_svg, images_logo_svg_len},
     {"images/favicon.ico", "image/ico", (const char*)images_favicon_ico, images_favicon_ico_len},
     {"specs/auth.yaml", "text/plain", (const char*)specs_auth_yaml, specs_auth_yaml_len},
     {"specs/clients.yaml", "text/plain", (const char*)specs_clients_yaml, specs_clients_yaml_len},
+    {"specs/cluster.yaml", "text/plain", (const char*)specs_cluster_yaml, specs_cluster_yaml_len},
     {"specs/config.yaml", "text/plain", (const char*)specs_config_yaml, specs_config_yaml_len},
     {"specs/common.yaml", "text/plain", (const char*)specs_common_yaml, specs_common_yaml_len},
     {"specs/dhcp.yaml", "text/plain", (const char*)specs_dhcp_yaml, specs_dhcp_yaml_len},

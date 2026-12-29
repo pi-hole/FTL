@@ -181,7 +181,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			char *pwhash = strlen(value) > 0 ? create_password(value) : strdup("");
 
 			// Verify that the password hash is either valid or empty
-			const enum password_result status = verify_password(value, pwhash, false);
+			const enum password_result status = verify_password(value, pwhash, false, NULL);
 			if(status != PASSWORD_CORRECT && status != NO_PASSWORD_SET)
 			{
 				log_err("Failed to create password hash (verification failed), password remains unchanged");
@@ -305,6 +305,21 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			const int temp_unit = get_temp_unit_val(value);
 			if(temp_unit != -1)
 				conf_item->v.temp_unit = temp_unit;
+			else
+			{
+				char *allowed = NULL;
+				CONFIG_ITEM_ARRAY(conf_item->a, allowed);
+				log_err("Config setting %s is invalid, allowed options are: %s", conf_item->k, allowed);
+				free(allowed);
+				return false;
+			}
+			break;
+		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			const int tls_version = get_tls_version_val(value);
+			if(tls_version != -1)
+				conf_item->v.tls_version = tls_version;
 			else
 			{
 				char *allowed = NULL;
@@ -513,11 +528,16 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	{
 		// Config item changed
 
-		// Validate new value(if validation function is defined)
-		if(new_item->c != NULL)
+		// Validate new value (if validation function is defined)
 		{
 			char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-			if(!new_item->c(&new_item->v, new_item->k, errbuf))
+			if(config_array_too_large(new_item, errbuf))
+			{
+				free_config(&newconf, false);
+				log_err("Invalid value: %s", errbuf);
+				return 3;
+			}
+			if(new_item->c != NULL && !new_item->c(&new_item->v, new_item->k, errbuf))
 			{
 				free_config(&newconf, false);
 				log_err("Invalid value: %s", errbuf);
@@ -565,6 +585,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 
 		// Install new configuration
 		replace_config(&newconf);
+		config_stamp_local_change();
 
 		// Print value
 		writeTOMLvalue(stdout, -1, new_item->t, &new_item->v);

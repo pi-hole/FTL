@@ -24,6 +24,8 @@ void handle_signals(void);
 void start_crash_watchdog(void);
 void crash_watchdog_progress(void);
 void handle_realtime_signals(void);
+extern int shutdown_event_fd;
+void wait_for_shutdown(const int milliseconds);
 void log_sigterm_info(void);
 pid_t main_pid(void);
 void check_if_want_terminate(void);
@@ -45,7 +47,6 @@ extern volatile sig_atomic_t killed;
 extern volatile sig_atomic_t want_to_reimport_aliasclients;
 extern volatile sig_atomic_t want_to_reload_lists;
 
-extern volatile sig_atomic_t thread_cancellable[THREADS_MAX];
 extern const char * const thread_names[THREADS_MAX];
 
 #define BREAK_IF_KILLED() { if(killed) break; }

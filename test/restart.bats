@@ -22,7 +22,9 @@ toml_active() {
 restart_ftl() {
   local before
   before=$(stat -c%s "$FTL_LOG")
-  curl -s -o /dev/null --max-time 10 -X POST "${FTL_URL}/api/action/restartdns" || true
+  # A prompt restart must still finish the request that triggered it
+  curl -fsS --max-time 10 -X POST "${FTL_URL}/api/action/restartdns" |
+    jq -e '.status == "success"' >/dev/null || return 1
   ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
 }
 
@@ -141,6 +143,10 @@ wait_for_blocking() {
   assert_success
   run ./pihole-FTL wait-for "dotdoh: DoT server listening" "$FTL_LOG" 30 "$logsize"
   assert_success
+
+  # Every restart must let the listeners leave their waits and join cleanly.
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -cE 'Thread dotdoh-do[tq] .* (is still busy, cancelling it|did not terminate)' || true"
+  assert_output "0"
 
   run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -cE 'dotdoh: could not load|Terminator: loading' || true"
   assert_output "0"

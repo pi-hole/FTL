@@ -14,6 +14,8 @@
 // uintmax_t
 #include <inttypes.h>
 #include "daemon.h"
+// api_requests_active()
+#include "api/api.h"
 #include "log.h"
 #include "config/setupVars.h"
 #include "args.h"
@@ -216,9 +218,17 @@ int main (int argc, char *argv[])
 	const int code = decide_exit_code();
 
 	log_info("Shutting down (exit code %d, jmpret %d)", code, jmpret);
-	// Extra grace time is needed as dnsmasq script-helpers and the API may not
-	// be terminating immediately
-	sleepms(250);
+	// Clean stops and internal restarts wait for open API requests and dnsmasq
+	// children, up to the same limit. Failures keep the full grace
+	if((code != EXIT_SUCCESS && code != RESTART_FTL_CODE) || jmpret != 0 || !forked)
+		sleepms(250);
+	else
+		for(unsigned int waited = 0; waited < 250; waited += 5)
+		{
+			if(!FTL_has_dnsmasq_children() && !api_requests_active())
+				break;
+			sleepms(5);
+		}
 
 	// Save new queries to database. There is nothing to export before the
 	// initial import is done, terminate_threads() aborts it

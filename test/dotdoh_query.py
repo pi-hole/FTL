@@ -23,6 +23,7 @@
 #                                                 answering any A query after <ms>,
 #                                                 for <secs>; creates <ready> once
 #                                                 bound, logs each name to <log>
+#   doh2order <host> <port> <src> <ca> <ip>       check two concurrent DoH streams
 #   doh3fair <host> <port> <suffix> <sources> <count> <domain>
 #                                                 <count> DoH3 POSTs for names under
 #                                                 <suffix> from each of <sources>
@@ -394,6 +395,45 @@ def dot_peercert(host, port, source, expected_pem):
         want = ssl.PEM_cert_to_DER_cert(f.read())
     if presented != want:
         sys.exit("DoT: presented certificate does not match %s" % expected_pem)
+
+
+def doh2_order(host, port, source, cafile, expected_ip):
+    """The first lookup loses a packet. The second must finish before its retry."""
+    import dotdoh_shim as h2
+
+    def request(sid, name):
+        query = struct.pack("!H", sid) + build_query(name)[2:]
+        headers = [(":method", "POST"), (":scheme", "https"), (":authority", "pi.hole"),
+                   (":path", "/dns-query"), ("content-type", "application/dns-message"),
+                   ("content-length", str(len(query)))]
+        block = b"".join(h2.h2_literal_header(k, v) for k, v in headers)
+        return (h2.h2_frame(h2.H2_HEADERS, h2.H2_END_HEADERS, sid, block) +
+                h2.h2_frame(h2.H2_DATA, h2.H2_END_STREAM, sid, query))
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cafile)
+    ctx.set_alpn_protocols(["h2"])
+    raw = socket.create_connection((host, port), timeout=5, source_address=(source, 0))
+    with ctx.wrap_socket(raw, server_hostname="pi.hole") as conn:
+        if conn.selected_alpn_protocol() != "h2":
+            sys.exit("HTTP/2 not negotiated")
+        conn.sendall(h2.H2_PREFACE + h2.h2_frame(h2.H2_SETTINGS, 0, 0) +
+                     request(1, "drop-h2.slow.ftl") + request(3, "fast-h2.slow.ftl"))
+        answers = {1: bytearray(), 3: bytearray()}
+        order = []
+        while answers:
+            hdr = recvall(conn, 9)
+            size = int.from_bytes(hdr[:3], "big")
+            typ, flags, sid = struct.unpack("!BBI", hdr[3:])
+            data = recvall(conn, size)
+            if typ == h2.H2_SETTINGS and not flags & h2.H2_ACK:
+                conn.sendall(h2.h2_frame(h2.H2_SETTINGS, h2.H2_ACK, 0))
+            if typ == h2.H2_DATA:
+                answers[sid].extend(data)
+            if typ in (h2.H2_HEADERS, h2.H2_DATA) and flags & h2.H2_END_STREAM:
+                validate(answers.pop(sid), expected_ip, sid)
+                order.append(sid)
+        print(*order)
 
 
 def doh3(host, port, qname, expected_ip):
@@ -1323,7 +1363,7 @@ def proxy_request(host, port, client_ip, source, req, pad=0, drip=0.0, ssl=True)
 def main():
     if len(sys.argv) < 2:
         sys.exit("usage: dotdoh_query.py <emit|emitpad|emitqr|emiturl|slowserver|check|tcpkeep|tcpcross|dot|dotqr|dotmulti|dotgarbage|"
-                 "forge|dotcert|doh3|doq|doqnodata|doqmulti|doqgarbage|doqerror|doqalpn|"
+                 "forge|dotcert|doh2order|doh3|doq|doqnodata|doqmulti|doqgarbage|doqerror|doqalpn|"
                  "dohproxy|dohproxyget|dohproxyplain|dohproxypad|dohproxydrip|dohproxyerror|dohproxymethod|proxyget> ...")
     cmd = sys.argv[1]
 
@@ -1464,6 +1504,9 @@ def main():
         _, _, host, port, method, domain, client_ip, source = sys.argv[:9]
         status, headers, body = doh_proxy(host, int(port), domain, client_ip, source, method)
         print("HTTP %s allow=%s body=%d" % (status, headers.get("allow", ""), len(body)))
+    elif cmd == "doh2order":
+        _, _, host, port, source, cafile, ip = sys.argv
+        doh2_order(host, int(port), source, cafile, ip)
     elif cmd == "doh3":
         _, _, host, port, domain, expected_ip = sys.argv[:6]
         doh3(host, int(port), domain, expected_ip)
