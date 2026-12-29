@@ -92,7 +92,7 @@ components:
                       properties:
                         restart:
                           type: boolean
-                          description: Whether this request asks FTL to restart after sending the response. The restart may be delayed by misc.restart_delay.
+                          description: Whether FTL restarts after sending the response, for this change or one still waiting for its restart. The restart may be delayed by misc.restart_delay.
                 examples:
                   config:
                     $ref: 'config.yaml#/components/examples/config'

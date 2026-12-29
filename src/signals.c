@@ -1818,6 +1818,16 @@ void check_pending_restart(void)
 		restart_ftl(reason);
 }
 
+// Whether FTL is about to restart, no matter which change asked for it
+bool restart_pending(void)
+{
+	pthread_mutex_lock(&restart_lock);
+	const bool delayed = restart_first_request > 0;
+	pthread_mutex_unlock(&restart_lock);
+
+	return delayed || exit_code == RESTART_FTL_CODE;
+}
+
 // Whether a stop had arrived when decide_exit_code() ran
 static bool stop_seen = false;
 
