@@ -2515,12 +2515,20 @@ finally:
   assert_success
   # The other writer can coexist with readers. Wait for the API request to
   # enter its busy handler, then require a DNS reply before releasing it.
-  run python3 -c 'import concurrent.futures, sqlite3, subprocess, sys, time, urllib.request
+  run python3 -c 'import concurrent.futures, json, sqlite3, subprocess, sys, time, urllib.request
 def edit(method):
     url = "http://127.0.0.1/api/domains/deny/exact/writer-wait.ftl"
     body = b"{\"enabled\":true}" if method == "PUT" else None
     with urllib.request.urlopen(urllib.request.Request(url, body, method=method), timeout=5) as r:
         return r.status
+
+def batch(items):
+    body = json.dumps({"domain": items}).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1/api/domains/deny/exact", body), timeout=9) as r:
+            return r.status, None
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)["error"]
 
 def check_dns():
     answer = subprocess.check_output(["dig", "+short", "+tries=1", "+time=1",
@@ -2542,7 +2550,22 @@ with sqlite3.connect(sys.argv[1]) as db, open(sys.argv[2]) as log, concurrent.fu
             assert not job.done(), (method, job.result())
         finally:
             db.rollback()
-        assert job.result() == code' "$db" "$log"
+        assert job.result() == code
+    # Hold the database until the request gives up. The whole batch waits once
+    # and nothing of it is written
+    items = [f"writer-timeout{i}.ftl" for i in range(3)]
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        job = pool.submit(batch, items)
+        while not job.done():
+            check_dns()
+        code, error = job.result()
+    finally:
+        db.rollback()
+    assert (code, error["key"], error["hint"]) == (400, "database_error", "database is locked"), (code, error)
+    rows = db.execute("SELECT COUNT(*) FROM domainlist WHERE domain LIKE \"writer-timeout%\"").fetchone()
+    assert rows == (0,), rows
+    assert batch(items)[0] == 201' "$db" "$log"
   result=$status
   printf "%s\n" "$output"
   kill "$(cat /run/pihole-FTL.pid)"
