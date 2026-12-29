@@ -1151,6 +1151,13 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	resolved = resolveHostname(udp_sock, false, newname, ipaddr, false, &truncated);
 	close(udp_sock);
 
+	// An aborted lookup says nothing about the name
+	if(!resolved && killed)
+	{
+		*newnamepos = oldnamepos;
+		return RESOLVE_NO_NAME;
+	}
+
 	if(!resolved && truncated)
 	{
 		// Retry with TCP if UDP failed due to truncation (RFC 7766)
