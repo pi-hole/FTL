@@ -376,6 +376,18 @@ class TestDomainSearch:
         assert search["results"]["total"] > 0, \
             f"Expected partial matches for 'gravity':\n{json.dumps(data, indent=2)}"
 
+    @pytest.mark.parametrize("limit", [0, 1])
+    def test_partial_matching_limit(self, api_session, limit):
+        """The per-type limit trims the rows but preserves all match counts."""
+        url = f"{FTL_URL}/api/search/gravity"
+        full = _j(api_session.get(url, params={"partial": "true"}, timeout=5))["search"]
+        data = _j(api_session.get(url, params={"partial": "true", "N": limit}, timeout=5))["search"]
+        assert data["results"] == full["results"]
+        for kind in ("block", "allow"):
+            rows = [g for g in full["gravity"] if g["type"] == kind]
+            assert len(rows) > limit
+            assert [g for g in data["gravity"] if g["type"] == kind] == rows[:limit]
+
     def test_partial_matching_abp_subdomain(self, api_session):
         """Partial matching must resolve ABP-style entries like exact matching.
 

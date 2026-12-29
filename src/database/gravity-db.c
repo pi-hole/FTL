@@ -2892,12 +2892,14 @@ bool gravityDB_readTableGetRow(const enum gravity_list_type listtype, tablerow *
 	// Perform step
 	const int rc = sqlite3_step(read_stmt);
 
-	// Ensure no old data stayed in here
-	memset(row, 0, sizeof(*row));
-
 	// Valid row
 	if(rc == SQLITE_ROW)
 	{
+		// Callers that only count rows pass NULL and skip decoding them
+		if(row == NULL)
+			return true;
+
+		memset(row, 0, sizeof(*row));
 		const int cols = sqlite3_column_count(read_stmt);
 		for(int c = 0; c < cols; c++)
 		{
