@@ -844,6 +844,24 @@ first_start_stop() {
   cp -p "${first_start}/suite/custom.list" /etc/pihole/hosts/custom.list || true
 }
 
+@test "A record added for a new IPv6 client names it before its postponed lookup" {
+  first_start_ftl "FTLCONF_debug_resolver=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_resolver_networkNames=false"
+  for ip in fd00::77 fd00::78; do
+    dig A new-client.ftl +subnet=${ip}/128 -p 5397 @127.0.0.1 +tries=1 +time=2 > /dev/null || true
+    ./pihole-FTL wait-for "Postponing resolution of new client ${ip}" "${first_start}/FTL.log" 30 0 > /dev/null || true
+  done
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X PATCH http://127.0.0.1:8097/api/config -d '{"config": {"dns": {"hosts": ["fd00::77 new-client-name.ftl"]}}}')"
+  for i in $(seq 1 20); do
+    clients="$(curl -s 'http://127.0.0.1:8097/api/stats/top_clients?count=100' | jq -c '[.clients[] | select(.ip | startswith("fd00")) | [.ip, .name]] | sort')"
+    [[ "${clients}" == *new-client-name* ]] && break
+    sleep 0.5
+  done
+  first_start_stop
+
+  assert_equal "${code}" 200
+  assert_equal "${clients}" '[["fd00::77","new-client-name.ftl"],["fd00::78",""]]'
+}
+
 @test "FTLCONF_ variables apply when FTL starts without pihole.toml" {
   first_start_ftl "FTLCONF_misc_privacylevel=2 FTLCONF_dns_upstreams='127.0.0.1#5555;127.0.0.2' FTLCONF_debug_config=true FTLCONF_debug_database=true"
   dns="$(dig +tries=1 +time=2 -p 5397 CHAOS TXT version.FTL @127.0.0.1 | grep -oE 'status: [A-Z]+' || true)"

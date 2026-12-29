@@ -1286,7 +1286,7 @@ static void resolveClients(const enum events event, double *retry)
 		{
 			const bool changed = client->flags.local_name_changed;
 			client->flags.local_name_changed = false;
-			if(!changed || client->flags.new)
+			if(!changed)
 			{
 				unlock_shm();
 				skipped++;
@@ -1433,8 +1433,10 @@ static void resolveClients(const enum events event, double *retry)
 		if(res != RESOLVE_OK)
 		{
 			// We could not resolve the hostname, so we keep the old one
-			// and mark the entry as not new - it will be retried later
-			client->flags.new = false;
+			// and mark the entry as not new - it will be retried later.
+			// A local edit leaves the first lookup of a new client pending
+			if(!local_edit)
+				client->flags.new = false;
 
 			log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" could not be resolved, retrying later",
 			          getstr(ippos), getstr(oldnamepos));
