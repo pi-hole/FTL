@@ -27,6 +27,8 @@
 #include "log.h"
 // webserver_acl_allows()
 #include "webserver/webserver.h"
+// tls_apply_server_policy()
+#include "webserver/x509.h"
 
 // The terminator is entirely OpenSSL-based; without TLS it does not exist. Guard
 // the whole body (like tls_client.c) so a no-TLS build still compiles. webserver.c
@@ -344,7 +346,11 @@ static SSL_CTX *create_server_ctx(const char *cert_path)
 		log_ssl_errors("SSL_CTX_new() failed");
 		return NULL;
 	}
-	SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+	if(!tls_apply_server_policy(c, false, "Terminator"))
+	{
+		SSL_CTX_free(c);
+		return NULL;
+	}
 	// The PEM carries both the certificate (chain) and the private key.
 	if(SSL_CTX_use_certificate_chain_file(c, cert_path) != 1 ||
 	   SSL_CTX_use_PrivateKey_file(c, cert_path, SSL_FILETYPE_PEM) != 1 ||
@@ -2658,9 +2664,14 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 		h2_stream_free(s);
 	}
 	dotdoh_udp_release();
-	free(conn.wbuf);
-	free(conn.pfds);
-	free(conn.pmap);
+	// Not all of them exist when the client left before the first poll, and
+	// FTL's free() warns on NULL
+	if(conn.wbuf != NULL)
+		free(conn.wbuf);
+	if(conn.pfds != NULL)
+		free(conn.pfds);
+	if(conn.pmap != NULL)
+		free(conn.pmap);
 }
 #endif /* HAVE_HTTP2 */
 
@@ -4422,6 +4433,11 @@ static SSL_CTX *create_quic_server_ctx(const char *cert_path)
 	if(c == NULL)
 	{
 		log_ssl_errors("QUIC SSL_CTX_new() failed");
+		return NULL;
+	}
+	if(!tls_apply_server_policy(c, true, "Terminator (HTTP/3)"))
+	{
+		SSL_CTX_free(c);
 		return NULL;
 	}
 	if(SSL_CTX_use_certificate_chain_file(c, cert_path) != 1 ||

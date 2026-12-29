@@ -35,6 +35,8 @@
 #include "edns_pad.h"
 // global config (webserver.tls.cert, dns.port)
 #include "config/config.h"
+// tls_apply_server_policy()
+#include "webserver/x509.h"
 // killed, thread_names
 #include "signals.h"
 
@@ -336,6 +338,9 @@ static SSL_CTX *doq_build_ctx(const char *cert)
 		log_err("dotdoh: could not create DoQ SSL_CTX: %s", ossl_err());
 		return NULL;
 	}
+	// Key exchange groups, shared with the other servers using this certificate
+	if(!tls_apply_server_policy(ctx, true, "dotdoh: DoQ"))
+		goto fail;
 	if(SSL_CTX_use_certificate_chain_file(ctx, cert) != 1)
 	{
 		log_err("dotdoh: could not load DoQ certificate from %s: %s", cert, ossl_err());
