@@ -381,6 +381,60 @@ static int _add_message(const enum message_type type,
 #define add_message(type, message, ...) _add_message(type, message, PP_NARG(__VA_ARGS__), __VA_ARGS__)
 #define add_message_no_args(type, message) _add_message(type, message, 0)
 
+// SQL of the messages this thread adds while it holds the SHM lock
+static _Thread_local sqlite3_str *held_messages = NULL;
+
+static void hold_message(const enum message_type type, const char *message, const size_t count, va_list ap)
+{
+	const char *typestr = get_message_type_str(type);
+	if(sqlite3_str_length(held_messages) == 0)
+		sqlite3_str_appendall(held_messages, "BEGIN IMMEDIATE;");
+	sqlite3_str_appendf(held_messages, "DELETE FROM message WHERE type = %Q AND message = %Q;"
+	                                   "INSERT INTO message (timestamp,type,message,blob1,blob2,blob3,blob4,blob5) "
+	                                   "VALUES ((cast(strftime('%%s', 'now') as int)),%Q,%Q",
+	                    typestr, message, typestr, message);
+	for(size_t j = 0; j < 5; j++)
+	{
+		const unsigned char datatype = j < count ? message_blob_types[type][j] : SQLITE_NULL;
+		if(datatype == SQLITE_INTEGER)
+			sqlite3_str_appendf(held_messages, ",%d", va_arg(ap, int));
+		else if(datatype == SQLITE_FLOAT)
+			sqlite3_str_appendf(held_messages, ",%!.17g", va_arg(ap, double));
+		else if(datatype == SQLITE_TEXT)
+			sqlite3_str_appendf(held_messages, ",%Q", va_arg(ap, char*));
+		else
+			sqlite3_str_appendall(held_messages, ",NULL");
+	}
+	sqlite3_str_appendall(held_messages, ");");
+}
+
+// Hold back the messages this thread adds until write_held_messages(). Writing
+// them may have to wait for another writer on pihole-FTL.db
+void hold_messages(void)
+{
+	held_messages = sqlite3_str_new(NULL);
+}
+
+void write_held_messages(void)
+{
+	if(sqlite3_str_length(held_messages) > 0)
+		sqlite3_str_appendall(held_messages, "COMMIT;");
+	int rc = sqlite3_str_errcode(held_messages);
+	char *sql = sqlite3_str_finish(held_messages);
+	held_messages = NULL;
+
+	sqlite3 *db = NULL;
+	if(sql != NULL && !FTLDBerror() && (db = dbopen(false, false)) != NULL)
+	{
+		rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+		checkFTLDBrc(rc);
+		dbclose(&db);
+	}
+	if(rc != SQLITE_OK)
+		log_err("Encountered error while trying to store messages in long-term database: %s", sqlite3_errstr(rc));
+	sqlite3_free(sql);
+}
+
 static int _add_message(const enum message_type type,
                         const char *message, const size_t count,...)
 {
@@ -421,6 +475,15 @@ static int _add_message(const enum message_type type,
 	{
 		log_err("add_message(type=%u, message=%s) - Invalid number of arguments: Too many (%zu) arguments passed for this message type",
 		        type, message, count);
+		return -1;
+	}
+
+	if(held_messages != NULL)
+	{
+		va_list args;
+		va_start(args, count);
+		hold_message(type, message, count, args);
+		va_end(args);
 		return -1;
 	}
 
