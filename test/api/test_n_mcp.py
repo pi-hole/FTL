@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import socket
 import time
 
 import pytest
@@ -98,6 +99,16 @@ def value(response):
 
 def catalog(headers):
     return {t["name"]: t for t in rpc(headers, "tools/list")["result"]["tools"]}
+
+
+def test_disabled_options():
+    # HTTP clients normally discard any extra response after the first one.
+    with socket.create_connection(("127.0.0.1", 80), timeout=5) as conn:
+        conn.sendall(b"OPTIONS /api/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        with conn.makefile("rb") as stream:
+            reply = stream.read()
+    assert reply.startswith(b"HTTP/1.1 404")
+    assert reply.count(b"HTTP/1.1 ") == 1
 
 
 def test_token_lifecycle(auth, admin, app):

@@ -338,7 +338,7 @@ static int handle_request(struct mg_connection *conn)
 	// but instead return the allowed methods for the requested endpoint
 	// in the Allow header.
 	// See https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods/OPTIONS
-	if(api.method == HTTP_OPTIONS)
+	if(api.method == HTTP_OPTIONS && ret == 0)
 	{
 		char allow[128];
 		format_allowed_methods(allow, sizeof(allow), allowed_methods);
