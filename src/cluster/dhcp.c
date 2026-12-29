@@ -122,6 +122,11 @@ bool cluster_dhcp_release(void)
 	return was_held;
 }
 
+void cluster_dhcp_hold_back(void)
+{
+	held_back = true;
+}
+
 // A persisted dhcp.active says this node served when it stopped, not that it
 // still should: another node may have taken over meanwhile. Off until the first
 // round has asked. An internal restart keeps it, nobody takes over in the

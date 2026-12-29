@@ -3278,8 +3278,9 @@ void remember_config(struct config *conf)
 // Outside read-only mode the caller holds the install lock, so no other writer
 // can get in between. An item changed on both sides keeps the value the CLI
 // set: the file's in the daemon, our own in the CLI. Returns true if FTL needs
-// to restart
-bool merge_config_file(void)
+// to restart. A candidate about to replace the running config takes in the same
+// changes
+bool merge_config_file(struct config *candidate)
 {
 	// Without a snapshot (pihole-FTL migrate v6) the config written is the
 	// one meant to replace the file
@@ -3345,6 +3346,27 @@ bool merge_config_file(void)
 				rewrite_hosts = true;
 		}
 		free_config(&ours, false);
+
+		if(candidate != NULL)
+		{
+			struct config taken;
+			duplicate_config(&taken, &fileconf);
+			for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+			{
+				struct conf_item *file_item = get_conf_item(&taken, i);
+				struct conf_item *base_item = get_conf_item(base, i);
+				if(file_item->f & FLAG_PSEUDO_ITEM ||
+				   compare_config_item(file_item->t, &file_item->v, &base_item->v))
+					continue;
+
+				// The candidate's value is freed with taken below
+				struct conf_item *new_item = get_conf_item(candidate, i);
+				const struct conf_item tmp = *new_item;
+				*new_item = *file_item;
+				*file_item = tmp;
+			}
+			free_config(&taken, false);
+		}
 
 		if(merged.misc.privacylevel.v.privacy_level < config.misc.privacylevel.v.privacy_level)
 		{
@@ -3572,8 +3594,8 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 
 		// Whoever names dhcp.active decides it, also where the cluster held
 		// it back, and pihole.toml is written with what they named
-		if(item == &config.dhcp.active && cluster_dhcp_release())
-			result->changed = true;
+		if(item == &config.dhcp.active && cluster_dhcp_held_back())
+			result->changed = result->dhcp_decided = true;
 
 		// An item that can only be set in pihole.toml, and one that is
 		// never handed out, are not taken from a document
@@ -3785,21 +3807,31 @@ bool config_install(struct config *newconf, const struct config_apply *result,
 		return false;
 	}
 
-	replace_config(newconf);
+	// Written before it takes effect, so a failed write leaves this node on
+	// the configuration the file still holds
+	const bool released = result->dhcp_decided && cluster_dhcp_release();
+	if(!save_config(newconf))
+	{
+		if(released)
+			cluster_dhcp_hold_back();
+
+		// Testing the new configuration also installed its dnsmasq.conf
+		if(result->dnsmasq_changed && !write_dnsmasq_config(&config, DNSMASQ_INSTALL, errbuf))
+			log_err("Could not restore dnsmasq.conf: %s", errbuf);
+		snprintf(errbuf, ERRBUF_SIZE, "%s could not be written, see FTL.log for details", GLOBALTOMLPATH);
+		if(written != NULL)
+			*written = false;
+		return false;
+	}
 	set_debug_flags(&config);
 
 	// Stamped only once the file holds it. A stamp on disk for values that
 	// are not has the next start read the old file as a change made while
 	// down and hand it to every peer
-	if(config_write())
-	{
-		if(from_cluster && changed != NULL)
-			config_stamp_cluster_change(changed);
-		else if(!from_cluster)
-			config_stamp_local_change();
-	}
-	else if(written != NULL)
-		*written = false;
+	if(from_cluster && changed != NULL)
+		config_stamp_cluster_change(changed);
+	else if(!from_cluster)
+		config_stamp_local_change();
 
 	if(result->rewrite_hosts)
 		write_custom_list();

@@ -341,6 +341,25 @@ def test_configuration(auth, admin):
     assert call(auth, "set_config", settings={"dns.upstreams": [1]})["error"]["code"] == -32602
     assert call(auth, "set_config", settings={"dns.dnssec": "yes"})["result"]["isError"]
 
+    # Prevent creation of the temporary TOML file, even when running as root.
+    toml = Path("/etc/pihole/pihole.toml")
+    before = toml.read_bytes()
+    tmp = toml.with_suffix(".toml.tmp")
+    tmp.mkdir()
+    try:
+        changes = {"dns.upstreams": ["127.0.0.1#5544"]}
+        failure = call(auth, "set_config", settings=changes)["result"]
+        assert failure["isError"] and "write_error" in failure["content"][0]["text"]
+        array = BASE + "/api/config/webserver/api/excludeDomains"
+        assert requests.put(array + "/mcp-save.example", headers=admin, timeout=5).status_code == 500
+        assert "mcp-save.example" not in requests.get(array, headers=admin, timeout=5).text
+        assert requests.delete(TOKEN, headers=admin, timeout=5).status_code == 500
+        assert value(call(auth, "get_config"))["config"] == current
+        assert toml.read_bytes() == before
+        assert "127.0.0.1#5544" not in Path("/etc/pihole/dnsmasq.conf").read_text()
+    finally:
+        tmp.rmdir()
+
     # Exercise arrays without restarting the shared test instance.
     updates = {k: current[k] for k in ("dns.upstreams", "dns.hosts", "dns.cache.size", "dhcp.hosts")}
     updates["dns.blockTTL"] = current["dns.blockTTL"] + 1

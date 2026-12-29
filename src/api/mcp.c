@@ -85,25 +85,20 @@ int api_mcp_token(struct ftl_conn *api)
 	{
 		free_config(&candidate, false);
 		unlock_config();
-		free(token);
+		if(token != NULL)
+			free(token);
 		return send_http_internal_error(api);
 	}
-	replace_config(&candidate);
-	const bool saved = writeFTLtoml(true, NULL) && strcmp(config.webserver.api.mcp.tokenHash.v.s, hash) == 0;
+	// A hash written to pihole.toml meanwhile wins over this one
+	const bool saved = save_config(&candidate) && strcmp(config.webserver.api.mcp.tokenHash.v.s, hash) == 0;
 	if(saved)
 		config_stamp_local_change();
-	else if(create && strcmp(config.webserver.api.mcp.tokenHash.v.s, hash) == 0)
-	{
-		// Do not leave an undisclosed credential active after a failed write.
-		duplicate_config(&candidate, &config);
-		candidate.webserver.api.mcp.tokenHash.v.s[0] = '\0';
-		replace_config(&candidate);
-	}
 	unlock_config();
 
 	if(!saved)
 	{
-		free(token);
+		if(token != NULL)
+			free(token);
 		return send_json_error(api, 500, "write_error", "Failed to save the MCP token configuration", NULL);
 	}
 	if(!create)

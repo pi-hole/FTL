@@ -20,7 +20,7 @@
 #include "datastructure.h"
 // INT_MIN, INT_MAX, ...
 #include <limits.h>
-// writeFTLtoml()
+// save_config()
 #include "config/toml_writer.h"
 // write_dnsmasq_config()
 #include "config/dnsmasq_config.h"
@@ -644,6 +644,14 @@ static bool push_stamps(const cJSON *stamps, double changed[CONFIG_ELEMENTS])
 	return true;
 }
 
+// Answer a change config_install() did not take, the config is as before
+static int send_install_error(struct ftl_conn *api, const bool written, const char *errbuf)
+{
+	if(!written)
+		return send_json_error(api, 500, "write_error", "Failed to save configuration", errbuf);
+	return send_json_error(api, 400, "bad_request", "Invalid configuration", errbuf);
+}
+
 // Sets *send_config when the caller is to answer with the full config, which it
 // does after releasing the config lock, and *refused for a peer's older push
 static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refused)
@@ -774,10 +782,7 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 			push.num_refused = 1;
 			report_refused(api, &push);
 		}
-		return send_json_error(api, 400,
-		                       "bad_request",
-		                       "Invalid configuration",
-		                       errbuf);
+		return send_install_error(api, written, errbuf);
 	}
 
 	if(applied.changed)
@@ -793,7 +798,9 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 			api->ftl.restart_reason = "dnsmasq config changed";
 			api->ftl.restart = restart;
 		}
-		else if(applied.privacy_decreased)
+
+		// Needed even with ?restart=false, the hidden queries are read back in
+		if(!from_cluster && applied.privacy_decreased)
 		{
 			api->ftl.restart_reason = "Privacy level decreased";
 			api->ftl.restart = true;
@@ -814,14 +821,6 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 		}
 		*refused = dated && !taken;
 		report_refused(api, &push);
-
-		// Not in pihole.toml, so not this node's after a restart. Answered
-		// as a failure, which the peer tries again later
-		if(!written)
-			return send_json_error(api, 500,
-			                       "internal_error",
-			                       "The configuration could not be written",
-			                       NULL);
 	}
 
 	// The full config is returned by the caller
@@ -1124,60 +1123,25 @@ static int api_config_put_delete(struct ftl_conn *api)
 		                       hint);
 	}
 
-	// Reject a configuration whose paths conflict with each other. This runs
-	// before the dnsmasq config is generated, as that installs the generated
-	// file as a side effect of testing it.
-	{
-		char pathbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-		if(!validate_config_paths(&newconf, pathbuf, NULL))
-		{
-			free_config(&newconf, false);
-			cluster_sync_unlock();
-			return send_json_error(api, 400,
-			                       "bad_request",
-			                       "Invalid configuration",
-			                       pathbuf);
-		}
-	}
+	// Test, save and install the new configuration
+	const struct config_apply applied = {
+		.changed = true,
+		.dnsmasq_changed = dnsmasq_changed,
+		.rewrite_hosts = rewrite_hosts,
+	};
+	char errbuf[ERRBUF_SIZE] = { 0 };
+	bool written = true;
+	const bool installed = config_install(&newconf, &applied, false, NULL, errbuf, &written);
+	cluster_sync_unlock();
+	if(!installed)
+		return send_install_error(api, written, errbuf);
 
-	// We need to build a new config (and carefully test it!) whenever dnsmasq
-	// options have changed that need a restart of the resolver
 	if(dnsmasq_changed)
 	{
-		char errbuf[ERRBUF_SIZE] = { 0 };
-		// Request restart of FTL
-		if(write_dnsmasq_config(&newconf, DNSMASQ_TEST_INSTALL, errbuf))
-		{
-			api->ftl.restart_reason = "dnsmasq config changed";
-			// Only restart if the user didn't request otherwise
-			api->ftl.restart = restart;
-		}
-		else
-		{
-			// The new config did not work
-			free_config(&newconf, false);
-			cluster_sync_unlock();
-			return send_json_error(api, 400,
-			                       "bad_request",
-			                       "Invalid configuration",
-			                       errbuf);
-		}
+		api->ftl.restart_reason = "dnsmasq config changed";
+		// Only restart if the user didn't request otherwise
+		api->ftl.restart = restart;
 	}
-
-	// Install new configuration
-	replace_config(&newconf);
-
-	// Reload debug levels
-	set_debug_flags(&config);
-
-	// Store changed configuration to disk, and stamp it only once it is there
-	if(config_write())
-		config_stamp_local_change();
-	cluster_sync_unlock();
-
-	// Rewrite HOSTS file if required
-	if(rewrite_hosts)
-		write_custom_list();
 
 	// Send empty reply with matching HTTP status code
 	// 201 - Created or 204 - No content

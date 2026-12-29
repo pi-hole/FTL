@@ -67,6 +67,7 @@ load 'bats_helper.bash'
   # pytest: 3x pihole.toml writes (v5 Teleporter import of an oversized custom.list: migration, restart + ZIP restore)
   # pytest: 4x pihole.toml writes (v5 setupVars.conf import twice, migration + restart each)
   # pytest: 48x pihole.toml writes (concurrent config mutations, 4 workers x 6 PUT+DELETE pairs)
+  # pytest: 2x pihole.toml writes (API change right after a CLI change + restore)
   # dotdoh.bats: 5x pihole.toml writes (encrypted setup, then misc.restart_delay
   #              arm + reset around the two-request plaintext teardown)
   # dotdoh.bats: 2x pihole.toml writes (debug.dotdoh enable + disable)
@@ -95,7 +96,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "40"
   else
-    [[ ${lines[0]} == "181" ]]
+    [[ ${lines[0]} == "183" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -111,13 +112,15 @@ load 'bats_helper.bash'
   # generated dnsmasq.conf identical, only the dns.upstreams change rewrites it.
   # pytest adds one more: the ZIP restore drops the reverse server of the v5
   # setupVars.conf import again
+  # pytest adds two more: an upstream change through MCP whose pihole.toml
+  # cannot be written, installed by the test and restored
   # restart.bats adds one on every architecture: dns.cache.size changed before a stop
   run bash -c 'grep -c "DEBUG_CONFIG: Config file written to /etc/pihole/dnsmasq.conf" /var/log/pihole/FTL.log'
   printf "dnsmasq.conf write count: %s\n" "${lines[0]}"
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "2"
   else
-    assert_line --index 0 "6"
+    assert_line --index 0 "8"
   fi
   run bash -c 'grep -c "DEBUG_CONFIG: HOSTS file written to /etc/pihole/hosts/custom.list" /var/log/pihole/FTL.log'
   printf "custom.list write count: %s\n" "${lines[0]}"

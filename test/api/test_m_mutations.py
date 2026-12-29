@@ -14,6 +14,7 @@ Usage:
 """
 
 import json
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -107,6 +108,24 @@ class TestConcurrentConfigMutations:
             f"Entries returned after their DELETE was acked: {resurrected}"
         assert sorted(after) == sorted(before), \
             f"Config changed: {sorted(before)} -> {sorted(after)}"
+
+    def test_cli_change_survives_the_next_request(self, api_session):
+        """An API change takes in what the CLI just wrote to pihole.toml."""
+        config = f"{FTL_URL}/api/config"
+        days = api_session.get(f"{config}/database/maxDBdays", timeout=10).json()["config"]["database"]["maxDBdays"]
+        before = self._entries(api_session)
+        subprocess.run(["./pihole-FTL", "--config", "database.maxDBdays", str(days + 1)],
+                       check=True, capture_output=True, timeout=30)
+        try:
+            r = api_session.put(f"{self.BASE}/pytest-cli.test", timeout=20)
+            assert r.status_code == 201, r.text
+            assert "pytest-cli.test" in self._entries(api_session)
+            r = api_session.get(f"{config}/database/maxDBdays", timeout=10)
+            assert r.json()["config"]["database"]["maxDBdays"] == days + 1
+        finally:
+            r = api_session.patch(config, timeout=20, json={"config": {
+                "database": {"maxDBdays": days}, "webserver": {"api": {"excludeDomains": before}}}})
+            assert r.status_code == 200, r.text
 
 
 # ---------------------------------------------------------------------------
