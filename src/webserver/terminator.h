@@ -22,7 +22,8 @@
 #define TERMINATOR_MAX_LISTENERS 8
 
 // One public TLS listener: the port and the address it is scoped to (NULL or ""
-// for all interfaces, else an IPv4/IPv6 literal). terminator_start() sets bound.
+// for one dual-stack socket on all interfaces, else an IPv4/IPv6 literal).
+// terminator_start() sets bound.
 struct terminator_listener {
 	const char *addr;
 	int port;
