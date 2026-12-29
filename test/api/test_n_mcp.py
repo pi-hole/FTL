@@ -235,7 +235,7 @@ def test_errors_and_pages(auth):
     for args, field in [({"max_items": 1}, "max_items"), ({"offset": -1}, "offset"), ({"limit": 101}, "limit")]:
         assert field in call(auth, "lists", **args)["error"]["message"]
     assert "domain" in call(auth, "search")["error"]["message"]
-    for name, key in (("lists", "address"), ("domains", "domain")):
+    for name, key in (("lists", "address"), ("domains", "domain"), ("groups", "name"), ("clients", "client")):
         first = value(call(auth, name, limit=1, offset=0))
         assert first["next_offset"] == 1 and len(first[name]) == 1
         second = value(call(auth, name, limit=1, offset=first["next_offset"]))
@@ -305,7 +305,7 @@ def test_management(auth, admin):
         try:
             result = value(call(auth, "put_" + target, **key, **fields, comment="private note"))
             assert result[path][0]["comment"] == "private note"
-            assert result[path]
+            assert key["item"] in {r[visible] for r in value(call(auth, path, filter="PRIVATE NOTE"))[path]}
             if target == "list":
                 assert result[path][0]["address"] == key["item"]
             if "enabled" in fields:
@@ -323,6 +323,19 @@ def test_management(auth, admin):
         finally:
             assert value(call(auth, "delete_" + target, **key))["status"] == "deleted"
         assert call(auth, "delete_" + target, **key)["result"]["isError"]
+
+    for domain in ("Upper.Example", "BÜCHER.Example"):
+        key = {"item": domain, "type": "deny", "kind": "exact"}
+        value(call(auth, "put_domain", **key, enabled=True))
+        try:
+            rows = value(call(auth, "domains", filter=domain))["domains"]
+            assert domain.lower() in {row["unicode"] for row in rows}
+            if not domain.isascii():
+                assert value(call(auth, "domains", filter="büch"))["domains"] == rows
+                assert value(call(auth, "domains", filter="xn--bcher-kva"))["domains"] == rows
+        finally:
+            assert value(call(auth, "delete_domain", **key))["status"] == "deleted"
+        assert not value(call(auth, "domains", filter=domain))["domains"]
 
 
 def test_configuration(auth, admin):

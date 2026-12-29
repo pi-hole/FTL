@@ -86,6 +86,10 @@ paths:
         tools/call. All reads are allowed, including configuration, URLs and
         comments. Changes require the relevant webserver.api.mcp permission.
         webserver.api.allow_destructive also applies to destructive maintenance.
+        The domains, lists, clients and groups tools accept filter, offset and
+        limit (default 50, maximum 100). Pass next_offset as offset until it is
+        null. The filter matches identifiers and comments, including the
+        Unicode and Punycode spellings of exact domains.
         Clients should accept application/json and text/event-stream.
         FTL returns a single JSON response and does not provide an SSE stream.
       security:
