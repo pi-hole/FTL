@@ -2361,6 +2361,10 @@ except socket.timeout:
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
+  # The changed records restart FTL (dns.hostsLocal), wait for it so the
+  # restore below cannot race the restart
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
   run cat /tmp/link-target
   assert_output "untouched"
   run test -e /tmp/backup-target
@@ -2373,6 +2377,8 @@ except socket.timeout:
   run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de", "2.2.2.2 äste.com steä.com" ]'
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
   assert_success
   rm -f /tmp/link-target /tmp/backup-target
 }
