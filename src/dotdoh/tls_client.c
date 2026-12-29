@@ -275,14 +275,16 @@ static int net_connect_timeout(int *out_fd, const char *host,
 	const uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
 
 	// A stalled address must not use up the whole budget: the next one joins
-	// after TLS_CONNECT_STAGGER_MS, and the first connected socket wins
-	struct pollfd pending[2];
+	// after TLS_CONNECT_STAGGER_MS, and the first connected socket wins. There
+	// is a slot for every address that can join before the deadline
+	struct pollfd pending[TLS_CONNECT_TIMEOUT_MS / TLS_CONNECT_STAGGER_MS];
+	const nfds_t slots = ArraySize(pending);
 	nfds_t n = 0;
 	const struct addrinfo *cur = res;
 	int ret = -1;
 	while(!killed && (cur != NULL || n > 0))
 	{
-		if(cur != NULL)
+		if(cur != NULL && n < slots)
 		{
 			const struct addrinfo *addr = cur;
 			cur = cur->ai_next;
@@ -308,7 +310,7 @@ static int net_connect_timeout(int *out_fd, const char *host,
 			pending[n++] = (struct pollfd){ .fd = fd, .events = POLLOUT };
 		}
 
-		const uint64_t until = cur != NULL ? min(deadline, now_ms() + TLS_CONNECT_STAGGER_MS) : deadline;
+		const uint64_t until = cur != NULL && n < slots ? min(deadline, now_ms() + TLS_CONNECT_STAGGER_MS) : deadline;
 		const int ready = wait_for_sockets(pending, n, until);
 		if(ready < 0 || (ready == 0 && (cur == NULL || now_ms() >= deadline)))
 			break;
@@ -337,10 +339,6 @@ static int net_connect_timeout(int *out_fd, const char *host,
 			close(pending[i].fd);
 			pending[i] = pending[--n];
 		}
-
-		// The first address stays in the race, the next one takes the other slot
-		if(cur != NULL && n == 2)
-			close(pending[--n].fd);
 	}
 
 done:

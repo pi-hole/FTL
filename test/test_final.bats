@@ -1706,6 +1706,55 @@ PY
   assert_success
 }
 
+@test "A DoT address that answers late stays in the race with later ones" {
+  cp /etc/hosts "${BATS_TEST_TMPDIR}/hosts"
+  printf '127.0.0.%s three-addresses.ftl\n' 2 3 4 >> /etc/hosts
+  first_start_ftl "FTLCONF_dns_upstreams='tls://pi.hole@three-addresses.ftl#8953' FTLCONF_dns_upstreamCA=$(pwd)/test/test_ca.crt"
+  run env PYTHONPATH=test python3 - <<'PY'
+import contextlib, socket, sys, threading, time
+from dotdoh_query import build_query, validate
+
+hosts = [h[4][0] for h in socket.getaddrinfo("three-addresses.ftl", 8953, 0, socket.SOCK_STREAM)]
+if hosts != ["127.0.0.2", "127.0.0.3", "127.0.0.4"]:
+    sys.exit(77)
+
+def pump(src, dst):
+    with contextlib.suppress(OSError):
+        while data := src.recv(4096):
+            dst.sendall(data)
+
+# A full listen queue keeps new connects pending. Only the middle address
+# makes room, after the last one has joined, and hands over to the DoT shim
+listeners, fillers = [], []
+for host in hosts:
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((host, 8953))
+    listener.listen(0)
+    listeners.append(listener)
+    fillers.append(socket.create_connection((host, 8953), timeout=2))
+
+def middle():
+    time.sleep(0.7)
+    listeners[1].accept()
+    while True:
+        client = listeners[1].accept()[0]
+        shim = socket.create_connection(("127.0.0.1", 8853))
+        for pair in (client, shim), (shim, client):
+            threading.Thread(target=pump, args=pair, daemon=True).start()
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
+    dns.settimeout(4)
+    threading.Thread(target=middle, daemon=True).start()
+    dns.sendto(build_query("a.ftl"), ("127.0.0.1", 5397))
+    validate(dns.recv(4096), "192.168.1.1")
+PY
+  first_start_stop
+  cat "${BATS_TEST_TMPDIR}/hosts" > /etc/hosts
+  if [[ "$status" == 77 ]]; then skip "requires the addresses in the order of /etc/hosts"; fi
+  assert_success
+}
+
 @test "An encrypted upstream keeps its URI through the long-term database" {
   # An encrypted upstream is recorded by its dns.upstreams URI, which gives
   # the port after a '#' and can be longer than an IP address. A query sent
