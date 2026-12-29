@@ -1247,6 +1247,14 @@ slow_upstream() {
   [[ "$count" -le 4 ]]
 }
 
+@test "dotdoh-server: an HTTP/3 connection stays usable after cancelled requests" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doh3cancel 127.0.0.1 443 download
+  assert_output "200"
+  run python3 test/dotdoh_query.py doh3cancel 127.0.0.1 443 upload
+  assert_output "200"
+}
+
 @test "dotdoh-server: cancelled DoH3 requests are not resolved" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   local slow log count

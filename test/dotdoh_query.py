@@ -33,6 +33,9 @@
 #                                                 <count> DoH3 POSTs from 127.0.0.2,
 #                                                 then close the connection or
 #                                                 cancel each request, and wait
+#   doh3cancel <host> <port> <download|upload>    cancel requests, then print the
+#                                                 status of one more on the same
+#                                                 HTTP/3 connection
 #   tcpkeep <host> <port> <count> <suffix>        <count> plain TCP queries, one
 #                                                 at a time, keeping each open
 #   tcpcross <ip#port> <ip#port> <count> <domain> <count> idle answered TCP
@@ -625,6 +628,21 @@ def doh3_client(host, port):
                 if isinstance(e, (HeadersReceived, DataReceived)) and e.stream_ended:
                     self.done.setdefault(e.stream_id, asyncio.Event()).set()
 
+        def request(self, method, path, length=None):
+            sid = self._quic.get_next_available_stream_id()
+            self.done.setdefault(sid, asyncio.Event())
+            headers = [
+                (b":method", method),
+                (b":scheme", b"https"),
+                (b":authority", b"pi.hole"),
+                (b":path", path),
+            ]
+            if length is not None:
+                headers.append((b"content-length", str(length).encode()))
+            self.http.send_headers(sid, headers, end_stream=length is None)
+            self.transmit()
+            return sid
+
         def post(self, qname):
             query = build_query(qname)
             sid = self._quic.get_next_available_stream_id()
@@ -719,6 +737,35 @@ def doh3_abandon(host, port, suffix, count, how, secs):
         a.close()
 
     asyncio.run(run())
+
+
+def doh3_cancel(host, port, how):
+    """Give up on requests over one HTTP/3 connection: stop a large download
+    or reset 60 uploads before their body. Returns the status of a request sent
+    afterwards on the same connection."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        a = await open_client("127.0.0.2")
+        if how == "download":
+            sid = a.request(b"GET", b"/api/docs/external/rapidoc-min.js")
+            while sid not in a.status:
+                await asyncio.sleep(0.001)
+            a.cancel(sid)
+        else:
+            sids = [a.request(b"POST", b"/api/auth", 500) for _ in range(60)]
+            await asyncio.sleep(0.5)
+            for sid in sids:
+                a.cancel(sid)
+        await asyncio.sleep(0.5)
+        sid = a.request(b"GET", b"/api/info/login")
+        await asyncio.wait_for(a.done[sid].wait(), timeout=5)
+        a.close()
+        return a.status.get(sid)
+
+    return asyncio.run(run())
 
 
 # --- DoQ (DNS-over-QUIC, RFC 9250) client -----------------------------------
@@ -1526,6 +1573,9 @@ def main():
         _, _, host, port, suffix, count, how, secs = sys.argv[:8]
         doh3_abandon(host, int(port), suffix, int(count), how, float(secs))
         print("OK")
+    elif cmd == "doh3cancel":
+        _, _, host, port, how = sys.argv[:5]
+        print(doh3_cancel(host, int(port), how))
     elif cmd == "doq":
         # RFC 9250 Sec. 4.2.1: a DoQ query carries Message ID 0.
         _, _, host, port, domain, source, expected_ip = sys.argv[:7]
