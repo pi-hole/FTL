@@ -185,6 +185,23 @@ def test_file_name_with_space(ftl):
     assert expected_item in hint, f"upload not read, response: {response}"
 
 
+def test_repeated_file_part(ftl):
+    """An upload with a second file part imports the first one. The second is
+    an archive of the other kind, so taking its name or appending its content
+    would make the upload invalid."""
+    before = _current_toml()
+    pos = _log_end()
+    response = ftl.POST("/api/teleporter", None, AuthenticationMethods.HEADER,
+                        [("file", ("teleporter.zip", _archive(before), "application/zip")),
+                         ("file", ("teleporter.tar.gz", _v5_archive("PRIVACYLEVEL=0\n"),
+                                   "application/gzip"))])
+    assert "error" not in response, f"refused: {response}"
+    assert "etc/pihole/pihole.toml" in response["files"], f"not imported: {response}"
+    _wait_for_restart(pos)
+
+    assert _current_toml() == before, "configuration was changed by the second file"
+
+
 def test_migrated_value_is_validated(ftl):
     """A value a migration produces is checked like any other.
 
