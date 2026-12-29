@@ -1575,3 +1575,45 @@ class TestClusterTotp:
             _patch(api_session, {"cluster": {"members": members, "sync": {"credentials": False}}},
                    expect_restart=True)
             assert _relogin(api_session), "could not log in after the restart"
+
+
+# ---------------------------------------------------------------------------
+# The Prometheus token
+# ---------------------------------------------------------------------------
+
+class TestClusterPrometheusToken:
+
+    def test_token_travels_with_the_credentials(self, addressed, api_session):
+        """A scraper token set on one node works on every node, so it travels
+        like the other credentials: over TLS, and only where they travel."""
+        if addressed["fake"] is None:
+            pytest.skip("clustering was already on, so the member list is not this file's")
+
+        members = _j(api_session.get(f"{FTL_URL}/api/config/cluster/members", timeout=10))
+        members = members["config"]["cluster"]["members"]
+        encrypted = [m for m in members if m.startswith("https://")]
+        encrypted.append(f"https://127.0.0.1:{_free_port()}")
+        _patch(api_session, {"cluster": {"members": encrypted, "sync": {"credentials": True}}},
+               expect_restart=True)
+        assert _relogin(api_session), "could not log in after the restart"
+
+        token = secrets.token_hex(32)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        try:
+            body = _push({"webserver": {"api": {"prometheus": {"token": token_hash}}}},
+                         {"webserver.api.prometheus.token": time.time()})
+            uri = "/api/config"
+            headers = _headers(addressed["secret"], "PATCH", uri, addressed["id"], body=body)
+            headers["Content-Type"] = "application/json"
+            r = requests.patch(f"{FTL_URL_TLS}{uri}", headers=headers, data=body,
+                               timeout=20, verify=False)
+            assert r.status_code == 200, r.text[:200]
+
+            r = requests.get(f"{FTL_URL}/api/metrics",
+                             headers={"Authorization": f"Bearer {token}"}, timeout=10)
+            assert r.status_code == 200, "the token pushed by a peer does not open /api/metrics"
+        finally:
+            _patch(api_session, {"webserver": {"api": {"prometheus": {"token": ""}}}})
+            _patch(api_session, {"cluster": {"members": members, "sync": {"credentials": False}}},
+                   expect_restart=True)
+            assert _relogin(api_session), "could not log in after the restart"
