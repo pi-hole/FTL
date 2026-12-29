@@ -1213,7 +1213,13 @@ bool flush_dnsmasq_log(void)
 	// Flush the FIFO, in-memory datastructure and database even if the
 	// truncation above failed; the log file is then just left non-empty
 	if(fifo_log)
+	{
+		// Keep counting, clients ask for the messages after the last ID
+		// they have seen
+		const unsigned int next_id = fifo_log->logs[FIFO_DNSMASQ].next_id;
 		memset(&fifo_log->logs[FIFO_DNSMASQ], 0, sizeof(fifo_log->logs[FIFO_DNSMASQ]));
+		fifo_log->logs[FIFO_DNSMASQ].next_id = next_id;
+	}
 
 	// Clean internal datastructure
 	runGC(time(NULL), NULL, true);
