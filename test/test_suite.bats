@@ -2429,8 +2429,18 @@ except socket.timeout:
 }
 
 @test "dns.tcpLimit sets dnsmasq's TCP connection limit and rejects zero" {
-  run bash -c 'grep "^max-tcp-connections=" /etc/pihole/dnsmasq.conf'
-  assert_line --index 0 'max-tcp-connections=60'
+  # The default is above dnsmasq's own limit of 30. Idle connections get a
+  # process each, but do not count as queries
+  run python3 -c '
+import socket, subprocess, time
+pid = open("/run/pihole-FTL.pid").read().strip()
+conns = [socket.create_connection(("127.0.0.1", 53)) for _ in range(45)]
+for _ in range(50):
+    children = len(subprocess.run(["pgrep", "-P", pid], capture_output=True).stdout.split())
+    if children >= 45: break
+    time.sleep(0.1)
+print("OK" if children >= 45 else children)'
+  assert_line --index 0 'OK'
 
   # Checked with -t only, see the fast retry test above
   run bash -c './pihole-FTL --config -t dns.tcpLimit 90'
@@ -2438,6 +2448,16 @@ except socket.timeout:
   assert_success
   run bash -c './pihole-FTL --config -t dns.tcpLimit 0'
   assert_failure
+}
+
+@test "A manual max-tcp-connections line takes precedence over the default of dns.tcpLimit" {
+  run bash -c './pihole-FTL --config -t misc.dnsmasq_lines "[\"max-tcp-connections=80\"]"'
+  assert_success
+
+  # Two different limits are refused before they can stop dnsmasq from starting
+  run bash -c 'FTLCONF_dns_tcpLimit=90 ./pihole-FTL --config -t misc.dnsmasq_lines "[\"max-tcp-connections=80\"]"'
+  assert_failure
+  assert_output --partial 'illegal repeated keyword'
 }
 
 @test "DNS hosts sanitization: Whitespace is normalized when saving" {
