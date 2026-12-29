@@ -1236,6 +1236,8 @@ static bool has_local_ipv6_record(const char *ip)
 
 // Seconds until a client is looked up again, slow routers need some of them
 #define RETRY_LOOKUP 5
+// Seconds until new clients are tried again when no socket could be created
+#define RETRY_NO_SOCKET 60
 
 // Postponed lookups: remember when the first one is due
 static void retry_at(double *retry, const double due)
@@ -1309,6 +1311,7 @@ static void resolveClients(const enum events event, double *retry)
 		}
 
 		bool newflag = client->flags.new;
+		const bool unnamed_ipv6 = client->flags.unnamed_ipv6;
 		size_t ippos = client->ippos;
 		size_t oldnamepos = client->namepos;
 		const unsigned int strgen = get_strings_generation();
@@ -1383,7 +1386,8 @@ static void resolveClients(const enum events event, double *retry)
 		// - still new,
 		// - IPv6, and
 		// - need to be resolved
-		const bool new_ipv6_needs_resolve = newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION <= now;
+		//   or had no name when they were
+		const bool new_ipv6_needs_resolve = IPv6 && (unnamed_ipv6 || (newflag && firstSeen + DELAY_V6_RESOLUTION <= now));
 
 		if(onlynew == false && !local_edit && !new_ipv6_needs_resolve &&
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_NONE ||
@@ -1416,7 +1420,11 @@ static void resolveClients(const enum events event, double *retry)
 		if(res == RESOLVE_NO_SOCKET)
 		{
 			log_err("Unable to create DNS resolver socket, client host name resolution failed");
-			return;
+			// Come back for the clients not visited. An edit only
+			// concerns a few clients, mark all of them for this below
+			retry_at(retry, double_time() + RETRY_NO_SOCKET);
+			if(!local_edit)
+				return;
 		}
 
 		lock_shm();
@@ -1440,17 +1448,24 @@ static void resolveClients(const enum events event, double *retry)
 		if(client->ippos != ippos || get_strings_generation() != strgen)
 		{
 			log_debug(DEBUG_RESOLVER, "Client ID %u no longer is %s, skipping the result", clientID, ipaddr);
+			if(local_edit)
+				client->flags.new = true;
+			retry_at(retry, double_time() + RETRY_LOOKUP);
 			skipped++;
 			unlock_shm();
 			continue;
 		}
 
-		// Mark entry as not new. Look once more if the reply was expired,
-		// dnsmasq is updating it right now. A failed lookup after a local
-		// edit leaves the first one of a new client pending
-		client->flags.new = !onlynew && (stale_reply || (local_edit && newflag && res != RESOLVE_OK));
+		// Mark entry as not new. Look once more if the reply was expired, as
+		// dnsmasq is updating it right now, or if an edit gave no other name,
+		// as it may be the old one from the network table after a timeout
+		const bool unchanged = res != RESOLVE_OK || newnamepos == oldnamepos;
+		client->flags.new = !onlynew && (stale_reply || (local_edit && unchanged));
 		if(client->flags.new)
 			retry_at(retry, double_time() + RETRY_LOOKUP);
+
+		// The name may still arrive through another address of the device
+		client->flags.unnamed_ipv6 = onlynew && IPv6 && res != RESOLVE_OK;
 
 		if(res != RESOLVE_OK)
 		{

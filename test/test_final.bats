@@ -862,6 +862,25 @@ first_start_stop() {
   assert_equal "${clients}" '[["fd00::77","new-client-name.ftl"],["fd00::78",""]]'
 }
 
+@test "An IPv6 client without a name gets the one its device receives later" {
+  first_start_ftl "FTLCONF_debug_resolver=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_database_DBinterval=3 FTLCONF_misc_dnsmasq_lines=no-hosts"
+  dig A device.ftl -b 127.0.0.1 -p 5397 @127.0.0.1 +tries=1 +time=2 > /dev/null || true
+  dig A device.ftl -b ::1 -p 5397 @::1 +tries=1 +time=2 > /dev/null || true
+  ./pihole-FTL wait-for 'Client ::1 -> "" could not be resolved' "${first_start}/FTL.log" 30 0 > /dev/null || true
+  curl -s -o /dev/null -X PATCH http://127.0.0.1:8097/api/config -d '{"config": {"dns": {"hosts": ["127.0.0.1 device-name.ftl"]}}}'
+  # The network table gets the name with the next database interval
+  sleep 8
+  kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)" || true
+  for i in $(seq 1 20); do
+    clients="$(curl -s 'http://127.0.0.1:8097/api/stats/top_clients?count=100' | jq -c '[.clients[] | [.ip, .name]] | sort')"
+    [[ "${clients}" == *'"::1","device-name.ftl"'* ]] && break
+    sleep 0.5
+  done
+  first_start_stop
+
+  assert_equal "${clients}" '[["127.0.0.1","device-name.ftl"],["::1","device-name.ftl"]]'
+}
+
 # Succeeds once client 127.0.0.23 is called $1
 wait_client_name() {
   for i in $(seq 1 75); do
