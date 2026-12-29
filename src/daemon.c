@@ -49,6 +49,8 @@
 #include "procps.h"
 // dotdoh_cleanup()
 #include "dotdoh/proxy.h"
+// cluster_shutdown()
+#include "cluster/dhcp.h"
 
 pthread_t threads[THREADS_MAX] = { 0 };
 bool resolver_ready = false;
@@ -333,7 +335,7 @@ static bool join_thread(const int i, const time_t timeout)
 	return pthread_timedjoin_np(threads[i], NULL, &ts) == 0;
 }
 
-// The database thread and encrypted DNS listeners poll this descriptor.
+// Idle workers and encrypted DNS listeners poll this descriptor.
 // Leave it readable so they all wake even if they enter poll() later.
 static void wake_shutdown_waiters(void)
 {
@@ -374,7 +376,8 @@ static void terminate_threads(void)
 	// query import) so its thread can see the flag above and return
 	interrupt_import();
 
-	// Try to join threads to ensure cancellation has succeeded
+	// Idle workers are awake by now and return on their own. Cancelling is
+	// the last resort, as the thread may hold a lock
 	log_info("Waiting for threads to join");
 	bool all_joined = true;
 	for(int i = 0; i < THREADS_MAX; i++)
@@ -388,28 +391,18 @@ static void terminate_threads(void)
 			continue;
 		}
 
-		// Cancel thread if it is idle
-		if(thread_cancellable[i])
-		{
-			log_info("Thread %s (%d) is idle, terminating it.",
-			         thread_names[i], i);
-			pthread_cancel(threads[i]);
-		}
-		else if(join_thread(i, 2))
-		{
-			// Thread terminated on its own
+		if(join_thread(i, 2))
 			continue;
-		}
-		else
-		{
-			log_info("Thread %s (%d) is still busy, cancelling it.",
-			         thread_names[i], i);
-			pthread_cancel(threads[i]);
-		}
+
+		log_info("Thread %s (%d) is still busy, cancelling it.",
+		         thread_names[i], i);
+		pthread_cancel(threads[i]);
 
 		// Wait for the cancelled thread as well: the caller closes the
-		// databases and removes the shared memory right afterwards
-		if(!join_thread(i, 2))
+		// databases and removes the shared memory right afterwards. The
+		// cluster thread is not cancelled inside a step that holds a lock,
+		// it finishes the step, which can take a slow peer's timeout
+		if(!join_thread(i, i == CLUSTER ? 15 : 2))
 		{
 			log_warn("Thread %s (%d) did not terminate", thread_names[i], i);
 			all_joined = false;
@@ -470,6 +463,11 @@ void cleanup(const int ret)
 {
 	// Log deferred SIGTERM sender info (safe here, outside signal context)
 	log_sigterm_info();
+
+	// The virtual IP address is the cluster's, not the resolver's. The cluster
+	// thread does not give it back when it ends, and a node whose dnsmasq
+	// never came up is the one that should hand it over
+	cluster_shutdown(ret == RESTART_FTL_CODE);
 
 	// Join the worker threads only when they exist. They are started before
 	// the resolver is ready, and stay running when dnsmasq dies at startup
