@@ -213,6 +213,10 @@ def review_cases(now):
     assert report("srv.office.test")["findings"]["groups"][0]["kind"] == "conditional_servfail"
     assert report("tail.office.test")["findings"]["groups"][0]["kind"] == "dnssec"
     assert report("tail.office.test", "::")["findings"]["groups"][0]["kind"] == "internal_dnssec"
+    # Other spellings of the same name and address select the same queries
+    spelled = report("Tail.Office.TEST", "0:0:0:0:0:0:0:0")
+    assert spelled["records"] == report("tail.office.test", "::")["records"] > 0
+    assert spelled["findings"]["groups"][0]["kind"] == "internal_dnssec"
 
     # Deduplicate the repeated address misses only for this client.
     printer = report("printer")["findings"]

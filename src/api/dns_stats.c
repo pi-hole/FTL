@@ -397,15 +397,21 @@ static int measure_dns(struct ftl_conn *api, struct dns_findings *f)
 		struct in6_addr address;
 		if(ip != -1)
 		{
-			if(ip <= 0 || (size_t)ip != strlen(req.client_ip) ||
-			   (inet_pton(AF_INET, req.client_ip, &address) != 1 && inet_pton(AF_INET6, req.client_ip, &address) != 1))
+			int family = AF_INET;
+			if(ip > 0 && (size_t)ip == strlen(req.client_ip) && inet_pton(family, req.client_ip, &address) != 1)
+				family = AF_INET6;
+			if(ip <= 0 || (size_t)ip != strlen(req.client_ip) || inet_pton(family, req.client_ip, &address) != 1)
 				return send_json_error(api, 400, "bad_request", "Expected an exact client IP", NULL);
+			// Compare in the form FTL stores, e.g., ::1 for 0:0:0:0:0:0:0:1
+			inet_ntop(family, &address, req.client_ip, sizeof(req.client_ip));
 			req.has_client_ip = true;
 		}
 		if(domain != -1)
 		{
 			if(domain <= 0 || domain > 253 || (size_t)domain != strlen(req.domain) || strchr(req.domain, '*') != NULL)
 				return send_json_error(api, 400, "bad_request", "Expected an exact domain", NULL);
+			// Domains are stored in lowercase
+			strtolower(req.domain);
 			req.has_domain = true;
 		}
 		if(!read_switch(qs, "clients", &clients))
