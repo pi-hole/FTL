@@ -78,6 +78,7 @@ load 'bats_helper.bash'
   # restart.bats: 6x pihole.toml writes (blocking disabled permanently + enabled again, three times)
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
+  # restart.bats: 6x pihole.toml writes (six accepted PATCHes to see whether FTL restarts)
   # pytest: 2x pihole.toml writes (auth workflow test 07k debug.api enable + restore)
   #
   # This count also depends on test/pihole.toml being what this build writes:
@@ -93,9 +94,9 @@ load 'bats_helper.bash'
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "40"
+    assert_line --index 0 "46"
   else
-    [[ ${lines[0]} == "168" ]]
+    [[ ${lines[0]} == "174" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -111,13 +112,14 @@ load 'bats_helper.bash'
   # generated dnsmasq.conf identical, only the dns.upstreams change rewrites it.
   # pytest adds one more: the ZIP restore drops the reverse server of the v5
   # setupVars.conf import again
-  # restart.bats adds one on every architecture: dns.cache.size changed before a stop
+  # restart.bats adds three on every architecture: dns.cache.size changed before
+  # a stop, and changed + restored to see whether FTL restarts
   run bash -c 'grep -c "DEBUG_CONFIG: Config file written to /etc/pihole/dnsmasq.conf" /var/log/pihole/FTL.log'
   printf "dnsmasq.conf write count: %s\n" "${lines[0]}"
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "2"
+    assert_line --index 0 "4"
   else
-    assert_line --index 0 "6"
+    assert_line --index 0 "8"
   fi
   run bash -c 'grep -c "DEBUG_CONFIG: HOSTS file written to /etc/pihole/hosts/custom.list" /var/log/pihole/FTL.log'
   printf "custom.list write count: %s\n" "${lines[0]}"
