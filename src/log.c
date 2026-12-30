@@ -1535,6 +1535,10 @@ bool flush_dnsmasq_log(void)
 	const double mintime = double_time();
 	int trunc_err = 0;
 
+	// Wait for a pending write before taking the SHM lock, so a stuck writer
+	// cannot hold up DNS. Lock order is write lock, SHM, per-file lock
+	pthread_mutex_lock(&log_write_lock);
+
 	// Lock shared memory
 	lock_shm();
 
@@ -1551,9 +1555,7 @@ bool flush_dnsmasq_log(void)
 	pthread_mutex_unlock(&log_queue.lock);
 
 	// Truncate pihole.log via its cached fd; O_APPEND appends future writes
-	// to the empty file.  Lock order stays SHM first, then the write lock and
-	// the per-file lock.
-	pthread_mutex_lock(&log_write_lock);
+	// to the empty file.
 	pthread_mutex_lock(&dnsmasq_log.lock);
 
 	// Reopen first if logrotate's SIGUSR2 fired since the last write, so the
