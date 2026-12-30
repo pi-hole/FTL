@@ -436,17 +436,20 @@ def doh2_order(host, port, source, cafile, expected_ip):
         print(*order)
 
 
-def doh3(host, port, qname, expected_ip):
+def doh3(host, port, qname, expected_ip, announced=0):
     """POST a DNS query over DoH/HTTP/3 (RFC 9114 + RFC 8484) using aioquic and
     validate the answer. curl in CI is built without HTTP/3, so we drive an aioquic
     client against FTL's QUIC terminator directly. Exits with a SKIP marker when
-    aioquic is not installed so the bats test can skip cleanly."""
+    aioquic is not installed so the bats test can skip cleanly. With announced,
+    send that many queries over one connection, each after a PRIORITY_UPDATE for
+    its stream (RFC 9218, section 7.2)."""
     try:
         import asyncio
         import ssl as _ssl
         from aioquic.asyncio import connect
         from aioquic.asyncio.protocol import QuicConnectionProtocol
-        from aioquic.h3.connection import H3Connection
+        from aioquic.buffer import encode_uint_var
+        from aioquic.h3.connection import H3Connection, encode_frame
         from aioquic.h3.events import DataReceived, HeadersReceived
         from aioquic.quic.configuration import QuicConfiguration
     except Exception as exc:
@@ -485,18 +488,28 @@ def doh3(host, port, qname, expected_ip):
                            create_protocol=H3Client) as client:
             await client.wait_connected()
             client.http = H3Connection(client._quic)
-            sid = client._quic.get_next_available_stream_id()
-            client.http.send_headers(sid, [
-                (b":method", b"POST"),
-                (b":scheme", b"https"),
-                (b":authority", b"pi.hole"),
-                (b":path", b"/dns-query"),
-                (b"content-type", b"application/dns-message"),
-                (b"content-length", str(len(query)).encode()),
-            ], end_stream=False)
-            client.http.send_data(sid, query, end_stream=True)
-            client.transmit()
-            await asyncio.wait_for(client.done.wait(), timeout=15)
+            for _ in range(max(1, announced)):
+                client.status, client.body = None, bytearray()
+                client.done.clear()
+                sid = client._quic.get_next_available_stream_id()
+                if announced:
+                    client._quic.send_stream_data(
+                        client.http._local_control_stream_id,
+                        encode_frame(0xF0700, encode_uint_var(sid) + b"u=1"))
+                    client.transmit()
+                client.http.send_headers(sid, [
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"pi.hole"),
+                    (b":path", b"/dns-query"),
+                    (b"content-type", b"application/dns-message"),
+                    (b"content-length", str(len(query)).encode()),
+                ], end_stream=False)
+                client.http.send_data(sid, query, end_stream=True)
+                client.transmit()
+                await asyncio.wait_for(client.done.wait(), timeout=15)
+                if client.status != "200":
+                    break
             return client.status, bytes(client.body)
 
     status, answer = asyncio.run(run())
@@ -1509,7 +1522,7 @@ def main():
         doh2_order(host, int(port), source, cafile, ip)
     elif cmd == "doh3":
         _, _, host, port, domain, expected_ip = sys.argv[:6]
-        doh3(host, int(port), domain, expected_ip)
+        doh3(host, int(port), domain, expected_ip, int(sys.argv[6]) if len(sys.argv) > 6 else 0)
         print("OK")
     elif cmd == "slowdns":
         _, _, port, delay_ms, readyfile, secs = sys.argv[:6]

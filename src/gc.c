@@ -798,6 +798,9 @@ void *GC_thread(void *val)
 			lastResourceCheck = now;
 		}
 
+		// Show a failed write to pihole.log in the web interface
+		report_dnsmasq_log_error();
+
 		// Intermediate cancellation-point
 		if(killed)
 			break;
