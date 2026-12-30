@@ -348,6 +348,16 @@ def test_management(auth, admin):
             assert value(call(auth, "delete_domain", **key))["status"] == "deleted"
         assert not value(call(auth, "domains", filter=domain))["domains"]
 
+    # Credentials in a subscription URL stay out of the results, '@' in the path does not
+    key = {"item": "https://user:secret@example.org/mcp-credentials@list", "type": "block"}
+    try:
+        added = value(call(auth, "put_list", **key, enabled=True))["lists"]
+        listed = value(call(auth, "lists", filter="mcp-credentials"))["lists"]
+        for rows in (added, listed):
+            assert [r["address"] for r in rows] == ["https://example.org/mcp-credentials@list"]
+    finally:
+        assert value(call(auth, "delete_list", **key))["status"] == "deleted"
+
 
 def test_configuration(auth, admin):
     configure(admin, mcp={"management": False, "config": True})

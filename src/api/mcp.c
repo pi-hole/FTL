@@ -473,6 +473,43 @@ static void list_tools(cJSON *result)
 	}
 }
 
+// Subscription URLs can carry credentials, hand out scheme://host... only
+static void strip_userinfo(cJSON *rows)
+{
+	cJSON *row;
+	cJSON_ArrayForEach(row, rows)
+	{
+		const char *url = cJSON_GetStringValue(json_member(row, "address"));
+		const char *host = url ? strstr(url, "://") : NULL;
+		if(host == NULL)
+			continue;
+		host += 3;
+		const char *at = NULL;
+		for(const char *p = host; *p && *p != '/' && *p != '?' && *p != '#'; p++)
+			if(*p == '@')
+				at = p;
+		if(at == NULL)
+			continue;
+
+		const size_t prefix = host - url;
+		char *clean = calloc(prefix + strlen(at + 1) + 1, 1);
+		cJSON *item = NULL;
+		if(clean != NULL)
+		{
+			memcpy(clean, url, prefix);
+			strcat(clean, at + 1);
+			item = cJSON_CreateString(clean);
+			free(clean);
+		}
+		// Drop the address rather than return it unchanged
+		if(item == NULL || !cJSON_ReplaceItemInObjectCaseSensitive(row, "address", item))
+		{
+			cJSON_Delete(item);
+			cJSON_DeleteItemFromObjectCaseSensitive(row, "address");
+		}
+	}
+}
+
 // Serialize before returning from the handler: some strings are references
 // into shared memory or stack buffers that are only valid at the send site.
 int capture_json(struct ftl_conn *api, cJSON *object, int code)
@@ -484,6 +521,8 @@ int capture_json(struct ftl_conn *api, cJSON *object, int code)
 	if(code == 404 && object != NULL && object->child == NULL)
 		cJSON_AddStringToObject(object, "status", "not found");
 	cJSON_DeleteItemFromObjectCaseSensitive(object, "processed");
+	strip_userinfo(json_member(object, "lists"));
+	strip_userinfo(json_member(json_member(object, "search"), "gravity"));
 
 	if(!cJSON_PrintPreallocated(object, api->capture, MAX_PAYLOAD_BYTES, false))
 	{

@@ -84,7 +84,8 @@ paths:
         or session IDs are used. Browser Origin headers are rejected.
         Use server/discover (2026) or initialize (2025), ping, tools/list and
         tools/call. All reads are allowed, including configuration, URLs and
-        comments. Changes require the relevant webserver.api.mcp permission.
+        comments, without credentials embedded in subscription URLs.
+        Changes require the relevant webserver.api.mcp permission.
         webserver.api.allow_destructive also applies to destructive maintenance.
         The domains, lists, clients and groups tools accept filter, offset and
         limit (default 50, maximum 100). Pass next_offset as offset until it is
