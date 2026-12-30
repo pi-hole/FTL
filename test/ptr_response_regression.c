@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -32,6 +33,8 @@ bool resolveHostname(const int sock, const bool tcp,
 struct config config = { 0 };
 bool debug_flags[DEBUG_MAX] = { false };
 bool only_testing = true;
+volatile sig_atomic_t killed = 0;
+int shutdown_event_fd = -1;
 
 bool get_secure_randomness(uint8_t *buffer, const size_t length)
 {

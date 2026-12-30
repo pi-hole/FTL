@@ -890,6 +890,7 @@ const char * const thread_names[THREADS_MAX] = {
 	"dotdoh-dot",
 	"dotdoh-doq",
 	"cluster",
+	"log-writer",
 };
 
 // Private prototypes
