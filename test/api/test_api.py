@@ -1411,7 +1411,7 @@ class TestLogs:
         assert tail[:10] == log[-10:], json.dumps(tail[:10], indent=2)
         oldest = _j(api_session.get(f"{url}?nextID=0", timeout=5))["log"]
         assert len(oldest) == 512, len(oldest)
-        # An ID from before a flush or an internal restart
+        # An ID from before an internal restart
         ahead = _j(api_session.get(f"{url}?nextID={next_id + 10000}", timeout=5))["log"]
         assert len(ahead) == 512, len(ahead)
         newer = _j(api_session.get(f"{url}?nextID={next_id}", timeout=5))["log"]

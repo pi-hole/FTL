@@ -441,8 +441,16 @@ for s in socks:
   now=$(date +%s)
   run bash -c "./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db \".timeout 5000\" \"INSERT INTO query_storage (id,timestamp,type,status,domain,client) VALUES (-10,$((now-5*86400)),1,2,0,0),(-11,$((now-3600)),1,2,0,0);\""
   assert_success
+  next_id="$(curl -s 127.0.0.1/api/logs/dnsmasq | jq .nextID)"
   run bash -c 'curl -s -X POST 127.0.0.1/api/action/flush/logs | jq -r .status'
   assert_line --index 0 "success"
+  # The log is empty but its IDs continue, so a live log misses no line. FTL does
+  # not count queries for pi.hole
+  dig +short pi.hole @127.0.0.1 > /dev/null
+  run bash -c "curl -s 127.0.0.1/api/logs/dnsmasq | jq '.nextID > ${next_id}'"
+  assert_output "true"
+  run bash -c "curl -s '127.0.0.1/api/logs/dnsmasq?nextID=${next_id}' | jq 'any(.log[].message; contains(\"query[A] pi.hole\"))'"
+  assert_output "true"
   run bash -c './pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" "SELECT group_concat(id) FROM query_storage WHERE id < 0;"'
   assert_line --index 0 "-10"
   # The overTime window still ends now and covers the past 24 hours
