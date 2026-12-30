@@ -2316,6 +2316,14 @@ void reset_config_default(struct conf_item *conf_item)
 	}
 }
 
+// A new web password revokes the MCP token, unless the environment pins it
+void revoke_mcp_token(struct config *conf)
+{
+	struct conf_item *item = &conf->webserver.api.mcp.tokenHash;
+	if(!(item->f & FLAG_ENV_VAR))
+		reset_config_default(item);
+}
+
 
 // Remove the entries of a list that its validator rejects on their own and
 // return whether what remains passes, leaving the rejection in valerr otherwise
@@ -3018,6 +3026,8 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 
 			if(!set_and_check_password(conf_item, elem->valuestring))
 				return "password hash verification failed";
+			if(strcmp(newconf->webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+				revoke_mcp_token(newconf);
 
 			break;
 		}

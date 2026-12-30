@@ -434,3 +434,13 @@ def test_throttle(auth):
             return
         assert r.status_code == 200
     pytest.fail("No MCP rate limiting")
+
+
+def test_password_change_revokes_token(auth, admin):
+    digest = hashlib.sha256(auth["Authorization"].split()[1].encode()).hexdigest()
+    assert digest in Path("/etc/pihole/pihole.toml").read_text()
+    configure(admin, password=PASSWORD + "-changed")
+    login = requests.post(BASE + "/api/auth", json={"password": PASSWORD + "-changed"}, timeout=10)
+    admin["X-FTL-SID"] = login.json()["session"]["sid"]
+    assert requests.post(MCP, headers=auth, json={}, timeout=5).status_code == 404
+    assert digest not in Path("/etc/pihole/pihole.toml").read_text()

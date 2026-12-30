@@ -554,6 +554,7 @@ bool reread_config_deferred(void);
 bool validate_config(struct config *conf, const bool reset, char err[VALIDATOR_ERRBUF_LEN]);
 // Restore a single config item to its compiled-in default
 void reset_config_default(struct conf_item *conf_item);
+void revoke_mcp_token(struct config *conf);
 bool create_migration_target_v6(void);
 bool create_default_config(const char *filename);
 

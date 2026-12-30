@@ -201,6 +201,7 @@ paths:
       tags:
         - Authentication
       summary: Revoke the MCP token and disable MCP
+      description: Changing or removing the web password also revokes the token.
       operationId: deleteMcpToken
       responses:
         '200':

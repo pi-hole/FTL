@@ -47,7 +47,7 @@ load 'bats_helper.bash'
   # pytest: 2x pihole.toml writes (dns/hosts config array PUT + DELETE)
   # pytest: 2x pihole.toml writes (excludeDomains config array PUT + DELETE)
   # pytest: 2x pihole.toml writes (excludeDomains DEL character PATCH + restore)
-  # pytest: 15x pihole.toml writes (MCP tokens, permissions, password, blocking, blockTTL and restore)
+  # pytest: 16x pihole.toml writes (MCP tokens, permissions, password, blocking, blockTTL, password change and restore)
   # pytest: 2x pihole.toml writes (dns/blocking disable + enable)
   # pytest: 4x pihole.toml writes (config PATCH round-trips: bool + int, change + restore each)
   # pytest: 2x pihole.toml writes (config array limit: at-limit set + restore around PUT guard)
@@ -96,7 +96,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "40"
   else
-    [[ ${lines[0]} == "183" ]]
+    [[ ${lines[0]} == "184" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches

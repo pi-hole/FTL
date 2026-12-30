@@ -196,6 +196,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			// Store new password hash
 			conf_item->v.s = pwhash;
 			conf_item->t = CONF_STRING_ALLOCATED;
+			revoke_mcp_token(newconf);
 			break;
 		}
 		case CONF_ENUM_PTR_TYPE:
