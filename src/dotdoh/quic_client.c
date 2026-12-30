@@ -578,8 +578,12 @@ static ssize_t conn_exchange(struct quic_client_conn *c, const struct upstream_u
 		return -1;
 	c->x.lost = false;
 
+	// A reused connection may have run out of stream credit; retry on a fresh one
 	if(!conn_submit_request(c, u, query, qlen, answer, answer_sz))
+	{
+		c->x.lost = true;
 		return -1;
+	}
 
 	// A live server acknowledges the request within a round trip, however long
 	// it takes to answer it. A reused connection the server lost without telling
