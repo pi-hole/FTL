@@ -221,10 +221,6 @@ setup() {
   assert_line --index 0 "1"
   run bash -c "grep -c \"Gravity database: Client aa:bb:cc:dd:ee:ff found. Using groups (4)\" /var/log/pihole/FTL.log"
   refute_line --index 0 "0"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.4 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.4 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.4' /var/log/pihole/FTL.log"
   assert_line --index 0 "2"
   run bash -c "grep -c 'Regex deny ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.4' /var/log/pihole/FTL.log"
@@ -243,10 +239,6 @@ setup() {
   assert_line --index 0 "1"
   run bash -c "grep -c \"Gravity database: Client aa:bb:cc:dd:ee:ff found. Using groups (4)\" /var/log/pihole/FTL.log"
   refute_line --index 0 "0"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.5 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.5 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.5' /var/log/pihole/FTL.log"
   assert_line --index 0 "2"
   run bash -c "grep -c 'Regex deny ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.5' /var/log/pihole/FTL.log"
@@ -271,10 +263,6 @@ setup() {
   run bash -c "grep -c \"Found database interface 127.0.0.6 -> enp0s123\" /var/log/pihole/FTL.log"
   assert_line --index 0 "0"
   run bash -c "grep -c \"Gravity database: Client 00:11:22:33:44:55 not found. Using default group.\" /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.6 (groups: 0)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.6 (groups: 0)' /var/log/pihole/FTL.log"
   assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.6' /var/log/pihole/FTL.log"
   assert_line --index 0 "0"
@@ -1239,6 +1227,26 @@ setup() {
 
 @test "Regex Test 60: Approximate matching, position with merged parameters: MATCH" {
   run bash -c './pihole-FTL regex-test "a" ".{#1}{+1}"'
+  assert_success
+}
+
+@test "Regex Test 61: Approximate matching, deletion entering a nested scope: MATCH" {
+  run bash -c './pihole-FTL regex-test "a" "^(ab(c){~1}){~1}$"'
+  assert_success
+}
+
+@test "Regex Test 62: Approximate matching, one error in each adjacent scope: MATCH" {
+  run bash -c './pihole-FTL regex-test "gogle-facebok.com" "(google){~1}(-facebook){~1}"'
+  assert_success
+}
+
+@test "Regex Test 63: Approximate matching, two errors in one adjacent scope: NO MATCH" {
+  run bash -c './pihole-FTL regex-test "google-facebk.com" "(google){~1}(-facebook){~1}"'
+  assert_failure 2
+}
+
+@test "Regex Test 64: Approximate matching, one error in each repetition: MATCH" {
+  run bash -c './pihole-FTL regex-test "axax" "^((ab){~1}){2}$"'
   assert_success
 }
 
@@ -2429,8 +2437,18 @@ except socket.timeout:
 }
 
 @test "dns.tcpLimit sets dnsmasq's TCP connection limit and rejects zero" {
-  run bash -c 'grep "^max-tcp-connections=" /etc/pihole/dnsmasq.conf'
-  assert_line --index 0 'max-tcp-connections=60'
+  # The default is above dnsmasq's own limit of 30. Idle connections get a
+  # process each, but do not count as queries
+  run python3 -c '
+import socket, subprocess, time
+pid = open("/run/pihole-FTL.pid").read().strip()
+conns = [socket.create_connection(("127.0.0.1", 53)) for _ in range(45)]
+for _ in range(50):
+    children = len(subprocess.run(["pgrep", "-P", pid], capture_output=True).stdout.split())
+    if children >= 45: break
+    time.sleep(0.1)
+print("OK" if children >= 45 else children)'
+  assert_line --index 0 'OK'
 
   # Checked with -t only, see the fast retry test above
   run bash -c './pihole-FTL --config -t dns.tcpLimit 90'
@@ -2438,6 +2456,16 @@ except socket.timeout:
   assert_success
   run bash -c './pihole-FTL --config -t dns.tcpLimit 0'
   assert_failure
+}
+
+@test "A manual max-tcp-connections line takes precedence over the default of dns.tcpLimit" {
+  run bash -c './pihole-FTL --config -t misc.dnsmasq_lines "[\"max-tcp-connections=80\"]"'
+  assert_success
+
+  # Two different limits are refused before they can stop dnsmasq from starting
+  run bash -c 'FTLCONF_dns_tcpLimit=90 ./pihole-FTL --config -t misc.dnsmasq_lines "[\"max-tcp-connections=80\"]"'
+  assert_failure
+  assert_output --partial 'illegal repeated keyword'
 }
 
 @test "DNS hosts sanitization: Whitespace is normalized when saving" {

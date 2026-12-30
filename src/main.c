@@ -77,6 +77,32 @@ static void raise_open_file_limit(void)
 	         (uintmax_t)was, (uintmax_t)lim.rlim_max);
 }
 
+// dnsmasq accepts this option only once in its config files, but lets them
+// override the command line. This way, a limit set in misc.dnsmasq_lines or
+// /etc/dnsmasq.d takes precedence over our default
+static void set_default_tcp_limit(void)
+{
+	static char arg[sizeof("--max-tcp-connections=") + 10];
+
+	if(config.dns.tcpLimit.v.ui != config.dns.tcpLimit.d.ui)
+		return;
+
+	for(int i = 1; i < argc_dnsmasq; i++)
+		if(strncmp(argv_dnsmasq[i], "--max-tcp-connections", strlen("--max-tcp-connections")) == 0)
+			return;
+
+	const char **args = realloc(argv_dnsmasq, (argc_dnsmasq + 1) * sizeof(*args));
+	if(args == NULL)
+	{
+		log_err("Cannot set the default TCP connection limit: %s", strerror(errno));
+		return;
+	}
+
+	snprintf(arg, sizeof(arg), "--max-tcp-connections=%u", config.dns.tcpLimit.d.ui);
+	argv_dnsmasq = args;
+	argv_dnsmasq[argc_dnsmasq++] = arg;
+}
+
 int main (int argc, char *argv[])
 {
 	// Initialize locale (needed for libidn)
@@ -128,6 +154,8 @@ int main (int argc, char *argv[])
 	// settings are present and have a valid value
 	if(readFTLconf(&config, true))
 		log_info("Parsed config file "GLOBALTOMLPATH" successfully");
+
+	set_default_tcp_limit();
 
 	// Set process priority
 	set_nice();
