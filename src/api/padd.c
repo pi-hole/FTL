@@ -58,7 +58,7 @@ int api_padd(struct ftl_conn *api)
 	// Lock shared memory
 	lock_shm();
 
-	const int total = counters->queries;
+	const int total = get_query_count();
 	const int blocked = get_blocked_count();
 	const unsigned int active_clients = get_active_clients();
 	const int num_gravity = counters->database.gravity;

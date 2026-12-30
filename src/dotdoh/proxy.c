@@ -510,9 +510,14 @@ static void handle_udp(struct proxy_up *up)
 	// ciphertext size no longer leaks the query. Only this encrypted leg is
 	// padded; the plaintext dnsmasq spoke to us over loopback is left untouched.
 	const size_t qlen = edns_pad_query(query, (size_t)n, DNS_MSG_MAX);
-	const ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX);
+	ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX);
 	if(a < 0)
 		return; // drop -> dnsmasq times out and fails over
+
+	// Padding protected the encrypted leg. Avoid a second upstream exchange
+	// when only padding pushes the answer over the loopback UDP limit.
+	if((size_t)a > max_reply)
+		a = (ssize_t)edns_remove_option(answer, (size_t)a, EDNS_OPT_PAD);
 
 	if((size_t)a > max_reply)
 	{

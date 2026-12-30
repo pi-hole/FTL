@@ -117,6 +117,11 @@ def recvall(sock, n):
     return buf
 
 
+# Make the two pool-close queries occupy separate connections before
+# either is answered. Both sockets then close while idle in FTL's pool.
+close_pair = threading.Barrier(2, timeout=5)
+
+
 def dot_handle(ctx, raw):
     try:
         conn = ctx.wrap_socket(raw, server_side=True)
@@ -133,8 +138,13 @@ def dot_handle(ctx, raw):
             if query is None:
                 break
             note_query("dot", query)
+            close = query[12:].lower().startswith(b"\x0apool-close\x03ftl\x00")
+            if close:
+                close_pair.wait()
             answer = resolve(query)
             conn.sendall(struct.pack("!H", len(answer)) + answer)
+            if close:
+                return
     except Exception:
         pass
     finally:
