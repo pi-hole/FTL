@@ -454,6 +454,22 @@ static uint64_t get_number_of_queries_in_DB(sqlite3 *db, double *earliest_timest
 	return num;
 }
 
+// The time of the earliest query on disk, a lookup in the timestamp index
+static void get_earliest_timestamp_in_DB(sqlite3 *db, double *earliest_timestamp)
+{
+	sqlite3_stmt *stmt = NULL;
+	const int rc = sqlite3_prepare_v2(db, "SELECT MIN(timestamp) FROM query_storage", -1, &stmt, NULL);
+	if(rc != SQLITE_OK)
+	{
+		if(rc != SQLITE_BUSY)
+			log_err("get_earliest_timestamp_in_DB(): Prepare error: %s", sqlite3_errstr(rc));
+		return;
+	}
+	if(sqlite3_step(stmt) == SQLITE_ROW)
+		*earliest_timestamp = sqlite3_column_double(stmt, 0);
+	sqlite3_finalize(stmt);
+}
+
 static double import_from = 0.0;
 static double import_until = 0.0;
 static int counted_queries = 0;
@@ -563,7 +579,7 @@ void get_db_info(const bool disk, uint64_t *count, double *earliest_timestamp)
 
 	lock_shm();
 	if(count != NULL)
-		*count = counters->queries - counters->queries_maxprivacy;
+		*count = get_query_count() - counters->queries_maxprivacy;
 	if(earliest_timestamp != NULL)
 	{
 		// No query is older than the first one by more than the disorder.
@@ -1070,6 +1086,10 @@ void DB_read_queries(void)
 	size_t imported_queries = 0, read_rows = 0;
 	sqlite3_stmt *stmt = NULL;
 	int rc = SQLITE_DONE;
+
+	// The query log can offer the whole disk while the import runs, only the
+	// row count waits until it is done
+	get_earliest_timestamp_in_DB(querydb, &diskdb_earliest_timestamp);
 
 	// Nothing to read when no query on disk is in the history window. The
 	// lowest ID of the window would be 0 then, the whole table

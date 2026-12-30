@@ -1837,6 +1837,7 @@ totals = {
     "stats/top_clients": lambda d: d["total_queries"],
     "stats/upstreams": lambda d: d["total_queries"],
     "queries?length=1": lambda d: d["recordsTotal"],
+    "info/database": lambda d: d["queries"],
 }
 during, wrong, deadline = set(), set(), time.monotonic() + 30
 while time.monotonic() < deadline:
@@ -1861,7 +1862,7 @@ print("checked during the import:", len(during), "wrong:", sorted(wrong))'
   run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_before}"
   assert_success
   rm -f "${db}"*
-  assert_equal "${result}" "checked during the import: 6 wrong: []"
+  assert_equal "${result}" "checked during the import: 7 wrong: []"
 }
 
 @test "A history import that cannot run leaves no reserved slots behind" {
