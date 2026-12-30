@@ -333,6 +333,17 @@ static int64_t resolver_monotonic_msec(void)
 	return (int64_t)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
 }
 
+// Wait for a DNS reply. A shutdown ends the wait early, as dnsmasq is gone by
+// then and nobody answers. poll() ignores the fd of -1 in the CLI
+static int wait_for_reply(const int sock, const int timeout)
+{
+	struct pollfd fds[] = {
+		{ .fd = sock, .events = POLLIN },
+		{ .fd = shutdown_event_fd, .events = POLLIN },
+	};
+	return poll(fds, ArraySize(fds), timeout);
+}
+
 // Receive exactly len bytes from a stream socket. recv() may return fewer
 // bytes than requested, so keep reading until the full amount has arrived,
 // bounded by one absolute deadline for the entire lookup.
@@ -357,13 +368,9 @@ static bool recv_all(const int sock, void *target, const size_t len,
 			return false;
 		}
 
-		struct pollfd pfd = {
-			.fd = sock,
-			.events = POLLIN,
-			.revents = 0,
-		};
-
-		const int ready = poll(&pfd, 1, (int)remaining);
+		const int ready = wait_for_reply(sock, (int)remaining);
+		if(killed)
+			return false;
 		if(ready < 0)
 		{
 			if(errno == EINTR)
@@ -478,6 +485,10 @@ static bool validate_udp_ptr_response(uint8_t *buf, const size_t response_len,
 	return true;
 }
 
+// Set when a reply came from an expired record in dnsmasq's cache, cleared by
+// the caller. Only used by the resolver thread
+static bool stale_reply = false;
+
 // Perform a name lookup by sending a packet to ourselves
 static bool ngethostbyname(const int sock, const bool tcp,
                            char hostn[MAXDOMAINLEN], const char *host, const char *ipaddr, bool *truncated)
@@ -590,13 +601,9 @@ static bool ngethostbyname(const int sock, const bool tcp,
 				return false;
 			}
 
-			struct pollfd pfd = {
-				.fd = sock,
-				.events = POLLIN,
-				.revents = 0,
-			};
-
-			const int ready = poll(&pfd, 1, (int)remaining);
+			const int ready = wait_for_reply(sock, (int)remaining);
+			if(killed)
+				return false;
 			if(ready < 0)
 			{
 				if(errno == EINTR)
@@ -720,7 +727,9 @@ static bool ngethostbyname(const int sock, const bool tcp,
 	bool have_name = false;
 	struct RES_RECORD answers[20] = { 0 };
 	const unsigned char *bufend = buf + (size_t)response_len;
-	for(uint16_t i = 0; i < min(ntohs(dns.ans_count), ArraySize(answers)); i++)
+	// Negative replies only have an SOA record, in the authority section
+	const unsigned int records = ntohs(dns.ans_count) + ntohs(dns.auth_count);
+	for(uint16_t i = 0; i < min(records, ArraySize(answers)); i++)
 	{
 		// Ensure the read pointer still points within the receive
 		// buffer before parsing the next answer's name
@@ -743,19 +752,21 @@ static bool ngethostbyname(const int sock, const bool tcp,
 		answers[i].resource = (struct R_DATA*)(reader);
 		reader = reader + sizeof(struct R_DATA);
 
-		// Read the answer and convert from network to host representation
-		if(reader < buf || reader >= bufend)
+		// RDLENGTH says where this record ends, whatever its type. The
+		// record data has to fit into the message
+		const uint16_t rdlen = ntohs(answers[i].resource->data_len);
+		if((size_t)(bufend - reader) < rdlen)
 		{
 			free(answers[i].name);
 			break;
 		}
-		answers[i].rdata = nameFromDNS(reader, buf, bufend, &stop);
-		if(answers[i].rdata == NULL)
-		{
-			free(answers[i].name);
-			break;
-		}
-		reader = reader + stop;
+		unsigned char *rdata = reader;
+		reader = reader + rdlen;
+
+		// Expired records are served with a TTL of zero and, unlike
+		// local ones, not as authoritative. Leave out addresses with
+		// several names, their order may change with every lookup
+		stale_reply = !dns.aa && records == 1 && answers[i].resource->ttl == 0;
 
 		// We only care about PTR answers and ignore all others
 		const uint16_t rtype = ntohs(answers[i].resource->type);
@@ -765,6 +776,20 @@ static bool ngethostbyname(const int sock, const bool tcp,
 			          i, rtype);
 
 			// Skip this answer
+			free(answers[i].name);
+			continue;
+		}
+
+		// Read the answer and convert from network to host
+		// representation. The name may point to earlier parts of the
+		// message, but what it takes up here has to be exactly the
+		// record data
+		answers[i].rdata = nameFromDNS(rdata, buf, bufend, &stop);
+		if(answers[i].rdata == NULL || stop != rdlen)
+		{
+			log_warn("Resolved PTR \"%s\" on 127.0.0.1#%u (%s) with status %s (%i): answer %u is malformed",
+			         host, config.dns.port.v.u16, tcp ? "TCP" : "UDP",
+			         getDNScode(dns.rcode), dns.rcode, i);
 			free(answers[i].name);
 			free(answers[i].rdata);
 			continue;
@@ -813,8 +838,15 @@ static bool ngethostbyname(const int sock, const bool tcp,
 // Convert hostname from network to host representation
 // This routine supports DNS compression pointers
 // 3www6google3com -> www.google.com
+//
+// reader points to the name, buffer to the start of the DNS message and end
+// just past its last byte. *count is set to the number of bytes the name
+// takes up at reader, which is less than its decoded length if it is
+// compressed. Returns NULL for a malformed name
 static u_char * __attribute__((malloc)) __attribute__((nonnull(1,2,3,4))) nameFromDNS(unsigned char *reader, unsigned char *buffer, const unsigned char *end, uint16_t *count)
 {
+	// RFC 1035, Section 3.1: A name is at most 255 bytes on the wire,
+	// which leaves at most 253 characters in its text form
 	const size_t MAXNAMELEN = 256;
 	unsigned char *name = calloc(MAXNAMELEN, sizeof(char));
 	if(name == NULL)
@@ -823,9 +855,10 @@ static u_char * __attribute__((malloc)) __attribute__((nonnull(1,2,3,4))) nameFr
 		return NULL;
 	}
 
-	unsigned int p = 0, jumped = 0, jumps = 0;
-	// Initialize count
-	*count = 1;
+	const unsigned char *pos = reader;
+	size_t p = 0, wirelen = 0;
+	bool jumped = false;
+	*count = 0;
 
 	// Parse DNS label string encoding (e.g, 3www6google3com)
 	//
@@ -833,104 +866,90 @@ static u_char * __attribute__((malloc)) __attribute__((nonnull(1,2,3,4))) nameFr
 	// "labels". The dot separators are not used in binary DNS messages.
 	// Instead, each label is preceded by a byte containing its length, and
 	// the name is terminated by a zero-length label representing the root
-	// zone.
-	while(reader < end && *reader != 0 && p < MAXNAMELEN - 2)
+	// zone. Only these length bytes are looked at; the bytes of a label
+	// are data and may take any value
+	while(true)
 	{
-		if(*reader >= 0xC0)
+		if(pos < buffer || pos >= end)
+			goto malformed;
+
+		const unsigned char len = *pos;
+		if(len == 0)
+		{
+			// End of name
+			if(!jumped)
+				*count = (uint16_t)(pos + 1 - reader);
+			break;
+		}
+
+		if((len & 0xC0) == 0xC0)
 		{
 			// A compression pointer is two bytes; the second byte
 			// must also lie within the buffer before we dereference it
-			if(reader + 1 >= end)
-			{
-				free(name);
-				return NULL;
-			}
+			if(pos + 1 >= end)
+				goto malformed;
 			// RFC 1035, Section 4.1.4: Message compression
 			//
-			// A label can be up to 63 bytes long; if the length
-			// byte is 64 (0x40) or greater, it has a special
-			// meaning. Values between 0x40 and 0xBF have no purpose
-			// except to cause painful memories for those involved
-			// in DNS extensions in the late 1990s.
-			//
-			// However, if the length byte is 0xC0 or greater, the
-			// length byte and the next byte form a "compression
-			// pointer". A DNS name compression pointer allows DNS
-			// messages to reuse parent domains. The lower 14 bits
-			// are an offset into the DNS message where the
-			// remaining suffix of the name previously occurred.
+			// If the length byte is 0xC0 or greater, the length
+			// byte and the next byte form a "compression pointer".
+			// A DNS name compression pointer allows DNS messages to
+			// reuse parent domains. The lower 14 bits are an offset
+			// into the DNS message where the remaining suffix of the
+			// name previously occurred.
 			//
 			//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 			//  | 1  1|                OFFSET                   |
 			//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 			//
-			// The first two bits are ones.  This allows a pointer
-			// to be distinguished from a label, since the label
-			// must begin with two zero bits because labels are
-			// restricted to 63 octets or less. See the referenced
-			// RFC for more details.
-			const unsigned int offset = ((*reader - 0xC0) << 8) + *(reader + 1);
-			if(offset >= MAXNAMELEN)
+			// The offset is into the whole message. As the suffix
+			// "previously occurred", a pointer has to point before
+			// itself, which keeps it inside the message. A loop
+			// through labels and back to this pointer is ended by
+			// the 255-byte limit below
+			const unsigned int offset = ((len & 0x3Fu) << 8) | *(pos + 1);
+			if(offset >= (size_t)(pos - buffer))
 			{
 				log_err("DNS compression pointer out of bounds: %u", offset);
-				free(name);
-				return NULL;
+				goto malformed;
 			}
-			// Guard against self-referential or cyclic compression
-			// pointers, which would otherwise spin here forever (p does
-			// not advance when following a pointer)
-			if(++jumps > MAXNAMELEN)
-			{
-				log_err("Too many DNS compression pointer jumps, aborting");
-				free(name);
-				return NULL;
-			}
-			reader = buffer + offset - 1;
-			jumped = 1; // We have jumped to another location so counting won't go up
+			if(!jumped)
+				*count = (uint16_t)(pos + 2 - reader);
+			jumped = true;
+			pos = buffer + offset;
+			continue;
 		}
-		else
-			// Copy character to name
-			name[p++] = *reader;
 
-		// Increment read pointer
-		reader = reader + 1;
+		// 0x40 and 0x80 mark extended (RFC 6891) and reserved label
+		// types, neither of which can appear in a host name
+		if(len > 63)
+			goto malformed;
 
-		if(jumped == 0)
-			*count = *count + 1; // If we haven't jumped to another location then we can count up
+		// The label must fit both into the message and, with its
+		// length byte and the final zero byte, into 255 bytes
+		if((size_t)(end - pos) <= len || wirelen + len + 2 > MAXNAMELEN - 1)
+			goto malformed;
+		// Reject a NUL byte, the text form of the name would end there
+		if(memchr(pos + 1, '\0', len) != NULL)
+			goto malformed;
+		wirelen += len + 1;
+
+		// Copy the label, separated by a dot from the one before
+		if(p > 0)
+			name[p++] = '.';
+		memcpy(name + p, pos + 1, len);
+		p += len;
+		pos += len + 1;
 	}
 
 	// Terminate string
 	name[p] = '\0';
-
-	// Number of steps we actually moved forward in the packet
-	if(jumped == 1)
-		*count += 1;
-
-	// Now convert 3www6google3com0 to www.google.com
-	unsigned int i = 0;
-	for(; i < strlen((const char*)name); i++)
-	{
-		p = name[i];
-		// A DNS label is at most 63 bytes; a larger length byte is
-		// malformed wire data. Bail out rather than letting i walk past
-		// the buffer (out-of-bounds read of name[i+1] and write of
-		// name[i] = '.').
-		if(p >= 64 || i + p >= MAXNAMELEN)
-		{
-			name[i] = '\0';
-			break;
-		}
-		for(unsigned j = 0; j < p; j++)
-		{
-			name[i] = name[i + 1];
-			i = i + 1;
-		}
-		name[i] = '.';
-	}
-
-	// Strip off the trailing dot
-	name[i > 0 ? i-1 : i] = '\0';
 	return name;
+
+malformed:
+	log_debug(DEBUG_RESOLVER, "Discarding malformed DNS name at offset %td",
+	          reader - buffer);
+	free(name);
+	return NULL;
 }
 
 // Convert hostname from host to network representation
@@ -1143,6 +1162,13 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	resolved = resolveHostname(udp_sock, false, newname, ipaddr, false, &truncated);
 	close(udp_sock);
 
+	// An aborted lookup says nothing about the name
+	if(!resolved && killed)
+	{
+		*newnamepos = oldnamepos;
+		return RESOLVE_NO_NAME;
+	}
+
 	if(!resolved && truncated)
 	{
 		// Retry with TCP if UDP failed due to truncation (RFC 7766)
@@ -1192,20 +1218,76 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	return RESOLVE_OK;
 }
 
-// Resolve client host names
-static void resolveClients(const bool onlynew, const bool force_refreshing)
+// A local DNS record answers the PTR, the network table fallback is not
+// needed. Do not wait for a config writer, the lookup is merely postponed
+static bool has_local_ipv6_record(const char *ip)
 {
+	struct in6_addr client;
+	if(inet_pton(AF_INET6, ip, &client) != 1 || !trylock_config())
+		return false;
+
+	bool found = false;
+	const cJSON *entry;
+	cJSON_ArrayForEach(entry, config.dns.hosts.v.json)
+	{
+		const char *line = cJSON_GetStringValue(entry);
+		char addr[INET6_ADDRSTRLEN];
+		struct in6_addr host;
+		if(line != NULL && sscanf(line, "%45s", addr) == 1 &&
+		   inet_pton(AF_INET6, addr, &host) == 1 && IN6_ARE_ADDR_EQUAL(&client, &host))
+		{
+			found = true;
+			break;
+		}
+	}
+	unlock_config();
+	return found;
+}
+
+// Seconds until a client is looked up again, slow routers need some of them
+#define RETRY_LOOKUP 5
+// Seconds until new clients are tried again when no socket could be created
+#define RETRY_NO_SOCKET 60
+
+// Postponed lookups: remember when the first one is due
+static void retry_at(double *retry, const double due)
+{
+	if(*retry <= 0.0 || due < *retry)
+		*retry = due;
+}
+
+// Resolve client host names. *retry is when the resolver thread has to look at
+// the new clients again without waiting for another one (0 if not needed)
+static void resolveClients(const enum events event, double *retry)
+{
+	const bool onlynew = event == RESOLVE_NEW_HOSTNAMES;
+	const bool force_refreshing = event == RERESOLVE_HOSTNAMES_FORCE;
+	// A local DNS edit is not a periodic refresh, apply it to every flagged client
+	const bool local_edit = event == RESOLVE_LOCAL_HOSTNAMES;
 	const double now = double_time();
+	// This pass visits every new client and finds their due times anew
+	if(onlynew)
+		*retry = 0.0;
 	// Lock counter access here, we use a copy in the following loop
 	lock_shm();
 	const unsigned int clientscount = counters->clients;
 	unlock_shm();
 
 	unsigned int skipped = 0;
-	for(unsigned int clientID = 0; clientID < clientscount; clientID++)
+	for(unsigned int clientID = 0; !killed && clientID < clientscount; clientID++)
 	{
+		// Wait for a running config change to install its hosts file,
+		// so this pass cannot consume the flags of that later edit
+		if(local_edit && !trylock_config())
+		{
+			set_event(RESOLVE_LOCAL_HOSTNAMES);
+			break;
+		}
 		// Memory access needs to get locked
 		lock_shm();
+		if(local_edit)
+			unlock_config();
+
 		// Get client pointer for the first time (reading data)
 		clientsData *client = getClient(clientID, true);
 		if(client == NULL)
@@ -1224,7 +1306,22 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			continue;
 		}
 
+		// Clear the flag under the lock, an edit during the lookup flags
+		// the client again for the next pass
+		if(local_edit)
+		{
+			const bool changed = client->flags.local_name_changed;
+			client->flags.local_name_changed = false;
+			if(!changed)
+			{
+				unlock_shm();
+				skipped++;
+				continue;
+			}
+		}
+
 		bool newflag = client->flags.new;
+		const bool unnamed_ipv6 = client->flags.unnamed_ipv6;
 		size_t ippos = client->ippos;
 		size_t oldnamepos = client->namepos;
 		const unsigned int strgen = get_strings_generation();
@@ -1241,7 +1338,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 		// Only try to resolve host names of clients which were recently active if we are re-resolving
 		// Limit for a "recently active" client is two hours ago
-		if(!force_refreshing && !onlynew && client->lastQuery < now - 2*60*60)
+		if(!force_refreshing && !onlynew && !local_edit && client->lastQuery < now - 2*60*60)
 		{
 			log_debug(DEBUG_RESOLVER, "Skipping client %s -> \"%s\" because it was inactive for %i seconds",
 			          getstr(ippos), getstr(oldnamepos), (int)(now - client->lastQuery));
@@ -1277,10 +1374,13 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// slightly to ensure the network table has had time to possibly
 		// correlate the IPv6 address via a related other address (e.g.,
 		// IPv4 address) though an identical MAC address.
-		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now)
+		// There is nothing to wait for without this fallback or with a local DNS record
+		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now &&
+		   config.resolver.networkNames.v.b && !has_local_ipv6_record(ipaddr))
 		{
 			log_debug(DEBUG_RESOLVER, "Postponing resolution of new client %s (IPv6) for at least %.0f more seconds",
-			          ipaddr, now - firstSeen + DELAY_V6_RESOLUTION);
+			          ipaddr, firstSeen + DELAY_V6_RESOLUTION - now);
+			retry_at(retry, firstSeen + DELAY_V6_RESOLUTION);
 
 			skipped++;
 			continue;
@@ -1296,9 +1396,10 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// - still new,
 		// - IPv6, and
 		// - need to be resolved
-		const bool new_ipv6_needs_resolve = newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION <= now;
+		//   or had no name when they were
+		const bool new_ipv6_needs_resolve = IPv6 && (unnamed_ipv6 || (newflag && firstSeen + DELAY_V6_RESOLUTION <= now));
 
-		if(onlynew == false && !new_ipv6_needs_resolve &&
+		if(onlynew == false && !local_edit && !new_ipv6_needs_resolve &&
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_NONE ||
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_IPV4_ONLY && IPv6) ||
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_UNKNOWN && oldnamepos != 0)))
@@ -1324,11 +1425,16 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 		// Obtain/update hostname of this client
 		size_t newnamepos = 0;
+		stale_reply = false;
 		const enum resolve_result res = resolveAndAddHostname(ippos, oldnamepos, &newnamepos);
 		if(res == RESOLVE_NO_SOCKET)
 		{
 			log_err("Unable to create DNS resolver socket, client host name resolution failed");
-			return;
+			// Come back for the clients not visited. An edit only
+			// concerns a few clients, mark all of them for this below
+			retry_at(retry, double_time() + RETRY_NO_SOCKET);
+			if(!local_edit)
+				return;
 		}
 
 		lock_shm();
@@ -1352,17 +1458,29 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		if(client->ippos != ippos || get_strings_generation() != strgen)
 		{
 			log_debug(DEBUG_RESOLVER, "Client ID %u no longer is %s, skipping the result", clientID, ipaddr);
+			if(local_edit)
+				client->flags.new = true;
+			retry_at(retry, double_time() + RETRY_LOOKUP);
 			skipped++;
 			unlock_shm();
 			continue;
 		}
 
+		// Mark entry as not new. Look once more if the reply was expired, as
+		// dnsmasq is updating it right now, or if an edit gave no other name,
+		// as it may be the old one from the network table after a timeout
+		const bool unchanged = res != RESOLVE_OK || newnamepos == oldnamepos;
+		client->flags.new = !onlynew && (stale_reply || (local_edit && unchanged));
+		if(client->flags.new)
+			retry_at(retry, double_time() + RETRY_LOOKUP);
+
+		// The name may still arrive through another address of the device
+		client->flags.unnamed_ipv6 = onlynew && IPv6 && res != RESOLVE_OK;
+
 		if(res != RESOLVE_OK)
 		{
-			// We could not resolve the hostname, so we keep the old one
-			// and mark the entry as not new - it will be retried later
-			client->flags.new = false;
-
+			// We could not resolve the hostname, so we keep the old
+			// one - it will be retried later
 			log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" could not be resolved, retrying later",
 			          getstr(ippos), getstr(oldnamepos));
 
@@ -1388,8 +1506,6 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			// get_client_groupids()).
 			client->flags.found_group = false;
 		}
-		// Mark entry as not new
-		client->flags.new = false;
 
 		log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" is new", getstr(ippos), getstr(newnamepos));
 
@@ -1410,7 +1526,7 @@ static void resolveUpstreams(const bool onlynew)
 	unlock_shm();
 
 	int skipped = 0;
-	for(int upstreamID = 0; upstreamID < upstreams; upstreamID++)
+	for(int upstreamID = 0; !killed && upstreamID < upstreams; upstreamID++)
 	{
 		// Memory access needs to get locked
 		lock_shm();
@@ -1531,29 +1647,38 @@ void *DNSclient_thread(void *val)
 
 	// Initial delay until we first try to resolve anything
 	thread_sleepms(DNSclient, 2000);
+	double retry = 0.0;
 
 	// Run as long as this thread is not canceled
 	while(!killed)
 	{
 		// Run whenever necessary to resolve only new clients and
 		// upstream servers
-		if(resolver_ready && get_and_clear_event(RESOLVE_NEW_HOSTNAMES))
+		const bool new_hosts = resolver_ready && get_and_clear_event(RESOLVE_NEW_HOSTNAMES);
+		if(new_hosts || (retry > 0.0 && double_time() >= retry))
 		{
 			// Try to resolve new client host names
 			// (onlynew=true)
 			// We're not forcing refreshing here
-			resolveClients(true, false);
-			// Try to resolve new upstream destination host names
-			// (onlynew=true)
-			resolveUpstreams(true);
+			resolveClients(RESOLVE_NEW_HOSTNAMES, &retry);
+			if(new_hosts)
+			{
+				// Try to resolve new upstream destination host names
+				// (onlynew=true)
+				resolveUpstreams(true);
 
-			// Try to resolve regex CNAMEs (if any)
-			resolve_regex_cnames();
+				// Try to resolve regex CNAMEs (if any)
+				resolve_regex_cnames();
+			}
 		}
 
 		// Intermediate cancellation-point
 		if(killed)
 			break;
+
+		// Local DNS edits only concern clients
+		if(resolver_ready && get_and_clear_event(RESOLVE_LOCAL_HOSTNAMES))
+			resolveClients(RESOLVE_LOCAL_HOSTNAMES, &retry);
 
 		// Run every hour to update possibly changed client host names
 		if(resolver_ready && (time(NULL) % RERESOLVE_INTERVAL == 0))
@@ -1573,7 +1698,7 @@ void *DNSclient_thread(void *val)
 		{
 			// Try to resolve all client host names
 			// (onlynew=false)
-			resolveClients(false, force_refreshing);
+			resolveClients(force_refreshing ? RERESOLVE_HOSTNAMES_FORCE : RERESOLVE_HOSTNAMES, &retry);
 
 			// Intermediate cancellation-point
 			if(killed)

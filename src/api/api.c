@@ -9,6 +9,8 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+// atomic_uint
+#include <stdatomic.h>
 // struct mg_connection
 #include "webserver/civetweb/civetweb.h"
 #include "webserver/http-common.h"
@@ -110,6 +112,13 @@ static struct {
 	{ "/api/action/restartdns",                 "",                           api_action_restartDNS,                 { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
 	{ "/api/action/flush/logs",                 "",                           api_action_flush_logs,                 { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
 	{ "/api/action/flush/network",              "",                           api_action_flush_network,              { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
+	{ "/api/cluster/lists",                     "",                           api_cluster_lists,                     { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
+	{ "/api/cluster/leases",                    "",                           api_cluster_leases,                    { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
+	{ "/api/cluster/discover",                  "",                           api_cluster_discover,                  { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
+	{ "/api/cluster/enroll",                    "",                           api_cluster_enroll,                    { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
+	{ "/api/cluster/join",                      "",                           api_cluster_join,                      { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
+	{ "/api/cluster/leave",                     "",                           api_cluster_leave,                     { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
+	{ "/api/cluster/status",                    "",                           api_cluster_status,                    { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/padd",                              "",                           api_padd,                              { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/docs",                              "",                           api_docs,                              { API_PARSE_JSON, 0                         }, false, HTTP_GET },
 };
@@ -135,13 +144,15 @@ static void format_allowed_methods(char *buffer, const size_t size, const enum h
 	}
 }
 
-int api_handler(struct mg_connection *conn, void *ignored)
-{
-	// Unused, but required by CivetWeb
-	// This is a no-op but suppresses the warning "unused parameter
-	// 'ignored'" on modern compilers
-	(void)ignored;
+static atomic_uint active_requests = 0;
 
+bool api_requests_active(void)
+{
+	return atomic_load(&active_requests) != 0;
+}
+
+static int handle_request(struct mg_connection *conn)
+{
 	// Prepare API info struct
 	struct ftl_conn api = {
 		conn,
@@ -224,6 +235,26 @@ int api_handler(struct mg_connection *conn, void *ignored)
 			if(api_request[i].require_auth && check_client_auth(&api, true) == API_AUTH_UNAUTHORIZED)
 			{
 				unauthorized = true;
+				break;
+			}
+
+			// A peer of our cluster reads what we publish about
+			// ourselves and hands us its configuration. It has no
+			// business anywhere else, so a stolen cluster secret
+			// reads neither the password hashes in /api/config nor
+			// the Teleporter archive that carries them. It can still
+			// replace them while cluster.sync.credentials is on
+			const bool cluster_read = api.method == HTTP_GET &&
+			    strncmp(api.request->local_uri_raw, "/api/cluster/", sizeof("/api/cluster/") - 1) == 0 &&
+			    strcmp(api.request->local_uri_raw, "/api/cluster/discover") != 0;
+			const bool cluster_push = api.method == HTTP_PATCH &&
+			    strcmp(api.request->local_uri_raw, "/api/config") == 0;
+			if(api.session.used && api.session.cluster && !cluster_read && !cluster_push)
+			{
+				ret = send_json_error(&api, 403,
+				                      "forbidden",
+				                      "Cluster requests are confined to synchronization",
+				                      "A peer reads /api/cluster and hands us its configuration through PATCH /api/config, and needs nothing beyond that");
 				break;
 			}
 
@@ -328,6 +359,17 @@ int api_handler(struct mg_connection *conn, void *ignored)
 			request_restart(api.ftl.restart_reason);
 	}
 
+	return ret;
+}
+
+// Include all return paths, including a restart action that asks FTL to
+// stop before it has sent its HTTP response.
+int api_handler(struct mg_connection *conn, void *ignored)
+{
+	(void)ignored;
+	atomic_fetch_add(&active_requests, 1);
+	const int ret = handle_request(conn);
+	atomic_fetch_sub(&active_requests, 1);
 	return ret;
 }
 

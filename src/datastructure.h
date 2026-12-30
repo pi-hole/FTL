@@ -107,6 +107,8 @@ typedef struct {
 		bool rate_limited:1;
 		bool in_database:1;
 		bool groups_looked_up:1; // get_client_groupids() ran at least once
+		bool local_name_changed:1; // re-resolve after a dns.hosts edit
+		bool unnamed_ipv6:1; // no name yet, look once more when refreshing
 	} flags;
 	int count;
 	int blockedcount;
@@ -210,6 +212,7 @@ bool is_forwarded(const enum query_status status) __attribute__ ((const));
 const char *get_blocked_statuslist(void) __attribute__ ((pure));
 const char *get_cached_statuslist(void) __attribute__ ((pure));
 const char *get_permitted_statuslist(void) __attribute__ ((pure));
+unsigned int get_query_count(void) __attribute__ ((pure));
 unsigned int get_blocked_count(void) __attribute__ ((pure));
 unsigned int get_forwarded_count(void) __attribute__ ((pure));
 unsigned int get_cached_count(void) __attribute__ ((pure));
@@ -246,6 +249,8 @@ const char * get_listeningMode_str(const enum listening_mode listeningMode) __at
 int get_listeningMode_val(const char *listeningMode) __attribute__ ((pure));
 const char * __attribute__ ((const)) get_temp_unit_str(const enum temp_unit temp_unit);
 int __attribute__ ((pure)) get_temp_unit_val(const char *temp_unit);
+const char * __attribute__ ((const)) get_tls_version_str(const enum tls_version tls_version);
+int __attribute__ ((pure)) get_tls_version_val(const char *tls_version);
 const char * __attribute__ ((const)) get_edns_mode_str(const enum edns_mode edns_mode);
 int __attribute__ ((pure)) get_edns_mode_val(const char *edns_mode);
 

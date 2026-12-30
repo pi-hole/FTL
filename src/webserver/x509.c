@@ -11,6 +11,10 @@
 #include "FTL.h"
 #include "log.h"
 #include "x509.h"
+// validate_tls_groups()
+#include "config/validator.h"
+// lock_shm(), unlock_shm()
+#include "shmem.h"
 
 #ifdef HAVE_TLS
 # include <openssl/opensslv.h>
@@ -20,8 +24,15 @@
 # include <openssl/pem.h>
 # include <openssl/x509.h>
 # include <openssl/x509v3.h>
+# include <openssl/ssl.h>
+# include <openssl/err.h>
 // open(), O_* flags for the atomic 0600 key-file creation
 #include <fcntl.h>
+// sha256 and base64, for the public-key pin the cluster peers compare
+#include <nettle/sha2.h>
+// NETTLE_VERSION_MAJOR
+#include <nettle/version.h>
+#include <nettle/base64.h>
 
 // We enforce at least OpenSSL v3.0.0 if we use it (providers, EVP_PKEY_Q_keygen)
 #if OPENSSL_VERSION_NUMBER < 0x30000000L
@@ -741,12 +752,157 @@ bool is_pihole_certificate(const char *certfile)
 	return strcasecmp(issuer_cn, PIHOLE_ISSUER_CN) == 0 && strcasecmp(issuer_o, PIHOLE_ISSUER_O) == 0;
 }
 
+// What a peer compares this node's certificate against: the SHA-256 of the
+// public key in its DER form, base64-encoded. This is the value behind curl's
+// "sha256//..." pin, and it survives a certificate being reissued for the same
+// key
+bool certificate_pin(const char *certfile, char *out, const size_t outlen)
+{
+	X509 *crt = NULL;
+	BIO *bio = BIO_new_file(certfile, "r");
+	if(bio != NULL)
+	{
+		crt = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+		BIO_free(bio);
+	}
+	if(crt == NULL)
+	{
+		log_debug(DEBUG_ANY, "Cannot read a certificate from %s", certfile);
+		return false;
+	}
+
+	// The public key alone, in the encoding a pin is taken over
+	unsigned char *der = NULL;
+	EVP_PKEY *key = X509_get_pubkey(crt);
+	const int len = key != NULL ? i2d_PUBKEY(key, &der) : -1;
+	EVP_PKEY_free(key);
+	X509_free(crt);
+
+	if(len <= 0 || der == NULL)
+	{
+		log_debug(DEBUG_ANY, "Cannot read the public key of %s", certfile);
+		OPENSSL_free(der);
+		return false;
+	}
+
+	uint8_t digest[SHA256_DIGEST_SIZE];
+	struct sha256_ctx ctx;
+	sha256_init(&ctx);
+	sha256_update(&ctx, (size_t)len, der);
+#if NETTLE_VERSION_MAJOR >= 4
+	sha256_digest(&ctx, digest);
 #else
+	sha256_digest(&ctx, SHA256_DIGEST_SIZE, digest);
+#endif
+	OPENSSL_free(der);
+
+	// Base64 of the raw digest, which is what curl expects after "sha256//"
+	struct base64_encode_ctx b64;
+	char encoded[BASE64_ENCODE_LENGTH(SHA256_DIGEST_SIZE) + BASE64_ENCODE_FINAL_LENGTH + 1] = { 0 };
+	base64_encode_init(&b64);
+	size_t written = base64_encode_update(&b64, encoded, SHA256_DIGEST_SIZE, digest);
+	written += base64_encode_final(&b64, encoded + written);
+	encoded[written] = '\0';
+
+	if(written >= outlen)
+		return false;
+
+	memcpy(out, encoded, written + 1);
+
+	return true;
+}
+
+bool tls_apply_server_policy(SSL_CTX *ctx, const bool quic, const char *what)
+{
+	char errbuf[256];
+
+	// QUIC always negotiates TLS 1.3, so the minimum only matters over TCP
+	if(!quic)
+	{
+		const int min = config.webserver.tls.minVersion.v.tls_version == TLS_VERSION_1_3 ?
+		                TLS1_3_VERSION : TLS1_2_VERSION;
+		if(SSL_CTX_set_min_proto_version(ctx, min) != 1)
+		{
+			ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+			ERR_clear_error();
+			log_err("%s: could not set the minimum TLS version: %s", what, errbuf);
+			return false;
+		}
+	}
+
+	// replace_config() frees the config strings under the SHM lock, so copy it
+	// under the same lock. Empty means OpenSSL's default groups.
+	lock_shm();
+	const char *conf_groups = config.webserver.tls.groups.v.s;
+	char *groups = conf_groups != NULL && conf_groups[0] != '\0' ? strdup(conf_groups) : NULL;
+	unlock_shm();
+	const char *version = quic ? "1.3 (QUIC)" : get_tls_version_str(config.webserver.tls.minVersion.v.tls_version);
+	if(groups == NULL)
+	{
+		log_info("%s: TLS minimum %s, groups: OpenSSL defaults", what, version);
+		return true;
+	}
+
+	// validate_tls_groups() has already accepted this list, so this is not
+	// expected to fail; if it does, fail closed rather than serve the defaults
+	const bool ok = SSL_CTX_set1_groups_list(ctx, groups) == 1;
+	if(!ok)
+	{
+		ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+		ERR_clear_error();
+		log_err("%s: OpenSSL rejected webserver.tls.groups \"%s\": %s", what, groups, errbuf);
+	}
+	else
+		log_info("%s: TLS minimum %s, groups: %s", what, version, groups);
+	free(groups);
+	return ok;
+}
+
+bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	// Empty: use the OpenSSL defaults
+	if(val->s == NULL || val->s[0] == '\0')
+		return true;
+
+	// Let OpenSSL itself judge the list, on a context that is thrown away, so a
+	// list it would refuse is rejected here, when it is set, rather than when a
+	// server starts with it
+	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+	if(ctx == NULL)
+	{
+		ERR_clear_error();
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: could not create a TLS context to check the list", key);
+		return false;
+	}
+	const bool ok = SSL_CTX_set1_groups_list(ctx, val->s) == 1;
+	SSL_CTX_free(ctx);
+	ERR_clear_error();
+
+	if(!ok)
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: not a list of key exchange groups this OpenSSL supports (separate names with colons, e.g. \"X25519MLKEM768:secp384r1\")", key);
+	return ok;
+}
+
+#else
+
+bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	// Without TLS support there is no server the list could apply to
+	(void)val;
+	(void)key;
+	(void)err;
+	return true;
+}
 
 enum cert_check read_certificate(const char* certfile, const char *domain, const bool private_key)
 {
 	log_err("FTL was not compiled with TLS support");
 	return CERT_FILE_NOT_FOUND;
+}
+
+bool __attribute__ ((const)) certificate_pin(const char *certfile, char *out, const size_t outlen)
+{
+	return false;
 }
 
 #endif

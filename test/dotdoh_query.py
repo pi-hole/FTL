@@ -23,6 +23,7 @@
 #                                                 answering any A query after <ms>,
 #                                                 for <secs>; creates <ready> once
 #                                                 bound, logs each name to <log>
+#   doh2order <host> <port> <src> <ca> <ip>       check two concurrent DoH streams
 #   doh3fair <host> <port> <suffix> <sources> <count> <domain>
 #                                                 <count> DoH3 POSTs for names under
 #                                                 <suffix> from each of <sources>
@@ -396,17 +397,59 @@ def dot_peercert(host, port, source, expected_pem):
         sys.exit("DoT: presented certificate does not match %s" % expected_pem)
 
 
-def doh3(host, port, qname, expected_ip):
+def doh2_order(host, port, source, cafile, expected_ip):
+    """The first lookup loses a packet. The second must finish before its retry."""
+    import dotdoh_shim as h2
+
+    def request(sid, name):
+        query = struct.pack("!H", sid) + build_query(name)[2:]
+        headers = [(":method", "POST"), (":scheme", "https"), (":authority", "pi.hole"),
+                   (":path", "/dns-query"), ("content-type", "application/dns-message"),
+                   ("content-length", str(len(query)))]
+        block = b"".join(h2.h2_literal_header(k, v) for k, v in headers)
+        return (h2.h2_frame(h2.H2_HEADERS, h2.H2_END_HEADERS, sid, block) +
+                h2.h2_frame(h2.H2_DATA, h2.H2_END_STREAM, sid, query))
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cafile)
+    ctx.set_alpn_protocols(["h2"])
+    raw = socket.create_connection((host, port), timeout=5, source_address=(source, 0))
+    with ctx.wrap_socket(raw, server_hostname="pi.hole") as conn:
+        if conn.selected_alpn_protocol() != "h2":
+            sys.exit("HTTP/2 not negotiated")
+        conn.sendall(h2.H2_PREFACE + h2.h2_frame(h2.H2_SETTINGS, 0, 0) +
+                     request(1, "drop-h2.slow.ftl") + request(3, "fast-h2.slow.ftl"))
+        answers = {1: bytearray(), 3: bytearray()}
+        order = []
+        while answers:
+            hdr = recvall(conn, 9)
+            size = int.from_bytes(hdr[:3], "big")
+            typ, flags, sid = struct.unpack("!BBI", hdr[3:])
+            data = recvall(conn, size)
+            if typ == h2.H2_SETTINGS and not flags & h2.H2_ACK:
+                conn.sendall(h2.h2_frame(h2.H2_SETTINGS, h2.H2_ACK, 0))
+            if typ == h2.H2_DATA:
+                answers[sid].extend(data)
+            if typ in (h2.H2_HEADERS, h2.H2_DATA) and flags & h2.H2_END_STREAM:
+                validate(answers.pop(sid), expected_ip, sid)
+                order.append(sid)
+        print(*order)
+
+
+def doh3(host, port, qname, expected_ip, announced=0):
     """POST a DNS query over DoH/HTTP/3 (RFC 9114 + RFC 8484) using aioquic and
     validate the answer. curl in CI is built without HTTP/3, so we drive an aioquic
     client against FTL's QUIC terminator directly. Exits with a SKIP marker when
-    aioquic is not installed so the bats test can skip cleanly."""
+    aioquic is not installed so the bats test can skip cleanly. With announced,
+    send that many queries over one connection, each after a PRIORITY_UPDATE for
+    its stream (RFC 9218, section 7.2)."""
     try:
         import asyncio
         import ssl as _ssl
         from aioquic.asyncio import connect
         from aioquic.asyncio.protocol import QuicConnectionProtocol
-        from aioquic.h3.connection import H3Connection
+        from aioquic.buffer import encode_uint_var
+        from aioquic.h3.connection import H3Connection, encode_frame
         from aioquic.h3.events import DataReceived, HeadersReceived
         from aioquic.quic.configuration import QuicConfiguration
     except Exception as exc:
@@ -445,18 +488,28 @@ def doh3(host, port, qname, expected_ip):
                            create_protocol=H3Client) as client:
             await client.wait_connected()
             client.http = H3Connection(client._quic)
-            sid = client._quic.get_next_available_stream_id()
-            client.http.send_headers(sid, [
-                (b":method", b"POST"),
-                (b":scheme", b"https"),
-                (b":authority", b"pi.hole"),
-                (b":path", b"/dns-query"),
-                (b"content-type", b"application/dns-message"),
-                (b"content-length", str(len(query)).encode()),
-            ], end_stream=False)
-            client.http.send_data(sid, query, end_stream=True)
-            client.transmit()
-            await asyncio.wait_for(client.done.wait(), timeout=15)
+            for _ in range(max(1, announced)):
+                client.status, client.body = None, bytearray()
+                client.done.clear()
+                sid = client._quic.get_next_available_stream_id()
+                if announced:
+                    client._quic.send_stream_data(
+                        client.http._local_control_stream_id,
+                        encode_frame(0xF0700, encode_uint_var(sid) + b"u=1"))
+                    client.transmit()
+                client.http.send_headers(sid, [
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"pi.hole"),
+                    (b":path", b"/dns-query"),
+                    (b"content-type", b"application/dns-message"),
+                    (b"content-length", str(len(query)).encode()),
+                ], end_stream=False)
+                client.http.send_data(sid, query, end_stream=True)
+                client.transmit()
+                await asyncio.wait_for(client.done.wait(), timeout=15)
+                if client.status != "200":
+                    break
             return client.status, bytes(client.body)
 
     status, answer = asyncio.run(run())
@@ -1323,7 +1376,7 @@ def proxy_request(host, port, client_ip, source, req, pad=0, drip=0.0, ssl=True)
 def main():
     if len(sys.argv) < 2:
         sys.exit("usage: dotdoh_query.py <emit|emitpad|emitqr|emiturl|slowserver|check|tcpkeep|tcpcross|dot|dotqr|dotmulti|dotgarbage|"
-                 "forge|dotcert|doh3|doq|doqnodata|doqmulti|doqgarbage|doqerror|doqalpn|"
+                 "forge|dotcert|doh2order|doh3|doq|doqnodata|doqmulti|doqgarbage|doqerror|doqalpn|"
                  "dohproxy|dohproxyget|dohproxyplain|dohproxypad|dohproxydrip|dohproxyerror|dohproxymethod|proxyget> ...")
     cmd = sys.argv[1]
 
@@ -1464,9 +1517,12 @@ def main():
         _, _, host, port, method, domain, client_ip, source = sys.argv[:9]
         status, headers, body = doh_proxy(host, int(port), domain, client_ip, source, method)
         print("HTTP %s allow=%s body=%d" % (status, headers.get("allow", ""), len(body)))
+    elif cmd == "doh2order":
+        _, _, host, port, source, cafile, ip = sys.argv
+        doh2_order(host, int(port), source, cafile, ip)
     elif cmd == "doh3":
         _, _, host, port, domain, expected_ip = sys.argv[:6]
-        doh3(host, int(port), domain, expected_ip)
+        doh3(host, int(port), domain, expected_ip, int(sys.argv[6]) if len(sys.argv) > 6 else 0)
         print("OK")
     elif cmd == "slowdns":
         _, _, port, delay_ms, readyfile, secs = sys.argv[:6]

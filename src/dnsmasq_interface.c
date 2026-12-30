@@ -15,6 +15,9 @@
 #include "enums.h"
 #include "dnsmasq_interface.h"
 #include "dotdoh/proxy.h"
+// cluster_start_thread()
+#include "cluster/cluster.h"
+#include "cluster/sync.h"
 #include "dotdoh/server.h"
 #include "shmem.h"
 #include "overTime.h"
@@ -360,13 +363,8 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 	else if(flags & F_IPSET)
 		; // Ignored
 	else if(flags == F_UPSTREAM && strcmp(arg, "truncated") == 0)
-		; // Ignored - truncated reply
-		//
-		// flags will by (F_UPSTREAM | F_NOEXTRA) with type being
-		// T_DNSKEY or T_DS when this is a truncated DNSSEC reply
-		//
-		// otherwise, flags will be F_UPSTREAM and the type is not set
-		// (== 0)
+		; // Ignored - truncated reply. With DNSSEC, F_NOEXTRA is set as
+		// well and FTL_reply() handles it
 	else if(flags == F_UPSTREAM && strcmp(arg, "duplicate") == 0)
 		; // Ignored - reply to a query attached to an identical one in
 		// flight (FTL_query_in_progress()), logged only with misc.extraLogging
@@ -1456,9 +1454,73 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	return blockDomain;
 }
 
+// A TCP child inherits a consistent snapshot at fork. UDP uses the main
+// thread's copy. Neither takes a lock that a worker could hold at fork.
+static _Atomic(struct cluster_lease_name *) pending_names = NULL;
+static struct cluster_lease_name *standby_names = NULL;
+static time_t next_lease_expiry = 0;
+
+void cluster_publish_lease_names(struct cluster_lease_name *names)
+{
+	struct cluster_lease_name *old = atomic_exchange(&pending_names, names);
+	if(old != NULL)
+		free(old);
+}
+
+static void refresh_lease_names(void)
+{
+	struct cluster_lease_name *names = atomic_exchange(&pending_names, NULL);
+	if(daemon->dhcp || daemon->doing_dhcp6)
+	{
+		if(names != NULL)
+			free(names);
+		return;
+	}
+
+	// dnsmasq keeps pointers to the names. Remove the old records before
+	// freeing their storage, including when the last lease was released.
+	cache_unhash_dhcp();
+	if(names != NULL)
+	{
+		if(standby_names != NULL)
+			free(standby_names);
+		standby_names = names;
+	}
+
+	const time_t now = dnsmasq_time();
+	next_lease_expiry = 0;
+	for(struct cluster_lease_name *l = standby_names; l != NULL && l->name[0]; l++)
+	{
+		union all_addr addr = { 0 };
+		const int family = strchr(l->ip, ':') ? AF_INET6 : AF_INET;
+		if((l->expires && l->expires <= now) || !legal_hostname(l->name) ||
+		   inet_pton(family, l->ip, &addr) != 1)
+			continue;
+
+		if(l->expires && (!next_lease_expiry || l->expires < next_lease_expiry))
+			next_lease_expiry = l->expires;
+
+		// Add the qualified name first so it owns the PTR, as on the
+		// serving node. dnsmasq gives local host records precedence.
+		const char *domain = family == AF_INET ? get_domain(addr.addr4) : get_domain6(&addr.addr6);
+		if(domain != NULL && strlen(l->name) + 1 + strlen(domain) < sizeof(l->fqdn))
+		{
+			snprintf(l->fqdn, sizeof(l->fqdn), "%s.%s", l->name, domain);
+			cache_add_dhcp_entry(l->fqdn, family, &addr, l->expires);
+		}
+		if(!option_bool(OPT_DHCP_FQDN))
+			cache_add_dhcp_entry(l->name, family, &addr, l->expires);
+	}
+}
+
 void _FTL_iface(struct irec *recviface, const union all_addr *addr, const sa_family_t addrfamily,
                 const char *file, const int line)
 {
+	// Before extracting the question, while dnsmasq's scratch buffers are free.
+	if(atomic_load_explicit(&pending_names, memory_order_relaxed) != NULL ||
+	   (next_lease_expiry && dnsmasq_time() >= next_lease_expiry))
+		refresh_lease_names();
+
 	// Debug logging
 	log_debug(DEBUG_NETWORKING, "Interfaces: Called from %s:%d", short_path(file), line);
 
@@ -2060,67 +2122,48 @@ static bool special_domain(const queriesData *query, const char *domain)
 }
 
 // CNAME targets found neither blocked nor allowed, for one list generation, group
-// set and query type. Target and groups are identified by their positions in the
-// shared pools, which are never reused. Two-way set-associative, fork-private
-#define CNAME_MEMO_BITS 11
+// set and query type. Most targets have no domain record, so the entry holds the
+// name itself. Direct-mapped, fork-private, 128 bytes per entry
+#define CNAME_MEMO_BITS 9
 static struct cname_memo_entry {
-	uint32_t domainpos; // the pools are sized by unsigned int counters
 	uint32_t groupspos;
 	unsigned int generation;
 	enum query_type type;
-} cname_memo[1u << CNAME_MEMO_BITS][2];
+	char name[116];
+} cname_memo[1u << CNAME_MEMO_BITS];
 
-// The set a target may be remembered in, or NULL if it is not remembered at all:
-// without resolved groups, and while the per-client cache is disabled
-static struct cname_memo_entry *cname_memo_set(const domainsData *domain, const clientsData *client,
+// The slot a target may be remembered in, or NULL if it is not remembered at all:
+// without resolved groups, while the per-client cache is disabled, or if too long
+static struct cname_memo_entry *cname_memo_slot(const char *name, const clientsData *client,
                                                const enum query_type type)
 {
-	if(!client->flags.found_group || domain->domainpos == 0 ||
-	   config.dns.cache.upstreamBlockedTTL.v.ui == 0)
+	if(!client->flags.found_group || config.dns.cache.upstreamBlockedTTL.v.ui == 0 ||
+	   strlen(name) >= sizeof(cname_memo[0].name))
 		return NULL;
 
-	const uint32_t key = domain->hash ^ ((uint32_t)client->groupspos * 2654435761u) ^ type;
-	return cname_memo[(key * 2654435761u) >> (32 - CNAME_MEMO_BITS)];
+	const uint32_t key = hashStr(name) ^ ((uint32_t)client->groupspos * 2654435761u) ^ type;
+	return &cname_memo[(key * 2654435761u) >> (32 - CNAME_MEMO_BITS)];
 }
 
 // Whether the check found this CNAME target neither blocked nor allowed before
-static bool cname_memo_find(const domainsData *domain, const clientsData *client, const enum query_type type)
+static bool cname_memo_find(const char *name, const clientsData *client, const enum query_type type)
 {
-	struct cname_memo_entry *set = cname_memo_set(domain, client, type);
-	if(set == NULL)
-		return false;
-
-	for(unsigned int way = 0; way < 2; way++)
-	{
-		if(set[way].domainpos != domain->domainpos || set[way].groupspos != client->groupspos ||
-		   set[way].type != type || set[way].generation != counters->regex_change)
-			continue;
-
-		// The entry used last stays in front, the other one is replaced first
-		if(way > 0)
-		{
-			const struct cname_memo_entry hit = set[way];
-			set[way] = set[0];
-			set[0] = hit;
-		}
-		return true;
-	}
-
-	return false;
+	const struct cname_memo_entry *entry = cname_memo_slot(name, client, type);
+	return entry != NULL && entry->generation == counters->regex_change &&
+	       entry->groupspos == client->groupspos && entry->type == type && strcmp(entry->name, name) == 0;
 }
 
 // Remember a CNAME target the check found neither blocked nor allowed
-static void cname_memo_add(const domainsData *domain, const clientsData *client, const enum query_type type)
+static void cname_memo_add(const char *name, const clientsData *client, const enum query_type type)
 {
-	struct cname_memo_entry *set = cname_memo_set(domain, client, type);
-	if(set == NULL)
+	struct cname_memo_entry *entry = cname_memo_slot(name, client, type);
+	if(entry == NULL)
 		return;
 
-	// Keep the entry in front unless it is from an older generation
-	if(set[0].generation == counters->regex_change)
-		set[1] = set[0];
-	set[0] = (struct cname_memo_entry){ (uint32_t)domain->domainpos, (uint32_t)client->groupspos,
-	                                    counters->regex_change, type };
+	entry->groupspos = client->groupspos;
+	entry->generation = counters->regex_change;
+	entry->type = type;
+	memcpy(entry->name, name, strlen(name) + 1);
 }
 
 static bool FTL_check_blocking(const char *domainstr, queriesData *query, clientsData *client, domainsData *domain, DNSCacheData *dns_cache)
@@ -2365,7 +2408,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 	}
 
 	// A CNAME target has no cache record of its own, the memo stands in for it
-	if(cname_check && cname_memo_find(domain, client, query->type))
+	if(cname_check && cname_memo_find(domainstr, client, query->type))
 	{
 		log_debug(DEBUG_QUERIES, "%s is known as not to be blocked (CNAME target)", domainstr);
 		return false;
@@ -2437,7 +2480,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 
 		// Remember a CNAME target neither blocked nor allowed if every list could be read
 		if(cname_check && !query->flags.allowed && allowlist != LIST_NOT_AVAILABLE)
-			cname_memo_add(domain, client, query->type);
+			cname_memo_add(domainstr, client, query->type);
 
 		// Debug output
 		// client is guaranteed to be non-NULL above
@@ -2856,6 +2899,13 @@ void FTL_dnsmasq_reload(void)
 	if(reload++ > 0)
 		log_info("Flushing cache and re-reading config");
 
+	// Check the copied names against the new hosts on the next query.
+	if(standby_names != NULL)
+	{
+		cache_unhash_dhcp();
+		next_lease_expiry = 1;
+	}
+
 	// Gravity database updates
 	// - (Re-)open gravity database connection
 	// - Get number of blocked domains
@@ -3010,6 +3060,19 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 		// Nothing to be done here
 		unlock_shm();
 		return;
+	}
+
+	// dnsmasq repeats a truncated query over TCP. The answer to a client's
+	// query follows under the same ID, only internal queries get a new one
+	const bool truncated = flags == (F_UPSTREAM | F_NOEXTRA) && strcmp(arg, "truncated") == 0;
+	if(truncated)
+	{
+		const clientsData *client = getClient(query->clientID, true);
+		if(client == NULL || strcmp(getstr(client->ippos), "::") != 0)
+		{
+			unlock_shm();
+			return;
+		}
 	}
 
 	// Check if this reply came from our local cache (query->type == TYPE_NONE is non-query but has F_UPSTREAM)
@@ -3274,7 +3337,7 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 		}
 
 		// DNSSEC query handling
-		unsigned int reply_flags = flags;
+		enum reply_type reply = REPLY_UNKNOWN;
 		if(flags & F_NOEXTRA && (query->type == TYPE_DNSKEY || query->type == TYPE_DS))
 		{
 			if(flags & F_KEYTAG)
@@ -3289,17 +3352,21 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 				// BOGUS DS
 				query_set_dnssec(query, DNSSEC_BOGUS);
 			}
+			else if(truncated)
+			{
+				query_set_dnssec(query, DNSSEC_TRUNCATED);
+				reply = REPLY_NONE;
+			}
 			else
 			{
-				// If is a negative reply to a DNSSEC query
-				// (reply <domain> is no DS), we overwrite flags
-				// to store NODATA for this query
-				reply_flags = F_NEG;
+				// Negative reply to a DNSSEC query
+				// (reply <domain> is no DS)
+				reply = REPLY_NODATA;
 			}
 		}
 
 		// Save reply type and update individual reply counters
-		query_set_reply(reply_flags, 0, addr, query, now);
+		query_set_reply(flags, reply, addr, query, now);
 	}
 	else if(flags & F_REVERSE || query->type == TYPE_PTR)
 	{
@@ -4015,6 +4082,36 @@ static void chown_pihole_own_dir(const char *path, struct passwd *pwd)
 // TCP children dnsmasq serves to clients, see dnsmasq_max_tcp_children()
 static unsigned int tcp_children = 0;
 
+// After dnsmasq returned, its script helper and TCP children may still be
+// finishing their work. Nobody handles SIGCHLD any more, so reap the TCP
+// children here or they survive an internal restart as zombies
+bool FTL_has_dnsmasq_children(void)
+{
+	if(daemon == NULL)
+		return true;
+
+	bool active = false;
+#if defined(HAVE_SCRIPT) && defined(HAVE_DHCP)
+	// The helper's PID is unknown, it keeps the full grace
+	if(daemon->helperfd != -1)
+		active = true;
+#endif
+	if(daemon->tcp_pids == NULL)
+		return active;
+
+	for(int i = 0; i < daemon->max_procs; i++)
+	{
+		const pid_t pid = daemon->tcp_pids[i];
+		if(pid == 0)
+			continue;
+		if(pid > 0 && waitpid(pid, NULL, WNOHANG) == pid)
+			daemon->tcp_pids[i] = 0;
+		else
+			active = true;
+	}
+	return active;
+}
+
 void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 {
 	// With DNSSEC, dnsmasq adds slots reserved for its own validation queries.
@@ -4115,6 +4212,14 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 		exit(EXIT_FAILURE);
 	}
 
+	// Start thread writing pihole.log
+	if(dnsmasq_start &&
+	   pthread_create( &threads[LOG_WRITER], &attr, dnsmasq_log_thread, NULL ) != 0)
+	{
+		log_crit("Unable to create log writer thread. Exiting...");
+		exit(EXIT_FAILURE);
+	}
+
 #ifdef HAVE_TLS
 	// Start webserver thread
 	if(pthread_create( &threads[WEBSERVER], &attr, webserver_thread, NULL ) != 0)
@@ -4152,6 +4257,9 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 			exit(EXIT_FAILURE);
 		}
 	}
+
+	// Start cluster thread if this node is part of a cluster
+	cluster_start_thread(&attr);
 
 	// Chown files if FTL started as user root but a dnsmasq config
 	// option states to run as a different user/group (e.g. "nobody")
@@ -4620,6 +4728,11 @@ void FTL_query_in_progress(const int id)
 	// Query (possibly from new source), but the same query may be in
 	// progress from another source.
 
+	// dnsmasq clears the source address before it forwards the refresh of a
+	// stale cache reply. That client has its answer already and is not waiting
+	if(daemon->log_source_addr == NULL)
+		return;
+
 	// Lock shared memory
 	lock_shm();
 
@@ -4707,6 +4820,14 @@ void FTL_multiple_replies(const int id, int *firstID)
 	if(duplicated_query == NULL || source_query == NULL)
 	{
 		// Memory error, skip this duplicate
+		unlock_shm();
+		return;
+	}
+
+	// A client answered from cache before the refresh did not wait for
+	// this reply and keeps its own
+	if(duplicated_query->status == QUERY_CACHE_STALE || duplicated_query->status == QUERY_CACHE)
+	{
 		unlock_shm();
 		return;
 	}
@@ -4802,7 +4923,7 @@ void FTL_dnsmasq_log(const char *payload, const int priority, const char *func, 
 	// Write to pihole.log via shared writer (FTL owns this file now).
 	// If pihole.log is unavailable, fall back to syslog for warnings and
 	// errors so they are not silently lost for the lifetime of the process.
-	if(!FTL_write_dnsmasq_log(payload, func) && priority <= LOG_WARNING)
+	if(!FTL_write_dnsmasq_log(payload, func, priority) && priority <= LOG_WARNING)
 		syslog(priority, "%s", payload);
 }
 

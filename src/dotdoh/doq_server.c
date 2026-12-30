@@ -35,6 +35,8 @@
 #include "edns_pad.h"
 // global config (webserver.tls.cert, dns.port)
 #include "config/config.h"
+// tls_apply_server_policy()
+#include "webserver/x509.h"
 // killed, thread_names
 #include "signals.h"
 
@@ -336,6 +338,9 @@ static SSL_CTX *doq_build_ctx(const char *cert)
 		log_err("dotdoh: could not create DoQ SSL_CTX: %s", ossl_err());
 		return NULL;
 	}
+	// Key exchange groups, shared with the other servers using this certificate
+	if(!tls_apply_server_policy(ctx, true, "dotdoh: DoQ"))
+		goto fail;
 	if(SSL_CTX_use_certificate_chain_file(ctx, cert) != 1)
 	{
 		log_err("dotdoh: could not load DoQ certificate from %s: %s", cert, ossl_err());
@@ -1738,8 +1743,9 @@ void *dotdoh_doq_thread(void *val)
 			log_info("dotdoh: DoQ waiting for the webserver TLS certificate");
 			waited = true;
 		}
-		const struct timespec wait = { .tv_sec = 1, .tv_nsec = 0 };
-		nanosleep(&wait, NULL);
+		wait_for_shutdown(1000);
+		if(killed)
+			return NULL;
 	}
 
 	if(listeners_open() == 0)
@@ -1766,15 +1772,16 @@ void *dotdoh_doq_thread(void *val)
 		{
 			// A rebind after a certificate change failed: back off and retry,
 			// rather than sitting idle until the certificate changes again.
-			const struct timespec wait = { .tv_sec = 1, .tv_nsec = 0 };
-			nanosleep(&wait, NULL);
+			wait_for_shutdown(1000);
+			if(killed)
+				break;
 			listeners_open();
 			continue;
 		}
 
 		// Poll set: every listener socket plus the loopback socket of each stream
 		// currently waiting on one.
-		struct pollfd pfd[2 + DOQ_MAX_STREAMS];
+		struct pollfd pfd[2 + DOQ_MAX_STREAMS + 1];
 		struct doq_stream *pstream[2 + DOQ_MAX_STREAMS];
 		uint64_t pgen[2 + DOQ_MAX_STREAMS];
 		nfds_t n = 0;
@@ -1824,7 +1831,11 @@ void *dotdoh_doq_thread(void *val)
 			n++;
 		}
 
-		const int pr = poll(pfd, n, doq_event_timeout_ms());
+		// The final descriptor only wakes the poll, it has no connection.
+		pfd[n] = (struct pollfd){ .fd = shutdown_event_fd, .events = POLLIN };
+		const int pr = poll(pfd, n + 1, doq_event_timeout_ms());
+		if(killed)
+			break;
 		if(pr < 0 && errno != EINTR)
 		{
 			const struct timespec backoff = { .tv_sec = 0, .tv_nsec = 100000000 };

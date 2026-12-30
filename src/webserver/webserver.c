@@ -40,6 +40,8 @@
 #include "config/password.h"
 // thread_names
 #include "signals.h"
+// lock_shm(), guarding the live config
+#include "shmem.h"
 // inet_pton()
 #include <arpa/inet.h>
 // opendir(), readdir(), dirfd()
@@ -403,6 +405,20 @@ static int acl_match_net(const char *ptr, const size_t len, const struct sockadd
 	int n = 0;
 	unsigned int a = 0, b = 0, c = 0, d = 0, slash = 0;
 
+	// A dual-stack socket or a PROXY header reports IPv4 clients as
+	// ::ffff:a.b.c.d, match them as the IPv4 clients they are
+	struct sockaddr_storage v4;
+	const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+	if(sa->ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr))
+	{
+		struct sockaddr_in *s4 = (struct sockaddr_in *)&v4;
+		memset(&v4, 0, sizeof(v4));
+		s4->sin_family = AF_INET;
+		s4->sin_port = s6->sin6_port;
+		memcpy(&s4->sin_addr, s6->sin6_addr.s6_addr + 12, 4);
+		sa = &v4;
+	}
+
 	// Like CivetWeb, sscanf() may read past len, up to the end of the list
 	if(sscanf(ptr, "%u.%u.%u.%u/%u%n", &a, &b, &c, &d, &slash, &n) != 5)
 	{
@@ -517,20 +533,6 @@ bool webserver_acl_allows(const struct sockaddr_storage *sa)
 	if(web_acl == NULL)
 		return false;
 
-	// A dual-stack socket or a PROXY header reports IPv4 clients as
-	// ::ffff:a.b.c.d, match them as the IPv4 clients they are
-	struct sockaddr_storage v4;
-	const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
-	if(sa->ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr))
-	{
-		struct sockaddr_in *s4 = (struct sockaddr_in *)&v4;
-		memset(&v4, 0, sizeof(v4));
-		s4->sin_family = AF_INET;
-		s4->sin_port = s6->sin6_port;
-		memcpy(&s4->sin_addr, s6->sin6_addr.s6_addr + 12, 4);
-		sa = &v4;
-	}
-
 	int allowed = '-';
 	const char *list = web_acl;
 	while(*list != '\0')
@@ -560,28 +562,34 @@ bool webserver_acl_allows(const struct sockaddr_storage *sa)
 	return allowed == '+';
 }
 
-// Apply webserver.acl to the client CivetWeb reports for this request (the
-// address from a trusted PROXY header, else the transport peer)
-static bool request_acl_allows(const char *remote_addr)
+// Parse the numeric address remote_addr into ss for acl_match_net(). ss stays
+// AF_UNSPEC, which no entry matches, if the address does not parse
+static void parse_client_addr(const char *remote_addr, struct sockaddr_storage *ss)
 {
-	struct sockaddr_storage ss;
-	memset(&ss, 0, sizeof(ss));
+	memset(ss, 0, sizeof(*ss));
 
 	// Drop a zone index ("fe80::1%eth0"), the ACL never matches on it
 	char addr[INET6_ADDRSTRLEN];
 	const size_t alen = strcspn(remote_addr, "%");
 	if(alen >= sizeof(addr))
-		return webserver_acl_allows(&ss);
+		return;
 	memcpy(addr, remote_addr, alen);
 	addr[alen] = '\0';
 
-	struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
-	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+	struct sockaddr_in *sin = (struct sockaddr_in *)ss;
+	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ss;
 	if(inet_pton(AF_INET, addr, &sin->sin_addr) == 1)
 		sin->sin_family = AF_INET;
 	else if(inet_pton(AF_INET6, addr, &sin6->sin6_addr) == 1)
 		sin6->sin6_family = AF_INET6;
+}
 
+// Apply webserver.acl to the client CivetWeb reports for this request (the
+// address from a trusted PROXY header, else the transport peer)
+static bool request_acl_allows(const char *remote_addr)
+{
+	struct sockaddr_storage ss;
+	parse_client_addr(remote_addr, &ss);
 	return webserver_acl_allows(&ss);
 }
 
@@ -629,11 +637,10 @@ static int begin_request_handler(struct mg_connection *conn)
 	return 0;
 }
 
-// Serve one DoH request (RFC 8484) forwarded by a trusted reverse proxy. Only
-// reached for a connection whose PROXY v2 header came from a proxy in
-// webserver.trustedProxies, so ri->remote_addr is the client address the proxy
-// announced rather than the proxy itself, and the query is attributed correctly.
-static int dns_query_plain(struct mg_connection *conn, const struct mg_request_info *ri)
+// Serve one DoH request (RFC 8484) forwarded by a trusted reverse proxy on
+// behalf of client, the address the proxy announced rather than the proxy itself
+static int dns_query_plain(struct mg_connection *conn, const struct mg_request_info *ri,
+                           const char *client)
 {
 	// Per-thread heap buffers: a CivetWeb worker stack cannot carry two 64 KiB
 	// buffers, and as static TLS they would be taken from every thread's stack
@@ -653,7 +660,7 @@ static int dns_query_plain(struct mg_connection *conn, const struct mg_request_i
 		return 405;
 	}
 
-	if(!dotdoh_source_allowed(ri->remote_addr))
+	if(!dotdoh_source_allowed(client))
 	{
 		mg_send_http_error(conn, 403, "%s", "source not allowed");
 		return 403;
@@ -712,7 +719,7 @@ static int dns_query_plain(struct mg_connection *conn, const struct mg_request_i
 		return 400;
 	}
 
-	const ssize_t alen = dotdoh_server_resolve(ri->remote_addr, NULL, query,
+	const ssize_t alen = dotdoh_server_resolve(client, NULL, query,
 	                                           (size_t)qlen, answer, DNS_MSG_MAX);
 	if(alen <= 0)
 	{
@@ -734,24 +741,125 @@ static int dns_query_plain(struct mg_connection *conn, const struct mg_request_i
 	return 200;
 }
 
+// Whether ip is in webserver.trustedProxies, matched like CivetWeb matches a
+// PROXY v2 peer against them. The caller holds lock_shm().
+static bool trusted_proxy(const char *ip)
+{
+	struct sockaddr_storage ss;
+	parse_client_addr(ip, &ss);
+	const cJSON *list = config.webserver.trustedProxies.v.json;
+	for(const cJSON *e = list != NULL ? list->child : NULL; e != NULL; e = e->next)
+		if(cJSON_IsString(e) && acl_match_net(e->valuestring, strlen(e->valuestring), &ss) == 1)
+			return true;
+	return false;
+}
+
+// Client of a trusted proxy: the rightmost untrusted X-Forwarded-For hop, as
+// anything left of it may be forged. Returns 0, 400 (malformed header) or 426
+// (untrusted peer, or no HTTPS). The caller holds lock_shm().
+static int forwarded_client(const struct mg_request_info *ri, char client[INET6_ADDRSTRLEN])
+{
+	if(!trusted_proxy(ri->remote_addr))
+		return 426;
+
+	// The last hop appends to the list, so its entry is the one that counts
+	const char *proto = NULL;
+	for(int i = 0; i < ri->num_headers; i++)
+		if(strcasecmp(ri->http_headers[i].name, "X-Forwarded-Proto") == 0)
+			proto = ri->http_headers[i].value;
+	if(proto == NULL)
+		return 426;
+	const char *last = strrchr(proto, ',');
+	last = last != NULL ? last + 1 : proto;
+	while(*last == ' ' || *last == '\t')
+		last++;
+	if(strncasecmp(last, "https", 5) != 0 || strspn(last + 5, " \t") != strlen(last + 5))
+		return 426;
+
+	// Several header lines form one list, in order (RFC 9110 5.3)
+	char chain[1024] = "";
+	size_t len = 0;
+	for(int i = 0; i < ri->num_headers; i++)
+	{
+		if(strcasecmp(ri->http_headers[i].name, "X-Forwarded-For") != 0)
+			continue;
+		const int n = snprintf(chain + len, sizeof(chain) - len, "%s%s",
+		                       len > 0 ? "," : "", ri->http_headers[i].value);
+		if(n < 0 || (size_t)n >= sizeof(chain) - len)
+			return 400;
+		len += (size_t)n;
+	}
+
+	const size_t rlen = strcspn(ri->remote_addr, "%");
+	if(rlen >= INET6_ADDRSTRLEN)
+		return 400;
+	memcpy(client, ri->remote_addr, rlen);
+	client[rlen] = '\0';
+	for(char *end = chain + len; end > chain; )
+	{
+		char *start = end;
+		while(start > chain && start[-1] != ',')
+			start--;
+		char *tok = start;
+		while(tok < end && (*tok == ' ' || *tok == '\t'))
+			tok++;
+		char *tend = end;
+		while(tend > tok && (tend[-1] == ' ' || tend[-1] == '\t'))
+			tend--;
+		const size_t tl = (size_t)(tend - tok);
+		unsigned char tmp[16];
+		if(tl == 0 || tl >= INET6_ADDRSTRLEN)
+			return 400;
+		memcpy(client, tok, tl);
+		client[tl] = '\0';
+		if(inet_pton(AF_INET, client, tmp) != 1 && inet_pton(AF_INET6, client, tmp) != 1)
+			return 400;
+		if(!trusted_proxy(client))
+			break;
+		end = start > chain ? start - 1 : chain;
+	}
+	return 0;
+}
+
 // Guard on the CivetWeb /dns-query path. Inbound DoH is normally served natively
 // by the front terminator over TLS (HTTP/1.1, HTTP/2, HTTP/3), so a /dns-query
 // reaching CivetWeb arrived over a plaintext hop.
 //
-// `is_ssl` is set here only when a PROXY v2 header from a proxy in
-// webserver.trustedProxies announced that the client spoke TLS to it (civetweb
-// rewrites the peer address and TLS status from that header). That is the
-// reverse-proxy deployment dns.dohReverseProxy exists for, and because only a
-// listed proxy is believed the announced client address is trustworthy - an
-// unauthenticated X-Forwarded-For never is, which is why it is not consulted.
+// With dns.dohReverseProxy, a proxy in webserver.trustedProxies is believed that
+// the client used TLS if its PROXY v2 header says so (civetweb then sets `is_ssl`
+// and the announced client), or if it says so in X-Forwarded-Proto.
 //
 // Anything else is a genuinely cleartext request: refuse it with 426, or the
 // client's "encrypted" queries would leak on the wire.
 static int dns_query_guard(struct mg_connection *conn, void *cbdata)
 {
 	(void)cbdata;
+	// Registered only with dns.doh enabled, so answer a disabled dns.doh like the
+	// missing handler after the restart, whatever the request
+	if(!dotdoh_doh_enabled())
+	{
+		mg_send_http_error(conn, 404, "%s", "DoH is disabled");
+		return 404;
+	}
+
 	const struct mg_request_info *ri = mg_get_request_info(conn);
-	if(ri == NULL || !ri->is_ssl || !config.dns.dohReverseProxy.v.b)
+	char client[INET6_ADDRSTRLEN] = "";
+	int st = 426;
+	if(ri != NULL && config.dns.dohReverseProxy.v.b)
+	{
+		if(ri->is_ssl)
+		{
+			strncpy(client, ri->remote_addr, sizeof(client) - 1);
+			st = 0;
+		}
+		else
+		{
+			lock_shm();
+			st = forwarded_client(ri, client);
+			unlock_shm();
+		}
+	}
+	if(st == 426)
 	{
 		// A 426 must name the required protocol (RFC 9110 15.5.22, RFC 2817 4.2)
 		static const char msg[] = "DoH requires HTTPS\n";
@@ -766,12 +874,19 @@ static int dns_query_guard(struct mg_connection *conn, void *cbdata)
 		mg_write(conn, msg, sizeof(msg) - 1);
 		return 426;
 	}
-	if(!dotdoh_doh_enabled())
+	// The ACL needs the client the header names
+	if(st != 0)
 	{
-		mg_send_http_error(conn, 404, "%s", "DoH is disabled");
-		return 404;
+		mg_send_http_error(conn, st, "%s", "malformed X-Forwarded-For");
+		return st;
 	}
-	return dns_query_plain(conn, ri);
+	if(!ri->is_ssl && acl_per_request && !request_acl_allows(client))
+	{
+		log_web_debug(DEBUG_WEBSERVER, "Rejecting request from %s (webserver.acl)", client);
+		mg_send_http_error(conn, 403, "Forbidden");
+		return 403;
+	}
+	return dns_query_plain(conn, ri, client);
 }
 
 static int redirect_lp_handler(struct mg_connection *conn, void *input)
@@ -1056,19 +1171,31 @@ void http_close_inherited_listeners(void)
 	closedir(dir);
 }
 
-// Fill a port table row for a terminator listener from its own bind address
-// ("" = all interfaces), not from an unrelated plaintext socket
+// Whether a terminator listener on bind address a also answers on address b
+// (both without brackets): "" ("+port", one dual-stack socket) on every
+// address, "0.0.0.0" on every IPv4 and "::" on every IPv6 address
+static bool tls_addr_covers(const char *a, const char *b)
+{
+	if(a[0] == '\0' || strcmp(a, b) == 0)
+		return true;
+	const int af = strchr(a, ':') != NULL ? AF_INET6 : AF_INET;
+	if(b[0] == '\0' || (strchr(b, ':') != NULL ? AF_INET6 : AF_INET) != af)
+		return false;
+	static const unsigned char any[sizeof(struct in6_addr)] = { 0 };
+	unsigned char x[sizeof(struct in6_addr)], y[sizeof(struct in6_addr)];
+	const size_t len = af == AF_INET6 ? sizeof(struct in6_addr) : sizeof(struct in_addr);
+	return inet_pton(af, a, x) == 1 && inet_pton(af, b, y) == 1 &&
+	       (memcmp(x, any, len) == 0 || memcmp(x, y, len) == 0);
+}
+
+// Fill a port table row for a terminator listener on address a (never "")
 static void tls_port_row(struct serverports *row, const char *a, const int port,
                          const bool bound, const bool optional)
 {
-	// An IPv6 literal needs brackets, or "::1" + ":443" reads as "::1:443".
-	// A bare entry is dual-stack; report it as IPv6, matching how the
-	// terminator binds it (one AF_INET6 socket also serving IPv4).
-	const bool v6 = a[0] == '\0' || strchr(a, ':') != NULL;
+	// An IPv6 literal needs brackets, or "::1" + ":443" reads as "::1:443"
+	const bool v6 = strchr(a, ':') != NULL;
 	memset(row, 0, sizeof(*row));
-	if(a[0] == '\0')
-		strncpy(row->addr, "[::]", sizeof(row->addr) - 1);
-	else if(v6)
+	if(v6)
 		snprintf(row->addr, sizeof(row->addr), "[%s]", a);
 	else
 		strncpy(row->addr, a, sizeof(row->addr) - 1);
@@ -1077,6 +1204,41 @@ static void tls_port_row(struct serverports *row, const char *a, const int port,
 	row->is_bound = bound;
 	row->is_optional = optional;
 	row->protocol = v6 ? 3 : 1;
+}
+
+// Add a port table row per family a terminator listener serves, from its own
+// bind address ("" = "+port", both families). Returns the new number of rows.
+static unsigned int tls_port_rows(unsigned int n, const char *a, const int port,
+                                  const bool bound, const bool optional,
+                                  const bool want_v4, const bool want_v6)
+{
+	const char *rows[2] = { NULL, NULL };
+	if(a[0] == '\0')
+	{
+		rows[0] = want_v4 ? "0.0.0.0" : NULL;
+		rows[1] = want_v6 ? "::" : NULL;
+	}
+	else if(strchr(a, ':') != NULL ? want_v6 : want_v4)
+		rows[0] = a;
+
+	for(unsigned int r = 0; r < 2; r++)
+	{
+		if(rows[r] == NULL)
+			continue;
+		if(n >= MAXPORTS)
+		{
+			log_warn("Cannot list TLS port %d on %s, at most %d ports are supported",
+			         port, rows[r], MAXPORTS);
+			continue;
+		}
+		tls_port_row(&server_ports[n], rows[r], port, bound, optional);
+		log_info("  - %s:%d (HTTPS%s, terminator, %s)",
+		         server_ports[n].addr, server_ports[n].port,
+		         optional ? ", optional" : "",
+		         bound ? "OK" : "NOT bound");
+		n++;
+	}
+	return n;
 }
 
 // Whether terminator_port comes from an optional ('o') entry
@@ -1090,22 +1252,16 @@ static bool terminator_optional(void)
 }
 
 // Whether the primary TLS listener also answers on a plaintext row's address
-// ("a.b.c.d" or "[v6]"): a bare entry is one dual-stack socket serving every
-// address, an address-scoped one only its own
+// ("a.b.c.d" or "[v6]")
 static bool terminator_covers(const char *row_addr)
 {
-	if(terminator_addr[0] == '\0')
-		return true;
 	char a[INET6_ADDRSTRLEN] = { 0 };
 	const size_t rl = strlen(row_addr);
 	if(row_addr[0] == '[' && rl > 2 && rl - 2 < sizeof(a))
 		memcpy(a, row_addr + 1, rl - 2);
 	else
 		strncpy(a, row_addr, sizeof(a) - 1);
-	const int af = strchr(terminator_addr, ':') != NULL ? AF_INET6 : AF_INET;
-	unsigned char x[sizeof(struct in6_addr)], y[sizeof(struct in6_addr)];
-	return inet_pton(af, terminator_addr, x) == 1 && inet_pton(af, a, y) == 1 &&
-	       memcmp(x, y, af == AF_INET6 ? sizeof(struct in6_addr) : sizeof(struct in_addr)) == 0;
+	return tls_addr_covers(terminator_addr, a);
 }
 
 /**
@@ -1149,7 +1305,7 @@ static bool get_server_ports(void)
 	// plaintext port with the terminator's TLS port on the same address.
 	log_info("Web server ports:");
 	unsigned int n = 0;
-	bool mirrored = false;
+	bool mirrored_v4 = false, mirrored_v6 = false;
 	for(unsigned int i = 0; i < (unsigned int)ports && n < MAXPORTS; i++)
 	{
 		// Stop if no more ports are configured
@@ -1225,8 +1381,11 @@ static bool get_server_ports(void)
 			         server_ports[n].protocol == 1 ? "4" : "6",
 			         server_ports[n].is_optional ? ", optional" : "",
 			         terminator_bound ? "OK" : "NOT bound");
+			if(server_ports[n].protocol == 1)
+				mirrored_v4 = true;
+			else
+				mirrored_v6 = true;
 			n++;
-			mirrored = true;
 		}
 	}
 
@@ -1236,17 +1395,14 @@ static bool get_server_ports(void)
 	// plaintext port ("80r,443s") - register it explicitly here. Otherwise
 	// get_server_ports() would report failure (aborting the whole web interface)
 	// or leave https_port at 0, which mis-reports the port in /info.
-	if(terminator_port > 0 && !mirrored && n < MAXPORTS)
+	if(terminator_port > 0)
 	{
-		tls_port_row(&server_ports[n], terminator_addr, terminator_port, terminator_bound,
-		             terminator_optional());
-		if(terminator_bound)
+		// A "+port" entry also gets a row for the family no mirrored row lists
+		const unsigned int before = n;
+		n = tls_port_rows(n, terminator_addr, terminator_port, terminator_bound,
+		                  terminator_optional(), !mirrored_v4, !mirrored_v6);
+		if(n > before && terminator_bound)
 			https_port = (in_port_t)terminator_port;
-		log_info("  - %s:%d (HTTPS%s, terminator, %s)",
-		         server_ports[n].addr, server_ports[n].port,
-		         server_ports[n].is_optional ? ", optional" : "",
-		         terminator_bound ? "OK" : "NOT bound");
-		n++;
 	}
 
 #ifdef HAVE_TLS
@@ -1254,24 +1410,9 @@ static bool get_server_ports(void)
 	// the remaining ones so /info and the web interface report every port the
 	// terminator was asked to serve, and whether it could.
 	for(unsigned t = 0; t < n_tls_listeners; t++)
-	{
-		if(t == tls_primary)
-			continue;
-		const char *a = tls_listeners[t].addr;
-		if(n >= MAXPORTS)
-		{
-			log_warn("Cannot list TLS port %d on %s, at most %d ports are supported",
-			         tls_listeners[t].port, a[0] == '\0' ? "all interfaces" : a, MAXPORTS);
-			continue;
-		}
-		tls_port_row(&server_ports[n], a, tls_listeners[t].port, tls_listeners[t].bound,
-		             tls_listeners[t].optional);
-		log_info("  - %s:%d (HTTPS%s, terminator, %s)",
-		         server_ports[n].addr, server_ports[n].port,
-		         tls_listeners[t].optional ? ", optional" : "",
-		         tls_listeners[t].bound ? "OK" : "NOT bound");
-		n++;
-	}
+		if(t != tls_primary)
+			n = tls_port_rows(n, tls_listeners[t].addr, tls_listeners[t].port,
+			                  tls_listeners[t].bound, tls_listeners[t].optional, true, true);
 #endif
 
 	return n > 0;
@@ -1280,6 +1421,19 @@ static bool get_server_ports(void)
 in_port_t __attribute__((pure)) get_https_port(void)
 {
 	return https_port;
+}
+
+// The first encrypted port that is actually listening. https_port is the
+// configured one, which an optional port that failed to bind is still part of -
+// telling somebody else to connect there would send them nowhere
+in_port_t __attribute__((pure)) get_bound_https_port(void)
+{
+	for(unsigned int i = 0; i < MAXPORTS; i++)
+		if(server_ports[i].port != 0 && server_ports[i].is_secure &&
+		   server_ports[i].is_bound && !server_ports[i].is_redirect)
+			return server_ports[i].port;
+
+	return 0;
 }
 
 #define MAX_URL_LEN 255
@@ -1459,20 +1613,12 @@ static void str_append(char *dst, size_t dstsz, const char *src)
 	strncat(dst, src, dstsz - used - 1);
 }
 
-// Whether a bind address covers every interface. Only a bare port does: the
-// terminator binds it as one dual-stack socket, so any other entry for the same
-// port can only collide with it. "0.0.0.0" and "[::]" are the IPv4 and IPv6
-// halves of a port and are bound as two sockets that coexist.
-static bool tls_addr_is_wildcard(const char *addr)
-{
-	return addr[0] == '\0';
-}
-
 // Parse one secure webserver.port entry with CivetWeb's syntax, as these never
 // reach CivetWeb's own check: "[ipv6]:", "ipv4:" or "+" (none of them for a
 // bare port), a port 1-65535, then only the flags 'o', 'r' and 's', each at
 // most once, 's' required and 'r' not with it. addr receives the address
-// without brackets, or "" for all interfaces, optional the 'o' flag.
+// without brackets, "0.0.0.0" for a bare port (IPv4 only, as CivetWeb binds
+// it) or "" for "+port" (one dual-stack socket), optional the 'o' flag.
 static bool parse_tls_entry(const char *ent, char addr[64], int *port, bool *optional)
 {
 	const char *p = ent;
@@ -1496,6 +1642,8 @@ static bool parse_tls_entry(const char *ent, char addr[64], int *port, bool *opt
 	}
 	else if(*p == '+')
 		p++;
+	else
+		strcpy(addr, "0.0.0.0");
 
 	if(!isdigit((unsigned char)*p))
 		return false;
@@ -1562,12 +1710,10 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 				continue;
 			}
 
-			// Collapse entries that would bind the same socket. The default
-			// "443os,[::]:443os" names the dual-stack listener and then its IPv6
-			// half, and binding both is simply EADDRINUSE. A bare port therefore
-			// covers every address-scoped entry for that port, before or after
-			// it: the first one is widened in place, the others are removed.
-			// Distinct addresses (e.g. "0.0.0.0" and "[::]") each get a socket.
+			// Collapse entries on one port that a wider entry already serves,
+			// binding both would be EADDRINUSE: "+443s" covers every address,
+			// "443s" every IPv4 and "[::]:443s" every IPv6 one, before or after
+			// it. The first one is widened in place, the others are removed.
 			// The socket stays mandatory if any entry it serves is.
 			bool dup = false;
 			unsigned k = 0, kept = 0;
@@ -1575,13 +1721,13 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 			{
 				if(tls[j].port == port)
 				{
-					if(tls_addr_is_wildcard(tls[j].addr) || strcmp(tls[j].addr, addr) == 0)
+					if(tls_addr_covers(tls[j].addr, addr))
 					{
 						tls[j].optional = tls[j].optional && optional;
 						dup = true;
 						kept = k;
 					}
-					else if(tls_addr_is_wildcard(addr))
+					else if(tls_addr_covers(addr, tls[j].addr))
 					{
 						if(dup)
 						{
@@ -1589,7 +1735,7 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 							tls[kept].optional = tls[kept].optional && tls[j].optional;
 							continue;
 						}
-						tls_addrs[j][0] = '\0';
+						strcpy(tls_addrs[j], addr);
 						tls[j].optional = tls[j].optional && optional;
 						dup = true;
 						kept = k;

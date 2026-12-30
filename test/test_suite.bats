@@ -71,6 +71,13 @@ setup() {
   assert_line --index 1 ""
 }
 
+@test "libcurl options as expected" {
+  run bash -c './pihole-FTL -vv | grep -A3 " libcurl "'
+  assert_line --index 1 --regexp '^Version:         [0-9]+\.[0-9]+\.[0-9]+$'
+  assert_line --index 2 --regexp '^TLS backend:     OpenSSL/'
+  assert_line --index 3 "Features:        libz: Yes, HTTP/2: Yes, HTTP/3: No, IPv6: Yes, Async DNS: Yes"
+}
+
 @test "Initial blocking status is enabled" {
   run bash -c 'grep -c "Blocking status is enabled" /var/log/pihole/FTL.log'
   refute_line --index 0 "0"
@@ -214,10 +221,6 @@ setup() {
   assert_line --index 0 "1"
   run bash -c "grep -c \"Gravity database: Client aa:bb:cc:dd:ee:ff found. Using groups (4)\" /var/log/pihole/FTL.log"
   refute_line --index 0 "0"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.4 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.4 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.4' /var/log/pihole/FTL.log"
   assert_line --index 0 "2"
   run bash -c "grep -c 'Regex deny ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.4' /var/log/pihole/FTL.log"
@@ -236,10 +239,6 @@ setup() {
   assert_line --index 0 "1"
   run bash -c "grep -c \"Gravity database: Client aa:bb:cc:dd:ee:ff found. Using groups (4)\" /var/log/pihole/FTL.log"
   refute_line --index 0 "0"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.5 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.5 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.5' /var/log/pihole/FTL.log"
   assert_line --index 0 "2"
   run bash -c "grep -c 'Regex deny ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.5' /var/log/pihole/FTL.log"
@@ -265,10 +264,6 @@ setup() {
   assert_line --index 0 "0"
   run bash -c "grep -c \"Gravity database: Client 00:11:22:33:44:55 not found. Using default group.\" /var/log/pihole/FTL.log"
   assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.6 (groups: 0)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.6 (groups: 0)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.6' /var/log/pihole/FTL.log"
   assert_line --index 0 "0"
   run bash -c "grep -c 'Regex deny ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.6' /var/log/pihole/FTL.log"
@@ -286,8 +281,11 @@ setup() {
 }
 
 @test "Mozilla canary domain is blocked with NXDOMAIN" {
+  logsize_dnsmasq=$(stat -c%s /var/log/pihole/pihole.log)
   run bash -c "dig A use-application-dns.net @127.0.0.1"
   assert_output --partial "status: NXDOMAIN"
+  run bash -c "./pihole-FTL wait-for 'Mozilla canary domain use-application-dns.net is NXDOMAIN' /var/log/pihole/pihole.log 5 $logsize_dnsmasq"
+  assert_success
   run bash -c 'grep -c "Mozilla canary domain use-application-dns.net is NXDOMAIN" /var/log/pihole/pihole.log'
   assert_line --index 0 "1"
 }
@@ -1235,6 +1233,43 @@ setup() {
   assert_success
 }
 
+@test "Regex Test 61: Approximate matching, deletion entering a nested scope: MATCH" {
+  run bash -c './pihole-FTL regex-test "a" "^(ab(c){~1}){~1}$"'
+  assert_success
+}
+
+@test "Regex Test 62: Approximate matching, one error in each adjacent scope: MATCH" {
+  run bash -c './pihole-FTL regex-test "gogle-facebok.com" "(google){~1}(-facebook){~1}"'
+  assert_success
+}
+
+@test "Regex Test 63: Approximate matching, two errors in one adjacent scope: NO MATCH" {
+  run bash -c './pihole-FTL regex-test "google-facebk.com" "(google){~1}(-facebook){~1}"'
+  assert_failure 2
+}
+
+@test "Regex Test 64: Approximate matching, one error in each repetition: MATCH" {
+  run bash -c './pihole-FTL regex-test "axax" "^((ab){~1}){2}$"'
+  assert_success
+}
+
+@test "Regex Test 65: Useful hint for invalid regular expression \"[[:alpha:\": Missing ']'" {
+  run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:alpha:"'
+  assert_line --index 1 "Invalid regex CLI filter \"[[:alpha:\": Missing ']'"
+  assert_failure 1
+}
+
+@test "Regex Test 66: Useful hint for invalid regular expression \"[[:digit:x]\": Missing ']'" {
+  run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:digit:x]"'
+  assert_line --index 1 "Invalid regex CLI filter \"[[:digit:x]\": Missing ']'"
+  assert_failure 1
+}
+
+@test "Regex Test 67: Back-reference followed by an assertion: MATCH" {
+  run bash -c './pihole-FTL regex-test "x-a-a" "(-a)\1\>"'
+  assert_success
+}
+
 @test "API addresses reported correctly by CHAOS TXT domain.api.ftl" {
   run bash -c 'dig CHAOS TXT domain.api.ftl +short @127.0.0.1'
   assert_line --index 0 '"http://pi.hole:80/api/" "https://pi.hole:443/api/" "https://pi.hole:9443/api/"'
@@ -1242,7 +1277,7 @@ setup() {
 
 @test "API addresses reported correctly by CHAOS TXT local.api.ftl" {
   run bash -c 'dig CHAOS TXT local.api.ftl +short @127.0.0.1'
-  assert_line --index 0 '"http://127.0.0.1:80/api/" "https://127.0.0.1:443/api/" "http://[::1]:80/api/" "https://[::1]:443/api/" "https://[::1]:9443/api/"'
+  assert_line --index 0 '"http://127.0.0.1:80/api/" "https://127.0.0.1:443/api/" "http://[::1]:80/api/" "https://[::1]:443/api/" "https://127.0.0.1:9443/api/"'
 }
 
 @test "API addresses reported by CHAOS TXT api.ftl identical to domain.api.ftl" {
@@ -1874,6 +1909,14 @@ except socket.timeout:
   run bash -c './pihole-FTL --config dns.revServers "abc"'
   assert_line --index 0 'Config setting dns.revServers is invalid: not valid JSON, error at: abc'
   assert_failure 2
+
+  # Only the TLS versions listed are accepted, there is no TLS 1.1 to fall back to
+  run bash -c './pihole-FTL --config webserver.tls.minVersion 1.1'
+  assert_line --partial --index 0 'Config setting webserver.tls.minVersion is invalid, allowed options are:'
+  assert_failure 2
+
+  run bash -c './pihole-FTL --config -t webserver.tls.minVersion 1.3'
+  assert_success
 }
 
 @test "CLI UINT16 validation accepts valid decimal values" {
@@ -2259,6 +2302,80 @@ except socket.timeout:
   run bash -c './pihole-FTL --config -t webserver.tls.cert /var/www/html/tls.pem'
   assert_line --index 0 'Invalid value: webserver.tls.cert ("/var/www/html/tls.pem") must not be inside webserver.paths.webroot ("/var/www/html")'
   assert_failure 3
+
+  # The group list is checked by OpenSSL when it is set, not when a server starts
+  run bash -c './pihole-FTL --config -t webserver.tls.groups "X25519:no-such-group"'
+  assert_line --index 0 'Invalid value: webserver.tls.groups: not a list of key exchange groups this OpenSSL supports (separate names with colons, e.g. "X25519MLKEM768:secp384r1")'
+  assert_failure 3
+
+  run bash -c './pihole-FTL --config -t webserver.tls.groups "X25519MLKEM768:X448:secp384r1:secp521r1"'
+  assert_success
+
+  # Empty means the OpenSSL defaults
+  run bash -c './pihole-FTL --config -t webserver.tls.groups ""'
+  assert_success
+}
+
+@test "files.pcap is only accepted where dnsmasq can record" {
+  # The files.pcap writability check must leave no empty file behind, as
+  # dnsmasq refuses one without a PCAP header
+  rm -rf /tmp/pcap
+  mkdir /tmp/pcap
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/new'
+  assert_line --index 0 '/tmp/pcap/new'
+  assert_success
+  run test -e /tmp/pcap/new
+  assert_failure
+
+  mkfifo /tmp/pcap/fifo
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/fifo'
+  assert_line --index 0 '/tmp/pcap/fifo'
+  assert_success
+  run test -p /tmp/pcap/fifo
+  assert_success
+
+  # dnsmasq refuses an empty file behind a symlink, which is not removed
+  touch /tmp/pcap/target
+  ln -s /tmp/pcap/target /tmp/pcap/link
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/link'
+  assert_output --partial 'Cannot write to /tmp/pcap/link, disabling PCAP recording'
+  run test -L /tmp/pcap/link
+  assert_success
+  run test -f /tmp/pcap/target
+  assert_success
+
+  # A symlink to an existing capture is accepted
+  python3 -c 'import struct; open("/tmp/pcap/capture", "wb").write(struct.pack("=IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 4296, 101))'
+  ln -s /tmp/pcap/capture /tmp/pcap/caplink
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/caplink'
+  assert_line --index 0 '/tmp/pcap/caplink'
+  assert_success
+
+  # dnsmasq refuses a file that is not a PCAP capture and cannot open a socket
+  echo "not a pcap file" > /tmp/pcap/junk
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/junk'
+  assert_output --partial 'Cannot write to /tmp/pcap/junk, disabling PCAP recording'
+  python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("/tmp/pcap/sock")'
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/sock'
+  assert_output --partial 'Cannot write to /tmp/pcap/sock, disabling PCAP recording'
+
+  # A dangling symlink is not created through
+  ln -s /tmp/pcap/missing /tmp/pcap/dangling
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/dangling'
+  assert_output --partial 'Cannot write to /tmp/pcap/dangling, disabling PCAP recording'
+  run test -L /tmp/pcap/dangling
+  assert_success
+  run test -e /tmp/pcap/missing
+  assert_failure
+
+  # Testing a config does not remove an existing empty file
+  touch /tmp/pcap/empty
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/empty'
+  assert_line --index 0 '/tmp/pcap/empty'
+  assert_success
+  run test -f /tmp/pcap/empty
+  assert_success
+  rm -rf /tmp/pcap
 }
 
 @test "A root config change does not write through a symlink in /etc/pihole" {
@@ -2382,6 +2499,38 @@ except socket.timeout:
   run bash -c './pihole-FTL --config -t dns.fastRetry 250'
   assert_line --index 0 '250'
   assert_success
+}
+
+@test "dns.tcpLimit sets dnsmasq's TCP connection limit and rejects zero" {
+  # The default is above dnsmasq's own limit of 30. Idle connections get a
+  # process each, but do not count as queries
+  run python3 -c '
+import socket, subprocess, time
+pid = open("/run/pihole-FTL.pid").read().strip()
+conns = [socket.create_connection(("127.0.0.1", 53)) for _ in range(45)]
+for _ in range(50):
+    children = len(subprocess.run(["pgrep", "-P", pid], capture_output=True).stdout.split())
+    if children >= 45: break
+    time.sleep(0.1)
+print("OK" if children >= 45 else children)'
+  assert_line --index 0 'OK'
+
+  # Checked with -t only, see the fast retry test above
+  run bash -c './pihole-FTL --config -t dns.tcpLimit 90'
+  assert_line --index 0 '90'
+  assert_success
+  run bash -c './pihole-FTL --config -t dns.tcpLimit 0'
+  assert_failure
+}
+
+@test "A manual max-tcp-connections line takes precedence over the default of dns.tcpLimit" {
+  run bash -c './pihole-FTL --config -t misc.dnsmasq_lines "[\"max-tcp-connections=80\"]"'
+  assert_success
+
+  # Two different limits are refused before they can stop dnsmasq from starting
+  run bash -c 'FTLCONF_dns_tcpLimit=90 ./pihole-FTL --config -t misc.dnsmasq_lines "[\"max-tcp-connections=80\"]"'
+  assert_failure
+  assert_output --partial 'illegal repeated keyword'
 }
 
 @test "DNS hosts sanitization: Whitespace is normalized when saving" {
@@ -2968,6 +3117,23 @@ EOF
 @test "Redirect port answers 308 to the TLS port" {
   run bash -c 'curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "http://127.0.0.1:8081/admin/x%20y?a=1"'
   assert_output "308 https://pi.hole/admin/x%20y?a=1"
+}
+
+@test "An HTTP/2 client that leaves right after the handshake is no warning" {
+  # Gone before the first poll, as a client with a wrong certificate pin is
+  before=$(grep -c "terminator_h2_serve" /var/log/pihole/FTL.log || true)
+  run python3 -c 'import socket, ssl
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+c.check_hostname = False
+c.verify_mode = ssl.CERT_NONE
+c.set_alpn_protocols(["h2"])
+s = c.wrap_socket(socket.create_connection(("127.0.0.1", 443)))
+print(s.selected_alpn_protocol())
+s.close()'
+  assert_output "h2"
+  sleep 1
+  run bash -c 'grep -c "terminator_h2_serve" /var/log/pihole/FTL.log'
+  assert_output "${before}"
 }
 
 @test "Gravity: API write waits for a concurrent reader instead of failing" {

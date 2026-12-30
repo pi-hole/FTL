@@ -105,10 +105,14 @@ static const char *get_message_type_str(const enum message_type type)
 			return "GRAVITY_RESTORED";
 		case TELEPORTER_SKIPPED_MESSAGE:
 			return "TELEPORTER_SKIPPED";
+		case CLUSTER_MESSAGE:
+			return "CLUSTER";
 		case QUERY_DATABASE_MESSAGE:
 			return "QUERY_DATABASE";
 		case CAPABILITY_MESSAGE:
 			return "CAPABILITY";
+		case LOG_FILE_MESSAGE:
+			return "LOG_FILE";
 		case MAX_MESSAGE:
 		default:
 			return "UNKNOWN";
@@ -151,10 +155,14 @@ static enum message_type get_message_type_from_string(const char *typestr)
 		return GRAVITY_RESTORED_MESSAGE;
 	else if (strcmp(typestr, "TELEPORTER_SKIPPED") == 0)
 		return TELEPORTER_SKIPPED_MESSAGE;
+	else if (strcmp(typestr, "CLUSTER") == 0)
+		return CLUSTER_MESSAGE;
 	else if (strcmp(typestr, "QUERY_DATABASE") == 0)
 		return QUERY_DATABASE_MESSAGE;
 	else if (strcmp(typestr, "CAPABILITY") == 0)
 		return CAPABILITY_MESSAGE;
+	else if (strcmp(typestr, "LOG_FILE") == 0)
+		return LOG_FILE_MESSAGE;
 	else
 		return MAX_MESSAGE;
 }
@@ -288,6 +296,14 @@ static unsigned char message_blob_types[MAX_MESSAGE][5] =
 			SQLITE_NULL // not used
 		},
 		{
+			// CLUSTER_MESSAGE: The message column contains the message itself
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL // not used
+		},
+		{
 			// QUERY_DATABASE_MESSAGE: The message column contains the error
 			SQLITE_TEXT, // database path
 			SQLITE_NULL, // not used
@@ -298,6 +314,14 @@ static unsigned char message_blob_types[MAX_MESSAGE][5] =
 		{
 			// CAPABILITY_MESSAGE: The message column contains the capability name
 			SQLITE_TEXT, // what it is needed for
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL, // not used
+			SQLITE_NULL // not used
+		},
+		{
+			// LOG_FILE_MESSAGE: The message column contains the log file path
+			SQLITE_TEXT, // error
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
 			SQLITE_NULL, // not used
@@ -1088,6 +1112,28 @@ static void format_teleporter_skipped_message(char *plain, const int sizeof_plai
 	free(escaped_key);
 }
 
+static void format_cluster_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
+                                   const char *message)
+{
+	if(snprintf(plain, sizeof_plain, "Cluster: %s", message) >= sizeof_plain)
+		log_warn("format_cluster_message(): Buffer too small to hold plain message, warning truncated");
+
+	// Return early if HTML text is not required
+	if(sizeof_html < 1 || html == NULL)
+		return;
+
+	char *escaped = escape_html(message);
+
+	// Return early if memory allocation failed
+	if(escaped == NULL)
+		return;
+
+	if(snprintf(html, sizeof_html, "<strong>Cluster:</strong> %s", escaped) >= sizeof_html)
+		log_warn("format_cluster_message(): Buffer too small to hold HTML message, warning truncated");
+
+	free(escaped);
+}
+
 static void format_query_database_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
                                           const char *error, const char *path)
 {
@@ -1186,6 +1232,39 @@ static void format_capability_message(char *plain, const int sizeof_plain, char 
 
 	free(escaped_name);
 	free(escaped_what);
+}
+
+static void format_log_file_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
+                                    const char *path, const char *error)
+{
+	if(snprintf(plain, sizeof_plain, "Writing to %s failed: %s", path, error) >= sizeof_plain)
+		log_warn("format_log_file_message(): Buffer too small to hold plain message, warning truncated");
+
+	// Return early if HTML text is not required
+	if(sizeof_html < 1 || html == NULL)
+		return;
+
+	char *escaped_path = escape_html(path);
+	char *escaped_error = escape_html(error);
+
+	// Return early if memory allocation failed
+	if(escaped_path == NULL || escaped_error == NULL)
+	{
+		if(escaped_path != NULL)
+			free(escaped_path);
+		if(escaped_error != NULL)
+			free(escaped_error);
+		return;
+	}
+
+	if(snprintf(html, sizeof_html,
+	            "Writing to <code>%s</code> failed: <code>%s</code><br><br>"
+	            "Queries are missing from this log until it can be written again.",
+	            escaped_path, escaped_error) >= sizeof_html)
+		log_warn("format_log_file_message(): Buffer too small to hold HTML message, warning truncated");
+
+	free(escaped_path);
+	free(escaped_error);
 }
 
 int count_messages(void)
@@ -1500,6 +1579,15 @@ bool format_messages(cJSON *array)
 				break;
 			}
 
+			case CLUSTER_MESSAGE:
+			{
+				const char *message = (const char*)sqlite3_column_text(stmt, 3);
+
+				format_cluster_message(plain, sizeof(plain), html, sizeof(html), message);
+
+				break;
+			}
+
 			case QUERY_DATABASE_MESSAGE:
 			{
 				const char *error = (const char*)sqlite3_column_text(stmt, 3);
@@ -1518,6 +1606,17 @@ bool format_messages(cJSON *array)
 
 				format_capability_message(plain, sizeof(plain), html, sizeof(html),
 				                          name, what);
+
+				break;
+			}
+
+			case LOG_FILE_MESSAGE:
+			{
+				const char *path = (const char*)sqlite3_column_text(stmt, 3);
+				const char *error = (const char*)sqlite3_column_text(stmt, 4);
+
+				format_log_file_message(plain, sizeof(plain), html, sizeof(html),
+				                        path, error);
 
 				break;
 			}
@@ -1680,6 +1779,50 @@ void logg_rate_limit_message(const char *clientIP, const unsigned int rate_limit
 
 }
 
+// dnsmasq repeats some warnings for every reply, e.g., "refused to do a recursive
+// query", and the DNS thread waits for every database write: store each at most
+// once a minute. Per thread, an API thread deleting a DHCP lease logs here too
+static void store_dnsmasq_warning(const char *message)
+{
+	static _Thread_local struct {
+		time_t stored;
+		char message[1024];
+	} recent[8];
+	static _Thread_local unsigned int next = 0;
+
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+
+	// Look for the message, and for a free or expired slot to keep it in
+	const size_t len = strlen(message);
+	const bool keep = len > 0 && len < sizeof(recent[0].message);
+	unsigned int slot = ArraySize(recent);
+	for(unsigned int i = 0; keep && i < ArraySize(recent); i++)
+	{
+		const bool expired = recent[i].message[0] == '\0' || now.tv_sec - recent[i].stored >= 60;
+		if(strcmp(recent[i].message, message) == 0)
+		{
+			if(!expired)
+				return;
+			slot = i;
+			break;
+		}
+		if(expired && slot == ArraySize(recent))
+			slot = i;
+	}
+
+	// Remember it only once it is stored, so a failed write is retried
+	if(add_message_no_args(DNSMASQ_WARN_MESSAGE, message) < 0 || !keep)
+		return;
+	if(slot == ArraySize(recent))
+	{
+		slot = next;
+		next = (next + 1) % ArraySize(recent);
+	}
+	recent[slot].stored = now.tv_sec;
+	memcpy(recent[slot].message, message, len + 1);
+}
+
 void logg_warn_dnsmasq_message(const char *message)
 {
 	// Log to FTL.log (unless the user asked us to hide these warnings)
@@ -1692,7 +1835,7 @@ void logg_warn_dnsmasq_message(const char *message)
 	}
 
 	// Log to database
-	add_message_no_args(DNSMASQ_WARN_MESSAGE, message);
+	store_dnsmasq_warning(message);
 
 }
 
@@ -1855,6 +1998,12 @@ void log_teleporter_skipped(const char *key)
 	add_message_no_args(TELEPORTER_SKIPPED_MESSAGE, key);
 }
 
+// Shown on the web interface; the caller logs the details to FTL.log itself
+void log_cluster_message(const char *message)
+{
+	add_message_no_args(CLUSTER_MESSAGE, message);
+}
+
 void log_gravity_restored(const char *status)
 {
 	// Create message
@@ -1899,4 +2048,18 @@ void log_capability_warning(const char *name, const char *what, const bool store
 	// Log to database so it is visible from the web interface
 	if(store)
 		add_message(CAPABILITY_MESSAGE, name, what);
+}
+
+// Returns false if the message could not be stored
+bool log_logfile_error(const char *path, const char *error)
+{
+	// Create message
+	char buf[2048];
+	format_log_file_message(buf, sizeof(buf), NULL, 0, path, error);
+
+	// Log to FTL.log
+	log_warn("%s", buf);
+
+	// Log to database so it is visible from the web interface
+	return add_message(LOG_FILE_MESSAGE, path, error) >= 0;
 }
