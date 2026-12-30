@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#define EDNS_OPT_PAD 12 // RFC 7830
+
 // Pad a DNS query in place to the next multiple of 128 octets (RFC 8467 client
 // policy) by adding or extending an EDNS(0) Padding option (RFC 7830, option code
 // 12). buf holds the len-byte message and has capacity bufsz.
@@ -65,6 +67,7 @@ bool edns_has_option(const uint8_t *msg, size_t len, uint16_t code) __attribute_
 // Fail-open: a message without an OPT, without that option, or malformed is
 // returned unchanged. The freed bytes are only absorbed when the OPT RR ends the
 // message and the Padding option ends its RDATA; otherwise the message shrinks.
+// Padding itself is only removed if the OPT is the last record.
 size_t edns_remove_option(uint8_t *buf, size_t len, uint16_t code);
 
 // Whether the DNS message msg carries an EDNS(0) Padding option in its OPT RR.

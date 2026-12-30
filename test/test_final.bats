@@ -1777,6 +1777,82 @@ three.rename.ftl|new-rename.ftl"
   refute_output
 }
 
+@test "A slow first DoT address does not delay a working second address" {
+  first_start_ftl "FTLCONF_dns_upstreams='tls://pi.hole@localhost#8853' FTLCONF_dns_upstreamCA=$(pwd)/test/test_ca.crt"
+  run env PYTHONPATH=test python3 - <<'PY'
+import socket, sys
+from dotdoh_query import build_query, validate
+
+# The DoT shim listens on IPv4. Leave the IPv6 listener's single
+# queue slot occupied so a new connect stays pending.
+hosts = socket.getaddrinfo("localhost", 8853, 0, socket.SOCK_STREAM)
+if hosts[0][4][0] != "::1" or not any(h[4][0] == "127.0.0.1" for h in hosts):
+    sys.exit(77)
+with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener:
+    try:
+        listener.bind(("::1", 8853))
+    except OSError:
+        sys.exit(77)
+    listener.listen(0)
+    with socket.create_connection(("::1", 8853), timeout=2), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
+        dns.settimeout(3)
+        dns.sendto(build_query("a.ftl"), ("127.0.0.1", 5397))
+        validate(dns.recv(4096), "192.168.1.1")
+PY
+  first_start_stop
+  if [[ "$status" == 77 ]]; then skip "requires IPv6 loopback first on localhost"; fi
+  assert_success
+}
+
+@test "A DoT address that answers late stays in the race with later ones" {
+  cp /etc/hosts "${BATS_TEST_TMPDIR}/hosts"
+  printf '127.0.0.%s three-addresses.ftl\n' 2 3 4 >> /etc/hosts
+  first_start_ftl "FTLCONF_dns_upstreams='tls://pi.hole@three-addresses.ftl#8953' FTLCONF_dns_upstreamCA=$(pwd)/test/test_ca.crt"
+  run env PYTHONPATH=test python3 - <<'PY'
+import contextlib, socket, sys, threading, time
+from dotdoh_query import build_query, validate
+
+hosts = [h[4][0] for h in socket.getaddrinfo("three-addresses.ftl", 8953, 0, socket.SOCK_STREAM)]
+if hosts != ["127.0.0.2", "127.0.0.3", "127.0.0.4"]:
+    sys.exit(77)
+
+def pump(src, dst):
+    with contextlib.suppress(OSError):
+        while data := src.recv(4096):
+            dst.sendall(data)
+
+# A full listen queue keeps new connects pending. Only the middle address
+# makes room, after the last one has joined, and hands over to the DoT shim
+listeners, fillers = [], []
+for host in hosts:
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((host, 8953))
+    listener.listen(0)
+    listeners.append(listener)
+    fillers.append(socket.create_connection((host, 8953), timeout=2))
+
+def middle():
+    time.sleep(0.7)
+    listeners[1].accept()
+    while True:
+        client = listeners[1].accept()[0]
+        shim = socket.create_connection(("127.0.0.1", 8853))
+        for pair in (client, shim), (shim, client):
+            threading.Thread(target=pump, args=pair, daemon=True).start()
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
+    dns.settimeout(4)
+    threading.Thread(target=middle, daemon=True).start()
+    dns.sendto(build_query("a.ftl"), ("127.0.0.1", 5397))
+    validate(dns.recv(4096), "192.168.1.1")
+PY
+  first_start_stop
+  cat "${BATS_TEST_TMPDIR}/hosts" > /etc/hosts
+  if [[ "$status" == 77 ]]; then skip "requires the addresses in the order of /etc/hosts"; fi
+  assert_success
+}
+
 @test "An encrypted upstream keeps its URI through the long-term database" {
   # An encrypted upstream is recorded by its dns.upstreams URI, which gives
   # the port after a '#' and can be longer than an IP address. A query sent
@@ -2663,6 +2739,62 @@ finally:
   assert_success
   assert_equal "$started" 0
   assert_equal "$versions" "misc.check.shmem 13"
+}
+
+@test "A silent encrypted upstream does not hold up FTL shutdown" {
+  [ "${CI_ARCH}" != "linux/riscv64" ] || skip "Encrypted DNS is too slow under emulation"
+  # Wait for the first handshake bytes on each transport. Keep every socket
+  # open without answering until FTL exits, so nothing else wakes its workers.
+  cp -p /etc/pihole/pihole.toml /tmp/pihole.toml.stop
+  run python3 -c '
+import os, re, socket, struct, subprocess, time
+from pathlib import Path
+servers, uris = [], []
+for scheme in ("tls", "https", "doq", "h3"):
+    udp = scheme in ("doq", "h3")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    if not udp:
+        s.listen()
+    s.settimeout(8)
+    servers.append(s)
+    path = "/dns-query" if scheme in ("https", "h3") else ""
+    uris.append(f"{scheme}://pi.hole@127.0.0.1#{s.getsockname()[1]}{path}")
+os.environ.update(FTLCONF_dns_upstreams=";".join(uris), FTLCONF_database_DBimport="false",
+                  FTLCONF_dns_upstreamCA=str(Path("test/test_ca.crt").resolve()))
+log = open("/var/log/pihole/FTL.log")
+log.seek(0, 2)
+p = subprocess.Popen(["/home/pihole/pihole-FTL", "no-daemon"], user="pihole", group="pihole",
+                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+try:
+    text = ""
+    for _ in range(300):
+        text += log.read()
+        proxies = re.findall(r"armed on (127\.[.0-9]+)#(\d+)\n", text)
+        if len(proxies) == len(servers):
+            break
+        time.sleep(0.05)
+    assert len(proxies) == len(servers)
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    query = struct.pack("!6H", 42, 256, 1, 0, 0, 0) + b"\x01a\x03ftl\0\0\1\0\1"
+    for host, port in proxies:
+        client.sendto(query, (host, int(port)))
+    peers = [s.accept()[0] if s.type == socket.SOCK_STREAM else s for s in servers]
+    for peer in peers:
+        peer.settimeout(8)
+        assert peer.recv(4096)
+    start = time.monotonic()
+    p.terminate()
+    assert p.wait(timeout=20) == 0
+    elapsed = time.monotonic() - start
+    assert elapsed < 7, elapsed
+finally:
+    if p.poll() is None:
+        p.kill()
+        p.wait()
+'
+  mv /tmp/pihole.toml.stop /etc/pihole/pihole.toml
+  assert_success
 }
 
 @test "DNS keeps answering while a list edit waits for another gravity writer" {
