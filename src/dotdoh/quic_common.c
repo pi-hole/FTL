@@ -15,6 +15,8 @@
 
 #include "FTL.h"
 #include "log.h"
+// killed
+#include "signals.h"
 #include "quic_common.h"
 
 #if defined(HAVE_TLS) && defined(HAVE_QUIC)
@@ -145,7 +147,7 @@ bool quic_udp_connect(const char *host, int port, uint64_t deadline,
 	bool ok = false;
 	for(struct addrinfo *cur = res; cur != NULL && !ok; cur = cur->ai_next)
 	{
-		if(quic_now_ms() >= deadline)
+		if(killed || quic_now_ms() >= deadline)
 			break;
 		// SOCK_CLOEXEC so a connected upstream socket is not inherited across
 		// FTL's execvp() self-restart.
@@ -242,7 +244,7 @@ bool quic_do_handshake(SSL *ssl, int fd, uint64_t deadline)
 		const int err = SSL_get_error(ssl, rc);
 		if(err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
 			return false;
-		if(quic_now_ms() >= deadline)
+		if(killed || quic_now_ms() >= deadline)
 			return false;
 		quic_wait(ssl, fd, deadline);
 	}
