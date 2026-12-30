@@ -25,8 +25,6 @@
 #include "signals.h"
 // set_event()
 #include "events.h"
-// rename_client()
-#include "name-history.h"
 // nlneigh(), nllinks(), nladdrs()
 #include "tools/netlink.h"
 // DHCPLEASESFILE
@@ -1338,8 +1336,8 @@ static bool remove_lease_pseudo_devices(sqlite3 *db)
  *
  * This function opens the database, deletes all entries from the
  * `network_addresses` and `network` tables, and then closes the database.
- * The host names FTL holds in shared memory are dropped as well so the
- * next ARP cycle cannot write them straight back.
+ * The host names FTL holds in shared memory are kept, but not written
+ * back, until the resolver confirms or drops them.
  *
  * @return true if the operation was successful, false otherwise.
  */
@@ -1366,9 +1364,9 @@ bool flush_network_table(void)
 	// Close database
 	dbclose(&db);
 
-	// Drop the host names we hold in shared memory. They survive the
-	// two DELETEs above and would be mirrored back into the emptied
-	// table on the next ARP cycle, making the flush cosmetic.
+	// The host names we hold in shared memory survive the two DELETEs
+	// above. They stay until the resolver confirms or drops them, but
+	// are not mirrored back into the emptied table meanwhile
 	lock_shm();
 	for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
 	{
@@ -1378,18 +1376,7 @@ bool flush_network_table(void)
 		if(client == NULL || client->flags.aliasclient)
 			continue;
 
-		// Its queries so far keep the name they were made with
-		rename_client(client, clientID, 0, counters->next_query_id);
-		client->flags.nameFromDB = false;
-
-		// The (ip, name) pair changed, so the client needs a new
-		// client_by_id record, and the name is one of the identities
-		// group assignment matches on
-		client->flags.in_database = false;
-		client->db_id = 0;
-		client->flags.found_group = false;
-
-		// Have the resolver look at this client again
+		client->flags.nameFromDB = true;
 		client->flags.new = true;
 	}
 	unlock_shm();
