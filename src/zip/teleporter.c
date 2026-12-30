@@ -1135,17 +1135,20 @@ bool read_teleporter_zip_from_disk(const char *filename, const bool password_std
 	if(imported_files == NULL)
 	{
 		log_err("Failed to create JSON array for imported files");
+		explicit_bzero(ptr, size);
 		free(ptr);
 		return false;
 	}
 	const char *error = read_teleporter_zip(ptr, size, hint, NULL, imported_files);
+	// May be the decrypted archive, do not leave it behind in freed memory
+	explicit_bzero(ptr, size);
+	free(ptr);
 
 	if(error != NULL)
 	{
 		log_err("Failed to read Teleporter ZIP file: %s", error);
 		log_err("Hint: %s", hint);
 		cJSON_Delete(imported_files);
-		free(ptr);
 		return false;
 	}
 

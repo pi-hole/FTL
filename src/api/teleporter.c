@@ -370,6 +370,8 @@ static int free_upload_data(struct upload_data *data)
 	}
 	if(data->data)
 	{
+		// May be the decrypted archive, do not leave it behind in freed memory
+		explicit_bzero(data->data, data->filesize);
 		free(data->data);
 		data->data = NULL;
 	}
