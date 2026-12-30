@@ -1697,6 +1697,11 @@ void cluster_restart_later(const char *reason)
 	log_info("cluster: restarting in %.0f s", delay);
 }
 
+bool __attribute__ ((pure)) cluster_restart_pending(void)
+{
+	return restart_at > 0.0;
+}
+
 // Is that restart due yet? Looked at once per tick
 static void restart_due(void)
 {

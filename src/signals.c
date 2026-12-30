@@ -38,6 +38,8 @@
 #include "timers.h"
 // struct config
 #include "config/config.h"
+// cluster_restart_pending()
+#include "cluster/cluster.h"
 
 volatile sig_atomic_t killed = 0;
 // Created after dnsmasq closes inherited descriptors, before worker threads
@@ -1825,7 +1827,7 @@ bool restart_pending(void)
 	const bool delayed = restart_first_request > 0;
 	pthread_mutex_unlock(&restart_lock);
 
-	return delayed || exit_code == RESTART_FTL_CODE;
+	return delayed || cluster_restart_pending() || exit_code == RESTART_FTL_CODE;
 }
 
 // Whether a stop had arrived when decide_exit_code() ran
