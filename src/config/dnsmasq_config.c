@@ -481,9 +481,13 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	fprintf(pihole_conf, "cache-size=%u\n", conf->dns.cache.size.v.ui);
 	fputs("\n", pihole_conf);
 
-	fputs("# Maximum number of concurrent TCP connections\n", pihole_conf);
-	fprintf(pihole_conf, "max-tcp-connections=%u\n", conf->dns.tcpLimit.v.ui);
-	fputs("\n", pihole_conf);
+	// The default is passed on the command line, see set_default_tcp_limit()
+	if(conf->dns.tcpLimit.v.ui != conf->dns.tcpLimit.d.ui)
+	{
+		fputs("# Maximum number of concurrent TCP connections\n", pihole_conf);
+		fprintf(pihole_conf, "max-tcp-connections=%u\n", conf->dns.tcpLimit.v.ui);
+		fputs("\n", pihole_conf);
+	}
 
 	if(conf->dns.localise.v.b)
 	{
