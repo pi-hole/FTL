@@ -852,6 +852,31 @@ first_start_stop() {
   cp -p "${first_start}/suite/custom.list" /etc/pihole/hosts/custom.list || true
 }
 
+@test "A truncated DNSSEC lookup is distinct from a negative DS answer" {
+  python3 test/slow_upstream.py 5559 0 60 truncate > "${BATS_TEST_TMPDIR}/upstream" 2>&1 3>&- &
+  pid=$!
+  first_start_ftl "FTLCONF_dns_dnssec=true FTLCONF_dns_upstreams=127.0.0.1#5559"
+  # The A record needs a DS lookup. Only check the initial UDP attempt,
+  # as this fixture does not listen for the subsequent TCP retry.
+  dig +tries=1 +time=5 -p 5397 a.testsec @127.0.0.1 > /dev/null || true
+  result=$(curl -sf -m 5 '127.0.0.1:8097/api/queries?type=DS' | jq -c '.queries | min_by(.id) | [.domain, .dnssec, .reply.type]' || true)
+  first_start_stop
+  kill "${pid}" || true
+  assert_equal "${result}" '["testsec","TRUNCATED","NONE"]'
+}
+
+@test "A client query retried over TCP is logged with its final reply" {
+  # The suite's trust anchors, FTL reads no files from /etc/dnsmasq.d here
+  anchors="$(paste -sd ';' /etc/dnsmasq.d/02-trust-anchor.conf)"
+  first_start_ftl "FTLCONF_dns_dnssec=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_misc_dnsmasq_lines='${anchors}'"
+  # Without DO, dnsmasq fetches the truncated answer over TCP itself and
+  # returns it without the signature that made it too large
+  dig +ignore +tries=1 +time=5 -p 5397 big.dnssec @127.0.0.1 > /dev/null || true
+  result=$(curl -sf -m 5 '127.0.0.1:8097/api/queries?type=A' | jq -c '.queries[0] | [.domain, .dnssec, .reply.type]' || true)
+  first_start_stop
+  assert_equal "${result}" '["big.dnssec","SECURE","IP"]'
+}
+
 @test "FTLCONF_ variables apply when FTL starts without pihole.toml" {
   first_start_ftl "FTLCONF_misc_privacylevel=2 FTLCONF_dns_upstreams='127.0.0.1#5555;127.0.0.2' FTLCONF_debug_config=true FTLCONF_debug_database=true"
   dns="$(dig +tries=1 +time=2 -p 5397 CHAOS TXT version.FTL @127.0.0.1 | grep -oE 'status: [A-Z]+' || true)"
