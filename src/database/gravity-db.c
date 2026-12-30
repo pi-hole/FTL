@@ -462,7 +462,8 @@ static bool gravityDB_open(void)
 
 	// Prepare shared statements using carray() for group filtering.
 	// One statement per process, reused across all clients by rebinding
-	// the carray parameter before each call.
+	// the carray parameter before each call. EXISTS scans the few groups of
+	// the client directly, IN would build a temporary index on every match.
 	//
 	// IMPORTANT: All queries go through views (vw_gravity, vw_antigravity,
 	// vw_allowlist, vw_denylist) rather than hitting base tables directly.
@@ -480,16 +481,16 @@ static bool gravityDB_open(void)
 	// "pihole -g", not on individual table modifications.
 	struct { sqlite3_stmt **stmt; const char *sql; const char *name; } shared_stmts[] = {
 		{ &gravity_shared_stmt,
-		  "SELECT adlist_id FROM vw_gravity WHERE domain = ?1 AND group_id IN carray(?2);",
+		  "SELECT adlist_id FROM vw_gravity WHERE domain = ?1 AND EXISTS (SELECT 1 FROM carray(?2) WHERE value = group_id);",
 		  "gravity" },
 		{ &antigravity_shared_stmt,
-		  "SELECT adlist_id FROM vw_antigravity WHERE domain = ?1 AND group_id IN carray(?2);",
+		  "SELECT adlist_id FROM vw_antigravity WHERE domain = ?1 AND EXISTS (SELECT 1 FROM carray(?2) WHERE value = group_id);",
 		  "antigravity" },
 		{ &allowlist_shared_stmt,
-		  "SELECT id FROM vw_allowlist WHERE domain = ?1 AND group_id IN carray(?2);",
+		  "SELECT id FROM vw_allowlist WHERE domain = ?1 AND EXISTS (SELECT 1 FROM carray(?2) WHERE value = group_id);",
 		  "allowlist" },
 		{ &denylist_shared_stmt,
-		  "SELECT id FROM vw_denylist WHERE domain = ?1 AND group_id IN carray(?2);",
+		  "SELECT id FROM vw_denylist WHERE domain = ?1 AND EXISTS (SELECT 1 FROM carray(?2) WHERE value = group_id);",
 		  "denylist" },
 		// DISTINCT eliminates duplicate IDs when a regex domain appears in multiple
 		// groups that are all present in the client's carray.
