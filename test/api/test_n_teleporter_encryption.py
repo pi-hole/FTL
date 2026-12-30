@@ -70,6 +70,15 @@ def test_password_length_limit(api_session, ftl_url, encrypted):
     assert r.json()["error"]["message"] == "Password too long"
 
 
+def test_export_rejects_nul_in_password(api_session, ftl_url):
+    """A NUL would silently cut the password short, so it is refused."""
+    r = api_session.post(f"{ftl_url}/api/teleporter/export", timeout=30,
+                         data='{"password":"abc\\u0000def"}',
+                         headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["message"] == "Invalid password"
+
+
 def test_long_password_round_trip(api_session, ftl_url):
     """A password at the limit is accepted and used in full."""
     password = "p" * 1024

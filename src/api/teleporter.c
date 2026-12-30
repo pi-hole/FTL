@@ -106,6 +106,22 @@ static int api_teleporter_GET(struct ftl_conn *api)
 	return send_teleporter(api, NULL);
 }
 
+// cJSON keeps no string length, so look for a \u0000 escape in the raw body
+static bool json_has_nul_escape(const char *raw)
+{
+	for(const char *p = raw; (p = strstr(p, "\\u0000")) != NULL; p += 2)
+	{
+		// The backslash only starts an escape if not itself escaped
+		const size_t off = (size_t)(p - raw);
+		size_t bs = 1;
+		while(bs <= off && raw[off - bs] == '\\')
+			bs++;
+		if(bs % 2 == 1)
+			return true;
+	}
+	return false;
+}
+
 // A password is mandatory here, a mistyped key must not fall back to an
 // unencrypted export
 int api_teleporter_export(struct ftl_conn *api)
@@ -126,6 +142,11 @@ int api_teleporter_export(struct ftl_conn *api)
 		                     "body_error",
 		                     "Password too long",
 		                     "At most " xstr(TELEPORTER_MAX_PASSWORD_LEN) " bytes are allowed");
+	else if(json_has_nul_escape(api->payload.raw))
+		rc = send_json_error(api, 400,
+		                     "body_error",
+		                     "Invalid password",
+		                     "The password must not contain NUL characters");
 	else
 		rc = send_teleporter(api, pw->valuestring);
 
