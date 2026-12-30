@@ -1795,6 +1795,19 @@ class TestQueriesSorted:
             assert pages == [q["id"] for q in whole["queries"]]
             assert sorted(pages) == sorted(ids)
             assert [q["domain"] for q in whole["queries"]] == sorted(f"p{n}.paging.ftl" for n in range(10) for _ in range(3))
+
+            # Last 7 Days sends no "until", so a query stored with a time
+            # in the future counts as well
+            since = int(time.time()) - 7 * 86400
+            sql(f"UPDATE query_storage SET timestamp = {since + 8 * 86400} WHERE id = {ids[0]};")
+            count = ("SELECT COUNT(*) FROM query_storage q JOIN domain_by_id d ON q.domain = d.id "
+                     f"JOIN client_by_id c ON q.client = c.id WHERE q.timestamp >= {since};")
+            # FTL may store new queries in between
+            before = int(sql(count))
+            page = _j(api_session.get(f"{FTL_URL}/api/queries?disk=true&from={since}"
+                                      f"&length=1{_sort('time', 'desc')}", timeout=5))
+            assert 30 <= before <= page["recordsFiltered"] <= int(sql(count))
+            assert [q["id"] for q in page["queries"]] == [ids[0]]
         finally:
             sql("DELETE FROM query_storage WHERE domain IN "
                 "(SELECT id FROM domain_by_id WHERE domain GLOB 'p*.paging.ftl');"
