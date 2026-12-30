@@ -884,6 +884,96 @@ first_start_stop() {
   cp -p "${first_start}/suite/custom.list" /etc/pihole/hosts/custom.list || true
 }
 
+@test "A record added for a new IPv6 client names it before its postponed lookup" {
+  first_start_ftl "FTLCONF_debug_resolver=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_resolver_networkNames=false"
+  for ip in fd00::77 fd00::78; do
+    dig A new-client.ftl +subnet=${ip}/128 -p 5397 @127.0.0.1 +tries=1 +time=2 > /dev/null || true
+    ./pihole-FTL wait-for "Postponing resolution of new client ${ip}" "${first_start}/FTL.log" 30 0 > /dev/null || true
+  done
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X PATCH http://127.0.0.1:8097/api/config -d '{"config": {"dns": {"hosts": ["fd00::77 new-client-name.ftl"]}}}')"
+  for i in $(seq 1 20); do
+    clients="$(curl -s 'http://127.0.0.1:8097/api/stats/top_clients?count=100' | jq -c '[.clients[] | select(.ip | startswith("fd00")) | [.ip, .name]] | sort')"
+    [[ "${clients}" == *new-client-name* ]] && break
+    sleep 0.5
+  done
+  first_start_stop
+
+  assert_equal "${code}" 200
+  assert_equal "${clients}" '[["fd00::77","new-client-name.ftl"],["fd00::78",""]]'
+}
+
+@test "An IPv6 client without a name gets the one its device receives later" {
+  first_start_ftl "FTLCONF_debug_resolver=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_database_DBinterval=3 FTLCONF_misc_dnsmasq_lines=no-hosts"
+  dig A device.ftl -b 127.0.0.1 -p 5397 @127.0.0.1 +tries=1 +time=2 > /dev/null || true
+  dig A device.ftl -b ::1 -p 5397 @::1 +tries=1 +time=2 > /dev/null || true
+  ./pihole-FTL wait-for 'Client ::1 -> "" could not be resolved' "${first_start}/FTL.log" 30 0 > /dev/null || true
+  curl -s -o /dev/null -X PATCH http://127.0.0.1:8097/api/config -d '{"config": {"dns": {"hosts": ["127.0.0.1 device-name.ftl"]}}}'
+  # The network table gets the name with the next database interval
+  sleep 8
+  kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)" || true
+  for i in $(seq 1 20); do
+    clients="$(curl -s 'http://127.0.0.1:8097/api/stats/top_clients?count=100' | jq -c '[.clients[] | [.ip, .name]] | sort')"
+    [[ "${clients}" == *'"::1","device-name.ftl"'* ]] && break
+    sleep 0.5
+  done
+  first_start_stop
+
+  assert_equal "${clients}" '[["127.0.0.1","device-name.ftl"],["::1","device-name.ftl"]]'
+}
+
+# Succeeds once client 127.0.0.23 is called $1
+wait_client_name() {
+  for i in $(seq 1 75); do
+    [[ "$(curl -s -m 2 'http://127.0.0.1:8097/api/stats/top_clients?count=100' | jq -r '.clients[] | select(.ip == "127.0.0.23") | .name')" == "$1" ]] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+@test "Refreshing client names is not stuck on an expired PTR in the cache" {
+  # The router takes longer than the resolver's usual one second between passes
+  python3 test/slow_upstream.py 5559 1.5 1 rename > /dev/null 2>&1 3>&- &
+  router=$!
+  first_start_ftl "FTLCONF_dns_revServers=true,127.0.0.23/32,127.0.0.1#5559"
+  dig +tries=1 +time=2 -b 127.0.0.23 -p 5397 @127.0.0.1 pi.test A > /dev/null || true
+  first="$(wait_client_name first.home && echo seen || true)"
+  # Let the PTR expire, then do what the hourly refresh does
+  sleep 2.5
+  kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)" || true
+  second="$(wait_client_name second.home && echo seen || true)"
+  first_start_stop
+  kill "$router" || true
+
+  printf "first: %s, second: %s\n" "${first}" "${second}"
+  [[ "${first}" == "seen" ]]
+  [[ "${second}" == "seen" ]]
+  # The refresh itself got the old name
+  run grep -c 'cached-stale 127.0.0.23 is first.home' "${first_start}/pihole.log"
+  assert_output "1"
+}
+
+@test "Refreshing client names finds the name of a device that had none" {
+  python3 test/slow_upstream.py 5559 0 1 appear > /dev/null 2>&1 3>&- &
+  router=$!
+  first_start_ftl "FTLCONF_dns_revServers=true,127.0.0.23/32,127.0.0.1#5559"
+  dig +tries=1 +time=2 -b 127.0.0.23 -p 5397 @127.0.0.1 pi.test A > /dev/null || true
+  for i in $(seq 1 50); do
+    grep -q 'reply 23.0.0.127.in-addr.arpa is NXDOMAIN' "${first_start}/pihole.log" && break
+    sleep 0.2
+  done
+  # Let the NXDOMAIN expire, then do what the hourly refresh does
+  sleep 2.5
+  kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)" || true
+  second="$(wait_client_name second.home && echo seen || true)"
+  first_start_stop
+  kill "$router" || true
+
+  [[ "${second}" == "seen" ]]
+  # The refresh itself still got no name
+  run grep -c 'cached-stale 23.0.0.127.in-addr.arpa is NXDOMAIN' "${first_start}/pihole.log"
+  assert_output "1"
+}
+
 @test "A truncated DNSSEC lookup is distinct from a negative DS answer" {
   python3 test/slow_upstream.py 5559 0 60 truncate > "${BATS_TEST_TMPDIR}/upstream" 2>&1 3>&- &
   pid=$!
@@ -2311,6 +2401,32 @@ print("checked during the import:", len(during), "wrong:", sorted(wrong))'
   done
 }
 
+@test "A new IPv6 client with a local DNS record gets its name before network table correlation" {
+  if ! grep -qs '^00000000000000000000000000000001 ' /proc/net/if_inet6; then
+    skip "No IPv6 loopback address"
+  fi
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  # Exclude the container's /etc/hosts entry for ::1. Use a different
+  # spelling of the address in dns.hosts to exercise address matching.
+  run su pihole -s /bin/sh -c 'FTLCONF_database_DBimport=false FTLCONF_database_DBinterval=60 FTLCONF_resolver_resolveIPv6=true FTLCONF_resolver_networkNames=true FTLCONF_misc_dnsmasq_lines=no-hosts FTLCONF_dns_hosts="0:0:0:0:0:0:0:1 local-v6.ftl" /home/pihole/pihole-FTL'
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  dig -6 +short +tries=1 +time=2 @::1 local-v6.ftl AAAA >/dev/null
+  name=""
+  for i in $(seq 1 10); do
+    name=$(curl -s '127.0.0.1/api/stats/top_clients?count=100' | jq -r '.clients[] | select(.ip == "::1") | .name')
+    [[ "$name" == "local-v6.ftl" ]] && break
+    sleep 1
+  done
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$name" "local-v6.ftl"
+}
+
 @test "Queries keep the client name they were made with, in memory, on disk and after a restart" {
   # The test configuration resolves no client names. This instance resolves
   # 127.0.0.20 through dns.hosts, which names it old-name.ftl after its first
@@ -2379,7 +2495,7 @@ print("checked during the import:", len(during), "wrong:", sorted(wrong))'
   dig A two.names.ftl -b 127.0.0.20 @127.0.0.1 +tries=1 +time=2 > /dev/null
   run set_name new-name.ftl
   assert_success
-  kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)"
+  # An edit to dns.hosts must update existing clients without a manual refresh.
   run wait_for_name new-name.ftl
   assert_success
   dig A three.names.ftl -b 127.0.0.20 @127.0.0.1 +tries=1 +time=2 > /dev/null
@@ -3022,6 +3138,32 @@ finally:
   assert_success
   assert_equal "$started" 0
   assert_equal "$versions" "misc.check.shmem 13"
+}
+
+@test "A deferred IPv6 client lookup runs even without a second client" {
+  if ! grep -qs '^00000000000000000000000000000001 ' /proc/net/if_inet6; then
+    skip "No IPv6 loopback address"
+  fi
+  log=/var/log/pihole/FTL.log
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_database_DBimport=false FTLCONF_database_DBinterval=2 FTLCONF_resolver_resolveIPv6=true FTLCONF_debug_resolver=true /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+  # The first four seconds are reserved for address correlation. No
+  # subsequent DNS question or force-refresh signal should be needed.
+  pos=$(stat -c%s "$log")
+  dig -6 +short +tries=1 +time=2 @::1 a.ftl A >/dev/null
+  run ./pihole-FTL wait-for 'Postponing resolution of new client ::1 ' "$log" 10 "$pos"
+  deferred=$status
+  run ./pihole-FTL wait-for 'Trying to resolve ::1' "$log" 10 "$pos"
+  resolved=$status
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  assert_equal "$deferred" "0"
+  assert_equal "$resolved" "0"
 }
 
 @test "A silent encrypted upstream does not hold up FTL shutdown" {
