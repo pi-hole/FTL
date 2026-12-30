@@ -571,6 +571,17 @@ static void test_edns_pad_response(void)
 		EXPECT(buf[40] == 0x00 && buf[41] == 0x0C, "response padding option code != 12");
 		EXPECT(edns_has_padding_option(buf, out), "padded response reports a padding option");
 		expect_zeros(buf, 44, 468, "response padding octets");
+
+		// A later RR must stay at its original offset. With a final OPT we
+		// can strip just the padding before checking the loopback UDP limit.
+		const uint8_t rr[] = { 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1 };
+		memcpy(buf + out, rr, sizeof(rr));
+		buf[11] = 2;
+		EXPECT(edns_remove_option(buf, out + sizeof(rr), EDNS_OPT_PAD) == out + sizeof(rr),
+		       "padding removed from non-final OPT");
+		buf[11] = 1;
+		EXPECT(edns_remove_option(buf, out, EDNS_OPT_PAD) == len, "padding removal failed");
+		EXPECT(buf[38] == 0 && buf[39] == 0, "OPT RDLENGTH not restored");
 	}
 
 	// A response with no OPT is left unchanged - a server must not fabricate one.

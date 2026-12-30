@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # Minimal DNS server answering every query after a delay, A queries with
 # 192.168.7.1 and all others without records. With "once", it ignores all
-# queries after the first. With "rename", PTR queries get first.home once and
+# queries after the first. With "truncate", it answers DS and DNSKEY queries
+# with a truncated reply. With "rename", PTR queries get first.home once and
 # second.home from then on, with "appear" NXDOMAIN instead of first.home.
-# Usage: slow_upstream.py <port> <seconds> [<ttl> [once|rename|appear]]
+# Usage: slow_upstream.py <port> <seconds> [<ttl> [once|truncate|rename|appear]]
 import socket, struct, sys, time
 
 PORT, DELAY = int(sys.argv[1]), float(sys.argv[2])
@@ -24,6 +25,9 @@ while True:
         continue
     answered = True
     qtype = struct.unpack("!H", d[end - 4:end - 2])[0]
+    if qtype in (43, 48) and sys.argv[4:] == ["truncate"]:
+        s.sendto(d[:2] + struct.pack("!HHHHH", 0x8380, 1, 0, 0, 0) + d[12:end], a)
+        continue
     answer = b"\xc0\x0c" + struct.pack("!HHIH4B", 1, 1, TTL, 4, 192, 168, 7, 1) if qtype == 1 else b""
     header = struct.pack("!HHHHH", 0x8180, 1, 1 if answer else 0, 0, 0)
     if RENAME and qtype == 12:

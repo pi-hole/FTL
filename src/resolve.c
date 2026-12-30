@@ -333,6 +333,17 @@ static int64_t resolver_monotonic_msec(void)
 	return (int64_t)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
 }
 
+// Wait for a DNS reply. A shutdown ends the wait early, as dnsmasq is gone by
+// then and nobody answers. poll() ignores the fd of -1 in the CLI
+static int wait_for_reply(const int sock, const int timeout)
+{
+	struct pollfd fds[] = {
+		{ .fd = sock, .events = POLLIN },
+		{ .fd = shutdown_event_fd, .events = POLLIN },
+	};
+	return poll(fds, ArraySize(fds), timeout);
+}
+
 // Receive exactly len bytes from a stream socket. recv() may return fewer
 // bytes than requested, so keep reading until the full amount has arrived,
 // bounded by one absolute deadline for the entire lookup.
@@ -357,13 +368,9 @@ static bool recv_all(const int sock, void *target, const size_t len,
 			return false;
 		}
 
-		struct pollfd pfd = {
-			.fd = sock,
-			.events = POLLIN,
-			.revents = 0,
-		};
-
-		const int ready = poll(&pfd, 1, (int)remaining);
+		const int ready = wait_for_reply(sock, (int)remaining);
+		if(killed)
+			return false;
 		if(ready < 0)
 		{
 			if(errno == EINTR)
@@ -594,13 +601,9 @@ static bool ngethostbyname(const int sock, const bool tcp,
 				return false;
 			}
 
-			struct pollfd pfd = {
-				.fd = sock,
-				.events = POLLIN,
-				.revents = 0,
-			};
-
-			const int ready = poll(&pfd, 1, (int)remaining);
+			const int ready = wait_for_reply(sock, (int)remaining);
+			if(killed)
+				return false;
 			if(ready < 0)
 			{
 				if(errno == EINTR)
@@ -1159,6 +1162,13 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	resolved = resolveHostname(udp_sock, false, newname, ipaddr, false, &truncated);
 	close(udp_sock);
 
+	// An aborted lookup says nothing about the name
+	if(!resolved && killed)
+	{
+		*newnamepos = oldnamepos;
+		return RESOLVE_NO_NAME;
+	}
+
 	if(!resolved && truncated)
 	{
 		// Retry with TCP if UDP failed due to truncation (RFC 7766)
@@ -1264,7 +1274,7 @@ static void resolveClients(const enum events event, double *retry)
 	unlock_shm();
 
 	unsigned int skipped = 0;
-	for(unsigned int clientID = 0; clientID < clientscount; clientID++)
+	for(unsigned int clientID = 0; !killed && clientID < clientscount; clientID++)
 	{
 		// Wait for a running config change to install its hosts file,
 		// so this pass cannot consume the flags of that later edit
@@ -1516,7 +1526,7 @@ static void resolveUpstreams(const bool onlynew)
 	unlock_shm();
 
 	int skipped = 0;
-	for(int upstreamID = 0; upstreamID < upstreams; upstreamID++)
+	for(int upstreamID = 0; !killed && upstreamID < upstreams; upstreamID++)
 	{
 		// Memory access needs to get locked
 		lock_shm();
