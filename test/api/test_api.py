@@ -9,8 +9,12 @@ Usage:
     pytest test/api/test_api.py -v
 """
 
+import itertools
 import json
+import os
 import re
+import subprocess
+import time
 from urllib.parse import quote
 
 import pytest
@@ -57,6 +61,12 @@ def _j(response, dump=None):
     return data
 
 
+def _sort(column, direction):
+    """Query string part sorting /api/queries by a column, as DataTables does"""
+    return (f"&order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D={direction}"
+            f"&columns%5B0%5D%5Bdata%5D={column}")
+
+
 def set_config(api_session, dotted_key, value):
     """Set a FTL config item via the API.
 
@@ -98,6 +108,18 @@ class TestHTTPErrors:
         """HTTP server responds with 404 to path outside /admin."""
         r = api_session.head(f"{FTL_URL}/undefined", timeout=5)
         assert r.status_code == 404
+
+    @pytest.mark.parametrize("body", [
+        "[" * 1000 + "]" * 1000,
+        '{"a":' * 1000 + "0" + "}" * 1000,
+    ], ids=["arrays", "objects"])
+    def test_deeply_nested_body_is_rejected(self, api_session, body):
+        """Bodies are parsed before authentication, as deep as cJSON's nesting
+        limit, on the webserver thread's stack."""
+        r = api_session.post(f"{FTL_URL}/api/auth", data=body, timeout=10)
+        assert r.status_code == 400
+        r = api_session.get(f"{FTL_URL}/api/info/login", timeout=5)
+        assert r.status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +376,50 @@ class TestDomainSearch:
         assert search["results"]["total"] > 0, \
             f"Expected partial matches for 'gravity':\n{json.dumps(data, indent=2)}"
 
+    def test_partial_matching_abp_subdomain(self, api_session):
+        """Partial matching must resolve ABP-style entries like exact matching.
+
+        The gravity table stores "||special.gravity.ftl^", which a plain
+        substring search for a subdomain of it cannot find.
+        """
+        data = _j(api_session.get(f"{FTL_URL}/api/search/sub.special.gravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert search["results"]["gravity"] == {"allow": 0, "block": 1}, \
+            json.dumps(data, indent=2)
+        assert [g["domain"] for g in search["gravity"]] == ["||special.gravity.ftl^"], \
+            json.dumps(data, indent=2)
+
+    def test_partial_matching_abp_antigravity_subdomain(self, api_session):
+        """ABP-style antigravity entries are found for subdomains, too."""
+        data = _j(api_session.get(f"{FTL_URL}/api/search/sub.antigravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert [g["domain"] for g in search["gravity"]] == ["@@||antigravity.ftl^"], \
+            json.dumps(data, indent=2)
+
+    def test_partial_matching_abp_leading_dot(self, api_session):
+        """A leading dot is stripped from the ABP patterns, so the pattern
+        built from the full term is no substring hit and must be looked up."""
+        data = _j(api_session.get(f"{FTL_URL}/api/search/.special.gravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert [g["domain"] for g in search["gravity"]] == ["||special.gravity.ftl^"], \
+            json.dumps(data, indent=2)
+        data = _j(api_session.get(f"{FTL_URL}/api/search/.antigravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert [g["domain"] for g in search["gravity"]] == ["@@||antigravity.ftl^"], \
+            json.dumps(data, indent=2)
+
+    def test_partial_matching_abp_no_duplicates(self, api_session):
+        """The substring hit and the generated ABP pattern must not both count."""
+        data = _j(api_session.get(f"{FTL_URL}/api/search/special.gravity.ftl",
+                                  params={"partial": "true"}, timeout=5))
+        search = data["search"]
+        assert [g["domain"] for g in search["gravity"]] == ["||special.gravity.ftl^"], \
+            json.dumps(data, indent=2)
+
 
 # ---------------------------------------------------------------------------
 # History
@@ -436,6 +502,26 @@ class TestQueries:
         assert data["queries"] == []
         assert data["recordsFiltered"] == 0, json.dumps(data, indent=2)
 
+    @pytest.mark.parametrize("disk", ("false", "true"))
+    @pytest.mark.parametrize("param, limit", (
+        ("domain", 511), ("client_ip", 511), ("client_name", 511),
+        ("upstream", 255), ("type", 31), ("status", 31), ("reply", 31),
+        ("dnssec", 31), ("columns[3][search][value]", 509),
+        ("columns[4][search][value]", 509)))
+    def test_filter_too_long(self, api_session, param, limit, disk):
+        """A filter value longer than its limit is answered with 400 naming
+        the parameter and the limit, one at the limit is not"""
+        url = f"{FTL_URL}/api/queries"
+        r = api_session.get(url, params={param: "a" * (limit + 1), "disk": disk}, timeout=5)
+        assert r.status_code == 400, r.text
+        assert _j(r)["error"] == {
+            "key": "bad_request",
+            "message": "Requested filter is too long",
+            "hint": f"{param}: at most {limit} bytes",
+        }, r.text
+        r = api_session.get(url, params={param: "a" * limit, "disk": disk}, timeout=5)
+        assert "too long" not in r.text, r.text
+
 
 # ---------------------------------------------------------------------------
 # Lua server pages
@@ -487,6 +573,24 @@ class TestLuaServerPages:
                         if line.lower().startswith("location:")]
             assert location, f"No redirect for {path}:\n{head}"
             assert not location[0].startswith(("//", "/\\")), location[0]
+
+    def test_head_sends_headers_only(self):
+        """HEAD gets the status and headers of GET but no body, both from a
+        Lua page and from the built-in error page."""
+        # Relies on webserver.serve_all being on, set by the backtrace test above
+        for path in ("/broken_lua", "/does_not_exist.html"):
+            resp = {}
+            for method in ("HEAD", "GET"):
+                raw = _raw_http(f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                "Connection: close\r\n\r\n".encode())
+                head, sep, body = raw.partition(b"\r\n\r\n")
+                assert sep, f"Incomplete response to {method} {path}:\n{raw!r}"
+                lines = [line for line in head.split(b"\r\n")
+                         if not line.lower().startswith(b"date:")]
+                resp[method] = (lines, body)
+            assert resp["HEAD"][0] == resp["GET"][0], path
+            assert resp["HEAD"][1] == b"", f"HEAD {path} sent a body:\n{resp['HEAD'][1]!r}"
+            assert resp["GET"][1], f"GET {path} sent no body"
 
 
 # ---------------------------------------------------------------------------
@@ -566,6 +670,44 @@ class TestURIControlCharRejection:
         status_line = resp.split(b"\r\n", 1)[0]
         assert b" 400 " not in status_line, \
             f"Legitimate .lp request was rejected: {status_line!r}"
+
+
+class TestRequestParsing:
+    """Malformed requests get exactly one clean response."""
+
+    def test_status_line_does_not_echo_request(self):
+        """The status line carries HTTP/1.0 or HTTP/1.1, never bytes taken
+        from a malformed request line."""
+        for request_line, status in ((b"GET /admin/ ", b"400"),
+                                     (b"GET /admin/ HTTP/9.9x", b"505")):
+            raw = _raw_http(request_line + b"\r\nHost: 127.0.0.1\r\n"
+                            b"X-Probe: echoed\r\n\r\n")
+            head = raw.split(b"\r\n\r\n", 1)[0]
+            assert head.startswith(b"HTTP/1.0 " + status + b" "), \
+                f"Unexpected response to {request_line!r}:\n{raw!r}"
+            assert b"X-Probe" not in head, raw
+
+    def test_huge_content_length_is_answered_once(self):
+        """A keep-alive request with a Content-Length close to INT64_MAX gets
+        one response, its header is not parsed a second time."""
+        # Only static files keep the connection open, CI does not install the
+        # dashboard
+        pages = "/var/www/html/admin"
+        created = not os.path.isdir(pages)
+        os.makedirs(pages, exist_ok=True)
+        path = os.path.join(pages, "keepalive.txt")
+        with open(path, "w") as f:
+            f.write("static\n")
+        try:
+            raw = _raw_http(b"GET /admin/keepalive.txt HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Content-Length: 9223372036854775800\r\n\r\n")
+        finally:
+            os.remove(path)
+            if created:
+                os.rmdir(pages)
+        statuses = re.findall(rb"^HTTP/1\.[01] \d{3}", raw, re.MULTILINE)
+        assert statuses == [b"HTTP/1.1 200"], raw
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +835,7 @@ class TestStatsSummary:
         assert q["blocked"] == 52
         assert q["forwarded"] == FORWARDED
         assert q["cached"] == 41
-        assert q["unique_domains"] == 79
+        assert q["unique_domains"] == 72
         assert q["status"]["UNKNOWN"] == 0
         assert q["status"]["GRAVITY"] == 7
         assert q["status"]["FORWARDED"] == FORWARDED
@@ -882,36 +1024,21 @@ class TestStatsDatabase:
             assert key in data, f"Missing key '{key}' in database summary"
 
     def test_database_top_domains_with_range(self, api_session):
-        data = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/top_domains?from=1&until=9999999999",
-            timeout=5))
-        summary = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/summary?from=1&until=9999999999",
-            timeout=5))
+        data, summary = self._with_summary(api_session, "top_domains")
         assert "domains" in data
         assert isinstance(data["domains"], list)
         assert data["total_queries"] == summary["sum_queries"]
         assert data["blocked_queries"] == summary["sum_blocked"]
 
     def test_database_top_clients_with_range(self, api_session):
-        data = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/top_clients?from=1&until=9999999999",
-            timeout=5))
-        summary = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/summary?from=1&until=9999999999",
-            timeout=5))
+        data, summary = self._with_summary(api_session, "top_clients")
         assert "clients" in data
         assert isinstance(data["clients"], list)
         assert data["total_queries"] == summary["sum_queries"]
         assert data["blocked_queries"] == summary["sum_blocked"]
 
     def test_database_upstreams_with_range(self, api_session):
-        data = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/upstreams?from=1&until=9999999999",
-            timeout=5))
-        summary = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/summary?from=1&until=9999999999",
-            timeout=5))
+        data, summary = self._with_summary(api_session, "upstreams")
         assert "upstreams" in data
         assert isinstance(data["upstreams"], list)
         # Same status sets as the in-memory endpoint: every stored query is
@@ -926,21 +1053,48 @@ class TestStatsDatabase:
         for u in real:
             assert not u["ip"].isdigit(), json.dumps(u, indent=2)
 
+    @staticmethod
+    def _with_summary(api_session, endpoint, *reads):
+        # FTL stores queries in the background, so retry until the summary is
+        # the same before and after the request and the extra reads
+        def get(name):
+            return _j(api_session.get(
+                f"{FTL_URL}/api/stats/database/{name}?from=1&until=9999999999",
+                timeout=5))
+        for _ in range(5):
+            before = get("summary")
+            data = get(endpoint)
+            results = [read() for read in reads]
+            summary = get("summary")
+            if before == summary:
+                return (data, summary, *results)
+            time.sleep(1)
+        pytest.fail(f"Database kept changing while reading {endpoint}")
+
+    @staticmethod
+    def _stored_non_queries():
+        # A non-query (a DNS opcode other than QUERY, like the zone updates of
+        # test_suite.bats) is stored with type 0, which has no query type
+        import sqlite3
+        db = sqlite3.connect("file:/etc/pihole/pihole-FTL.db?mode=ro", uri=True)
+        try:
+            return db.execute("SELECT COUNT(*) FROM query_storage "
+                              "WHERE type = 0").fetchone()[0]
+        finally:
+            db.close()
+
     def test_database_query_types_with_range(self, api_session):
-        data = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/query_types?from=1&until=9999999999",
-            timeout=5))
-        summary = _j(api_session.get(
-            f"{FTL_URL}/api/stats/database/summary?from=1&until=9999999999",
-            timeout=5))
+        data, summary, non_queries = self._with_summary(
+            api_session, "query_types", self._stored_non_queries)
         assert "types" in data
         assert isinstance(data["types"], dict)
-        # Every stored query has exactly one type, OTHER included
+        # Every stored query has exactly one type, OTHER included. The
+        # summary also counts the non-queries
         assert set(data["types"]) == {
             "A", "AAAA", "ANY", "SRV", "SOA", "PTR", "TXT", "NAPTR", "MX",
             "DS", "RRSIG", "DNSKEY", "NS", "SVCB", "HTTPS", "OTHER"}
-        assert sum(data["types"].values()) == summary["sum_queries"], \
-            json.dumps(data, indent=2)
+        assert sum(data["types"].values()) == \
+            summary["sum_queries"] - non_queries, json.dumps(data, indent=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1060,6 +1214,35 @@ class TestMethodNotAllowed:
 
 
 # ---------------------------------------------------------------------------
+# Embedded API documentation
+# ---------------------------------------------------------------------------
+
+class TestDocs:
+
+    def test_files_referenced_by_index_are_served(self, api_session):
+        """Every file index.html loads is embedded, scripts as JavaScript.
+
+        Browsers refuse to run a module script served with any other type.
+        """
+        r = api_session.get(f"{FTL_URL}/api/docs/", timeout=5)
+        assert r.status_code == 200, \
+            f"Expected 200, got {r.status_code} {r.text}"
+        # RapiDoc is an ES module, a classic script fails on its export
+        assert '<script type="module" src="external/rapidoc-min.js">' in r.text, \
+            f"Unexpected index.html:\n{r.text}"
+        refs = re.findall(r'(?:src|href|spec-url)\s*=\s*"([^"]+)"', r.text)
+        assert "specs/main.yaml" in refs, f"Unexpected index.html:\n{r.text}"
+        for ref in refs:
+            f = api_session.get(f"{FTL_URL}/api/docs/{ref}", timeout=5)
+            assert f.status_code == 200, \
+                f"{ref}: expected 200, got {f.status_code}"
+            if ref.endswith(".js"):
+                mime = f.headers["Content-Type"].split(";")[0].strip()
+                assert mime in ("application/javascript", "text/javascript"), \
+                    f"{ref}: unexpected Content-Type {f.headers['Content-Type']}"
+
+
+# ---------------------------------------------------------------------------
 # Info endpoints
 # ---------------------------------------------------------------------------
 
@@ -1124,7 +1307,10 @@ class TestInfo:
         s = data["system"]
         assert "uptime" in s
         assert s["memory"]["ram"]["total"] > 0
-        assert s["cpu"]["nprocs"] > 0
+        # All CPUs present, not only those in FTL's affinity mask
+        with open("/sys/devices/system/cpu/present") as f:
+            ranges = [r.split("-") for r in f.read().strip().split(",")]
+        assert s["cpu"]["nprocs"] == sum(int(r[-1]) - int(r[0]) + 1 for r in ranges)
         assert "ftl" in s
         assert "%mem" in s["ftl"]
         assert "%cpu" in s["ftl"]
@@ -1225,6 +1411,9 @@ class TestLogs:
         assert tail[:10] == log[-10:], json.dumps(tail[:10], indent=2)
         oldest = _j(api_session.get(f"{url}?nextID=0", timeout=5))["log"]
         assert len(oldest) == 512, len(oldest)
+        # An ID from before an internal restart
+        ahead = _j(api_session.get(f"{url}?nextID={next_id + 10000}", timeout=5))["log"]
+        assert len(ahead) == 512, len(ahead)
         newer = _j(api_session.get(f"{url}?nextID={next_id}", timeout=5))["log"]
         assert all(entry["timestamp"] >= stamps[-1] for entry in newer)
 
@@ -1344,6 +1533,10 @@ class TestInfoAdditional:
         assert "list" in sensors
         assert isinstance(sensors["list"], list)
         assert "unit" in sensors
+        # PADD gets the same CPU sensor without the list
+        padd = _j(api_session.get(f"{FTL_URL}/api/padd", timeout=5))["sensors"]
+        assert "list" not in padd
+        assert (padd["cpu_temp"] is None) == (sensors["cpu_temp"] is None)
 
     def test_info_metrics(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/info/metrics", timeout=5))
@@ -1483,6 +1676,143 @@ class TestQueriesAdditional:
         assert "127.0.0.1" in s["client_ip"]
         assert "A" in s["type"]
         assert "AAAA" in s["type"]
+
+
+@pytest.fixture(scope="class")
+def no_excluded_clients(api_session):
+    """The test config excludes a client, which makes every query log request
+    count its matches. Without it, a sorted request without a filter takes
+    the number of queries from shared memory"""
+    url = f"{FTL_URL}/api/config/webserver/api/excludeClients"
+    excluded = _j(api_session.get(url, timeout=5))["config"]["webserver"]["api"]["excludeClients"]
+    set_config(api_session, "webserver.api.excludeClients", [])
+    yield
+    set_config(api_session, "webserver.api.excludeClients", excluded)
+
+
+@pytest.mark.usefixtures("no_excluded_clients")
+class TestQueriesSorted:
+
+    @pytest.mark.parametrize("filters", ["", "&client_ip=127.0.0.1"])
+    @pytest.mark.parametrize("column", ["status", "type", "reply"])
+    def test_queries_sorted_pages(self, api_session, column, filters):
+        """Sorted by a column with many equal keys, equal keys come in ID order
+        in the direction of the sort, and pages hold every query once. A page
+        in the back half of the result is read from the other end if it ends
+        more than 10000 rows in, as one of 10000 rows does from any start but 0"""
+        key = (lambda q: q["reply"]["type"]) if column == "reply" else (lambda q: q[column])
+        order = {}
+        for direction in ("asc", "desc"):
+            sort = _sort(column, direction) + filters
+            whole = _j(api_session.get(f"{FTL_URL}/api/queries?length=10000{sort}", timeout=5))
+            rows, total = whole["queries"], whole["recordsTotal"]
+            ids, n = [q["id"] for q in rows], len(rows)
+            assert whole["recordsFiltered"] == n
+            assert n < total if filters else n == total
+            # Equal keys are next to each other, in ID order in the direction
+            # of the sort
+            runs = [(k, [q["id"] for q in g]) for k, g in itertools.groupby(rows, key)]
+            assert len({k for k, _ in runs}) == len(runs) < n
+            for _, run in runs:
+                assert run == sorted(run, reverse=direction == "desc")
+
+            # Pages of 7 rows from the front, and the rest from a few starts
+            # in one page of 10000 rows, which is read from the other end
+            url = f"{FTL_URL}/api/queries?cursor={whole['cursor']}{sort}"
+            pages = [_j(api_session.get(f"{url}&start={start}&length=7", timeout=5))
+                     for start in range(0, n + 7, 7)]
+            assert [q["id"] for p in pages for q in p["queries"]] == ids
+            for start in (1, 7, n // 2, n - 1, n):
+                pages.append(_j(api_session.get(f"{url}&start={start}&length=10000", timeout=5)))
+                assert [q["id"] for q in pages[-1]["queries"]] == ids[start:], start
+            if filters:
+                assert {p["recordsFiltered"] for p in pages} == {n}
+            order[direction] = ids
+        # The order is total, one direction is the other one backwards
+        assert order["asc"] == order["desc"][::-1]
+
+    def test_queries_time_range(self, api_session):
+        """from is inclusive and until exclusive. Sorted by time, equal times
+        come in ID order in the direction of the sort"""
+        # Times as printed. With 15 digits a time can be a ULP off the stored
+        # one, so the range starts and ends at times printed with more
+        r = api_session.get(f"{FTL_URL}/api/queries?length=10000", timeout=5)
+        whole = r.json(parse_float=str)
+        times = sorted({q["time"] for q in whole["queries"] if len(q["time"]) > 16}, key=float)
+        begin, end = times[len(times) // 3], times[2 * len(times) // 3]
+        inside = [q for q in whole["queries"] if float(begin) <= float(q["time"]) < float(end)]
+        by_time = [q["id"] for q in sorted(inside, key=lambda q: (float(q["time"]), q["id"]))]
+        url = (f"{FTL_URL}/api/queries?length=10000&cursor={whole['cursor']}"
+               f"&from={begin}&until={end}")
+        for sort, ids in (("", [q["id"] for q in inside]), (_sort("time", "asc"), by_time),
+                          (_sort("time", "desc"), by_time[::-1])):
+            data = _j(api_session.get(url + sort, timeout=5))
+            assert [q["id"] for q in data["queries"]] == ids, sort
+            assert data["recordsFiltered"] == len(ids) > 0
+
+    def test_queries_on_disk_filtered_pages(self, api_session):
+        """Filtered and sorted pages of the on-disk query log hold the rows
+        SQLite selects for them, and recordsFiltered counts all matches. The
+        thirty queries are two days old, so only the database has them"""
+        def sql(statement):
+            return subprocess.run(["./pihole-FTL", "sqlite3", "/etc/pihole/pihole-FTL.db",
+                                   ".timeout 5000", statement],
+                                  capture_output=True, text=True, timeout=30, check=True).stdout
+
+        domains = ",".join(f"('p{n}.paging.ftl')" for n in range(10))
+        sql("INSERT OR IGNORE INTO client_by_id (ip) VALUES ('127.0.0.99');"
+            f"INSERT OR IGNORE INTO domain_by_id (domain) VALUES {domains};"
+            "INSERT INTO query_storage (timestamp, type, status, domain, client) "
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 29) "
+            "SELECT CAST(strftime('%s', 'now') AS INTEGER) - 172800 + i, 1 + i % 2, 2, "
+            "(SELECT id FROM domain_by_id WHERE domain = 'p' || (i % 10) || '.paging.ftl'), "
+            "(SELECT id FROM client_by_id WHERE ip = '127.0.0.99' AND name IS NULL) FROM n;")
+        try:
+            rows = ("FROM query_storage q JOIN domain_by_id d ON q.domain = d.id "
+                    "WHERE d.domain GLOB 'p*.paging.ftl'")
+            url = f"{FTL_URL}/api/queries?disk=true&domain=*.paging.ftl&client_ip=127.0.0.99"
+
+            # Newest first, the default order
+            ids = [int(i) for i in sql(f"SELECT q.id {rows} ORDER BY q.id DESC;").split()]
+            assert len(ids) == 30
+            for start in (0, 7, 28):
+                page = _j(api_session.get(f"{url}&start={start}&length=7", timeout=5))
+                assert [q["id"] for q in page["queries"]] == ids[start:start + 7], start
+                assert page["recordsFiltered"] == 30
+
+            # Another filter narrows the rows and the count
+            aaaa = [int(i) for i in sql(f"SELECT q.id {rows} AND q.type = 2 ORDER BY q.id DESC;").split()]
+            page = _j(api_session.get(f"{url}&type=AAAA&start=5&length=5", timeout=5))
+            assert [q["id"] for q in page["queries"]] == aaaa[5:10]
+            assert page["recordsFiltered"] == len(aaaa) == 15
+
+            # Sorted by a column with equal keys, the pages add up to all rows
+            # once each, in the order of a single request
+            sort = _sort("domain", "asc")
+            whole = _j(api_session.get(f"{url}{sort}&length=30", timeout=5))
+            pages = [q["id"] for start in range(0, 30, 7)
+                     for q in _j(api_session.get(f"{url}{sort}&start={start}&length=7", timeout=5))["queries"]]
+            assert pages == [q["id"] for q in whole["queries"]]
+            assert sorted(pages) == sorted(ids)
+            assert [q["domain"] for q in whole["queries"]] == sorted(f"p{n}.paging.ftl" for n in range(10) for _ in range(3))
+
+            # Last 7 Days sends no "until", so a query stored with a time
+            # in the future counts as well
+            since = int(time.time()) - 7 * 86400
+            sql(f"UPDATE query_storage SET timestamp = {since + 8 * 86400} WHERE id = {ids[0]};")
+            count = ("SELECT COUNT(*) FROM query_storage q JOIN domain_by_id d ON q.domain = d.id "
+                     f"JOIN client_by_id c ON q.client = c.id WHERE q.timestamp >= {since};")
+            # FTL may store new queries in between
+            before = int(sql(count))
+            page = _j(api_session.get(f"{FTL_URL}/api/queries?disk=true&from={since}"
+                                      f"&length=1{_sort('time', 'desc')}", timeout=5))
+            assert 30 <= before <= page["recordsFiltered"] <= int(sql(count))
+            assert [q["id"] for q in page["queries"]] == [ids[0]]
+        finally:
+            sql("DELETE FROM query_storage WHERE domain IN "
+                "(SELECT id FROM domain_by_id WHERE domain GLOB 'p*.paging.ftl');"
+                "DELETE FROM domain_by_id WHERE domain GLOB 'p*.paging.ftl';"
+                "DELETE FROM client_by_id WHERE ip = '127.0.0.99';")
 
 
 # ---------------------------------------------------------------------------

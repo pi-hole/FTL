@@ -47,6 +47,8 @@
 #include <string.h>
 #include <sys/time.h>
 #include <sys/socket.h>
+// struct sockaddr_un
+#include <sys/un.h>
 // struct sockaddr_in
 #include <netinet/in.h>
 // char *inet_ntoa(struct in_addr in)
@@ -72,12 +74,6 @@
 
 // Number of elements in an array
 #define ArraySize(X) (sizeof(X)/sizeof(*X))
-
-// Constant socket buffer length
-#define SOCKETBUFFERLEN 1024
-
-// How many client connection do we accept at once?
-#define MAXCONNS 255
 
 // Over how many queries do we iterate at most when trying to find a match?
 #define MAXITER 1000

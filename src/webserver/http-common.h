@@ -52,6 +52,9 @@ struct ftl_conn {
 	} payload;
 	struct {
 		bool restart :1;
+		// Skip the collecting delay: the request is an explicit action
+		// rather than one of a burst of settings changes
+		bool restart_now :1;
 		const char *restart_reason;
 	} ftl;
 	struct session session;
@@ -63,6 +66,7 @@ struct ftl_conn {
 char *json_formatter(const cJSON *object);
 
 int send_http(struct ftl_conn *api, const char *mime_type, const char *msg);
+void send_http_ok_signed(struct ftl_conn *api, const char *mime_type, const char *body, const size_t len);
 int send_http_code(struct ftl_conn *api, const char *mime_type, int code, const char *msg);
 int send_http_internal_error(struct ftl_conn *api);
 int send_json_unauthorized(struct ftl_conn *api);
@@ -74,8 +78,6 @@ int send_json_error_free(struct ftl_conn *api, const int code,
                          char *hint, bool free_hint, const bool log);
 int send_json_success(struct ftl_conn *api);
 const char *get_http_method_str(const enum http_method method) __attribute__((const));
-
-void http_reread_index_html(void);
 
 // Cookie routines
 bool http_get_cookie_int(struct ftl_conn *api, const char *cookieName, int *i);
@@ -91,6 +93,7 @@ bool get_int_var(const char *source, const char *var, int *num);
 bool get_double_var_msg(const char *source, const char *var, double *num, const char **msg);
 bool get_double_var(const char *source, const char *var, double *num);
 int get_string_var(const char *source, const char *var, char *dest, size_t dest_len);
+char *mask_sid(const char *str) __attribute__((malloc));
 
 // HTTP macros
 #define GET_VAR(variable, destination, source) mg_get_var(source, strlen(source), variable, destination, sizeof(destination))

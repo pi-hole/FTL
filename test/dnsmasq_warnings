@@ -118,6 +118,16 @@ src/dnsmasq/forward.c
 	my_syslog(LOG_WARNING, _("Maximum number of concurrent DNS queries to %s reached (max: %d)"), domain, daemon->ftabsize);
 src/dnsmasq/forward.c
 		my_syslog(LOG_WARNING, _("Case mismatch in DNS reply - check bit 0x20 encoding."));
+src/dnsmasq/landlock.c
+	  my_syslog(LOG_WARNING, _("sandbox: cannot access %s: %s"), path, strerror(errno));
+src/dnsmasq/landlock.c
+      my_syslog(LOG_WARNING, _("sandbox: cannot access %s: %s"), real, strerror(errno));
+src/dnsmasq/landlock.c
+    my_syslog(LOG_WARNING, _("sandbox: cannot add rule for %s: %s"), real, strerror(errno));
+src/dnsmasq/landlock.c
+	  my_syslog(LOG_WARNING, _("sandbox: Landlock not available in this kernel, running without it"));
+src/dnsmasq/landlock.c
+	  my_syslog(MS_TFTP | LOG_WARNING, _("sandbox: no tftp-root set, TFTP can read any file"));
 src/dnsmasq/lease.c
 	    my_syslog(MS_DHCP | LOG_WARNING, _("ignoring invalid line in lease database: %s %s %s %s ..."),
 		      daemon->dhcp_buff3, daemon->dhcp_buff2,

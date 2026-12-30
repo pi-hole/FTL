@@ -18,11 +18,8 @@
 // enum conf_type
 #include "config/config.h"
 
-// Common definitions
-#define LOCALHOSTv4 "127.0.0.1"
-#define LOCALHOSTv6 "::1"
-
 // API router
+bool api_requests_active(void);
 int api_handler(struct mg_connection *conn, void *ignored);
 
 // Statistic methods
@@ -52,7 +49,7 @@ int api_history_database_clients(struct ftl_conn *api);
 // Query methods
 int api_queries(struct ftl_conn *api);
 int api_queries_suggestions(struct ftl_conn *api);
-bool compile_filter_regex(struct ftl_conn *api, const char *path, cJSON *json,
+bool compile_filter_regex(struct ftl_conn *api, const struct conf_item *item,
                           regex_t **regex, unsigned int *N_regex, int *ret);
 void free_filter_regex(regex_t *regex, const unsigned int N_regex);
 
@@ -82,7 +79,12 @@ int get_version_obj(struct ftl_conn *api, cJSON *version);
 // Config methods
 int api_config(struct ftl_conn *api);
 int api_config_properties(struct ftl_conn *api);
-int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed);
+// cluster selects the document a peer is handed. encrypted says whether the
+// connection it travels over hides it: the credentials are left out when it
+// does not, because a signature keeps them from being changed but not from
+// being read
+int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed, const bool cluster,
+                    const bool encrypted);
 cJSON *addJSONConfValue(const enum conf_type conf_type, union conf_value *val);
 
 // Log methods
@@ -101,12 +103,12 @@ int api_dns_blocking(struct ftl_conn *api);
 
 // List methods
 int api_list(struct ftl_conn *api);
-int api_group(struct ftl_conn *api);
 
 // Auth method
 void init_api_sessions(void);
 void free_api(void);
 int check_client_auth(struct ftl_conn *api, const bool is_api);
+extern const char no_password_hint[];
 int api_auth(struct ftl_conn *api);
 void delete_all_sessions(void);
 int api_auth_sessions(struct ftl_conn *api);
@@ -117,9 +119,15 @@ enum totp_status {
 	TOTP_INVALID,
 	TOTP_CORRECT,
 	TOTP_REUSED,
-	TOTP_RATE_LIMIT
+	TOTP_RATE_LIMIT,
+	TOTP_LOCKED
 } __attribute__ ((packed));
-enum totp_status verifyTOTP(const uint32_t code);
+enum totp_status verifyTOTP(const uint32_t code, const char *remote_addr);
+// The last accepted TOTP time step, shared across a cluster so a code accepted
+// on one node cannot be replayed on another within its validity window
+uint64_t totp_last_counter(void);
+uint64_t totp_local_counter(void);
+void totp_observe_counter(const uint64_t counter);
 int generateTOTP(struct ftl_conn *api);
 int printTOTP(void);
 int generateAppPw(struct ftl_conn *api);
@@ -142,6 +150,15 @@ int api_search(struct ftl_conn *api);
 // DHCP methods
 int api_dhcp_leases_GET(struct ftl_conn *api);
 int api_dhcp_leases_DELETE(struct ftl_conn *api);
+
+// Cluster methods
+int api_cluster_status(struct ftl_conn *api);
+int api_cluster_discover(struct ftl_conn *api);
+int api_cluster_enroll(struct ftl_conn *api);
+int api_cluster_join(struct ftl_conn *api);
+int api_cluster_lists(struct ftl_conn *api);
+int api_cluster_leases(struct ftl_conn *api);
+int api_cluster_leave(struct ftl_conn *api);
 
 // PADD methods
 int api_padd(struct ftl_conn *api);

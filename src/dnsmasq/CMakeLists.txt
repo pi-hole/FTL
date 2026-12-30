@@ -36,6 +36,7 @@ set(sources
         inotify.c
         ip6addr.h
         ipset.c
+        landlock.c
         lease.c
         log.c
         loop.c

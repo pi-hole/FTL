@@ -18,6 +18,8 @@
 
 #include "FTL.h"
 #include "log.h"
+// killed
+#include "signals.h"
 #include "quic_client.h"
 
 // DoH3 needs OpenSSL QUIC plus nghttp3 (same flags as the webserver HTTP/3
@@ -622,7 +624,7 @@ static ssize_t conn_exchange(struct quic_client_conn *c, const struct upstream_u
 		if(c->x.done || SSL_get_conn_close_info(c->ssl, &info, sizeof(info)) == 1)
 			break;
 		const uint64_t now = quic_now_ms();
-		if(now >= deadline)
+		if(killed || now >= deadline)
 			break;
 		if(probe != 0 && now >= probe)
 		{

@@ -22,6 +22,8 @@
 // get_web_theme_str
 #include "datastructure.h"
 #include "api/api.h"
+// password_is_set()
+#include "config/password.h"
 #include "scripts/scripts.h"
 // get_prefix_webhome(), get_api_uri()
 #include "webserver/webserver.h"
@@ -242,8 +244,7 @@ static int pihole_boxedlayout(lua_State *L) {
 // pihole.needLogin()
 static int pihole_needLogin(lua_State *L) {
 	// Check if password is set
-	const bool has_password = config.webserver.api.pwhash.v.s != NULL &&
-	                          config.webserver.api.pwhash.v.s[0] != '\0';
+	const bool has_password = password_is_set();
 
 	lua_pushboolean(L, has_password);
 	return 1; // number of results

@@ -15,6 +15,7 @@ set(sources
         api.c
         auth.c
         auth.h
+        cluster.c
         config.c
         dhcp.c
         dns.c
@@ -25,6 +26,8 @@ set(sources
         list.c
         logs.c
         queries.c
+        queries.h
+        queries-shm.c
         search.c
         stats_database.c
         stats.c

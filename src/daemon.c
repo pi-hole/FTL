@@ -22,6 +22,8 @@
 #include <sys/utsname.h>
 // killed
 #include "signals.h"
+// PWBUF_SIZE
+#include "files.h"
 // forked
 #include "main.h"
 // sysinfo()
@@ -29,9 +31,11 @@
 #include <errno.h>
 // getprio(), setprio()
 #include <sys/resource.h>
+// eventfd_write()
+#include <sys/eventfd.h>
 // free_regex()
 #include "regex_r.h"
-// close_memory_database()
+// close_query_database()
 #include "database/query-table.h"
 // http_terminate()
 #include "webserver/webserver.h"
@@ -45,6 +49,8 @@
 #include "procps.h"
 // dotdoh_cleanup()
 #include "dotdoh/proxy.h"
+// cluster_shutdown()
+#include "cluster/dhcp.h"
 
 pthread_t threads[THREADS_MAX] = { 0 };
 bool resolver_ready = false;
@@ -77,8 +83,9 @@ void go_daemon(void)
 		exit(EXIT_SUCCESS);
 	}
 
-	// Unmask the file mode
-	umask(0);
+	// Use the same umask (022) as under systemd, so files created without
+	// an explicit mode are not world-writable
+	umask(S_IWGRP | S_IWOTH);
 
 	// Set new session to ensure we have no controlling terminal
 	// creates a session and sets the process group ID
@@ -182,7 +189,7 @@ static void removePID(void)
  * @brief Retrieves the username of the effective user ID of the calling process.
  *
  * This function uses the `geteuid()` function to get the effective user ID (EUID) of the calling process
- * and then searches the user database for an entry with a matching UID using the `getpwuid()` function.
+ * and then searches the user database for an entry with a matching UID using the `getpwuid_r()` function.
  * If a matching entry is found, the username is returned. If no matching entry is found, the UID is
  * returned as a string. If an error occurs during the lookup, a warning is logged.
  *
@@ -192,11 +199,14 @@ static void removePID(void)
 char *getUserName(void)
 {
 	char *name;
-	// the getpwuid() function shall search the user database for an entry with a matching uid
-	// the geteuid() function shall return the effective user ID of the calling process - this is used as the search criteria for the getpwuid() function
+	// the getpwuid_r() function shall search the user database for an entry with a matching uid
+	// the geteuid() function shall return the effective user ID of the calling process - this is used as the search criteria for the getpwuid_r() function
 	const uid_t euid = geteuid();
-	errno = 0;
-	const struct passwd *pw = getpwuid(euid);
+	// Reentrant, the crash report calls this while another thread may be
+	// inside getpwuid()
+	char buf[PWBUF_SIZE];
+	struct passwd pwd, *pw = NULL;
+	const int ret = getpwuid_r(euid, &pwd, buf, sizeof(buf), &pw);
 	if(pw)
 	{
 		// If the user is found, we return the username
@@ -205,8 +215,8 @@ char *getUserName(void)
 	else
 	{
 		// If there was an error, we log it
-		if(errno != 0)
-			log_warn("getpwuid(%u) failed: %s", euid, strerror(errno));
+		if(ret != 0)
+			log_warn("getpwuid_r(%u) failed: %s", euid, strerror(ret));
 
 		// If the user is not found, we return the UID as string
 		if(asprintf(&name, "%u", euid) < 0)
@@ -325,6 +335,17 @@ static bool join_thread(const int i, const time_t timeout)
 	return pthread_timedjoin_np(threads[i], NULL, &ts) == 0;
 }
 
+// Idle workers and encrypted DNS listeners poll this descriptor.
+// Leave it readable so they all wake even if they enter poll() later.
+static void wake_shutdown_waiters(void)
+{
+	if(shutdown_event_fd >= 0)
+	{
+		while(eventfd_write(shutdown_event_fd, 1) < 0 && errno == EINTR)
+			;
+	}
+}
+
 // Wait for the database thread to return, at most timeout seconds. main()
 // calls this once killed is set and before the final export, so the export
 // does not run alongside an operation the thread still has in flight
@@ -333,6 +354,9 @@ bool join_db_thread(const time_t timeout)
 	if(threads[DB] == 0)
 		return true;
 
+	// This join precedes terminate_threads(). Wake the idle database
+	// worker now so its polling interval does not delay the final export.
+	wake_shutdown_waiters();
 	if(!join_thread(DB, timeout))
 		return false;
 
@@ -346,15 +370,19 @@ static void terminate_threads(void)
 	// Terminate threads before closing database connections and finishing shared memory
 	killed = true;
 
-	// Abort a long-running statement on the in-memory database (the initial
-	// query import) so its thread can see the flag above and return
-	interrupt_memdb();
+	wake_shutdown_waiters();
 
-	// Try to join threads to ensure cancellation has succeeded
+	// Abort a long-running statement on the query database (the initial
+	// query import) so its thread can see the flag above and return
+	interrupt_import();
+
+	// Idle workers are awake by now and return on their own. Cancelling is
+	// the last resort, as the thread may hold a lock
 	log_info("Waiting for threads to join");
 	bool all_joined = true;
 	for(int i = 0; i < THREADS_MAX; i++)
 	{
+		crash_watchdog_progress();
 		log_debug(DEBUG_EXTRA, "Joining %s thread (%d)", thread_names[i], i);
 		// Skip threads that have never been started or which are already stopped
 		if(threads[i] == 0)
@@ -363,28 +391,18 @@ static void terminate_threads(void)
 			continue;
 		}
 
-		// Cancel thread if it is idle
-		if(thread_cancellable[i])
-		{
-			log_info("Thread %s (%d) is idle, terminating it.",
-			         thread_names[i], i);
-			pthread_cancel(threads[i]);
-		}
-		else if(join_thread(i, 2))
-		{
-			// Thread terminated on its own
+		if(join_thread(i, 2))
 			continue;
-		}
-		else
-		{
-			log_info("Thread %s (%d) is still busy, cancelling it.",
-			         thread_names[i], i);
-			pthread_cancel(threads[i]);
-		}
+
+		log_info("Thread %s (%d) is still busy, cancelling it.",
+		         thread_names[i], i);
+		pthread_cancel(threads[i]);
 
 		// Wait for the cancelled thread as well: the caller closes the
-		// databases and removes the shared memory right afterwards
-		if(!join_thread(i, 2))
+		// databases and removes the shared memory right afterwards. The
+		// cluster thread is not cancelled inside a step that holds a lock,
+		// it finishes the step, which can take a slow peer's timeout
+		if(!join_thread(i, i == CLUSTER ? 15 : 2))
 		{
 			log_warn("Thread %s (%d) did not terminate", thread_names[i], i);
 			all_joined = false;
@@ -446,6 +464,11 @@ void cleanup(const int ret)
 	// Log deferred SIGTERM sender info (safe here, outside signal context)
 	log_sigterm_info();
 
+	// The virtual IP address is the cluster's, not the resolver's. The cluster
+	// thread does not give it back when it ends, and a node whose dnsmasq
+	// never came up is the one that should hand it over
+	cluster_shutdown(ret == RESTART_FTL_CODE);
+
 	// Join the worker threads only when they exist. They are started before
 	// the resolver is ready, and stay running when dnsmasq dies at startup
 	if(forked)
@@ -481,15 +504,16 @@ void cleanup(const int ret)
 	// while civetweb worker threads were still handling requests against it,
 	// since mg_stop() only runs inside http_terminate()
 	log_debug(DEBUG_ANY, "Terminating: Stopping HTTP server");
+	crash_watchdog_progress();
 	http_terminate();
 
 	// Terminate API
 	log_debug(DEBUG_ANY, "Terminating: Stopping API");
 	free_api();
 
-	// Close memory database
-	log_debug(DEBUG_ANY, "Terminating: Closing memory database");
-	close_memory_database();
+	// Close query database
+	log_debug(DEBUG_ANY, "Terminating: Closing query database");
+	close_query_database();
 
 	// Free environment variables
 	log_debug(DEBUG_ANY, "Terminating: Freeing environment variables");
@@ -517,6 +541,46 @@ void cleanup(const int ret)
 		log_info("########## FTL terminated after%s (internal restart)! ##########", buffer);
 	else
 		log_info("########## FTL terminated after%s (code %i)! ##########", buffer, ret);
+}
+
+// Count the CPUs present in the system. musl's get_nprocs_conf() returns the
+// size of our CPU affinity mask, which is a container's share of the host
+int get_present_cpus(void)
+{
+	FILE *fp = fopen("/sys/devices/system/cpu/present", "r");
+	if(fp == NULL)
+		return get_nprocs_conf();
+
+	// The file holds a list of ranges, e.g., "0-3" or "0,2-5"
+	int cpus = 0, first = 0, last = 0;
+	char sep = ',';
+	while(sep == ',' && fscanf(fp, "%d", &first) == 1)
+	{
+		last = first;
+		if((sep = fgetc(fp)) == '-' && fscanf(fp, "%d", &last) == 1)
+			sep = fgetc(fp);
+		if(last >= first)
+			cpus += last - first + 1;
+	}
+	fclose(fp);
+
+	return cpus > 0 ? cpus : get_nprocs_conf();
+}
+
+// Read the load averages from /proc/loadavg rather than sysinfo(), as only
+// the former is virtualized for containers, e.g., by LXCFS
+int get_load_averages(double load[3])
+{
+	FILE *f = fopen("/proc/loadavg", "r");
+	if(f != NULL)
+	{
+		const int count = fscanf(f, "%lf %lf %lf", &load[0], &load[1], &load[2]);
+		fclose(f);
+		if(count == 3)
+			return 0;
+	}
+
+	return getloadavg(load, 3) == 3 ? 0 : -1;
 }
 
 static float ftl_cpu_usage = 0.0f;

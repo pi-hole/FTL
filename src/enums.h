@@ -15,7 +15,6 @@ enum memory_type {
 	UPSTREAMS,
 	CLIENTS,
 	DOMAINS,
-	OVERTIME,
 	DNS_CACHE,
 	STRINGS,
 	CLIENTS_LOOKUP,
@@ -160,6 +159,7 @@ enum debug_flag {
 	DEBUG_TIMING,
 	DEBUG_PERFORMANCE,
 	DEBUG_DOTDOH,
+	DEBUG_CLUSTER,
 	DEBUG_MAX
 } __attribute__ ((packed));
 
@@ -211,7 +211,6 @@ enum timers {
 	DATABASE_WRITE_TIMER,
 	EXIT_TIMER,
 	GC_TIMER,
-	LISTS_TIMER,
 	REGEX_TIMER,
 	ARP_TIMER,
 	LAST_TIMER
@@ -228,6 +227,7 @@ enum refresh_hostnames {
 enum api_auth_status {
 	API_AUTH_UNAUTHORIZED  = -1,
 	API_AUTH_EMPTYPASS  = -2,
+	API_AUTH_CLUSTER  = -3,
 } __attribute__ ((packed));
 
 enum db_result {
@@ -256,14 +256,8 @@ enum thread_types {
 	DOTDOH,
 	DOTDOH_DOT,
 	DOTDOH_DOQ,
+	CLUSTER,
 	THREADS_MAX
-} __attribute__ ((packed));
-
-enum telnet_type {
-	TELNETv4,
-	TELNETv6,
-	TELNET_SOCK,
-	TELNET_MAX
 } __attribute__ ((packed));
 
 enum message_type {
@@ -284,6 +278,9 @@ enum message_type {
 	VERIFY_MESSAGE,
 	GRAVITY_RESTORED_MESSAGE,
 	TELEPORTER_SKIPPED_MESSAGE,
+	CLUSTER_MESSAGE,
+	QUERY_DATABASE_MESSAGE,
+	CAPABILITY_MESSAGE,
 	MAX_MESSAGE,
 } __attribute__ ((packed));
 
@@ -322,6 +319,12 @@ enum temp_unit {
 	TEMP_UNIT_F,
 	TEMP_UNIT_K,
 	TEMP_UNIT_MAX
+} __attribute__ ((packed));
+
+enum tls_version {
+	TLS_VERSION_1_2 = 0,
+	TLS_VERSION_1_3,
+	TLS_VERSION_MAX
 } __attribute__ ((packed));
 
 enum edns_mode {

@@ -70,11 +70,11 @@ char *alloca ();
 #include "tre-internal.h"
 #include "tre-mem.h"
 #include "tre-match-utils.h"
-#include "tre.h"
 #include "xmalloc.h"
 
 typedef struct {
   int pos;
+  unsigned int pos_add_next;
   const char *str_byte;
 #ifdef TRE_WCHAR
   const wchar_t *str_wide;
@@ -115,7 +115,7 @@ typedef struct tre_backtrack_struct {
 #define tre_bt_mem_new		  tre_mem_newa
 #define tre_bt_mem_alloc	  tre_mem_alloca
 #define tre_bt_mem_destroy(obj)	  do { } while (0)
-#define xafree(obj)		  /* do nothing, obj was obtained with alloca() */
+#define xafree(obj)		  do { } while (0) /* do nothing, obj was obtained with alloca() */
 #else /* !TRE_USE_ALLOCA */
 #define tre_bt_mem_new		  tre_mem_new
 #define tre_bt_mem_alloc	  tre_mem_alloc
@@ -164,6 +164,7 @@ typedef struct tre_backtrack_struct {
       else								      \
 	stack = stack->next;						      \
       stack->item.pos = (_pos);						      \
+      stack->item.pos_add_next = pos_add_next;				      \
       stack->item.str_byte = (_str_byte);				      \
       BT_STACK_WIDE_IN(_str_wide);					      \
       stack->item.state = (_state);					      \
@@ -181,6 +182,7 @@ typedef struct tre_backtrack_struct {
       int i;								      \
       assert(stack->prev);						      \
       pos = stack->item.pos;						      \
+      pos_add_next = stack->item.pos_add_next;				      \
       if (type == STR_USER)                                                   \
         str_source->rewind(pos + pos_add_next, str_source->context);          \
       str_byte = stack->item.str_byte;					      \
@@ -199,13 +201,13 @@ typedef struct tre_backtrack_struct {
 
 reg_errcode_t
 tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
-		       int len, tre_str_type_t type, int *match_tags,
+		       ssize_t len, tre_str_type_t type, int *match_tags,
 		       int eflags, int *match_end_ofs)
 {
   /* State variables required by GET_NEXT_WCHAR. */
   tre_char_t prev_c = 0, next_c = 0;
   const char *str_byte = string;
-  int pos = 0;
+  ssize_t pos = 0;
   unsigned int pos_add_next = 1;
 #ifdef TRE_WCHAR
   const wchar_t *str_wide = string;
@@ -224,12 +226,14 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
   int next_c_start;
   const char *str_byte_start;
   int pos_start = -1;
+  unsigned int pos_add_next_start = 1;
 #ifdef TRE_WCHAR
   const wchar_t *str_wide_start;
 #endif /* TRE_WCHAR */
 #ifdef TRE_MBSTATE
   mbstate_t mbstate_start;
 #endif /* TRE_MBSTATE */
+  reg_errcode_t ret;
 
   /* End offset of best match so far, or -1 if no match found yet. */
   int match_eo = -1;
@@ -247,7 +251,15 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 
   tre_tnfa_transition_t *trans_i;
   regmatch_t *pmatch = NULL;
-  int ret;
+
+  /*
+   * TRE internals tend to use int instead of size_t for positions or
+   * lengths and don't check for overflow.  This will take time to fix
+   * properly.  In the meantime, simply limit the input to what we can
+   * handle.
+   */
+  if (len > TRE_MAX_STRING)
+    len = TRE_MAX_STRING;
 
 #ifdef TRE_MBSTATE
   memset(&mbstate, '\0', sizeof(mbstate));
@@ -265,7 +277,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
   stack->next = NULL;
 
   DPRINT(("tnfa_execute_backtrack, input type %d\n", type));
-  DPRINT(("len = %d\n", len));
+  DPRINT(("len = %zd\n", len));
 
 #ifdef TRE_USE_ALLOCA
   tags = alloca(sizeof(*tags) * tnfa->num_tags);
@@ -320,6 +332,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
     str_source->rewind(pos + pos_add_next, str_source->context);
   GET_NEXT_WCHAR();
   pos_start = pos;
+  pos_add_next_start = pos_add_next;
   next_c_start = next_c;
   str_byte_start = str_byte;
 #ifdef TRE_WCHAR
@@ -365,7 +378,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
       tags[*next_tags] = pos;
 
 
-  DPRINT(("entering match loop, pos %d, str_byte %p\n", pos, str_byte));
+  DPRINT(("entering match loop, pos %zd, str_byte %p\n", pos, str_byte));
   DPRINT(("pos:chr/code | state and tags\n"));
   DPRINT(("-------------+------------------------------------------------\n"));
 
@@ -380,7 +393,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
       DPRINT(("start loop\n"));
       if (state == tnfa->final)
 	{
-	  DPRINT(("  match found, %d %d\n", match_eo, pos));
+	  DPRINT(("  match found, %d %zd\n", match_eo, pos));
 	  if (match_eo < pos
 	      || (match_eo == pos
 		  && match_tags
@@ -401,7 +414,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 	}
 
 #ifdef TRE_DEBUG
-      DPRINT(("%3d:%2lc/%05d | %p ", pos, (tre_cint_t)next_c, (int)next_c,
+      DPRINT(("%3zd:%2lc/%05d | %p ", pos, (tre_cint_t)next_c, (int)next_c,
 	      state));
       {
 	int i;
@@ -444,7 +457,8 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 	      {
 		DPRINT(("  substring (len %d) is [%d, %d[: '%.*s'\n",
 			bt_len, so, eo, bt_len, (char*)string + so));
-		DPRINT(("  current string is '%.*s'\n", slen, str_byte - 1));
+		DPRINT(("  current string is '%.*s'\n", slen,
+			(char*)string + pos));
 	      }
 #ifdef TRE_WCHAR
 	    else if (type == STR_WIDE)
@@ -470,8 +484,8 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 				 (size_t)bt_len);
 #endif /* TRE_WCHAR */
 	      else
-		result = strncmp((const char*)string + so, str_byte - 1,
-				 (size_t)bt_len);
+		result = strncmp((const char*)string + so,
+				 (const char*)string + pos, (size_t)bt_len);
 	    }
 	  else if (len - pos < bt_len)
 	    result = 1;
@@ -481,8 +495,8 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 			     (size_t)bt_len);
 #endif /* TRE_WCHAR */
 	  else
-	    result = memcmp((const char*)string + so, str_byte - 1,
-			    (size_t)bt_len);
+	    result = memcmp((const char*)string + so,
+			    (const char*)string + pos, (size_t)bt_len);
 
 	  if (result == 0)
 	    {
@@ -497,16 +511,18 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 
 	      states_seen[trans_i->state_id] = empty_br_match;
 
-	      /* Advance in input string and resync `prev_c', `next_c'
-		 and pos. */
+	      /* Advance past the matched text.  Read it instead of skipping
+		 it, so that `prev_c' is its last character, `next_c' and
+		 `pos_add_next' describe the character after it, and a
+		 STR_USER source is advanced past it as well.  Stop if the
+		 input does not advance (end of string). */
 	      DPRINT(("	 back reference matched\n"));
-	      str_byte += bt_len - 1;
-#ifdef TRE_WCHAR
-	      str_wide += bt_len - 1;
-#endif /* TRE_WCHAR */
-	      pos += bt_len - 1;
-	      GET_NEXT_WCHAR();
-	      DPRINT(("	 pos now %d\n", pos));
+	      {
+		ssize_t end = pos + bt_len;
+		while (pos < end && pos_add_next > 0)
+		  GET_NEXT_WCHAR();
+	      }
+	      DPRINT(("	 pos now %zd\n", pos));
 	    }
 	  else
 	    {
@@ -524,7 +540,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 		  if (str_user_end)
 		    goto backtrack;
 		}
-	      else if (next_c == L'\0')
+	      else if (next_c == L'\0' || pos >= TRE_MAX_STRING)
 		goto backtrack;
 	    }
 	  else
@@ -617,7 +633,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 	      /* Check for end of string. */
 	      if (len < 0)
 		{
-		  if (next_c == L'\0')
+		  if (next_c_start == L'\0' || pos_start >= TRE_MAX_STRING)
 		    {
 		      DPRINT(("end of string.\n"));
 		      break;
@@ -625,7 +641,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 		}
 	      else
 		{
-		  if (pos >= len)
+		  if (pos_start >= len)
 		    {
 		      DPRINT(("end of string.\n"));
 		      break;
@@ -633,6 +649,7 @@ tre_tnfa_run_backtrack(const tre_tnfa_t *tnfa, const void *string,
 		}
 	      DPRINT(("restarting from next start position\n"));
 	      next_c = (tre_char_t) next_c_start;
+	      pos_add_next = pos_add_next_start;
 #ifdef TRE_MBSTATE
 	      mbstate = mbstate_start;
 #endif /* TRE_MBSTATE */

@@ -9,6 +9,9 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 #include "config/cli.h"
 // validate_config_paths()
 #include "config/validator.h"
@@ -109,9 +112,23 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_UINT16:
 		{
-			uint16_t val;
-			if(sscanf(value, "%hu", &val) == 1)
-				conf_item->v.u16 = val;
+			const char *start = value;
+			while(isspace((unsigned char)*start))
+				start++;
+
+			char *end = NULL;
+			errno = 0;
+			const unsigned long val = strtoul(start, &end, 10);
+
+			// Reject invalid conversions before narrowing to uint16_t
+			const bool valid = errno == 0 && end != start &&
+				             *start != '-' && val <= UINT16_MAX;
+
+			while(isspace((unsigned char)*end))
+				end++;
+
+			if(valid && *end == '\0')
+				conf_item->v.u16 = (uint16_t)val;
 			else
 			{
 				log_err("Config setting %s is invalid, allowed options are: unsigned integer (16 bit)", conf_item->k);
@@ -164,7 +181,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			char *pwhash = strlen(value) > 0 ? create_password(value) : strdup("");
 
 			// Verify that the password hash is either valid or empty
-			const enum password_result status = verify_password(value, pwhash, false);
+			const enum password_result status = verify_password(value, pwhash, false, NULL);
 			if(status != PASSWORD_CORRECT && status != NO_PASSWORD_SET)
 			{
 				log_err("Failed to create password hash (verification failed), password remains unchanged");
@@ -298,6 +315,21 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			}
 			break;
 		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			const int tls_version = get_tls_version_val(value);
+			if(tls_version != -1)
+				conf_item->v.tls_version = tls_version;
+			else
+			{
+				char *allowed = NULL;
+				CONFIG_ITEM_ARRAY(conf_item->a, allowed);
+				log_err("Config setting %s is invalid, allowed options are: %s", conf_item->k, allowed);
+				free(allowed);
+				return false;
+			}
+			break;
+		}
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 		{
 			const int edns_mode = get_edns_mode_val(value);
@@ -353,7 +385,9 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			cJSON *elem = cJSON_ParseWithOpts(value, &json_error, 0);
 			if(elem == NULL)
 			{
-				log_err("Config setting %s is invalid: not valid JSON, error at: %.20s", conf_item->k, json_error);
+				char *json_error_escaped = escape_control_chars(json_error);
+				log_err("Config setting %s is invalid: not valid JSON, error at: %.20s", conf_item->k, json_error_escaped != NULL ? json_error_escaped : "(unable to display)");
+				free(json_error_escaped);
 				return false;
 			}
 			if(!cJSON_IsArray(elem))
@@ -382,34 +416,48 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 	return true;
 }
 
+static void log_unknown_conf_key(const char *key)
+{
+	char *escaped = escape_control_chars(key);
+
+	log_err("Unknown config option %s, did you mean:",
+	        escaped != NULL ? escaped : "(unable to display)");
+
+	free(escaped);
+}
+
 int set_config_from_CLI(const char *key, const char *value, const bool test_only)
 {
-	// Check if we are either
-	// - root, or
-	// - pihole with CAP_CHOWN capability on the pihole-FTL binary
-	const uid_t euid = geteuid();
-	const struct passwd *current_user = getpwuid(euid);
-	const bool is_root = euid == 0;
-	const bool is_pihole = current_user != NULL && strcmp(current_user->pw_name, "pihole") == 0;
-	const bool have_chown_cap = check_capability(CAP_CHOWN);
-	if(!is_root && !(is_pihole && have_chown_cap))
+	// Testing whether a config value is valid never writes to the config file
+	if(!test_only)
 	{
-		if(is_pihole)
-			printf("Permission error: CAP_CHOWN is missing on the binary\n");
-		else
-			printf("Permission error: User %s is not allowed to edit Pi-hole's config\n",
-			       current_user != NULL ? current_user->pw_name : "(unknown)");
+		// Check if we are either
+		// - root, or
+		// - pihole with CAP_CHOWN capability on the pihole-FTL binary
+		const uid_t euid = geteuid();
+		const struct passwd *current_user = getpwuid(euid);
+		const bool is_root = euid == 0;
+		const bool is_pihole = current_user != NULL && strcmp(current_user->pw_name, "pihole") == 0;
+		const bool have_chown_cap = check_capability(CAP_CHOWN);
+		if(!is_root && !(is_pihole && have_chown_cap))
+		{
+			if(is_pihole)
+				printf("Permission error: CAP_CHOWN is missing on the binary\n");
+			else
+				printf("Permission error: User %s is not allowed to edit Pi-hole's config\n",
+				       current_user != NULL ? current_user->pw_name : "(unknown)");
 
-		printf("Please run this command using sudo\n\n");
-		return EXIT_FAILURE;
-	}
+			printf("Please run this command using sudo\n\n");
+			return EXIT_FAILURE;
+		}
 
-	// Return early if the user tries to change some settings but the config
-	// is in read-only mode
-	if(config.misc.readOnly.v.b)
-	{
-		printf("Config is in read-only mode, changes are not allowed (misc.readOnly = true)\n");
-		return EXIT_FAILURE;
+		// Return early if the user tries to change some settings but the config
+		// is in read-only mode
+		if(config.misc.readOnly.v.b)
+		{
+			printf("Config is in read-only mode, changes are not allowed (misc.readOnly = true)\n");
+			return EXIT_FAILURE;
+		}
 	}
 
 	// Identify config option
@@ -456,7 +504,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	{
 		unsigned int N = 0;
 		char **matches = suggest_closest_conf_key(false, key, &N);
-		log_err("Unknown config option %s, did you mean:", key);
+		log_unknown_conf_key(key);
 		for(unsigned int i = 0; i < N; i++)
 			log_err(" - %s", matches[i]);
 		free(matches);
@@ -480,11 +528,16 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	{
 		// Config item changed
 
-		// Validate new value(if validation function is defined)
-		if(new_item->c != NULL)
+		// Validate new value (if validation function is defined)
 		{
 			char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-			if(!new_item->c(&new_item->v, new_item->k, errbuf))
+			if(config_array_too_large(new_item, errbuf))
+			{
+				free_config(&newconf, false);
+				log_err("Invalid value: %s", errbuf);
+				return 3;
+			}
+			if(new_item->c != NULL && !new_item->c(&new_item->v, new_item->k, errbuf))
 			{
 				free_config(&newconf, false);
 				log_err("Invalid value: %s", errbuf);
@@ -532,6 +585,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 
 		// Install new configuration
 		replace_config(&newconf);
+		config_stamp_local_change();
 
 		// Print value
 		writeTOMLvalue(stdout, -1, new_item->t, &new_item->v);
@@ -623,7 +677,7 @@ int get_config_from_CLI(const char *key, const bool quiet)
 	{
 		unsigned int N = 0;
 		char **matches = suggest_closest_conf_key(false, key, &N);
-		log_err("Unknown config option %s, did you mean:", key);
+		log_unknown_conf_key(key);
 		for(unsigned int i = 0; i < N; i++)
 			log_err(" - %s", matches[i]);
 		free(matches);

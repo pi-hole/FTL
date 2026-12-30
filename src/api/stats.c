@@ -154,8 +154,8 @@ int api_stats_summary(struct ftl_conn *api)
 	const int cached = get_cached_count();
 	const int total = counters->queries;
 	const int num_gravity = counters->database.gravity;
-	const int num_clients = counters->clients;
-	const int num_domains = counters->domains;
+	const int num_clients = counters->clients_total;
+	const int num_domains = counters->domains_total;
 
 	// Count clients that have been active within the most recent 24 hours
 	unsigned int activeclients = get_active_clients();
@@ -237,8 +237,7 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 	// NULL: this function returns a cJSON object and cannot carry an HTTP
 	// status, so compile_filter_regex() logs a bad regex rather than
 	// answering the request behind our back
-	compile_filter_regex(api, "webserver.api.excludeDomains",
-	                     config.webserver.api.excludeDomains.v.json,
+	compile_filter_regex(api, &config.webserver.api.excludeDomains,
 	                     &regex_domains, &N_regex_domains, NULL);
 
 	// Lock shared memory
@@ -326,18 +325,13 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 		}
 	}
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort the small heap array descending
+	// Sort the small heap array descending. The lock stays held, the string
+	// positions in it are only valid until the string pool is compacted
 	if(heap_size > 1)
 		qsort(top_domains, heap_size, sizeof(*top_domains), cmpdesc_te);
 
 	int n = 0;
 	cJSON *jtop_domains = cJSON_CreateArray();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(unsigned int i = 0; i < heap_size; i++)
 	{
@@ -432,8 +426,7 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 	regex_t *regex_clients = NULL;
 	unsigned int N_regex_clients = 0;
 	// NULL for the same reason as in get_top_domains() above
-	compile_filter_regex(api, "webserver.api.excludeClients",
-	                     config.webserver.api.excludeClients.v.json,
+	compile_filter_regex(api, &config.webserver.api.excludeClients,
 	                     &regex_clients, &N_regex_clients, NULL);
 
 	// Lock shared memory
@@ -538,18 +531,13 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 
 	log_web_debug(DEBUG_API, "Found %u clients (heap selected from %u)", heap_size, clients);
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort the small heap array descending
+	// Sort the small heap array descending. The lock stays held, the string
+	// positions in it are only valid until the string pool is compacted
 	if(heap_size > 1)
 		qsort(top_clients, heap_size, sizeof(*top_clients), cmpdesc_te);
 
 	int n = 0;
 	cJSON *jtop_clients = JSON_NEW_ARRAY();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(unsigned int i = 0; i < heap_size; i++)
 	{
@@ -669,17 +657,12 @@ cJSON *get_top_upstreams(struct ftl_conn *api, const bool upstreams_only)
 		added_upstreams++;
 	}
 
-	// Unlock shared memory
-	unlock_shm();
-
-	// Sort temporary array in descending order
+	// Sort temporary array in descending order. The lock stays held, the
+	// string positions in it are only valid until the string pool is compacted
 	qsort(top_upstreams, added_upstreams, sizeof(*top_upstreams), cmpdesc_te);
 
 	// Loop over available forward destinations
 	cJSON *jtop_upstreams = JSON_NEW_ARRAY();
-
-	// Lock shared memory
-	lock_shm();
 
 	for(int i = -2; i < (int)added_upstreams; i++)
 	{

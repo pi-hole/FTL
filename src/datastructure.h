@@ -27,15 +27,16 @@ typedef struct {
 	// x86_64).
 	double response;
 	double timestamp;
-	sqlite3_int64 db;
+	sqlite3_int64 db; // ID in the database, handed out when the query is created
 	unsigned int domainID;
 	unsigned int clientID;
 	int upstreamID; // -1 if not forwarded
 	int cacheID;
 	int id; // the ID is a (signed) int in dnsmasq, so no need for a long int here
 	int CNAME_domainID; // only valid if query has a CNAME blocking status, -1 otherwise
-	int ede;
+	int list_id; // ID of the list that blocked or allowed it, -1 if none
 	uint16_t qtype;
+	uint16_t ede; // only valid with flags.has_ede, see query_get_ede()
 	unsigned char magic;
 	enum query_status status;
 	enum query_type type;
@@ -57,10 +58,7 @@ typedef struct {
 		// is returned exactly once - either by query_blocked() when the
 		// query stops being a forwarded one, or by the GC when it expires
 		bool upstream_counted :1;
-		struct database_flags {
-			bool changed :1;
-			bool imported :1;
-		} database;
+		bool has_ede :1;
 	} flags;
 } queriesData;
 
@@ -198,6 +196,7 @@ void queryIDMap_clear(void);
 int _findUpstreamID(const char *upstream, const in_port_t port, int line, const char *func, const char *file);
 #define findDomainID(domain, count) _findDomainID(domain, count, __LINE__, __FUNCTION__, __FILE__)
 int _findDomainID(const char *domain, const bool count, int line, const char *func, const char *file);
+int lookupDomainID(const char *domain);
 #define findClientID(client, count, aliasclient, now) _findClientID(client, count, aliasclient, now, __LINE__, __FUNCTION__, __FILE__)
 int _findClientID(const char *client, const bool count, const bool aliasclient, const double now, int line, const char *func, const char *file);
 #define findCacheID(domainID, clientID, query_type, create_new) _findCacheID(domainID, clientID, query_type, create_new, __FUNCTION__, __LINE__, __FILE__)
@@ -226,6 +225,8 @@ const char *getDomainString(const queriesData *query);
 const char *getCNAMEDomainString(const queriesData *query);
 const char *getClientIPString(const queriesData *query);
 const char *getClientNameString(const queriesData *query);
+int query_get_ede(const queriesData *query) __attribute__((pure));
+void query_set_ede(queriesData *query, const int ede);
 
 void change_clientcount(clientsData *client, const int total, const int blocked, const int overTimeIdx, const int overTimeMod);
 const char *get_query_type_str(const enum query_type type, const queriesData *query, char buffer[20]);
@@ -245,6 +246,8 @@ const char * get_listeningMode_str(const enum listening_mode listeningMode) __at
 int get_listeningMode_val(const char *listeningMode) __attribute__ ((pure));
 const char * __attribute__ ((const)) get_temp_unit_str(const enum temp_unit temp_unit);
 int __attribute__ ((pure)) get_temp_unit_val(const char *temp_unit);
+const char * __attribute__ ((const)) get_tls_version_str(const enum tls_version tls_version);
+int __attribute__ ((pure)) get_tls_version_val(const char *tls_version);
 const char * __attribute__ ((const)) get_edns_mode_str(const enum edns_mode edns_mode);
 int __attribute__ ((pure)) get_edns_mode_val(const char *edns_mode);
 

@@ -43,10 +43,13 @@ url_encoded_field_found(const struct mg_connection *conn,
 	}
 
 	if (filename) {
-		filename_dec_len = mg_url_decode(filename,
+		/* Only multipart/form-data passes a file name. It is not URL
+		 * encoded and may contain literal spaces. */
+		filename_dec_len = url_decode_ex(filename,
 		                                 (int)filename_len,
 		                                 filename_dec,
 		                                 (int)sizeof(filename_dec),
+		                                 1,
 		                                 1);
 
 		if (((size_t)filename_dec_len >= (size_t)sizeof(filename_dec))
@@ -756,16 +759,19 @@ mg_handle_form_request(struct mg_connection *conn,
 				/* skip over the preamble until we find a complete boundary
 				 * limit the preamble length to prevent abuse */
 				/* +2 for the -- preceding the boundary */
+				/* buf_fill may be shorter than the boundary, do not let the
+				 * scan run past the data read */
 				while (preamble_length < 1024
-				       && (preamble_length < buf_fill - bl)
+				       && (preamble_length + bl < buf_fill)
 				       && strncmp(buf + preamble_length + 2, boundary, bl)) {
 					preamble_length++;
 				}
 				/* reset the start of buf to remove the preamble */
-				if (0 == strncmp(buf + preamble_length + 2, boundary, bl)) {
+				if ((preamble_length + 2 + bl <= buf_fill)
+				    && (0 == strncmp(buf + preamble_length + 2, boundary, bl))) {
 					memmove(buf,
 					        buf + preamble_length,
-					        (unsigned)buf_fill - (unsigned)preamble_length);
+					        buf_fill - preamble_length);
 					buf_fill -= preamble_length;
 					buf[buf_fill] = 0;
 				}

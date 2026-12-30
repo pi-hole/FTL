@@ -28,9 +28,11 @@ int api_logs(struct ftl_conn *api)
 	if(api->request->query_string != NULL)
 	{
 		// Does the user request an ID to sent from? An ID that is no longer
-		// in the buffer gets all of it, one not reached yet gets nothing
+		// in the buffer gets all of it, as does one ahead of next_id: an
+		// internal restart starts over at 0 with the same PID
 		unsigned int nextID;
-		if(get_uint_var(api->request->query_string, "nextID", &nextID) && nextID > first)
+		if(get_uint_var(api->request->query_string, "nextID", &nextID) &&
+		   nextID > first && nextID <= next_id)
 			first = nextID;
 	}
 
@@ -42,8 +44,8 @@ int api_logs(struct ftl_conn *api)
 		const unsigned int i = id % LOG_SIZE;
 		if(fifo_log->logs[api->opts.which].timestamp[i] < 1.0)
 		{
-			// Uninitialized buffer entry
-			break;
+			// Empty since the last log flush
+			continue;
 		}
 
 		cJSON *entry = JSON_NEW_OBJECT();
@@ -56,7 +58,9 @@ int api_logs(struct ftl_conn *api)
 	JSON_ADD_NUMBER_TO_OBJECT(json, "nextID", next_id);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "pid", main_pid());
 
-	// Add file name
+	// Add file name. A concurrent config change frees the strings of the
+	// config it replaces, so the reply gets a copy made under the lock
+	lock_config();
 	const char *logfile = NULL;
 	switch(api->opts.which)
 	{
@@ -73,7 +77,16 @@ int api_logs(struct ftl_conn *api)
 			// This should never happen
 			break;
 	}
-	JSON_REF_STR_IN_OBJECT(json, "file", logfile);
+	cJSON *file = logfile != NULL ? cJSON_CreateString(logfile) : cJSON_CreateNull();
+	unlock_config();
+	if(file == NULL)
+	{
+		cJSON_Delete(json);
+		send_http_internal_error(api);
+		log_err("Failed to add the log file name to the reply");
+		return 500;
+	}
+	JSON_ADD_ITEM_TO_OBJECT(json, "file", file);
 
 	// Send data
 	JSON_SEND_OBJECT(json);

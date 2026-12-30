@@ -14,10 +14,8 @@
 #include "log.h"
 // enum REGEX
 #include "regex_r.h"
-// reload_per_client_regex()
+// gravityDB_reopen()
 #include "database/gravity-db.h"
-// bool startup
-#include "main.h"
 // reset_aliasclient()
 #include "database/aliasclients.h"
 // config struct
@@ -32,6 +30,8 @@
 #include "files.h"
 // lookup_insert
 #include "lookup-table.h"
+// client_name_at()
+#include "name-history.h"
 
 // converts upper to lower case, and leaves other characters unchanged
 // Optimized version using pointer arithmetic for better performance
@@ -289,6 +289,17 @@ static bool cmp_domain(const struct lookup_table *entry, const struct lookup_dat
 	return strcmp(getstr(domain->domainpos), lookup_data->domain) == 0;
 }
 
+// Get the ID of a known domain without creating a record, -1 if unknown
+int lookupDomainID(const char *domainString)
+{
+	const struct lookup_data lookup_data = { .domain = domainString };
+	unsigned int domainID = 0;
+	if(lookup_find_id(DOMAINS_LOOKUP, hashStr(domainString), &lookup_data, &domainID, cmp_domain))
+		return domainID;
+
+	return -1;
+}
+
 int _findDomainID(const char *domainString, const bool count, int line, const char *func, const char *file)
 {
 	// Get domain hash
@@ -344,8 +355,11 @@ int _findDomainID(const char *domainString, const bool count, int line, const ch
 	// Store pre-computed hash for faster lookups later on
 	domain->hash = hash;
 	domain->lastQuery = 0.0;
-	// Increase counter by one
-	counters->domains++;
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)domainID == counters->domains)
+		counters->domains++;
+	counters->domains_total++;
 
 	return domainID;
 }
@@ -460,19 +474,11 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	// Store client ID
 	client->id = clientID;
 
-	// Increase counter by one
-	counters->clients++;
-
-	// Get groups for this client and set enabled regex filters
-	// Note 1: We do this only after increasing the clients counter to
-	//         ensure sufficient shared memory is available in the
-	//         pre_client_regex object.
-	// Note 2: We don't do this before starting up is done as the gravity
-	//         database may not be available. All clients initialized
-	//         during history reading get their enabled regexs reloaded
-	//         in the initial call to FTL_reload_all_domainlists()
-	if(!startup && !aliasclient)
-		reload_per_client_regex(client, NULL);
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)clientID == counters->clients)
+		counters->clients++;
+	counters->clients_total++;
 
 	// Check if this client is managed by a alias-client
 	if(!aliasclient)
@@ -609,8 +615,10 @@ int _findCacheID(const unsigned int domainID, const unsigned int clientID, const
 	dns_cache->CNAME_domainID = (unsigned int)-1; // not set
 	dns_cache->list_id = -1; // -1 = not set
 
-	// Increase counter by one
-	counters->dns_cache_size++;
+	// Count the slot only if it is a new one at the end, a recycled one is
+	// below and counted already
+	if((unsigned int)cacheID == counters->dns_cache_size)
+		counters->dns_cache_size++;
 
 	return cacheID;
 }
@@ -716,11 +724,23 @@ const char *getClientNameString(const queriesData *query)
 		if(client == NULL)
 			return "";
 
-		// Return string
-		return getstr(client->namepos);
+		// The name the client had when the query was made
+		return getstr(client_name_at(query->clientID, client->namepos, query->db));
 	}
 	else
 		return HIDDEN_CLIENT;
+}
+
+// Extended DNS error code (0 - 65535) of a query, -1 (EDE_UNSET) if it has none
+int __attribute__((pure)) query_get_ede(const queriesData *query)
+{
+	return query->flags.has_ede ? query->ede : -1;
+}
+
+void query_set_ede(queriesData *query, const int ede)
+{
+	query->flags.has_ede = ede >= 0;
+	query->ede = (uint16_t)(ede >= 0 ? ede : 0);
 }
 
 // Forget the blocking decision cached in one per-client DNS cache entry
@@ -1409,41 +1429,43 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 	counters->status[new_status]++;
 	log_debug(DEBUG_STATUS, "status %d set, ID = %d, new count = %u", new_status, query->id, counters->status[new_status]);
 
-	// ... update overTime counters, ...
+	// ... update overTime counters unless the query lies before the over-time
+	// window, ...
 	const int timeidx = getOverTimeID(query->timestamp);
-	if(is_blocked(old_status) && !init)
+	const bool in_window = timeidx > -1;
+	if(in_window && is_blocked(old_status) && !init)
 	{
 		overTime[timeidx].blocked--;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].blocked-- = %d (old_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].blocked, get_query_status_str(old_status), query->id);
 	}
-	if(is_blocked(new_status))
+	if(in_window && is_blocked(new_status))
 	{
 		overTime[timeidx].blocked++;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].blocked++ = %d (new_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].blocked, get_query_status_str(new_status), query->id);
 	}
 
-	if((old_status == QUERY_CACHE || old_status == QUERY_CACHE_STALE) && !init)
+	if(in_window && (old_status == QUERY_CACHE || old_status == QUERY_CACHE_STALE) && !init)
 	{
 		overTime[timeidx].cached--;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].cached-- = %d (old_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].cached, get_query_status_str(old_status), query->id);
 	}
-	if(new_status == QUERY_CACHE || new_status == QUERY_CACHE_STALE)
+	if(in_window && (new_status == QUERY_CACHE || new_status == QUERY_CACHE_STALE))
 	{
 		overTime[timeidx].cached++;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].cached++ = %d (new_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].cached, get_query_status_str(new_status), query->id);
 	}
 
-	if(old_status == QUERY_FORWARDED && !init)
+	if(in_window && old_status == QUERY_FORWARDED && !init)
 	{
 		overTime[timeidx].forwarded--;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].forwarded-- = %d (old_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].forwarded, get_query_status_str(old_status), query->id);
 	}
-	if(new_status == QUERY_FORWARDED)
+	if(in_window && new_status == QUERY_FORWARDED)
 	{
 		overTime[timeidx].forwarded++;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].forwarded++ = %d (new_status = %s), ID = %d",
@@ -1582,6 +1604,31 @@ int __attribute__ ((pure)) get_temp_unit_val(const char *temp_unit)
 		return TEMP_UNIT_F;
 	else if(strcasecmp(temp_unit, "K") == 0)
 		return TEMP_UNIT_K;
+
+	// Invalid value
+	return -1;
+}
+
+const char * __attribute__ ((const)) get_tls_version_str(const enum tls_version tls_version)
+{
+	switch(tls_version)
+	{
+		case TLS_VERSION_1_2:
+			return "1.2";
+		case TLS_VERSION_1_3:
+			return "1.3";
+		case TLS_VERSION_MAX:
+		default:
+			return NULL;
+	}
+}
+
+int __attribute__ ((pure)) get_tls_version_val(const char *tls_version)
+{
+	if(strcmp(tls_version, "1.2") == 0)
+		return TLS_VERSION_1_2;
+	else if(strcmp(tls_version, "1.3") == 0)
+		return TLS_VERSION_1_3;
 
 	// Invalid value
 	return -1;

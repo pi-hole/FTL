@@ -116,9 +116,14 @@ int api_info_database(struct ftl_conn *api)
 	JSON_ADD_NUMBER_TO_OBJECT(json, "ctime", st.st_ctime); // Time of last status change (owner or mode change, etc.)
 
 	// Get owner details
+	// The reentrant lookups are required as this runs on a webserver worker
+	// thread: getpwuid()/getgrgid() share one buffer between all threads
+	char pwbuf[PWBUF_SIZE];
+	struct passwd pwstore, *pw = NULL;
+	getpwuid_r(st.st_uid, &pwstore, pwbuf, sizeof(pwbuf), &pw);
+
 	cJSON *user = JSON_NEW_OBJECT();
 	JSON_ADD_NUMBER_TO_OBJECT(user, "uid", st.st_uid); // UID
-	const struct passwd *pw = getpwuid(st.st_uid);
 	if(pw != NULL)
 	{
 		JSON_COPY_STR_TO_OBJECT(user, "name", pw->pw_name); // User name
@@ -130,9 +135,12 @@ int api_info_database(struct ftl_conn *api)
 		JSON_ADD_NULL_TO_OBJECT(user, "info");
 	}
 
+	char grbuf[PWBUF_SIZE];
+	struct group grstore, *gr = NULL;
+	getgrgid_r(st.st_gid, &grstore, grbuf, sizeof(grbuf), &gr);
+
 	cJSON *group = JSON_NEW_OBJECT();
 	JSON_ADD_NUMBER_TO_OBJECT(group, "gid", st.st_gid); // GID
-	const struct group *gr = getgrgid(st.st_gid);
 	if(gr != NULL)
 	{
 		JSON_COPY_STR_TO_OBJECT(group, "name", gr->gr_name); // Group name
@@ -146,7 +154,7 @@ int api_info_database(struct ftl_conn *api)
 	JSON_ADD_ITEM_TO_OBJECT(owner, "group", group);
 	JSON_ADD_ITEM_TO_OBJECT(json, "owner", owner);
 
-	// Add number of queries and earliest timestamp in in-memory database
+	// Add number of queries and earliest timestamp in memory
 	double earliest_timestamp_mem = 0.0;
 	uint64_t queries_in_database = 0;
 	get_db_info(false, &queries_in_database, &earliest_timestamp_mem);
@@ -173,10 +181,13 @@ int get_system_obj(struct ftl_conn *api, cJSON *system)
 	// This difference is important for virtualized systems where the number
 	// of available (= online) processors can be lower than the total number
 	//  (= configured) of processors
-	const int nprocs = get_nprocs_conf();
+	const int nprocs = get_present_cpus();
 	struct sysinfo info;
 	if(sysinfo(&info) != 0)
 		return send_json_error(api, 500, "error", strerror(errno), NULL);
+	double loadavg[3] = { 0.0 };
+	if(get_load_averages(loadavg) != 0)
+		return send_json_error(api, 500, "error", "Cannot read the load averages", NULL);
 
 	// Seconds since boot
 	JSON_ADD_NUMBER_TO_OBJECT(system, "uptime", info.uptime);
@@ -235,16 +246,13 @@ int get_system_obj(struct ftl_conn *api, cJSON *system)
 	// Averaged total CPU usage in percent
 	JSON_ADD_NUMBER_TO_OBJECT(cpu, "%cpu", get_total_cpu_percentage());
 
-	// 1, 5, and 15 minute load averages (we need to convert them)
+	// 1, 5, and 15 minute load averages
 	cJSON *raw = JSON_NEW_ARRAY();
 	cJSON *percent = JSON_NEW_ARRAY();
-	float load_f[3] = { 0.f };
-	const float f_load = 1.f / (1 << SI_LOAD_SHIFT);
 	for(unsigned int i = 0; i < 3; i++)
 	{
-		load_f[i] = f_load * info.loads[i];
-		JSON_ADD_NUMBER_TO_ARRAY(raw, load_f[i]);
-		JSON_ADD_NUMBER_TO_ARRAY(percent, (100.f*load_f[i]/nprocs));
+		JSON_ADD_NUMBER_TO_ARRAY(raw, loadavg[i]);
+		JSON_ADD_NUMBER_TO_ARRAY(percent, (100.0*loadavg[i]/nprocs));
 	}
 
 	// Averaged CPU usage in percent
@@ -376,7 +384,19 @@ static int read_hwmon_sensors(struct ftl_conn *api,
 	return 0;
 }
 
-static int get_hwmon_sensors(struct ftl_conn *api, cJSON *sensors)
+static bool is_cpu_sensor(const char *name)
+{
+	// 1. AMD CPU temperature sensor
+	// 2. Intel CPU temperature sensor
+	// 3. General CPU temperature sensor
+	// 4. General SoC temperature sensor (https://discourse.pi-hole.net/t/temperature-value-not-shown/66883)
+	return strcmp(name, "k10temp") == 0 ||
+	       strcmp(name, "coretemp") == 0 ||
+	       strcmp(name, "cpu_thermal") == 0 ||
+	       strcmp(name, "soc_thermal") == 0;
+}
+
+static int get_hwmon_sensors(struct ftl_conn *api, cJSON *sensors, const bool cpu_only)
 {
 	int ret;
 	// Source available temperatures, we try to read temperature sensors from
@@ -438,6 +458,11 @@ static int get_hwmon_sensors(struct ftl_conn *api, cJSON *sensors)
 		// the directory name copied into name above, which is what that
 		// fallback is for. Breaking out here instead dropped this sensor
 		// and every one after it
+
+		// Reading other devices can be slow, e.g., tens of milliseconds
+		// for an NVMe drive
+		if(cpu_only && !is_cpu_sensor(name))
+			continue;
 
 		// Create sensor array item
 		cJSON *hwmon = JSON_NEW_OBJECT();
@@ -578,7 +603,7 @@ static int get_ftl_obj(struct ftl_conn *api, cJSON *ftl)
 	const int db_allowed_regex_enabled = counters->database.domains.allowed.regex.enabled;
 	const int db_denied_regex_total = counters->database.domains.denied.regex.total;
 	const int db_denied_regex_enabled = counters->database.domains.denied.regex.enabled;
-	const int clients_total = counters->clients;
+	const int clients_total = counters->clients_total;
 	const int privacylevel = config.misc.privacylevel.v.privacy_level;
 	const double qps = get_qps();
 
@@ -701,7 +726,7 @@ int get_sensors_obj(struct ftl_conn *api, cJSON *sensors, const bool add_list)
 {
 	// Get sensors array
 	cJSON *list = JSON_NEW_ARRAY();
-	int ret = get_hwmon_sensors(api, list);
+	int ret = get_hwmon_sensors(api, list, !add_list);
 	if (ret != 0)
 		return ret;
 	if(add_list)
@@ -721,14 +746,7 @@ int get_sensors_obj(struct ftl_conn *api, cJSON *sensors, const bool add_list)
 		if(!cJSON_IsString(name) || name->valuestring == NULL)
 			continue;
 
-		// 1. AMD CPU temperature sensor
-		// 2. Intel CPU temperature sensor
-		// 3. General CPU temperature sensor
-		// 4. General SoC temperature sensor (https://discourse.pi-hole.net/t/temperature-value-not-shown/66883)
-		if(strcmp(name->valuestring, "k10temp") == 0 ||
-		   strcmp(name->valuestring, "coretemp") == 0 ||
-		   strcmp(name->valuestring, "cpu_thermal") == 0 ||
-		   strcmp(name->valuestring, "soc_thermal") == 0)
+		if(is_cpu_sensor(name->valuestring))
 		{
 			cpu_temp_sensor = i;
 			break;
@@ -1083,7 +1101,7 @@ int api_info_messages(struct ftl_conn *api)
 int api_info_metrics(struct ftl_conn *api)
 {
 	struct metrics metrics = { 0 };
-	get_dnsmasq_metrics(&metrics);
+	copy_dnsmasq_metrics(&metrics);
 	cJSON *cache = JSON_NEW_OBJECT();
 	JSON_ADD_NUMBER_TO_OBJECT(cache, "size", metrics.dns.cache.size);
 	JSON_ADD_NUMBER_TO_OBJECT(cache, "inserted", metrics.dns.cache.inserted);

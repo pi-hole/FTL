@@ -9,6 +9,8 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+// cluster_sync_lock()
+#include "cluster/sync.h"
 #include "webserver/http-common.h"
 #include "webserver/json_macros.h"
 #include "api.h"
@@ -289,7 +291,7 @@ list_read_fail:
 // Any other return value is a status this function has already answered with
 static int api_list_write(struct ftl_conn *api,
                           const enum gravity_list_type listtype,
-                          const char *item,
+                          const char *item, const bool item_in_query,
                           int *code, char **reply_item, cJSON **processed_out)
 {
 	tablerow row = { 0 };
@@ -539,7 +541,6 @@ static int api_list_write(struct ftl_conn *api,
 	if(listtype == GRAVITY_DOMAINLIST_ALLOW_REGEX || listtype == GRAVITY_DOMAINLIST_DENY_REGEX)
 	{
 		// Test validity of this regex
-		regexData regex = { 0 };
 		cJSON *it = NULL;
 		cJSON_ArrayForEach(it, row.items)
 		{
@@ -564,15 +565,18 @@ static int api_list_write(struct ftl_conn *api,
 				                       it->valuestring);
 			}
 
-			// Check every array element for its validity
+			// Check every array element for its validity, each one
+			// starting from a clean regex data structure
+			regexData regex = { 0 };
 			okay = compile_regex(it->valuestring, &regex, &regex_msg);
 
-			// Free regex after successful compilation
+			// Release everything compile_regex() allocated
 			if(regex.available)
-			{
 				regfree(&regex.regex);
+			if(regex.string != NULL)
 				free(regex.string);
-			}
+			if(regex.ext.cname_target != NULL)
+				free(regex.ext.cname_target);
 
 			// Fail fast if any regex in the passed array is invalid
 			if(!okay)
@@ -722,6 +726,10 @@ static int api_list_write(struct ftl_conn *api,
 	cJSON_AddItemToObject(processed, "errors", errors);
 	cJSON_AddItemToObject(processed, "success", success);
 
+	// The caller holds the cluster's sync lock, see api_list(): these are the
+	// seven tables that travel between nodes, and an import that lands
+	// mid-batch would replace the rows already written
+
 	// One connection for the whole batch. Adding N items used to open and
 	// close a gravity connection twice per item, once for the item and once
 	// for its groups
@@ -739,8 +747,8 @@ static int api_list_write(struct ftl_conn *api,
 	}
 
 	// And one transaction for the whole batch, so it costs a single commit
-	// rather than one per item. Failing to start it is not fatal, the items
-	// then commit one by one as they did before.
+	// rather than one per item. Without it, every item would wait for other
+	// writers with SHM locked, so a busy database fails the request here
 	//
 	// IMMEDIATE, not the default DEFERRED: a deferred transaction takes only
 	// SHARED and has to promote to RESERVED on the first INSERT, and SQLite
@@ -748,10 +756,20 @@ static int api_list_write(struct ftl_conn *api,
 	// deadlock. The batch would fail instantly with "database is locked"
 	// during a gravity run, where every item used to get the full
 	// DATABASE_BUSY_TIMEOUT to itself
-	bool in_transaction = sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", NULL, NULL, NULL) == SQLITE_OK;
-	if(!in_transaction)
+	if(!gravityDB_write_begin(db))
+	{
 		log_warn("Could not start transaction for gravity batch add: %s",
 		         sqlite3_errmsg(db));
+		const int ret = send_json_error(api, 400, // 400 Bad Request
+		                                "database_error",
+		                                "Could not add to gravity database",
+		                                sqlite3_errmsg(db));
+		gravityDB_write_close(db);
+		cJSON_Delete(processed);
+		if(allocated_json)
+			cJSON_Delete(row.items);
+		return ret;
+	}
 
 	cJSON_ArrayForEach(elem, row.items)
 	{
@@ -760,7 +778,7 @@ static int api_list_write(struct ftl_conn *api,
 		// Each item gets its own savepoint inside the batch transaction so
 		// that an item reported as failed leaves nothing behind, not even
 		// the row written before its group links failed
-		const bool item_savepoint = in_transaction && sqlite3_get_autocommit(db) == 0 &&
+		const bool item_savepoint = sqlite3_get_autocommit(db) == 0 &&
 		                            sqlite3_exec(db, "SAVEPOINT item;", NULL, NULL, NULL) == SQLITE_OK;
 
 		if((okay = gravityDB_addToTable(db, listtype, &row, &sql_msg, api->method)))
@@ -807,49 +825,47 @@ static int api_list_write(struct ftl_conn *api,
 	// Commit the batch. Nothing above reached the disk before this, so a
 	// failure here has to be reported rather than logged - every item this
 	// response is about to call a success would be lost
-	if(in_transaction)
+	//
+	// SQLite rolls a transaction back by itself on some errors, a
+	// full disk among them, and returns the connection to
+	// autocommit. Items after that point were then written on their
+	// own while the ones before it were undone, so neither the
+	// per-item results above nor a plain commit failure describe
+	// what is in the database
+	// SQLite has ended the transaction itself if the connection is
+	// back in autocommit, which means part of the batch is on disk
+	const bool partially_applied = sqlite3_get_autocommit(db) != 0;
+	const char *commit_msg = partially_applied
+	                       ? "Gravity database batch was only partially applied"
+	                       : NULL;
+
+	char commit_err[256] = { 0 };
+	if(commit_msg == NULL &&
+	   sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
 	{
-		// SQLite rolls a transaction back by itself on some errors, a
-		// full disk among them, and returns the connection to
-		// autocommit. Items after that point were then written on their
-		// own while the ones before it were undone, so neither the
-		// per-item results above nor a plain commit failure describe
-		// what is in the database
-		// SQLite has ended the transaction itself if the connection is
-		// back in autocommit, which means part of the batch is on disk
-		const bool partially_applied = sqlite3_get_autocommit(db) != 0;
-		const char *commit_msg = partially_applied
-		                       ? "Gravity database batch was only partially applied"
-		                       : NULL;
+		// The message belongs to the connection, take a copy
+		// of it before the handle goes away
+		strncpy(commit_err, sqlite3_errmsg(db), sizeof(commit_err) - 1);
+		commit_msg = "Could not commit to gravity database";
+	}
 
-		char commit_err[256] = { 0 };
-		if(commit_msg == NULL &&
-		   sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
-		{
-			// The message belongs to the connection, take a copy
-			// of it before the handle goes away
-			strncpy(commit_err, sqlite3_errmsg(db), sizeof(commit_err) - 1);
-			commit_msg = "Could not commit to gravity database";
-		}
+	if(commit_msg != NULL)
+	{
+		gravityDB_write_close(db);
 
-		if(commit_msg != NULL)
-		{
-			gravityDB_write_close(db);
+		// A partially applied batch left rows behind that the
+		// resolver has to pick up, a failed commit left none
+		if(partially_applied)
+			set_event(RELOAD_GRAVITY);
 
-			// A partially applied batch left rows behind that the
-			// resolver has to pick up, a failed commit left none
-			if(partially_applied)
-				set_event(RELOAD_GRAVITY);
-
-			const int ret = send_json_error(api, 500, // 500 Internal Server Error
-			                                "database_error",
-			                                commit_msg,
-			                                commit_err[0] != '\0' ? commit_err : NULL);
-			cJSON_Delete(processed);
-			if(allocated_json)
-				cJSON_Delete(row.items);
-			return ret;
-		}
+		const int ret = send_json_error(api, 500, // 500 Internal Server Error
+		                                "database_error",
+		                                commit_msg,
+		                                commit_err[0] != '\0' ? commit_err : NULL);
+		cJSON_Delete(processed);
+		if(allocated_json)
+			cJSON_Delete(row.items);
+		return ret;
 	}
 	gravityDB_write_close(db);
 
@@ -857,11 +873,6 @@ static int api_list_write(struct ftl_conn *api,
 	// a success response with an empty result set
 	if(cJSON_GetArraySize(success) == 0 && cJSON_GetArraySize(errors) > 0)
 	{
-		// Without the batch transaction there are no savepoints, and a
-		// failed item may have written its row before its groups failed
-		if(!in_transaction)
-			set_event(RELOAD_GRAVITY);
-
 		const int ret = send_json_error(api, 400, // 400 Bad Request
 		                       "database_error",
 		                       "Could not add to gravity database",
@@ -885,8 +896,23 @@ static int api_list_write(struct ftl_conn *api,
 	if(api->method == HTTP_PUT && listtype == GRAVITY_GROUPS && row.name != NULL)
 		reply_name = row.name;
 
-	// Add "Location" header to response
-	if(snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers), "Location: %s/%s", api->action_path, reply_name) >= (int)sizeof(pi_hole_extra_headers))
+	// Add "Location" header to response. Point at ?item= when the item came
+	// from there or is no plain path segment: clients drop a "." or ".."
+	// segment, and anything mg_url_encode() changes needs percent-encoding
+	char encoded[sizeof(pi_hole_extra_headers)];
+	const bool complete = mg_url_encode(reply_name, encoded, sizeof(encoded)) >= 0;
+	const bool use_query = item_in_query || strcmp(encoded, reply_name) != 0 ||
+	                       strcmp(reply_name, ".") == 0 || strcmp(reply_name, "..") == 0;
+	int loclen;
+	if(use_query)
+	{
+		loclen = snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers), "Location: %s?item=%s", api->action_path, encoded);
+		if(!complete)
+			loclen = sizeof(pi_hole_extra_headers);
+	}
+	else
+		loclen = snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers), "Location: %s/%s", api->action_path, reply_name);
+	if(loclen >= (int)sizeof(pi_hole_extra_headers))
 	{
 		// This may happen for *extremely* long URLs but is not issue in
 		// itself. Merely add a warning to the log file
@@ -926,14 +952,9 @@ batch_abort:
 	// holds if it is still ours to undo - if SQLite has already ended it,
 	// part of the batch is on disk and the resolver has to hear about it
 	{
-		bool committed = !in_transaction;
-		if(in_transaction)
-		{
-			if(sqlite3_get_autocommit(db) != 0)
-				committed = true;
-			else
-				sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-		}
+		const bool committed = sqlite3_get_autocommit(db) != 0;
+		if(!committed)
+			sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
 
 		gravityDB_write_close(db);
 
@@ -1125,9 +1146,11 @@ static int api_list_remove(struct ftl_conn *api,
 		}
 	}
 
-	// From here on, we can assume the JSON payload is valid
+	// From here on, we can assume the JSON payload is valid. The caller holds
+	// the lock the cluster's import takes, as for the additions
 	unsigned int deleted = 0u;
-	if(gravityDB_delFromTable(listtype, array, &deleted, &sql_msg))
+	const bool removed = gravityDB_delFromTable(listtype, array, &deleted, &sql_msg);
+	if(removed)
 	{
 		// Inform the resolver that it needs to reload gravity
 		set_event(RELOAD_GRAVITY);
@@ -1267,38 +1290,87 @@ int api_list(struct ftl_conn *api)
 			else
 			{
 				// Invalid type parameter
-				return send_json_error(api, 400,
-				                       "bad_request",
-				                       "Invalid request: Invalid type parameter (should be either \"allow\" or \"block\")",
-				                       api->request->query_string);
+				return send_json_error_free(api, 400,
+				                            "bad_request",
+				                            "Invalid request: Invalid type parameter (should be either \"allow\" or \"block\")",
+				                            mask_sid(api->request->query_string), true, true);
 			}
 		}
 		else if(!listtype_optional)
 		{
 			// If this is not a GET request, we require the type parameter
-			return send_json_error(api, 400,
-			                       "bad_request",
-			                       "Invalid request: Specify type parameter (should be either \"allow\" or \"block\")",
-			                       api->request->query_string);
+			return send_json_error_free(api, 400,
+			                            "bad_request",
+			                            "Invalid request: Specify type parameter (should be either \"allow\" or \"block\")",
+			                            mask_sid(api->request->query_string), true, true);
 		}
 	}
 
+	// Browsers collapse a URL path segment equal to "." or ".." - and their
+	// percent-encoded forms %2e / %2e%2e - while resolving the URL (WHATWG URL
+	// standard, "single-/double-dot path segment"). Such an item can never
+	// reach us as a path component, which breaks editing or deleting a list
+	// entry that is literally "." or "..". The web therefore identifies the
+	// item to edit/delete with an "?item=..." query parameter, which is not
+	// subject to path normalization. Honor it whenever the URI path carries no
+	// item. POST intentionally specifies the item in the payload and is left
+	// untouched.
+	// Resolve the effective item locally without mutating the shared api
+	// struct. startsWith() points api->item into the request's URI memory; we
+	// keep that as the default and only shadow it with the query value, so no
+	// local/heap pointer is ever stored back into the longer-lived api struct.
+	const char *item = api->item;
+	char *item_from_query = NULL;
+	if(api->method != HTTP_POST && item != NULL &&
+	   api->request->query_string != NULL)
+	{
+		// The URL-decoded value is never longer than the raw query string, so
+		// a buffer of that length is always sufficient - no truncation, even
+		// for long regular expressions or adlist URLs.
+		const size_t buflen = strlen(api->request->query_string) + 1u;
+		item_from_query = calloc(buflen, sizeof(char));
+		if(item_from_query == NULL)
+			return send_json_error(api, 500,
+			                       "internal_error",
+			                       "Failed to allocate memory for query parameter",
+			                       NULL);
+
+		if(get_string_var(api->request->query_string, "item", item_from_query, buflen) > 0)
+		{
+			if(item[0] == '\0')
+				item = item_from_query;
+			else if(strcmp(item, item_from_query) != 0)
+			{
+				// The path identifies the resource, so a query value
+				// must never silently overrule it - that would make us
+				// act on something else than what any proxy or access
+				// log in front of us has seen. Both may be given at
+				// once only if they agree.
+				free(item_from_query);
+				return send_json_error(api, 400,
+				                       "bad_request",
+				                       "Invalid request: The item in the URI path and the \"item\" query parameter disagree",
+				                       api->request->local_uri_raw);
+			}
+		}
+	}
+
+	int ret = 0;
 	if(api->method == HTTP_GET)
 	{
 		// Read list item identified by URI (or read them all)
 		// No lock: api_list_read() reads through a connection of its own
-		const int ret = api_list_read(api, 200, listtype, api->item, NULL);
-		return ret;
+		ret = api_list_read(api, 200, listtype, item, NULL);
 	}
 	else if(can_modify && api->method == HTTP_PUT)
 	{
 		// Add/update item identified by URI
-		if(api->item != NULL && strlen(api->item) == 0)
+		if(item != NULL && strlen(item) == 0)
 		{
-			return send_json_error(api, 400,
-			                       "uri_error",
-			                       "Invalid request: Specify item in URI",
-			                       NULL);
+			ret = send_json_error(api, 400,
+			                      "uri_error",
+			                      "Invalid request: Specify item in URI",
+			                      NULL);
 		}
 		else
 		{
@@ -1310,28 +1382,30 @@ int api_list(struct ftl_conn *api)
 			char *reply_item = NULL;
 			cJSON *processed = NULL;
 
+			// Sync lock first, then shm, as every other writer does
+			cluster_sync_lock();
 			lock_shm();
-			int ret = api_list_write(api, listtype, api->item, &code, &reply_item, &processed);
+			ret = api_list_write(api, listtype, item, item_from_query != NULL && item == item_from_query, &code, &reply_item, &processed);
 			unlock_shm();
+			cluster_note_list_write();
+			cluster_sync_unlock();
 
 			if(ret == 0)
 			{
 				ret = api_list_read(api, code, listtype, reply_item, processed);
 				free(reply_item);
 			}
-
-			return ret;
 		}
 	}
 	else if(can_modify && api->method == HTTP_POST && !batchDelete)
 	{
 		// Add item to list identified by payload
-		if(api->item != NULL && strlen(api->item) != 0)
+		if(item != NULL && strlen(item) != 0)
 		{
-			return send_json_error(api, 400,
-			                       "uri_error",
-			                       "Invalid request: Specify item in payload, not as URI parameter",
-			                       api->item);
+			ret = send_json_error(api, 400,
+			                      "uri_error",
+			                      "Invalid request: Specify item in payload, not as URI parameter",
+			                      item);
 		}
 		else
 		{
@@ -1343,38 +1417,51 @@ int api_list(struct ftl_conn *api)
 			char *reply_item = NULL;
 			cJSON *processed = NULL;
 
+			// Sync lock first, then shm, as every other writer does
+			cluster_sync_lock();
 			lock_shm();
-			int ret = api_list_write(api, listtype, api->item, &code, &reply_item, &processed);
+			ret = api_list_write(api, listtype, item, false, &code, &reply_item, &processed);
 			unlock_shm();
+			cluster_note_list_write();
+			cluster_sync_unlock();
 
 			if(ret == 0)
 			{
 				ret = api_list_read(api, code, listtype, reply_item, processed);
 				free(reply_item);
 			}
-
-			return ret;
 		}
+	}
+	else if(can_modify && api->method == HTTP_DELETE && item != NULL && strlen(item) == 0)
+	{
+		// Delete without an item in the URI or in ?item=
+		ret = send_json_error(api, 400,
+		                      "uri_error",
+		                      "Invalid request: Specify item in URI",
+		                      NULL);
 	}
 	else if(can_modify && (api->method == HTTP_DELETE || (api->method == HTTP_POST && batchDelete)))
 	{
 		// Delete item from list, under the lock: it writes
+		cluster_sync_lock();
 		lock_shm();
-		const int ret = api_list_remove(api, listtype, api->item);
+		ret = api_list_remove(api, listtype, item);
 		unlock_shm();
-		return ret;
+		cluster_note_list_write();
+		cluster_sync_unlock();
 	}
 	else if(!can_modify)
 	{
 		// This list type cannot be modified (e.g., ALL_ALL)
-		return send_json_error(api, 400,
-		                       "uri_error",
-		                       "Invalid request: Specify list to modify more precisely",
-		                       api->request->local_uri_raw);
+		ret = send_json_error(api, 400,
+		                      "uri_error",
+		                      "Invalid request: Specify list to modify more precisely",
+		                      api->request->local_uri_raw);
 	}
-	else
-	{
-		// This results in error 404
-		return 0;
-	}
+	// else: ret stays 0, which results in error 404
+
+	if(item_from_query != NULL)
+		free(item_from_query);
+
+	return ret;
 }
