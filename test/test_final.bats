@@ -70,6 +70,7 @@ load 'bats_helper.bash'
   #              arm + reset around the two-request plaintext teardown)
   # dotdoh.bats: 2x pihole.toml writes (debug.dotdoh enable + disable)
   # dotdoh_server.bats: 1x pihole.toml write (reset dns.reply.host force to default)
+  # dotdoh_server.bats: 2x pihole.toml writes (dns.doh disabled + enabled without a restart)
   # pytest: 6x pihole.toml writes (v5 Teleporter import: migration, restart and restoring the config, twice)
   # webserver_acl.bats: 10x pihole.toml writes (five ACLs + restore, two proxy ACLs + restore each)
   # webserver_tls_ports.bats: 12x pihole.toml writes (ten port lists, two with another certificate, + two restores)
@@ -94,7 +95,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "40"
   else
-    [[ ${lines[0]} == "166" ]]
+    [[ ${lines[0]} == "168" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
