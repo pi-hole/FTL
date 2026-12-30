@@ -830,7 +830,8 @@ update_netDB_interface_end:
 
 // Loop over all clients known to FTL and ensure we add them all to the database
 static bool add_FTL_clients_to_network_table(sqlite3 *db, const enum arp_status *client_status,
-                                             const unsigned int clients, const time_t now, unsigned int *additional_entries)
+                                             const unsigned int clients, const time_t now, unsigned int *additional_entries,
+                                             cJSON *moved_ips)
 {
 	// Return early if database is known to be broken
 	if(FTLDBerror())
@@ -1112,7 +1113,7 @@ static bool add_FTL_clients_to_network_table(sqlite3 *db, const enum arp_status 
 		// Unlike a lease name, the name in memory is the previous owner's
 		if(moved)
 		{
-			recheck_client_name(ipaddr);
+			cJSON_AddItemToArray(moved_ips, cJSON_CreateString(ipaddr));
 			if(!lease_named)
 				hostname[0] = '\0';
 		}
@@ -1440,6 +1441,16 @@ void parse_neighbor_cache(sqlite3 *db)
 	for(int i = 0; i < clients; i++)
 		client_status[i] = CLIENT_NOT_HANDLED;
 
+	// Names of addresses that changed hands are rechecked only after the
+	// commit, so the resolver cannot read the old rows
+	cJSON *moved_ips = cJSON_CreateArray();
+	if(moved_ips == NULL)
+	{
+		free(client_status);
+		dbquery(db, "ROLLBACK");
+		return;
+	}
+
 	// Try to access the kernel's neighbor cache
 	if(config.database.network.parseARPcache.v.b)
 	{
@@ -1451,6 +1462,7 @@ void parse_neighbor_cache(sqlite3 *db)
 			log_err("Failed to read ARP cache, cannot update network table");
 			cJSON_Delete(json);
 			free(client_status);
+			cJSON_Delete(moved_ips);
 			dbquery(db, "ROLLBACK");
 			return;
 		}
@@ -1730,7 +1742,7 @@ void parse_neighbor_cache(sqlite3 *db)
 
 			// The move dropped the name stored above, if any
 			if(moved)
-				recheck_client_name(ip);
+				cJSON_AddItemToArray(moved_ips, cJSON_CreateString(ip));
 
 			// Count number of processed ARP cache entries
 			entries++;
@@ -1745,6 +1757,7 @@ void parse_neighbor_cache(sqlite3 *db)
 		{
 			log_err("Database error in ARP cache processing loop");
 			free(client_status);
+			cJSON_Delete(moved_ips);
 			dbquery(db, "ROLLBACK");
 			return;
 		}
@@ -1754,15 +1767,17 @@ void parse_neighbor_cache(sqlite3 *db)
 	if(killed)
 	{
 		free(client_status);
+		cJSON_Delete(moved_ips);
 		dbquery(db, "ROLLBACK");
 		return;
 	}
 
 	// Loop over all clients known to FTL and ensure we add them all to the
 	// database
-	if(!add_FTL_clients_to_network_table(db, client_status, clients, now, &additional_entries))
+	if(!add_FTL_clients_to_network_table(db, client_status, clients, now, &additional_entries, moved_ips))
 	{
 		free(client_status);
+		cJSON_Delete(moved_ips);
 		dbquery(db, "ROLLBACK");
 		return;
 	}
@@ -1773,6 +1788,7 @@ void parse_neighbor_cache(sqlite3 *db)
 	// Check thread cancellation
 	if(killed)
 	{
+		cJSON_Delete(moved_ips);
 		dbquery(db, "ROLLBACK");
 		return;
 	}
@@ -1782,6 +1798,7 @@ void parse_neighbor_cache(sqlite3 *db)
 	// ARP/neighbor cache).
 	if(!add_local_interfaces_to_network_table(db, now, &additional_entries))
 	{
+		cJSON_Delete(moved_ips);
 		dbquery(db, "ROLLBACK");
 		return;
 	}
@@ -1789,6 +1806,7 @@ void parse_neighbor_cache(sqlite3 *db)
 	// Check thread cancellation
 	if(killed)
 	{
+		cJSON_Delete(moved_ips);
 		dbquery(db, "ROLLBACK");
 		return;
 	}
@@ -1803,6 +1821,7 @@ void parse_neighbor_cache(sqlite3 *db)
 	{
 		log_err("Database error in mock-device cleaning statement");
 		checkFTLDBrc(rc);
+		cJSON_Delete(moved_ips);
 		dbquery(db, "ROLLBACK");
 		return;
 	}
@@ -1817,9 +1836,15 @@ void parse_neighbor_cache(sqlite3 *db)
 			log_err("Storing devices in network table failed: %s", sqlite3_errstr(rc));
 
 		checkFTLDBrc(rc);
+		cJSON_Delete(moved_ips);
 		dbquery(db, "ROLLBACK");
 		return;
 	}
+
+	cJSON *moved_ip = NULL;
+	cJSON_ArrayForEach(moved_ip, moved_ips)
+		recheck_client_name(cJSON_GetStringValue(moved_ip));
+	cJSON_Delete(moved_ips);
 
 	// Debug logging
 	log_debug(DEBUG_ARP, "ARP table processing (%u entries from ARP, %u from FTL's cache) took %.1f ms",
