@@ -1449,9 +1449,8 @@ void parse_args(int argc, char *argv[])
 			printf("%sTeleporter:%s\n", yellow, normal);
 			printf("\t%s--teleporter%s        Create a Teleporter archive in the\n", green, normal);
 			printf("\t                    current directory and print its name.\n");
-			printf("\t                    Asks for an optional password on a\n");
-			printf("\t                    terminal, or reads it from stdin with\n");
-			printf("\t                    %s--password-stdin%s\n", green, normal);
+			printf("\t                    Encrypts it with a password read from\n");
+			printf("\t                    stdin if %s--password-stdin%s is given\n", green, normal);
 			printf("\t%s--teleporter%s file%s   Import the Teleporter archive %sfile%s\n", green, cyan, normal, cyan, normal);
 			printf("\t                    (asks for the password if encrypted, or\n");
 			printf("\t                    reads it from stdin with\n");

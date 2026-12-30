@@ -253,30 +253,29 @@ static char *read_line(const char *prompt)
 	return pw;
 }
 
-// Prompt without echo on a terminal. Scripts pass the password on stdin with
-// --password-stdin rather than in argv; without it, they export unencrypted
-// and cannot import an encrypted archive. An empty password at the prompt means
-// no encryption, one on stdin is an error as encryption was asked for
+// Prompt without echo on a terminal. Exports are encrypted only with
+// --password-stdin so unattended runs never wait for input; imports of an
+// encrypted archive prompt on a terminal. An empty password is an error
 char *teleporter_read_password(const bool export, const bool from_stdin)
 {
 	const bool tty = isatty(STDIN_FILENO);
+	if(export && !from_stdin)
+	{
+		// Data on stdin is likely a password meant for encryption, /dev/null is not
+		struct stat st;
+		if(!tty && fstat(STDIN_FILENO, &st) == 0 &&
+		   (S_ISFIFO(st.st_mode) || (S_ISREG(st.st_mode) && st.st_size > 0)))
+			fprintf(stderr, "Warning: Ignoring stdin without --password-stdin, the archive is not encrypted\n");
+		return strdup("");
+	}
 	if(!tty && !from_stdin)
 	{
-		if(export)
-		{
-			// Data on stdin is likely a password meant for encryption, /dev/null is not
-			struct stat st;
-			if(fstat(STDIN_FILENO, &st) == 0 &&
-			   (S_ISFIFO(st.st_mode) || (S_ISREG(st.st_mode) && st.st_size > 0)))
-				fprintf(stderr, "Warning: Ignoring stdin without --password-stdin, the archive is not encrypted\n");
-			return strdup("");
-		}
 		fprintf(stderr, "Error: This Teleporter archive is password-protected, pass the password with --password-stdin\n");
 		return NULL;
 	}
 
-	char *pw = read_line(export ? "Teleporter password (empty for none): " : "Teleporter password: ");
-	if(pw == NULL || (pw[0] == '\0' && export && !from_stdin))
+	char *pw = read_line("Teleporter password: ");
+	if(pw == NULL)
 		return pw;
 	if(pw[0] == '\0')
 	{
@@ -284,24 +283,6 @@ char *teleporter_read_password(const bool export, const bool from_stdin)
 		        "Error: This Teleporter archive is password-protected, a password is required\n");
 		free(pw);
 		return NULL;
-	}
-
-	if(export && tty && !from_stdin)
-	{
-		char *pw2 = read_line("Repeat password: ");
-		const bool match = pw2 != NULL && strcmp(pw, pw2) == 0;
-		if(pw2 != NULL)
-		{
-			explicit_bzero(pw2, strlen(pw2));
-			free(pw2);
-		}
-		if(!match)
-		{
-			fprintf(stderr, "Error: Passwords do not match\n");
-			explicit_bzero(pw, strlen(pw));
-			free(pw);
-			return NULL;
-		}
 	}
 
 	return pw;
