@@ -759,7 +759,7 @@ components:
                         management:
                           type: boolean
                           default: false
-                          description: Allow MCP to edit domains, subscriptions, clients and groups.
+                          description: Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass blocking, e.g., via allow rules or disabled groups.
                         config:
                           type: boolean
                           default: false

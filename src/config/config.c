@@ -1772,7 +1772,7 @@ void initConfig(struct config *conf)
 	conf->webserver.api.mcp.blocking.c = validate_stub;
 
 	conf->webserver.api.mcp.management.k = "webserver.api.mcp.management";
-	conf->webserver.api.mcp.management.h = "Allow MCP to edit domains, subscriptions, clients and groups.";
+	conf->webserver.api.mcp.management.h = "Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass blocking, e.g., via allow rules or disabled groups.";
 	conf->webserver.api.mcp.management.t = CONF_BOOL;
 	conf->webserver.api.mcp.management.f = FLAG_NO_CLUSTER;
 	conf->webserver.api.mcp.management.d.b = false;

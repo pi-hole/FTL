@@ -1595,7 +1595,8 @@
       #     true or false
       blocking = false
 
-      # Allow MCP to edit domains, subscriptions, clients and groups.
+      # Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass
+      # blocking, e.g., via allow rules or disabled groups.
       #
       # Allowed values are:
       #     true or false
