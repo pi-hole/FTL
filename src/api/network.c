@@ -126,7 +126,12 @@ int api_network_gateway(struct ftl_conn *api)
 	get_bool_var(api->request->query_string, "detailed", &detailed);
 
 	cJSON *json = JSON_NEW_OBJECT();
-	get_gateway(api, json, detailed);
+	if(get_gateway(api, json, detailed) != 0)
+	{
+		// get_gateway() has answered already
+		JSON_DELETE(json);
+		return 500;
+	}
 
 	JSON_SEND_OBJECT(json);
 }
