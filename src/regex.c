@@ -29,6 +29,8 @@
 #include "args.h"
 // set_event()
 #include "events.h"
+// killed
+#include "signals.h"
 
 const char *regextype[REGEX_MAX] = { "deny", "allow", "CLI" };
 // Safety-measure for future extensions
@@ -788,7 +790,7 @@ void resolve_regex_cnames(void)
 	if(jobs == NULL)
 		return;
 
-	for(unsigned int i = 0; i < num_jobs; i++)
+	for(unsigned int i = 0; !killed && i < num_jobs; i++)
 	{
 		struct cname_job *job = &jobs[i];
 		log_debug(DEBUG_REGEX, "Resolving CNAME target \"%s\" for regex filter %i",
