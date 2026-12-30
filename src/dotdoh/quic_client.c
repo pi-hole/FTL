@@ -401,9 +401,10 @@ static void conn_teardown(struct quic_client_conn *c)
 {
 	if(c->ssl != NULL)
 		// Best-effort immediate close so the server does not wait on us; do not
-		// block the worker flushing it.
-		SSL_shutdown_ex(c->ssl, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_BLOCK,
-		                NULL, 0);
+		// block the worker flushing it. Skip the stream flush so the close is sent
+		// before the SSL_free() below.
+		SSL_shutdown_ex(c->ssl, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_BLOCK |
+		                SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH, NULL, 0);
 	if(c->h3 != NULL)
 		nghttp3_conn_del(c->h3);
 	for(int i = 0; i < c->nstreams; i++)
