@@ -799,6 +799,31 @@ setup() {
   assert_line --index 0 "80o,443os,[::]:80o,[::]:443os,8081r,9443s,192.0.2.1:9444s,44s3,443xs"
 }
 
+@test "Custom DNS records are treated as local (dns.hostsLocal)" {
+  # One local= per hostname configured in dns.hosts, so a type we have no
+  # local record for is not forwarded and answered upstream instead
+  run bash -c 'grep -c "^local=/abc-custom.com/$" /etc/pihole/dnsmasq.conf'
+  assert_line --index 0 "1"
+  run bash -c 'grep -c "^local=/def-custom.de/$" /etc/pihole/dnsmasq.conf'
+  assert_line --index 0 "1"
+
+  # We have an A address for this name but no AAAA, which is answered
+  # locally with NODATA instead of being forwarded
+  run bash -c "dig AAAA abc-custom.com @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "ANSWER: 0"
+
+  # Subdomains of a configured name are local as well
+  run bash -c "dig A sub.abc-custom.com @127.0.0.1"
+  assert_output --partial "status: NXDOMAIN"
+
+  # Neither of the two left the box
+  run bash -c 'grep -c "forwarded abc-custom.com" /var/log/pihole/pihole.log'
+  assert_line --index 0 "0"
+  run bash -c 'grep -c "forwarded sub.abc-custom.com" /var/log/pihole/pihole.log'
+  assert_line --index 0 "0"
+}
+
 @test "'pihole-FTL backtrace' generates a structured backtrace" {
   run bash -c './pihole-FTL backtrace'
   printf "%s\n" "${lines[@]}"
@@ -1969,6 +1994,9 @@ except socket.timeout:
   # this change and the restore below into a single reload
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
+  # Changed records restart the resolver (dns.hostsLocal), wait for it
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
 
   # Malformed UTF-8: overlong encoding, UTF-16 surrogate, above U+10FFFF,
   # truncated sequence and stray continuation byte
@@ -1993,6 +2021,8 @@ except socket.timeout:
 
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
 }
 
 @test "An invalid entry of a list in pihole.toml is removed, the others are kept" {
@@ -2000,6 +2030,10 @@ except socket.timeout:
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
   sed -i 's|"2.2.2.2 äste.com steä.com"|"2.2.2.2 äste!.com steä.com"|' /etc/pihole/pihole.toml
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  # The removed record restarts the resolver (dns.hostsLocal), wait for it so
+  # the restore below cannot race the restart
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
   assert_success
 
   run bash -c "tail -c +$((logsize_before + 1)) /var/log/pihole/FTL.log | grep -c -F -e 'Invalid value: dns.hosts[1]: invalid hostname (\"äste!.com\")' -e '----> dns.hosts[1] has been removed'"
@@ -2014,6 +2048,8 @@ except socket.timeout:
   run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de", "2.2.2.2 äste.com steä.com" ]'
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
   assert_success
 }
 
@@ -2325,6 +2361,10 @@ except socket.timeout:
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
+  # The changed records restart FTL (dns.hostsLocal), wait for it so the
+  # restore below cannot race the restart
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
   run cat /tmp/link-target
   assert_output "untouched"
   run test -e /tmp/backup-target
@@ -2337,6 +2377,8 @@ except socket.timeout:
   run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de", "2.2.2.2 äste.com steä.com" ]'
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
   assert_success
   rm -f /tmp/link-target /tmp/backup-target
 }
@@ -2446,8 +2488,11 @@ except socket.timeout:
   run bash -c './pihole-FTL --config dns.hosts "[\"  192.168.1.1    host1.local  \", \"   10.0.0.1\\t\\thost2.local   host3.local\", \"127.0.0.1     host4.local\\t\\thost5.local\"]"'
   assert_success
 
-  # Wait for change to become effective
+  # Wait for change to become effective. Changed records restart the resolver
+  # (dns.hostsLocal derives local= lines from them), wait for it to be back
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
   assert_success
 
   # Check that the sanitized entries are properly formatted
@@ -2461,13 +2506,51 @@ except socket.timeout:
   run bash -c './pihole-FTL --config dns.hosts "[\"192.168.1.1   host1.local   # this is a comment with  double spaces\", \"   10.0.0.1\\thost2.local\\t\\t\\t\"]"'
   assert_success
 
-  # Wait for change to become effective
+  # Wait for change to become effective. Changed records restart the resolver
+  # (dns.hostsLocal derives local= lines from them), wait for it to be back
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
   assert_success
 
   # Check that the sanitized entries are properly formatted
   run bash -c './pihole-FTL --config dns.hosts'
   assert_line --index 0 '[ 192.168.1.1 host1.local # this is a comment with  double spaces, 10.0.0.1 host2.local ]'
+}
+
+@test "Custom DNS records: expanded plain names are local as well (dns.expandHosts)" {
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config dns.hosts "[\"192.168.1.1 host1.local\", \"10.0.0.1 plainhost\"]"'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
+
+  # Without expand-hosts, the plain name is only local as itself
+  run bash -c 'grep -c "^local=/plainhost/$" /etc/pihole/dnsmasq.conf'
+  assert_line --index 0 "1"
+  run bash -c 'grep -c "^local=/plainhost.lan/$" /etc/pihole/dnsmasq.conf'
+  assert_line --index 0 "0"
+
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config dns.expandHosts true'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
+
+  # dnsmasq now also answers plainhost.lan from the record, names with a dot
+  # are not expanded
+  run bash -c 'grep -c "^local=/plainhost/$" /etc/pihole/dnsmasq.conf'
+  assert_line --index 0 "1"
+  run bash -c 'grep -c "^local=/plainhost.lan/$" /etc/pihole/dnsmasq.conf'
+  assert_line --index 0 "1"
+  run bash -c 'grep -c "^local=/host1.local.lan/$" /etc/pihole/dnsmasq.conf'
+  assert_line --index 0 "0"
+
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config dns.expandHosts false'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Parsed config file /etc/pihole/pihole.toml successfully' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
 }
 
 # NOTE: API config validation, auth, Lua page tests moved to pytest
