@@ -257,6 +257,7 @@ enum thread_types {
 	DOTDOH_DOT,
 	DOTDOH_DOQ,
 	CLUSTER,
+	LOG_WRITER,
 	THREADS_MAX
 } __attribute__ ((packed));
 
@@ -281,6 +282,7 @@ enum message_type {
 	CLUSTER_MESSAGE,
 	QUERY_DATABASE_MESSAGE,
 	CAPABILITY_MESSAGE,
+	LOG_FILE_MESSAGE,
 	MAX_MESSAGE,
 } __attribute__ ((packed));
 
