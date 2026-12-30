@@ -641,6 +641,8 @@ static int call_tool(struct ftl_conn *api, const cJSON *params, cJSON *result, c
 		snprintf(error, size, "Unknown tool %.120s. Check tools/list.", name ? name : "(missing name)");
 		return -32602;
 	}
+	// Arguments can carry secrets, only the known tool name is logged
+	log_debug(DEBUG_API, "MCP: tool %s called", tool->name);
 	const char *setting = disabled_by(tool);
 	if(setting != NULL)
 	{
