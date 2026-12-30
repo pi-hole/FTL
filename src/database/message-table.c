@@ -426,7 +426,15 @@ void write_held_messages(void)
 	sqlite3 *db = NULL;
 	if(sql != NULL && !FTLDBerror() && (db = dbopen(false, false)) != NULL)
 	{
-		rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+		// Another writer may hold the database past the busy timeout
+		unsigned int tries = 0;
+		while((rc = sqlite3_exec(db, sql, NULL, NULL, NULL)) == SQLITE_BUSY && ++tries < 5 && !killed)
+		{
+			// A busy COMMIT leaves the transaction open
+			if(!sqlite3_get_autocommit(db))
+				sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+			thread_sleepms(DB, 1000);
+		}
 		checkFTLDBrc(rc);
 		dbclose(&db);
 	}
