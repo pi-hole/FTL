@@ -717,6 +717,24 @@ static int send_install_error(struct ftl_conn *api, const bool written, const ch
 	return send_json_error(api, 400, "bad_request", "Invalid configuration", errbuf);
 }
 
+// A legacy tool can open a fresh session on every run. Warn once per
+// source address, remembering the last eight without growing a client list.
+// The caller holds the config lock.
+static void warn_missing_if_match(const struct ftl_conn *api)
+{
+	static char warned[8][sizeof(api->request->remote_addr)] = { 0 };
+	static size_t next = 0;
+	const char *addr = api->request->remote_addr;
+	for(size_t i = 0; i < ArraySize(warned); i++)
+		if(strcmp(warned[i], addr) == 0)
+			return;
+
+	snprintf(warned[next], sizeof(warned[next]), "%s", addr);
+	next = (next + 1) % ArraySize(warned);
+	log_web(LOG_WARNING, "API client %s changed the configuration without If-Match. "
+	        "Send the ETag from the original GET to avoid overwriting concurrent changes.", addr);
+}
+
 // Sets *send_config when the caller is to answer with the full config, which it
 // does after releasing the config lock, and *refused for a peer's older push
 static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refused)
@@ -878,6 +896,10 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 
 	if(applied.changed)
 	{
+		// An MCP tool call has no headers to send the tag in
+		if(!from_cluster && api->capture == NULL && match == NULL)
+			warn_missing_if_match(api);
+
 		// A change of a peer's does not restart this node right away: the
 		// same document reaches every node within the same moment, and
 		// restarting all of them together leaves the network without a

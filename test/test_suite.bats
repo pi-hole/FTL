@@ -1665,6 +1665,12 @@ except socket.timeout:
   assert_output "free"
 }
 
+@test "Repeated configuration changes without If-Match warn once for the same client" {
+  # The reply address and both changes to boxed above came from loopback.
+  run grep -cF "API client 127.0.0.1 changed the configuration without If-Match" /var/log/pihole/webserver.log
+  assert_output "1"
+}
+
 @test "A config backup gets the mode of the original file" {
   # Both PATCHes above went through the running FTL, the restore copied the
   # file written for the first one into config_backups/
