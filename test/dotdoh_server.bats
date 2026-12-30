@@ -405,6 +405,13 @@ print(q[0]["status"] if q else "-")' "$out"
   assert_output "OK"
 }
 
+@test "dotdoh-server: HTTP/3 accepts a PRIORITY_UPDATE ahead of its request" {
+  # More requests than the 100 streams a client may open at first
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doh3 127.0.0.1 443 "$DOMAIN" "$EXPECT_IP" 120
+  assert_output "OK"
+}
+
 @test "dotdoh-server: HTTP/3 completes a handshake whose ClientHello spans two Initial packets" {
   # An X25519MLKEM768 key share does not fit into one Initial packet, so the
   # ClientHello spans two
