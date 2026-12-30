@@ -26,7 +26,7 @@
 #include "config/dnsmasq_config.h"
 // lock_shm()
 #include "shmem.h"
-// hash_password()
+// body_sha256_hex()
 #include "config/password.h"
 // main_pid()
 #include "signals.h"
@@ -37,6 +37,7 @@
 // CLUSTER_HDR_FROM
 #include "cluster/auth.h"
 #include <math.h>
+#include <nettle/sha2.h>
 
 static struct {
 	const char *name;
@@ -471,6 +472,51 @@ int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed, cons
 	return 0;
 }
 
+#define CONFIG_ETAG_SIZE (2 * SHA256_DIGEST_SIZE + 3)
+
+// Tag of the configuration alone. Fields describing the request, e.g., "took",
+// are added to the answer afterwards.
+static bool config_etag(const cJSON *json, char tag[CONFIG_ETAG_SIZE])
+{
+	char *body = cJSON_PrintUnformatted(json);
+	if(body == NULL)
+		return false;
+
+	tag[0] = '"';
+	body_sha256_hex(body, strlen(body), tag + 1);
+	tag[CONFIG_ETAG_SIZE - 2] = '"';
+	tag[CONFIG_ETAG_SIZE - 1] = '\0';
+	cJSON_free(body);
+	return true;
+}
+
+// Compressing proxies turn the tag into W/"<digest>" or "<digest>-gzip". The
+// digest alone identifies the configuration, so only this part is compared.
+static bool matches_tag(const char *match, const char *tag)
+{
+	char digest[2 * SHA256_DIGEST_SIZE + 1];
+	snprintf(digest, sizeof(digest), "%s", tag + 1);
+	return match[strspn(match, " \t")] == '*' || strstr(match, digest) != NULL;
+}
+
+// A conditional PATCH must stay within the subtree that the client read.
+// The request body still includes the ancestors, e.g. {"dns":{"blockTTL":2}}.
+static bool within_scope(const char *path, const cJSON *conf)
+{
+	while(*path != '\0')
+	{
+		const size_t len = strcspn(path, "/");
+		if(!cJSON_IsObject(conf) || conf->child == NULL || conf->child->next != NULL ||
+		   strlen(conf->child->string) != len || strncmp(conf->child->string, path, len) != 0)
+			return false;
+		conf = conf->child;
+		path += len;
+		if(*path == '/')
+			path++;
+	}
+	return true;
+}
+
 static int api_config_get(struct ftl_conn *api, const bool refused)
 {
 	// Parse query string parameters
@@ -491,8 +537,22 @@ static int api_config_get(struct ftl_conn *api, const bool refused)
 		// A concurrent change frees the strings of the config it replaces. The
 		// JSON holds copies, so only building it needs the lock, not sending it
 		lock_config();
-		get_json_config(api, json, detailed, false, false);
+		const int ret = get_json_config(api, json, detailed, false, false);
 		unlock_config();
+		if(ret != 0)
+		{
+			JSON_DELETE(json);
+			return ret;
+		}
+
+		char tag[CONFIG_ETAG_SIZE];
+		if(!config_etag(json, tag))
+		{
+			JSON_DELETE(json);
+			return send_http_internal_error(api);
+		}
+		snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers),
+		         "ETag: %s\r\nAccess-Control-Expose-Headers: ETag", tag);
 	}
 
 	// ...and whether the push was taken, so the peer does not believe it
@@ -713,6 +773,32 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 		                       "bad_request",
 		                       "Cluster push carries an unusable timestamp",
 		                       NULL);
+	}
+
+	// api_config holds the config lock through both the comparison and install.
+	const char *match = mg_get_header(api->conn, "If-Match");
+	if(!from_cluster && match != NULL)
+	{
+		if(!within_scope(api->item, conf))
+			return send_json_error(api, 400, "bad_request",
+			                       "Conditional update outside the requested configuration path", NULL);
+
+		bool detailed = false;
+		get_bool_var(api->request->query_string, "detailed", &detailed);
+		cJSON *snapshot = JSON_NEW_OBJECT();
+		if(snapshot == NULL)
+			return send_http_internal_error(api);
+		const int status = get_json_config(api, snapshot, detailed, false, false);
+		char tag[CONFIG_ETAG_SIZE];
+		const bool tagged = status == 0 && config_etag(snapshot, tag);
+		JSON_DELETE(snapshot);
+		if(status != 0)
+			return status;
+		if(!tagged)
+			return send_http_internal_error(api);
+		if(!matches_tag(match, tag))
+			return send_json_error(api, 412, "precondition_failed",
+			                       "If-Match does not match the current configuration", NULL);
 	}
 
 	// One writer at a time from here to the install below, so two saves
