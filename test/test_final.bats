@@ -78,7 +78,7 @@ load 'bats_helper.bash'
   # webserver_acl.bats: 10x pihole.toml writes (five ACLs + restore, two proxy ACLs + restore each)
   # webserver_tls_ports.bats: 12x pihole.toml writes (ten port lists, two with another certificate, + two restores)
   # webserver_tls_ports.bats: 2x pihole.toml writes (webserver.tls.minVersion and groups set + restore)
-  # restart.bats: 6x pihole.toml writes (blocking disabled permanently + enabled again, three times)
+  # restart.bats: 8x pihole.toml writes (blocking disabled permanently + enabled again, four times)
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
   # restart.bats: 6x pihole.toml writes (six accepted PATCHes to see whether FTL restarts)
@@ -100,9 +100,9 @@ load 'bats_helper.bash'
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "47"
+    assert_line --index 0 "49"
   else
-    [[ ${lines[0]} == "204" ]]
+    [[ ${lines[0]} == "206" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -601,6 +601,101 @@ for s in socks:
   [[ "${trunc}" =~ flags:[a-z\ ]*\ tc ]]
   [[ "${trunc}" == *"ANSWER: 1,"* ]]
   [[ "${trunc}" != *"malformed"* ]]
+}
+
+@test "A regex CNAME target is looked up and keeps its address across a list reload" {
+  # The test config disables the client resolver, which must not matter here.
+  # An address given with ;reply= is never replaced by the looked up one, and
+  # the IPv6-only lookup of that regex comes first for the shared target
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "INSERT INTO domainlist (type, domain, enabled) VALUES (3, '\.cname-fixed\.ftl\$;reply=1.2.3.4;reply=CNAME,localhost', 1), (3, '\.cname-lookup\.ftl\$;reply=CNAME,localhost', 1);"
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill -SIGRTMIN "$(cat /run/pihole-FTL.pid)"
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 60 ${logsize_before}"
+  assert_success
+  for i in $(seq 1 60); do
+    looked_up="$(dig +short A "p${i}.cname-lookup.ftl" @127.0.0.1)"
+    [[ "${looked_up}" == *"127.0.0.1"* ]] && break
+    sleep 1
+  done
+  fixed4="$(dig +short A a.cname-fixed.ftl @127.0.0.1)"
+  fixed6="$(dig +short AAAA a.cname-fixed.ftl @127.0.0.1)"
+
+  # Right after the next reload, before the target is looked up again
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill -SIGRTMIN "$(cat /run/pihole-FTL.pid)"
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 60 ${logsize_before}"
+  assert_success
+  reloaded="$(dig +short A b.cname-lookup.ftl @127.0.0.1)"
+  fixed_reloaded="$(dig +short A b.cname-fixed.ftl @127.0.0.1)"
+
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "DELETE FROM domainlist WHERE domain LIKE '\.cname-lookup%' OR domain LIKE '\.cname-fixed%';"
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill -SIGRTMIN "$(cat /run/pihole-FTL.pid)"
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 60 ${logsize_before}"
+  assert_success
+
+  printf "looked up: %s\nfixed A: %s\nfixed AAAA: %s\nafter reload: %s\nfixed A after reload: %s\n" "${looked_up}" "${fixed4}" "${fixed6}" "${reloaded}" "${fixed_reloaded}"
+  [[ "${looked_up}" == *"127.0.0.1"* ]]
+  [[ "${fixed4}" == *"1.2.3.4"* && "${fixed4}" != *"127.0.0.1"* ]]
+  # Docker leaves ::1 out of /etc/hosts when IPv6 is disabled
+  if awk '$1 == "::1" { for(i = 2; i <= NF; i++) if($i == "localhost") f = 1 } END { exit !f }' /etc/hosts; then
+    [[ "${fixed6}" == *"::1"* ]]
+  fi
+  [[ "${reloaded}" == *"127.0.0.1"* ]]
+  [[ "${fixed_reloaded}" == *"1.2.3.4"* && "${fixed_reloaded}" != *"127.0.0.1"* ]]
+}
+
+@test "A TCP worker keeps the address of a regex CNAME target across a list reload" {
+  # The worker reloads its own copy of the regex on its next query and cannot
+  # look up the target itself
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "INSERT INTO domainlist (type, domain, enabled) VALUES (3, '\.cname-tcp\.ftl\$;reply=CNAME,localhost', 1);"
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill -SIGRTMIN "$(cat /run/pihole-FTL.pid)"
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 60 ${logsize_before}"
+  assert_success
+  for i in $(seq 1 60); do
+    [[ "$(dig +short A "p${i}.cname-tcp.ftl" @127.0.0.1)" == *"127.0.0.1"* ]] && break
+    sleep 1
+  done
+
+  # Answer records of a query before and after the reload on one connection
+  run python3 -c '
+import os, signal, socket, struct, sys, time
+def ask(s, name):
+    m = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+    m += b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0"
+    m += struct.pack(">HH", 1, 1)
+    s.sendall(struct.pack(">H", len(m)) + m)
+    n = struct.unpack(">H", s.recv(2))[0]
+    buf = b""
+    while len(buf) < n:
+        buf += s.recv(n - len(buf))
+    return struct.unpack(">H", buf[6:8])[0]
+s = socket.create_connection(("127.0.0.1", 53), timeout=10)
+before = ask(s, "t1.cname-tcp.ftl")
+log = "/var/log/pihole/FTL.log"
+size = os.path.getsize(log)
+os.kill(int(sys.argv[1]), signal.SIGRTMIN)
+for _ in range(600):
+    with open(log, "rb") as f:
+        f.seek(size)
+        if b"deny regex for" in f.read():
+            break
+    time.sleep(0.1)
+print(before, ask(s, "t2.cname-tcp.ftl"))
+' "$(cat /run/pihole-FTL.pid)"
+  answers="${output}"
+
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "DELETE FROM domainlist WHERE domain LIKE '\.cname-tcp%';"
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  kill -SIGRTMIN "$(cat /run/pihole-FTL.pid)"
+  run bash -c "./pihole-FTL wait-for 'deny regex for' /var/log/pihole/FTL.log 60 ${logsize_before}"
+  assert_success
+
+  # The CNAME and the target's addresses, the same before and after
+  printf "answer records before and after the reload: %s\n" "${answers}"
+  read -r before after <<< "${answers}"
+  [[ "${before}" -ge 2 && "${after}" == "${before}" ]]
 }
 
 @test "A new client's MAC address is looked up on its first query" {

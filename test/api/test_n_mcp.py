@@ -277,12 +277,22 @@ def test_blocking(auth, admin):
     finally:
         assert value(call(auth, "enable_blocking"))["blocking"] == "enabled"
 
+    # An override is reported, but the tools only switch blocking for everyone
+    url, rule = BASE + "/api/dns/blocking", {"client": "127.0.0.2", "blocking": False}
+    requests.post(url, json=rule, headers=admin, timeout=5).raise_for_status()
+    try:
+        status = value(call(auth, "enable_blocking"))
+        assert status["blocking"] == "enabled" and status["overrides"][0]["client"] == "127.0.0.2"
+        assert call(auth, "set_blocking", **rule)["error"]["code"] == -32602
+    finally:
+        requests.post(url, json={**rule, "blocking": None}, headers=admin, timeout=5).raise_for_status()
+
     for args in ({}, {"blocking": 0}, {"blocking": False, "timer": 0}):
         assert call(auth, "set_blocking", **args)["error"]["code"] == -32602
     try:
         assert value(call(auth, "set_blocking", blocking=False, timer=600))["timer"] > 300
         disabled = value(call(auth, "set_blocking", blocking=False))
-        assert disabled == {"blocking": "disabled", "timer": None}
+        assert disabled == {"overrides": [], "allowances": [], "blocking": "disabled", "timer": None}
         enabled = value(call(auth, "set_blocking", blocking=True, timer=60))
         assert enabled["blocking"] == "enabled" and enabled["timer"] > 0
     finally:
