@@ -558,6 +558,15 @@ bool validate_filepath_empty(union conf_value *val, const char *key, char err[VA
 	return validate_filepath(val, key, err);
 }
 
+// Never accept a raw bearer token in the hash setting.
+bool validate_mcp_hash(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->s && (!*val->s || (strlen(val->s) == 64 && strspn(val->s, "0123456789abcdef") == 64)))
+		return true;
+	snprintf(err, VALIDATOR_ERRBUF_LEN, "%s requires an empty string or 64 lowercase hexadecimal digits", key);
+	return false;
+}
+
 // Validate the TOTP secret: empty (2FA off) or a base32 string of at most 32
 // characters (the 20 byte secret), which is what verifyTOTP() can decode
 bool validate_totp_secret(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])

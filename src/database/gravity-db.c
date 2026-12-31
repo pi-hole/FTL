@@ -1937,6 +1937,30 @@ bool gravityDB_write_begin(sqlite3 *db)
 	return rc == SQLITE_OK;
 }
 
+// A copy of url without any user:pass@ to be freed, NULL when out of memory
+char *strip_url_userinfo(const char *url)
+{
+	const char *host = url != NULL ? strstr(url, "://") : NULL;
+	if(host == NULL)
+		return url != NULL ? strdup(url) : NULL;
+	host += 3;
+	const char *at = NULL;
+	for(const char *p = host; *p && *p != '/' && *p != '?' && *p != '#'; p++)
+		if(*p == '@')
+			at = p;
+	if(at == NULL)
+		return strdup(url);
+
+	const size_t prefix = host - url;
+	char *clean = calloc(prefix + strlen(at + 1) + 1, 1);
+	if(clean != NULL)
+	{
+		memcpy(clean, url, prefix);
+		strcat(clean, at + 1);
+	}
+	return clean;
+}
+
 static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
                        const char **message, const enum http_method method)
 {
@@ -2017,7 +2041,7 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 			{
 				// Name is not to be changed
 				querystr = "INSERT INTO \"group\" (name,enabled,description) VALUES (:item,:enabled,:comment) "
-				           "ON CONFLICT(name) DO UPDATE SET enabled = :enabled, description = :comment;";
+				           "ON CONFLICT(name) DO UPDATE SET enabled = :enabled, description = CASE WHEN :keep THEN description ELSE :comment END;";
 			}
 			else
 			{
@@ -2028,10 +2052,10 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 		        listtype == GRAVITY_ADLISTS_BLOCK ||
 		        listtype == GRAVITY_ADLISTS_ALLOW)
 			querystr = "INSERT INTO adlist (address,enabled,comment,type) VALUES (:item,:enabled,:comment,:type) "\
-			           "ON CONFLICT(address,type) DO UPDATE SET enabled = :enabled, comment = :comment, type = :type;";
+			           "ON CONFLICT(address,type) DO UPDATE SET enabled = :enabled, comment = CASE WHEN :keep THEN comment ELSE :comment END, type = :type;";
 		else if(listtype == GRAVITY_CLIENTS)
 			querystr = "INSERT INTO client (ip,comment) VALUES (:item,:comment) "\
-			           "ON CONFLICT(ip) DO UPDATE SET comment = :comment;";
+			           "ON CONFLICT(ip) DO UPDATE SET comment = CASE WHEN :keep THEN comment ELSE :comment END;";
 		else // domainlist
 			// The row is inserted at the type named in the URI unless
 			// the request points at an existing row of another type,
@@ -2039,7 +2063,7 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 			querystr = "INSERT INTO domainlist (domain,type,enabled,comment) VALUES (:item,"\
 			           "CASE WHEN EXISTS (SELECT 1 FROM domainlist WHERE domain = :item AND type = :oldtype) THEN :oldtype ELSE :type END,"\
 			           ":enabled,:comment) "\
-			           "ON CONFLICT(domain,type) DO UPDATE SET type = :type, enabled = :enabled, comment = :comment;";
+			           "ON CONFLICT(domain,type) DO UPDATE SET type = :type, enabled = :enabled, comment = CASE WHEN :keep THEN comment ELSE :comment END;";
 	}
 
 	int rc = sqlite3_prepare_v2(db, querystr, -1, &stmt, NULL);
@@ -2158,6 +2182,16 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 		return false;
 	}
 
+	// Preserve an omitted comment atomically, without reading the old row.
+	// Ordinary REST PUTs still replace the comment, including with NULL.
+	const int keep_idx = sqlite3_bind_parameter_index(stmt, ":keep");
+	if(keep_idx > 0 && sqlite3_bind_int(stmt, keep_idx, row->keep_comment) != SQLITE_OK)
+	{
+		*message = sqlite3_errmsg(db);
+		sqlite3_finalize(stmt);
+		return false;
+	}
+
 	// Bind comment string to prepared statement (if requested)
 	const int comment_idx = sqlite3_bind_parameter_index(stmt, ":comment");
 	if(comment_idx > 0 && (rc = sqlite3_bind_text(stmt, comment_idx, row->comment, -1, SQLITE_STATIC)) != SQLITE_OK)
@@ -2196,7 +2230,17 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 	{
 		log_debug(DEBUG_API, "SQL: %s", querystr);
 		if(item_idx > 0)
-			log_debug(DEBUG_API, "     :item = \"%s\"", row->item);
+		{
+			// Credentials in a subscription URL stay out of the log
+			const bool adlists = listtype == GRAVITY_ADLISTS ||
+			                     listtype == GRAVITY_ADLISTS_BLOCK ||
+			                     listtype == GRAVITY_ADLISTS_ALLOW;
+			char *item = adlists ? strip_url_userinfo(row->item) : NULL;
+			log_debug(DEBUG_API, "     :item = \"%s\"", !adlists ? row->item :
+			          item != NULL ? item : "(unable to display)");
+			if(item != NULL)
+				free(item);
+		}
 		if(type_idx > 0)
 			log_debug(DEBUG_API, "     :type = %i", row->type_int);
 		if(oldtype_idx > 0)
@@ -2427,10 +2471,13 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 			log_debug(DEBUG_API, "SQL: %s", querystr);
 			if(item_idx > 0)
 			{
-				char *escaped = escape_control_chars(item->valuestring);
+				char *clean = adlists ? strip_url_userinfo(item->valuestring) : NULL;
+				char *escaped = escape_control_chars(adlists ? clean : item->valuestring);
 				log_debug(DEBUG_API, "     :item = \"%s\"",
 				          escaped != NULL ? escaped : "(unable to display)");
 				free(escaped);
+				if(clean != NULL)
+					free(clean);
 			}
 			if(type_idx > 0)
 				log_debug(DEBUG_API, "     :type = %i", cJSON_IsNumber(type) ? type->valueint : -1);
@@ -3059,7 +3106,14 @@ static bool edit_groups(sqlite3 *db, const enum gravity_list_type listtype, cJSO
 	if(config.debug.api.v.b)
 	{
 		log_debug(DEBUG_API, "SQL: %s", get_querystr);
-		log_debug(DEBUG_API, "     :item = \"%s\"", row->item);
+		const bool adlists = listtype == GRAVITY_ADLISTS ||
+		                     listtype == GRAVITY_ADLISTS_BLOCK ||
+		                     listtype == GRAVITY_ADLISTS_ALLOW;
+		char *item = adlists ? strip_url_userinfo(row->item) : NULL;
+		log_debug(DEBUG_API, "     :item = \"%s\"", !adlists ? row->item :
+		          item != NULL ? item : "(unable to display)");
+		if(item != NULL)
+			free(item);
 		log_debug(DEBUG_API, "     :type = \"%d\"", row->type_int);
 	}
 

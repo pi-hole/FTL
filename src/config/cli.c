@@ -528,6 +528,10 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	{
 		// Config item changed
 
+		// Set through the password or the hash itself
+		if(strcmp(newconf.webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+			revoke_mcp_token(&newconf);
+
 		// Validate new value (if validation function is defined)
 		{
 			char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };

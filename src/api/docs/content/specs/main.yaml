@@ -39,6 +39,8 @@ servers:
         default: api
 
 tags:
+  - name: "Model Context Protocol"
+    description: Connect AI assistants to Pi-hole tools
   - name: "Authentication"
     description: Methods used to authenticate with the API
   - name: "Metrics"
@@ -69,6 +71,149 @@ tags:
 
 
 paths:
+  /mcp:
+    post:
+      tags:
+        - Model Context Protocol
+      summary: Send one MCP request or notification
+      operationId: mcp
+      description: |
+        Stateless Streamable HTTP for 2026-07-28, 2025-11-25 and 2025-06-18.
+        Disabled until an administrator creates a token at /auth/mcp.
+        Each request requires that dedicated bearer token. No login, cookies
+        or session IDs are used. Browser Origin headers are rejected.
+        Use server/discover (2026) or initialize (2025), ping, tools/list and
+        tools/call. All reads are allowed, including configuration, URLs and
+        comments, without credentials embedded in subscription URLs.
+        Changes require the relevant webserver.api.mcp permission.
+        webserver.api.allow_destructive also applies to destructive maintenance.
+        The domains, lists, clients and groups tools accept filter, offset and
+        limit (default 50, maximum 100). Pass next_offset as offset until it is
+        null. The filter matches identifiers and comments, including the
+        Unicode and Punycode spellings of exact domains.
+        Clients should accept application/json and text/event-stream.
+        FTL returns a single JSON response and does not provide an SSE stream.
+      security:
+        - mcp_bearer: []
+      parameters:
+        - in: header
+          name: mcp-protocol-version
+          description: Required except for initialize, which negotiates the version in params.protocolVersion.
+          schema:
+            type: string
+            enum: ["2026-07-28", "2025-11-25", "2025-06-18"]
+        - in: header
+          name: mcp-method
+          description: Must mirror method for version 2026-07-28.
+          schema:
+            type: string
+        - in: header
+          name: mcp-name
+          description: Mirror the tool name for tools/call in 2026-07-28, optionally encoded as =?base64?...?=.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc:
+                  type: string
+                  enum: ["2.0"]
+                id:
+                  oneOf:
+                    - type: integer
+                    - type: string
+                method:
+                  type: string
+                params:
+                  type: object
+            example:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params:
+                name: summary
+                arguments: {}
+      responses:
+        '200':
+          description: JSON-RPC result or error
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jsonrpc, id]
+                properties:
+                  jsonrpc:
+                    type: string
+                  id:
+                    oneOf:
+                      - type: integer
+                      - type: string
+                  result:
+                    type: object
+                  error:
+                    type: object
+        '202':
+          description: Notification accepted without a response body
+        '400':
+          description: Invalid JSON-RPC request, unsupported version or mismatched headers
+        '401':
+          description: A valid MCP bearer token is required
+        '403':
+          description: Browser origins are refused
+        '404':
+          description: MCP is disabled or a modern protocol method is unknown
+        '415':
+          description: Expected application/json
+        '429':
+          description: Too many tool calls. Wait for the Retry-After interval.
+
+  /auth/mcp:
+    post:
+      tags:
+        - Authentication
+      summary: Create the MCP bearer token
+      description: Requires an administrator web session. Only the digest is stored. Copy the token now.
+      operationId: createMcpToken
+      responses:
+        '200':
+          description: New MCP token, returned once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token]
+                properties:
+                  token:
+                    type: string
+        '401':
+          description: Unauthorized
+        '403':
+          description: Administrator session required or configuration is read-only
+        '409':
+          description: Remove the current token before creating another
+        '500':
+          description: Token creation or storage failed
+    delete:
+      tags:
+        - Authentication
+      summary: Revoke the MCP token and disable MCP
+      description: Changing or removing the web password or its hash also revokes the token.
+      operationId: deleteMcpToken
+      responses:
+        '200':
+          description: Token removed
+        '401':
+          description: Unauthorized
+        '403':
+          description: Administrator session required or configuration is read-only
+        '500':
+          description: Token removal failed
+
   /auth:
     $ref: 'auth.yaml#/components/paths/auth'
 
@@ -304,6 +449,10 @@ paths:
 
 components:
   securitySchemes:
+    mcp_bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: Pi-hole MCP token
     query_sid:
       type: apiKey
       in: query

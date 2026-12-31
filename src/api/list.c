@@ -62,6 +62,39 @@ static bool add_string_to_object(cJSON *object, const char *key, const char *str
 	if(cJSON_AddBoolToObject(obj, key, val) == NULL) goto list_read_fail; \
 } while(0)
 
+static bool matches_filter(const tablerow *row, const enum gravity_list_type listtype,
+                           const char *filter, const char *idn_filter)
+{
+	if(row->comment && strcasestr(row->comment, filter))
+		return true;
+
+	const char *value = listtype == GRAVITY_ADLISTS ? row->address :
+	                    listtype == GRAVITY_GROUPS ? row->name :
+	                    listtype == GRAVITY_CLIENTS ? row->client : row->domain;
+	// Match what is returned, credentials in a URL must not be guessable
+	if(listtype == GRAVITY_ADLISTS && value != NULL)
+	{
+		char *clean = strip_url_userinfo(value);
+		const bool matched = clean != NULL && strcasestr(clean, filter) != NULL;
+		if(clean != NULL)
+			free(clean);
+		return matched;
+	}
+	if(value && strcasestr(value, filter))
+		return true;
+
+	// Match the Unicode spelling of a domain as well as its Punycode form
+	if(listtype != GRAVITY_DOMAINLIST_ALL_ALL || !row->kind || strcmp(row->kind, "exact") != 0 ||
+	   !value || !strstr(value, "xn--"))
+		return false;
+	char *unicode = NULL;
+	const int rc = idn2_to_unicode_lzlz(value, &unicode, IDN2_NONTRANSITIONAL);
+	const bool matched = rc == IDN2_OK && unicode && strcasestr(unicode, idn_filter ? idn_filter : filter);
+	if(unicode != NULL)
+		free(unicode);
+	return matched;
+}
+
 static int api_list_read(struct ftl_conn *api,
                          const int code,
                          const enum gravity_list_type listtype,
@@ -119,10 +152,44 @@ static int api_list_read(struct ftl_conn *api,
 	sqlite3 *namedb = NULL;
 	bool namedb_tried = false;
 
+	// MCP collection reads page the filtered rows before allocating JSON.
+	const bool paged = api->capture && api->method == HTTP_GET;
+	const cJSON *args = paged ? api->payload.json : NULL;
+	const char *filter = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "filter"));
+	// strcasestr() only folds ASCII, libidn2 lowercases the rest
+	char *idn_filter = NULL;
+	if(filter && listtype == GRAVITY_DOMAINLIST_ALL_ALL)
+	{
+		char *ascii = NULL;
+		if(idn2_to_ascii_lz(filter, &ascii, IDN2_NONTRANSITIONAL) == IDN2_OK && strstr(ascii, "xn--"))
+			idn2_to_unicode_lzlz(ascii, &idn_filter, IDN2_NONTRANSITIONAL);
+		if(ascii != NULL)
+			free(ascii);
+	}
+	const cJSON *start = cJSON_GetObjectItemCaseSensitive(args, "offset");
+	const cJSON *limit = cJSON_GetObjectItemCaseSensitive(args, "limit");
+	const unsigned int offset = start ? start->valueint : 0;
+	const unsigned int size = limit ? limit->valueint : 50;
+	unsigned int matched = 0;
+	bool more = false;
+
 	tablerow table = { 0 };
 	cJSON *rows = JSON_NEW_ARRAY();
 	while(gravityDB_readTableGetRow(listtype, &table, &sql_msg, stmt))
 	{
+		if(paged)
+		{
+			if(filter && !matches_filter(&table, listtype, filter, idn_filter))
+				continue;
+			if(matched++ < offset)
+				continue;
+			if(matched > offset + size)
+			{
+				more = true;
+				break;
+			}
+		}
+
 		row = JSON_NEW_OBJECT();
 		if(row == NULL)
 			goto list_read_fail;
@@ -228,6 +295,8 @@ static int api_list_read(struct ftl_conn *api,
 		JSON_ADD_ITEM_TO_ARRAY(rows, row);
 		row = NULL;
 	}
+	if(idn_filter != NULL)
+		free(idn_filter);
 	gravityDB_readTableFinalize(stmt);
 	gravityDB_close_RO(gravitydb);
 
@@ -250,6 +319,10 @@ static int api_list_read(struct ftl_conn *api,
 		else // domainlists
 			objname = "domains";
 		JSON_ADD_ITEM_TO_OBJECT(json, objname, rows);
+		if(more)
+			JSON_ADD_NUMBER_TO_OBJECT(json, "next_offset", offset + size);
+		else if(paged)
+			JSON_ADD_NULL_TO_OBJECT(json, "next_offset");
 
 		// Add processed count (if applicable)
 		if(processed != NULL)
@@ -272,6 +345,8 @@ list_read_fail:
 	JSON_DELETE(row);
 	JSON_DELETE(rows);
 	JSON_DELETE(processed);
+	if(idn_filter != NULL)
+		free(idn_filter);
 	gravityDB_readTableFinalize(stmt);
 	gravityDB_close_RO(gravitydb);
 
@@ -280,6 +355,39 @@ list_read_fail:
 
 	// A non-zero ret means a reply has gone out already
 	return ret != 0 ? ret : send_http_internal_error(api);
+}
+
+// Bring an exact domain into the form it is stored in: Punycode, lowercase
+static int normalize_exact_domain(struct ftl_conn *api, cJSON *item)
+{
+	char *domain = item->valuestring;
+	for(const char *p = domain; *p; p++)
+	{
+		if((unsigned char)*p <= 0x7f)
+			continue;
+
+		const int rc = idn2_to_ascii_lz(item->valuestring, &domain, IDN2_NFC_INPUT | IDN2_NONTRANSITIONAL);
+		if(rc != IDN2_OK)
+			return send_json_error(api, 400, "bad_request", "Invalid request: Invalid domain name", idn2_strerror(rc));
+		if(!(item->type & cJSON_IsReference))
+			free(item->valuestring);
+		item->valuestring = domain;
+		item->type &= ~cJSON_IsReference;
+		break;
+	}
+
+	// A reference may point into the request buffer, lowercase a copy
+	if(item->type & cJSON_IsReference)
+	{
+		domain = strdup(domain);
+		if(domain == NULL)
+			return send_http_internal_error(api);
+		item->valuestring = domain;
+		item->type &= ~cJSON_IsReference;
+	}
+	for(char *p = domain; *p; p++)
+		*p = tolower((unsigned char)*p);
+	return 0;
 }
 
 // Performs the write and, on success, hands back what the GET-style reply needs
@@ -422,6 +530,7 @@ static int api_list_write(struct ftl_conn *api,
 	}
 
 	cJSON *json_comment = cJSON_GetObjectItemCaseSensitive(api->payload.json, "comment");
+	row.keep_comment = api->capture != NULL && json_comment == NULL;
 	if(cJSON_IsString(json_comment) && strlen(json_comment->valuestring) > 0)
 		row.comment = json_comment->valuestring;
 	else
@@ -624,69 +733,13 @@ static int api_list_write(struct ftl_conn *api,
 			if(listtype == GRAVITY_DOMAINLIST_ALLOW_EXACT ||
 			   listtype == GRAVITY_DOMAINLIST_DENY_EXACT)
 			{
-				// Check if domain contains non-ASCII characters
-				// that need IDN/punycode conversion
-				bool needs_idn = false;
-				for(const char *p = it->valuestring; *p != '\0'; p++)
+				const int status = normalize_exact_domain(api, it);
+				if(status != 0)
 				{
-					// 0x7F is the last ASCII character, so
-					// anything above that is non-ASCII and
-					// needs IDN conversion
-					if((unsigned char)*p > 0x7F)
-					{
-						needs_idn = true;
-						break;
-					}
+					if(allocated_json)
+						cJSON_Delete(row.items);
+					return status;
 				}
-
-				if(needs_idn)
-				{
-					char *punycode = NULL;
-					const int rc = idn2_to_ascii_lz(it->valuestring, &punycode, IDN2_NFC_INPUT | IDN2_NONTRANSITIONAL);
-					if (rc != IDN2_OK)
-					{
-						// Invalid domain name
-						if(allocated_json)
-							cJSON_Delete(row.items);
-						return send_json_error(api, 400,
-						                       "bad_request",
-						                       "Invalid request: Invalid domain name",
-						                       idn2_strerror(rc));
-					}
-
-					// Replace domain with punycode version
-					if(!(it->type & cJSON_IsReference))
-						free(it->valuestring);
-					it->valuestring = punycode;
-					// Remove reference flag
-					it->type &= ~cJSON_IsReference;
-				}
-				else if(it->type & cJSON_IsReference)
-				{
-					// Domain is a cJSON reference pointing into
-					// the request buffer - make a writable copy
-					// before modifying it in-place below
-					// Stripping the reference flag is
-					// necessary to signal cJSON to free the
-					// allocated string later
-					char *domain = strdup(it->valuestring);
-					if(domain == NULL)
-					{
-						if(allocated_json)
-							cJSON_Delete(row.items);
-						return send_json_error(api, 500, // 500 Internal Server Error
-						                       "internal_error",
-						                       "Memory allocation failed",
-						                       NULL);
-					}
-					it->valuestring = domain;
-					// Remove reference flag
-					it->type &= ~cJSON_IsReference;
-				}
-
-				// Convert domain to lowercase
-				for(unsigned int i = 0u; i < strlen(it->valuestring); i++)
-					it->valuestring[i] = tolower((unsigned char)it->valuestring[i]);
 
 				// Validate domain
 				// An internationalized name has to be added in its
@@ -1029,9 +1082,22 @@ static int api_list_remove(struct ftl_conn *api,
 
 		// Create new JSON array with the item and type:
 		// array = [{"item": "example.com", "type": 0}]
+		cJSON *key = cJSON_CreateStringReference(item);
+		if(key == NULL)
+			return send_http_internal_error(api);
+		if(api->capture && (listtype == GRAVITY_DOMAINLIST_ALLOW_EXACT ||
+		                    listtype == GRAVITY_DOMAINLIST_DENY_EXACT))
+		{
+			const int status = normalize_exact_domain(api, key);
+			if(status != 0)
+			{
+				cJSON_Delete(key);
+				return status;
+			}
+		}
 		array = cJSON_CreateArray();
 		cJSON *obj = cJSON_CreateObject();
-		cJSON_AddItemToObject(obj, "item", cJSON_CreateStringReference(item));
+		cJSON_AddItemToObject(obj, "item", key);
 		cJSON_AddItemToObject(obj, "type", cJSON_CreateNumber(type));
 		cJSON_AddItemToArray(array, obj);
 		allocated_json = true;

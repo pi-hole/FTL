@@ -20,6 +20,7 @@
 // Table row record, not all fields are used by all tables
 typedef struct {
 	bool enabled;
+	bool keep_comment;
 	int type_int;
 	int number;
 	int invalid_domains;
@@ -87,6 +88,7 @@ void gravityDB_readTableFinalize(sqlite3_stmt *stmt);
 sqlite3 *gravityDB_write_open(const char **message);
 bool gravityDB_write_begin(sqlite3 *db);
 void gravityDB_write_close(sqlite3 *db);
+char *strip_url_userinfo(const char *url) __attribute__((malloc));
 bool gravityDB_addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
                           const char **message, const enum http_method method);
 bool gravityDB_delFromTable(const enum gravity_list_type listtype, const cJSON* array, unsigned int *deleted, const char **message);

@@ -1592,6 +1592,38 @@
       #       Kelvin
       unit = "C"
 
+    [webserver.api.mcp]
+      # SHA-256 hash of the MCP bearer token. Empty disables MCP.
+      #
+      # Allowed values are:
+      #     An empty string or a SHA-256 digest in hexadecimal
+      tokenHash = ""
+
+      # Allow MCP to change blocking permanently or for a specified time.
+      #
+      # Allowed values are:
+      #     true or false
+      blocking = false
+
+      # Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass
+      # blocking, e.g., via allow rules or disabled groups.
+      #
+      # Allowed values are:
+      #     true or false
+      management = false
+
+      # Allow MCP to change selected DNS, DHCP and resolver settings.
+      #
+      # Allowed values are:
+      #     true or false
+      config = false
+
+      # Allow MCP to update gravity and request maintenance actions.
+      #
+      # Allowed values are:
+      #     true or false
+      maintenance = false
+
 [files]
   # The location of FTL's long-term database
   #
@@ -2097,7 +2129,7 @@
   all = true ### CHANGED, default = false
 
 # Configuration statistics:
-# 190 total entries out of which 128 entries are default
+# 195 total entries out of which 133 entries are default
 # --> 62 entries are modified
 # 3 entries are forced through environment:
 #   - misc.nice

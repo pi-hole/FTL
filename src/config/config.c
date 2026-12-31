@@ -1754,6 +1754,44 @@ void initConfig(struct config *conf)
 	conf->webserver.api.temp.unit.d.temp_unit = TEMP_UNIT_C;
 	conf->webserver.api.temp.unit.c = validate_stub; // Only type-based checking
 
+	// sub-struct webserver.api.mcp
+	conf->webserver.api.mcp.tokenHash.k = "webserver.api.mcp.tokenHash";
+	conf->webserver.api.mcp.tokenHash.h = "SHA-256 hash of the MCP bearer token. Empty disables MCP.";
+	conf->webserver.api.mcp.tokenHash.a = cJSON_CreateStringReference("An empty string or a SHA-256 digest in hexadecimal");
+	conf->webserver.api.mcp.tokenHash.t = CONF_STRING;
+	conf->webserver.api.mcp.tokenHash.f = FLAG_WRITE_ONLY | FLAG_API_READ_ONLY;
+	conf->webserver.api.mcp.tokenHash.d.s = (char*)"";
+	conf->webserver.api.mcp.tokenHash.c = validate_mcp_hash;
+
+	// The token stays on this node, so its permissions do as well
+	conf->webserver.api.mcp.blocking.k = "webserver.api.mcp.blocking";
+	conf->webserver.api.mcp.blocking.h = "Allow MCP to change blocking permanently or for a specified time.";
+	conf->webserver.api.mcp.blocking.t = CONF_BOOL;
+	conf->webserver.api.mcp.blocking.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.blocking.d.b = false;
+	conf->webserver.api.mcp.blocking.c = validate_stub;
+
+	conf->webserver.api.mcp.management.k = "webserver.api.mcp.management";
+	conf->webserver.api.mcp.management.h = "Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass blocking, e.g., via allow rules or disabled groups.";
+	conf->webserver.api.mcp.management.t = CONF_BOOL;
+	conf->webserver.api.mcp.management.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.management.d.b = false;
+	conf->webserver.api.mcp.management.c = validate_stub;
+
+	conf->webserver.api.mcp.config.k = "webserver.api.mcp.config";
+	conf->webserver.api.mcp.config.h = "Allow MCP to change selected DNS, DHCP and resolver settings.";
+	conf->webserver.api.mcp.config.t = CONF_BOOL;
+	conf->webserver.api.mcp.config.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.config.d.b = false;
+	conf->webserver.api.mcp.config.c = validate_stub;
+
+	conf->webserver.api.mcp.maintenance.k = "webserver.api.mcp.maintenance";
+	conf->webserver.api.mcp.maintenance.h = "Allow MCP to update gravity and request maintenance actions.";
+	conf->webserver.api.mcp.maintenance.t = CONF_BOOL;
+	conf->webserver.api.mcp.maintenance.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.maintenance.d.b = false;
+	conf->webserver.api.mcp.maintenance.c = validate_stub;
+
 	// struct files
 	// Note: files.pid is hardcoded as FTL_PID_FILE — see GHSA-6w8x-p785-6pm4
 	conf->files.database.k = "files.database";
@@ -2276,6 +2314,14 @@ void reset_config_default(struct conf_item *conf_item)
 		// Ordinary value: Simply copy the union over
 		memcpy(&conf_item->v, &conf_item->d, sizeof(conf_item->d));
 	}
+}
+
+// A new web password revokes the MCP token, unless the environment pins it
+void revoke_mcp_token(struct config *conf)
+{
+	struct conf_item *item = &conf->webserver.api.mcp.tokenHash;
+	if(!(item->f & FLAG_ENV_VAR))
+		reset_config_default(item);
 }
 
 
@@ -3278,8 +3324,9 @@ void remember_config(struct config *conf)
 // Outside read-only mode the caller holds the install lock, so no other writer
 // can get in between. An item changed on both sides keeps the value the CLI
 // set: the file's in the daemon, our own in the CLI. Returns true if FTL needs
-// to restart
-bool merge_config_file(void)
+// to restart. A candidate about to replace the running config takes in the same
+// changes
+bool merge_config_file(struct config *candidate)
 {
 	// Without a snapshot (pihole-FTL migrate v6) the config written is the
 	// one meant to replace the file
@@ -3345,6 +3392,27 @@ bool merge_config_file(void)
 				rewrite_hosts = true;
 		}
 		free_config(&ours, false);
+
+		if(candidate != NULL)
+		{
+			struct config taken;
+			duplicate_config(&taken, &fileconf);
+			for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+			{
+				struct conf_item *file_item = get_conf_item(&taken, i);
+				struct conf_item *base_item = get_conf_item(base, i);
+				if(file_item->f & FLAG_PSEUDO_ITEM ||
+				   compare_config_item(file_item->t, &file_item->v, &base_item->v))
+					continue;
+
+				// The candidate's value is freed with taken below
+				struct conf_item *new_item = get_conf_item(candidate, i);
+				const struct conf_item tmp = *new_item;
+				*new_item = *file_item;
+				*file_item = tmp;
+			}
+			free_config(&taken, false);
+		}
 
 		if(merged.misc.privacylevel.v.privacy_level < config.misc.privacylevel.v.privacy_level)
 		{
@@ -3572,8 +3640,8 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 
 		// Whoever names dhcp.active decides it, also where the cluster held
 		// it back, and pihole.toml is written with what they named
-		if(item == &config.dhcp.active && cluster_dhcp_release())
-			result->changed = true;
+		if(item == &config.dhcp.active && cluster_dhcp_held_back())
+			result->changed = result->dhcp_decided = true;
 
 		// An item that can only be set in pihole.toml, and one that is
 		// never handed out, are not taken from a document
@@ -3749,6 +3817,10 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 			result->privacy_decreased = true;
 	}
 
+	// Set through the password or the hash itself
+	if(strcmp(newconf->webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+		revoke_mcp_token(newconf);
+
 	return true;
 }
 
@@ -3785,21 +3857,31 @@ bool config_install(struct config *newconf, const struct config_apply *result,
 		return false;
 	}
 
-	replace_config(newconf);
+	// Written before it takes effect, so a failed write leaves this node on
+	// the configuration the file still holds
+	const bool released = result->dhcp_decided && cluster_dhcp_release();
+	if(!save_config(newconf))
+	{
+		if(released)
+			cluster_dhcp_hold_back();
+
+		// Testing the new configuration also installed its dnsmasq.conf
+		if(result->dnsmasq_changed && !write_dnsmasq_config(&config, DNSMASQ_INSTALL, errbuf))
+			log_err("Could not restore dnsmasq.conf: %s", errbuf);
+		snprintf(errbuf, ERRBUF_SIZE, "%s could not be written, see FTL.log for details", GLOBALTOMLPATH);
+		if(written != NULL)
+			*written = false;
+		return false;
+	}
 	set_debug_flags(&config);
 
 	// Stamped only once the file holds it. A stamp on disk for values that
 	// are not has the next start read the old file as a change made while
 	// down and hand it to every peer
-	if(config_write())
-	{
-		if(from_cluster && changed != NULL)
-			config_stamp_cluster_change(changed);
-		else if(!from_cluster)
-			config_stamp_local_change();
-	}
-	else if(written != NULL)
-		*written = false;
+	if(from_cluster && changed != NULL)
+		config_stamp_cluster_change(changed);
+	else if(!from_cluster)
+		config_stamp_local_change();
 
 	if(result->rewrite_hosts)
 		write_custom_list();

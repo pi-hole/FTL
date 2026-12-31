@@ -139,7 +139,7 @@ components:
                   read_only_mode:
                     $ref: 'config.yaml#/components/examples/errors/forbidden/read_only_mode'
           '500':
-            description: Only in the answer to another cluster node's signed push - `pihole.toml` could not be written, so the push is not taken and the peer tries again later
+            description: Writing `pihole.toml` failed, the configuration is unchanged
             content:
               application/json:
                 schema:
@@ -242,6 +242,14 @@ components:
                     $ref: 'config.yaml#/components/examples/errors/forbidden/cli_session'
                   read_only_mode:
                     $ref: 'config.yaml#/components/examples/errors/forbidden/read_only_mode'
+          '500':
+            description: Writing `pihole.toml` failed, the configuration is unchanged
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'cluster.yaml#/components/errors/internal_error'
+                    - $ref: 'common.yaml#/components/schemas/took'
       delete:
         summary: Delete config array item
         tags:
@@ -298,6 +306,14 @@ components:
                     $ref: 'config.yaml#/components/examples/errors/forbidden/cli_session'
                   read_only_mode:
                     $ref: 'config.yaml#/components/examples/errors/forbidden/read_only_mode'
+          '500':
+            description: Writing `pihole.toml` failed, the configuration is unchanged
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'cluster.yaml#/components/errors/internal_error'
+                    - $ref: 'common.yaml#/components/schemas/took'
     props:
       get:
         summary: Get special properties of your Pi-hole configuration
@@ -734,6 +750,29 @@ components:
                           type: number
                         unit:
                           type: string
+                    mcp:
+                      type: object
+                      properties:
+                        tokenHash:
+                          type: string
+                          readOnly: true
+                          description: Masked MCP token hash. Use /auth/mcp to create or remove the token.
+                        blocking:
+                          type: boolean
+                          default: false
+                          description: Allow MCP to change blocking permanently or for a specified time.
+                        management:
+                          type: boolean
+                          default: false
+                          description: Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass blocking, e.g., via allow rules or disabled groups.
+                        config:
+                          type: boolean
+                          default: false
+                          description: Allow MCP to change selected DNS, DHCP and resolver settings.
+                        maintenance:
+                          type: boolean
+                          default: false
+                          description: Allow MCP to update gravity and request maintenance actions.
             files:
               type: object
               properties:
@@ -1209,6 +1248,12 @@ components:
               temp:
                 limit: 60.0
                 unit: "C"
+              mcp:
+                tokenHash: "********"
+                blocking: false
+                management: false
+                config: false
+                maintenance: false
           files:
             database: "@PIHOLE_INSTALL_DIR@/pihole-FTL.db"
             gravity: "@PIHOLE_INSTALL_DIR@/gravity.db"
