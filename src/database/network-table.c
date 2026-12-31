@@ -25,13 +25,15 @@
 #include "signals.h"
 // set_event()
 #include "events.h"
-// nlneigh(), nllinks(), nladdrs()
+// nlneigh(), nllinks(), nladdrs(), nladdr_local()
 #include "tools/netlink.h"
 // DHCPLEASESFILE
 #include "config/dnsmasq_config.h"
 
 #define MAXVENDORLEN 128
 static bool getMACVendor(const char *hwaddr, char vendor[MAXVENDORLEN]);
+// When the table was emptied last, protected by the SHM lock
+static time_t network_flushed = 0;
 enum arp_status { CLIENT_NOT_HANDLED, CLIENT_ARP_COMPLETE, CLIENT_ARP_INCOMPLETE } __attribute__ ((packed));
 
 bool create_network_table(sqlite3 *db)
@@ -456,9 +458,11 @@ static bool update_netDB_numQueries(sqlite3 *db, const int dbID, const int numQu
  * @param network_id The ID of the network to which the IP address belongs.
  * @param ip The IP address to be added or updated in the database.
  * @param moved Set to true if the address belonged to another device (may be NULL).
+ * @param linked Set to true if the address was added or moved to a device with
+ *        an alias-client, otherwise not changed (may be NULL).
  * @return true if the operation was successful or if there was nothing to be done, false otherwise.
  */
-static bool add_netDB_network_address(sqlite3 *db, const int network_id, const char *ip, bool *moved)
+static bool add_netDB_network_address(sqlite3 *db, const int network_id, const char *ip, bool *moved, bool *linked)
 {
 	if(moved != NULL)
 		*moved = false;
@@ -521,7 +525,9 @@ static bool add_netDB_network_address(sqlite3 *db, const int network_id, const c
 			goto add_netDB_network_address_end;
 		}
 
-		// Perform step
+		// Perform step. Refreshing an existing row does not set the last
+		// inserted rowid
+		sqlite3_set_last_insert_rowid(db, 0);
 		if ((rc = sqlite3_step(query_stmt)) != SQLITE_DONE)
 		{
 			log_err("add_netDB_network_address(%i, \"%s\"): Failed to step (error %d): %s",
@@ -531,6 +537,10 @@ static bool add_netDB_network_address(sqlite3 *db, const int network_id, const c
 
 		if(i == 0 && moved != NULL)
 			*moved = sqlite3_changes(db) > 0;
+		if(linked != NULL &&
+		   (i == 0 ? sqlite3_changes(db) > 0 : sqlite3_last_insert_rowid(db) != 0) &&
+		   db_query_int_int(db, "SELECT COUNT(*) FROM network WHERE id = ?1 AND aliasclient_id IS NOT NULL;", network_id) > 0)
+			*linked = true;
 
 		sqlite3_finalize(query_stmt);
 		query_stmt = NULL;
@@ -556,16 +566,23 @@ static void recheck_client_name(const char *ip)
 	lock_shm();
 	const int clientID = findClientID(ip, false, false, 0.0);
 	clientsData *client = clientID < 0 ? NULL : getClient(clientID, true);
-	const bool named = client != NULL && client->namepos != 0;
-	if(named)
+	// Even an unnamed client may have a lookup in progress
+	const bool known = client != NULL && !client->flags.aliasclient;
+	// The alias-client belongs to the previous owner, too
+	const bool aliased = known && client->aliasclient_id > -1;
+	if(known)
 	{
 		client->flags.nameFromDB = true;
 		client->flags.new = true;
+		client->flags.retry_name = false;
+		client->flags.name_invalidated = true;
 	}
 	unlock_shm();
 
-	if(named)
+	if(known)
 		set_event(RESOLVE_NEW_HOSTNAMES);
+	if(aliased)
+		set_event(REIMPORT_ALIASCLIENTS);
 }
 
 /**
@@ -831,7 +848,7 @@ update_netDB_interface_end:
 // Loop over all clients known to FTL and ensure we add them all to the database
 static bool add_FTL_clients_to_network_table(sqlite3 *db, const enum arp_status *client_status,
                                              const unsigned int clients, const time_t now, unsigned int *additional_entries,
-                                             cJSON *moved_ips)
+                                             cJSON *moved_ips, bool *linked)
 {
 	// Return early if database is known to be broken
 	if(FTLDBerror())
@@ -871,11 +888,12 @@ static bool add_FTL_clients_to_network_table(sqlite3 *db, const enum arp_status 
 		// A name we only inherited from network_addresses is left out:
 		// writing it back would refresh the very timestamp
 		// clean_network_table() uses to expire it, so it could never age
-		// out. A DHCP lease name found below still fills this in.
+		// out. One that is about to be looked up again may be outdated.
+		// A DHCP lease name found below still fills this in.
 		char hostname[MAXHOSTNAMELEN] = { 0 }, ipaddr[INET6_ADDRSTRLEN], interface[MAXIFACESTRLEN];
 		strncpy(ipaddr, getstr(client->ippos), sizeof(ipaddr) - 1);
 		ipaddr[sizeof(ipaddr) - 1] = '\0';
-		if(!client->flags.nameFromDB)
+		if(!client->flags.nameFromDB && !client->flags.local_name_removed && !client->flags.retry_name)
 		{
 			strncpy(hostname, getstr(client->namepos), sizeof(hostname) - 1);
 			hostname[sizeof(hostname) - 1] = '\0';
@@ -1107,7 +1125,7 @@ static bool add_FTL_clients_to_network_table(sqlite3 *db, const enum arp_status 
 		// Add unique IP address / mock-MAC pair to network_addresses table
 		// ipaddr is a local copy
 		bool moved = false;
-		if(!add_netDB_network_address(db, dbID, ipaddr, &moved))
+		if(!add_netDB_network_address(db, dbID, ipaddr, &moved, linked))
 			break;
 
 		// Unlike a lease name, the name in memory is the previous owner's
@@ -1197,7 +1215,7 @@ static bool add_local_interfaces_to_network_table(sqlite3 *db, time_t now, unsig
 			if(addr == NULL)
 				continue;
 
-			char *ipaddr = cJSON_GetStringValue(cJSON_GetObjectItem(addr, "address"));
+			const char *ipaddr = nladdr_local(addr);
 			if(ipaddr == NULL || strlen(ipaddr) == 0)
 				continue;
 
@@ -1253,7 +1271,7 @@ static bool add_local_interfaces_to_network_table(sqlite3 *db, time_t now, unsig
 			}
 
 			// Add unique IP address / mock-MAC pair to network_addresses table
-			if(!add_netDB_network_address(db, dbID, ipaddr, NULL))
+			if(!add_netDB_network_address(db, dbID, ipaddr, NULL, NULL))
 				break;
 
 			// Update interface if available
@@ -1295,14 +1313,17 @@ static bool clean_network_table(sqlite3 *db)
 	log_debug(DEBUG_ARP, "Cleaning network table");
 
 	// Remove all but the most recent IP addresses not seen for more than a certain time
-	const time_t limit = time(NULL)-24*3600*config.database.network.expire.v.ui;
+	const int64_t limit = (int64_t)time(NULL) - (int64_t)86400 * config.database.network.expire.v.ui;
+	// Nothing is older than the epoch
+	if(limit <= 0)
+		return true;
 	int rc = dbquery(db, "DELETE FROM network_addresses "
-	                     "WHERE lastSeen < %lu;", (unsigned long)limit);
+	                     "WHERE lastSeen < %"PRId64";", limit);
 	if(rc != SQLITE_OK)
 		return false;
 
 	rc = dbquery(db, "UPDATE network_addresses SET name = NULL "
-	                 "WHERE nameUpdated < %lu;", (unsigned long)limit);
+	                 "WHERE nameUpdated < %"PRId64";", limit);
 
 	return rc == SQLITE_OK;
 }
@@ -1348,16 +1369,15 @@ bool flush_network_table(void)
 	if(db == NULL)
 		return false;
 
-	// Remove all IP addresses
-	if(dbquery(db, "DELETE FROM network_addresses;") != SQLITE_OK)
+	// The addresses, devices and decision to refresh client names must
+	// agree even if the second deletion or the commit fails.
+	if(dbquery(db, "BEGIN IMMEDIATE;"
+	               "DELETE FROM network_addresses;"
+	               "DELETE FROM network;"
+	               "COMMIT;") != SQLITE_OK)
 	{
-		dbclose(&db);
-		return false;
-	}
-
-	// Remove all devices
-	if(dbquery(db, "DELETE FROM network;") != SQLITE_OK)
-	{
+		if(!sqlite3_get_autocommit(db))
+			dbquery(db, "ROLLBACK;");
 		dbclose(&db);
 		return false;
 	}
@@ -1369,6 +1389,7 @@ bool flush_network_table(void)
 	// above. They stay until the resolver confirms or drops them, but
 	// are not mirrored back into the emptied table meanwhile
 	lock_shm();
+	network_flushed = time(NULL);
 	for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
 	{
 		clientsData *client = getClient(clientID, true);
@@ -1379,6 +1400,8 @@ bool flush_network_table(void)
 
 		client->flags.nameFromDB = true;
 		client->flags.new = true;
+		client->flags.retry_name = false;
+		client->flags.name_invalidated = true;
 	}
 	unlock_shm();
 
@@ -1386,6 +1409,67 @@ bool flush_network_table(void)
 	set_event(RESOLVE_NEW_HOSTNAMES);
 
 	return true;
+}
+
+// Time of the last flush, 0 if there was none. Call with the SHM lock held
+time_t __attribute__((pure)) network_flushed_at(void)
+{
+	return network_flushed;
+}
+
+// The loopback interface has an all-zero hardware address, also for the
+// machine's own addresses on other interfaces
+static bool __attribute__((pure)) usable_hwaddr(const char *hwaddr)
+{
+	return hwaddr != NULL && strlen(hwaddr) == 17 && strcmp(hwaddr, "00:00:00:00:00:00") != 0;
+}
+
+static bool neighbor_confirmed(const cJSON *entry)
+{
+	const cJSON *state = cJSON_GetObjectItem(entry, "state");
+	return cJSON_IsNumber(state) &&
+	       (state->valueint & (NUD_REACHABLE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT)) != 0;
+}
+
+// The kernel lists an address once per interface, possibly with different
+// hardware addresses. Is there a better entry than this one? A confirmed entry
+// is preferred, then the current owner of the address, then the first entry
+static bool neighbor_superseded(sqlite3 *db, const cJSON *neighbors, const cJSON *entry,
+                                const char *ip, const char *hwaddr)
+{
+	const bool confirmed = neighbor_confirmed(entry);
+	bool before = true;
+	const cJSON *other = NULL;
+	cJSON_ArrayForEach(other, neighbors)
+	{
+		if(other == entry)
+		{
+			before = false;
+			continue;
+		}
+
+		const char *other_ip = cJSON_GetStringValue(cJSON_GetObjectItem(other, "ip"));
+		if(other_ip == NULL || strcmp(other_ip, ip) != 0)
+			continue;
+		const char *other_hwaddr = cJSON_GetStringValue(cJSON_GetObjectItem(other, "mac"));
+		if(!usable_hwaddr(other_hwaddr) || strcasecmp(other_hwaddr, hwaddr) == 0)
+			continue;
+
+		if(neighbor_confirmed(other) != confirmed)
+		{
+			if(!confirmed)
+				return true;
+			continue;
+		}
+
+		char owner[MAXMACLEN] = { 0 };
+		getMACfromIP(db, owner, ip);
+		if(strcasecmp(owner, other_hwaddr) == 0 ||
+		   (before && strcasecmp(owner, hwaddr) != 0))
+			return true;
+	}
+
+	return false;
 }
 
 // Parse kernel's neighbor cache
@@ -1440,6 +1524,9 @@ void parse_neighbor_cache(sqlite3 *db)
 	}
 	for(int i = 0; i < clients; i++)
 		client_status[i] = CLIENT_NOT_HANDLED;
+
+	// Did a known client get an alias-client?
+	bool linked = false;
 
 	// Names of addresses that changed hands are rechecked only after the
 	// commit, so the resolver cannot read the old rows
@@ -1506,7 +1593,7 @@ void parse_neighbor_cache(sqlite3 *db)
 			}
 
 			// Check if we want to process the line we just read
-			if(strlen(hwaddr) != 17 ||	// MAC address must be 17 characters long
+			if(!usable_hwaddr(hwaddr) ||	// MAC address must be 17 characters long and not zero
 			   ip[0] == '\0' ||		// IP address must not be empty
 			   iface[0] == '\0')		// Interface must not be empty
 			{
@@ -1528,6 +1615,13 @@ void parse_neighbor_cache(sqlite3 *db)
 
 				// Skip to the next row in the neigh cache rather when
 				// marking as incomplete client
+				continue;
+			}
+
+			if(neighbor_superseded(db, json, entry, ip, hwaddr))
+			{
+				log_debug(DEBUG_ARP, "Network table: Skipping %s on %s, there is a better entry for %s",
+				          hwaddr, iface, ip);
 				continue;
 			}
 
@@ -1582,7 +1676,7 @@ void parse_neighbor_cache(sqlite3 *db)
 				// with their real values
 				client_valid = true;
 				// See above: an inherited name is not written back
-				if(!client->flags.nameFromDB)
+				if(!client->flags.nameFromDB && !client->flags.local_name_removed && !client->flags.retry_name)
 				{
 					strncpy(hostname, getstr(client->namepos), sizeof(hostname) - 1);
 					hostname[sizeof(hostname) - 1] = '\0';
@@ -1679,13 +1773,6 @@ void parse_neighbor_cache(sqlite3 *db)
 						client->numQueriesARP = 0;
 					}
 					unlock_shm();
-
-					// Store hostname in the appropriate network_address record (if available)
-					if(hostname[0] != '\0')
-					{
-						if(!update_netDB_name(db, ip, hostname))
-							break;
-					}
 				}
 				else
 				{
@@ -1697,8 +1784,9 @@ void parse_neighbor_cache(sqlite3 *db)
 					if(!unmock_netDB_device(db, hwaddr, macVendor, dbID))
 						break;
 
-					// Host name, count and last query timestamp will be set in the next
-					// loop iteration for the sake of simplicity
+					// Keep the mock entry's name until the next regular
+					// refresh of its name, count and last query timestamp.
+					hostname[0] = '\0';
 				}
 			}
 			// Device in database AND client known to Pi-hole
@@ -1724,10 +1812,6 @@ void parse_neighbor_cache(sqlite3 *db)
 					client->numQueriesARP = 0;
 				}
 				unlock_shm();
-
-				// Update hostname if available
-				if(!update_netDB_name(db, ip, hostname))
-					break;
 			}
 			// else: Device in database but not known to Pi-hole
 
@@ -1737,12 +1821,17 @@ void parse_neighbor_cache(sqlite3 *db)
 
 			// Add unique IP address / mock-MAC pair to network_addresses table
 			bool moved = false;
-			if(dbID > DB_NODATA && !add_netDB_network_address(db, dbID, ip, &moved))
+			if(dbID > DB_NODATA && !add_netDB_network_address(db, dbID, ip, &moved,
+			                                                   client_valid ? &linked : NULL))
 				break;
 
-			// The move dropped the name stored above, if any
+			// A new address must exist before its name can be updated.
+			// When an address changes hands, the name in memory still
+			// belongs to its previous owner. Wait for a fresh lookup.
 			if(moved)
 				cJSON_AddItemToArray(moved_ips, cJSON_CreateString(ip));
+			else if(hostname[0] != '\0' && !update_netDB_name(db, ip, hostname))
+				break;
 
 			// Count number of processed ARP cache entries
 			entries++;
@@ -1774,7 +1863,7 @@ void parse_neighbor_cache(sqlite3 *db)
 
 	// Loop over all clients known to FTL and ensure we add them all to the
 	// database
-	if(!add_FTL_clients_to_network_table(db, client_status, clients, now, &additional_entries, moved_ips))
+	if(!add_FTL_clients_to_network_table(db, client_status, clients, now, &additional_entries, moved_ips, &linked))
 	{
 		free(client_status);
 		cJSON_Delete(moved_ips);
@@ -1845,6 +1934,9 @@ void parse_neighbor_cache(sqlite3 *db)
 	cJSON_ArrayForEach(moved_ip, moved_ips)
 		recheck_client_name(cJSON_GetStringValue(moved_ip));
 	cJSON_Delete(moved_ips);
+
+	if(linked)
+		set_event(REIMPORT_ALIASCLIENTS);
 
 	// Debug logging
 	log_debug(DEBUG_ARP, "ARP table processing (%u entries from ARP, %u from FTL's cache) took %.1f ms",
@@ -2313,6 +2405,35 @@ getAliasclientIDfromIP_end:
 		dbclose(&db);
 
 	return aliasclient_id;
+}
+
+// Drop the mirror of a deleted local PTR before trying the network table.
+// Only the exact old name at this address is obsolete. A different name,
+// including one learned on another address, is still a valid fallback.
+// Called by the resolver without the SHM lock.
+bool forget_local_name(const char *ipaddr, const char *name)
+{
+	sqlite3 *db = dbopen(false, false);
+	if(db == NULL)
+		return false;
+
+	sqlite3_stmt *stmt = NULL;
+	int rc = sqlite3_prepare_v2(db, "UPDATE network_addresses SET name = NULL, nameUpdated = NULL "
+	                                "WHERE ip = ?1 AND name = ?2 COLLATE NOCASE", -1, &stmt, NULL);
+	if(rc == SQLITE_OK)
+		rc = sqlite3_bind_text(stmt, 1, ipaddr, -1, SQLITE_STATIC);
+	if(rc == SQLITE_OK)
+		rc = sqlite3_bind_text(stmt, 2, name, -1, SQLITE_STATIC);
+	if(rc == SQLITE_OK)
+		rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE)
+	{
+		log_warn("Cannot remove the old local name of %s: %s", ipaddr, sqlite3_errmsg(db));
+		checkFTLDBrc(rc);
+	}
+	sqlite3_finalize(stmt);
+	dbclose(&db);
+	return rc == SQLITE_DONE;
 }
 
 // Get host name of device identified by IP address

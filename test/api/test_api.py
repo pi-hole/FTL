@@ -280,6 +280,11 @@ class TestConfigFlags:
         assert api["totp_secret"]["flags"]["write_only"] is True
         assert api["max_sessions"]["flags"]["write_only"] is False
 
+    def test_config_dns_servers(self, api_session):
+        """Level3 and Comodo have no public IPv6 resolvers to suggest"""
+        servers = _j(api_session.get(f"{FTL_URL}/api/config?detailed=true", timeout=20))["dns_servers"]
+        assert {s["name"] for s in servers if not s["v6"]} == {"Level3", "Comodo"}
+
 
 # ---------------------------------------------------------------------------
 # Domain search
@@ -424,6 +429,25 @@ class TestDomainSearch:
         assert [g["domain"] for g in search["gravity"]] == ["@@||antigravity.ftl^"], \
             json.dumps(data, indent=2)
 
+    @pytest.mark.parametrize("term, found", [("gravity_ftl", True), (r"gravity\_ftl", False),
+                                             ("vity%ftl", True), (r"vity\%ftl", False)])
+    def test_partial_matching_wildcards(self, api_session, term, found):
+        """`_` and `%` are wildcards in a partial search unless they are escaped."""
+        data = _j(api_session.get(f"{FTL_URL}/api/search/{quote(term, safe='')}",
+                                  params={"partial": "true"}, timeout=5))
+        domains = [g["domain"] for g in data["search"]["gravity"]]
+        assert ("gravity.ftl" in domains) == found, json.dumps(data, indent=2)
+
+    def test_partial_matching_regex_no_duplicates(self, api_session):
+        """One enabled filter can match the search as text and as a regex."""
+        for limit in (0, 20):
+            result = api_session.get(f"{FTL_URL}/api/search/regex2",
+                                     params={"partial": "true", "N": limit}, timeout=5)
+            search = _j(result)["search"]
+            assert search["results"]["domains"]["regex"] == 1
+            hits = [d for d in search["domains"] if d["domain"] == "regex2"]
+            assert len(hits) == int(limit != 0)
+
     def test_partial_matching_abp_no_duplicates(self, api_session):
         """The substring hit and the generated ABP pattern must not both count."""
         data = _j(api_session.get(f"{FTL_URL}/api/search/special.gravity.ftl",
@@ -537,9 +561,16 @@ class TestQueries:
         assert data["recordsFiltered"] == 0, json.dumps(data, indent=2)
 
     @pytest.mark.parametrize("disk", ("false", "true"))
+    @pytest.mark.parametrize("param, value", (("from", "2026-01-01"), ("until", "12:45"), ("from", "")))
+    def test_bad_timestamp(self, api_session, param, value, disk):
+        response = api_session.get(f"{FTL_URL}/api/queries", params={param: value, "disk": disk}, timeout=5)
+        assert response.status_code == 400, response.text
+        assert _j(response)["error"]["key"] == "bad_request"
+
+    @pytest.mark.parametrize("disk", ("false", "true"))
     @pytest.mark.parametrize("param, limit", (
         ("domain", 511), ("client_ip", 511), ("client_name", 511),
-        ("upstream", 255), ("type", 31), ("status", 31), ("reply", 31),
+        ("upstream", 511), ("type", 31), ("status", 31), ("reply", 31),
         ("dnssec", 31), ("columns[3][search][value]", 509),
         ("columns[4][search][value]", 509)))
     def test_filter_too_long(self, api_session, param, limit, disk):
@@ -882,7 +913,7 @@ class TestStatsSummary:
         assert q["types"]["A"] == 79
         assert q["types"]["AAAA"] == 21
 
-        assert data["clients"]["active"] == 12
+        assert data["clients"]["active"] == 11
         assert data["clients"]["total"] == 12
         assert data["gravity"]["domains_being_blocked"] == 8
 
@@ -1033,6 +1064,24 @@ class TestStatsRecentBlocked:
         data = _j(api_session.get(f"{FTL_URL}/api/stats/recent_blocked", timeout=5))
         assert "foo.resolver.arpa" in data["blocked"], json.dumps(data, indent=2)
 
+    @pytest.mark.parametrize("path, key", [("top_domains", "domains"), ("top_clients", "clients"),
+                                           ("recent_blocked", "blocked")])
+    def test_zero_count(self, api_session, path, key):
+        """`count=0` returns no entries."""
+        data = _j(api_session.get(f"{FTL_URL}/api/stats/{path}?count=0", timeout=5))
+        assert data[key] == [], json.dumps(data, indent=2)
+
+    def test_suggestions_count(self, api_session):
+        """Clients without a name do not take the place of a named one."""
+        url = f"{FTL_URL}/api/queries/suggestions"
+        data = _j(api_session.get(f"{url}?count=0", timeout=5))["suggestions"]
+        assert data["domain"] == data["client_ip"] == data["client_name"] == []
+        clients = _j(api_session.get(f"{FTL_URL}/api/stats/top_clients?count=100", timeout=5))["clients"]
+        names = {c["name"] for c in clients if c["name"]}
+        data = _j(api_session.get(f"{url}?count=1", timeout=5))["suggestions"]
+        assert len(data["client_ip"]) == 1
+        assert len(data["client_name"]) == min(1, len(names))
+
 
 # ---------------------------------------------------------------------------
 # Stats: database endpoints (require from/until parameters)
@@ -1050,6 +1099,19 @@ class TestStatsDatabase:
                 f"/api/stats/database/{endpoint}: {json.dumps(data, indent=2)}"
             assert "from" in data["error"]["message"]
             assert "until" in data["error"]["message"]
+
+    @pytest.mark.parametrize("endpoint", (
+        "history/database", "history/database/clients", "stats/database/query_types",
+        "stats/database/summary", "stats/database/top_clients",
+        "stats/database/top_domains", "stats/database/upstreams"))
+    @pytest.mark.parametrize("since, until, status", (
+        ("0", "9999999999", 200), ("0.5", "9999999999.5", 200),
+        ("2026-01-01", "2026-12-31", 400), ("0", "", 400)))
+    def test_database_range_values(self, api_session, endpoint, since, until, status):
+        """Any decimal timestamp is a bound, zero included, a date is not"""
+        r = api_session.get(f"{FTL_URL}/api/{endpoint}",
+                            params={"from": since, "until": until}, timeout=5)
+        assert r.status_code == status, r.text
 
     def test_database_summary_with_range(self, api_session):
         data = _j(api_session.get(
@@ -1298,7 +1360,7 @@ class TestInfo:
         assert db["regex"]["denied"] == {"total": 11, "enabled": 11}
         assert ftl["privacy_level"] == 0
         assert ftl["clients"]["total"] == 12
-        assert ftl["clients"]["active"] == 12
+        assert ftl["clients"]["active"] == 11
 
     def test_info_login(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/info/login", timeout=5))
@@ -1312,6 +1374,25 @@ class TestInfo:
         assert "local" in v["ftl"]
         assert v["ftl"]["local"]["version"].startswith("v")
         assert "hash" in v["ftl"]["local"]
+
+    def test_info_version_unknown(self, api_session):
+        """What the update check could not find out is null, not a version"""
+        with open("/etc/pihole/versions", "r+") as f:
+            original = f.read()
+            try:
+                f.seek(0)
+                f.truncate()
+                f.write(re.sub(r"(?m)^(GITHUB_.*|CORE_HASH)=.*$", r"\1=null", original))
+                f.flush()
+                v = _j(api_session.get(f"{FTL_URL}/api/info/version", timeout=5))["version"]
+            finally:
+                f.seek(0)
+                f.truncate()
+                f.write(original)
+        for component in ("core", "web", "ftl"):
+            assert v[component]["remote"] == {"version": None, "hash": None}
+        assert v["core"]["local"]["hash"] is None
+        assert v["web"]["local"]["hash"] == "f69f7e88"
 
     def test_info_messages(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/info/messages", timeout=5))
@@ -1464,7 +1545,7 @@ class TestPADD:
         data = _j(api_session.get(f"{FTL_URL}/api/padd", timeout=5), dump="padd")
         assert data["blocking"] == "enabled"
         assert data["gravity_size"] == 8
-        assert data["active_clients"] == 12
+        assert data["active_clients"] == 11
         assert data["top_domain"] == TOP_DOMAIN
         assert data["top_blocked"] == "denied.ftl"
         assert data["top_client"] == "127.0.0.1"
@@ -1541,6 +1622,21 @@ class TestNetworkAdditional:
         data = _j(api_session.get(f"{FTL_URL}/api/network/gateway", timeout=5))
         assert "gateway" in data
         assert isinstance(data["gateway"], list)
+
+    def test_default_gateway_of_main_table(self):
+        """A VPN's default route in a table of its own comes first in the
+        kernel's list, but only counts if the main table has none"""
+        r = subprocess.run(["unshare", "-Urn", "sh", "-ec", """
+            for dev in eth9 wg9; do ip link add $dev type dummy; ip link set $dev up; done
+            ip route add default dev wg9 table 52
+            ip route add default dev eth9
+            echo ready
+            ./pihole-FTL --default-gateway
+            ip route del default dev eth9
+            ./pihole-FTL --default-gateway"""], capture_output=True, text=True, timeout=30)
+        if "ready" not in r.stdout:
+            pytest.skip("no permission to create a network namespace")
+        assert r.stdout.split() == ["ready", "eth9", "wg9"], r.stderr
 
     def test_network_routes(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/network/routes", timeout=5))
@@ -1649,8 +1745,9 @@ class TestQueriesAdditional:
         for q in data["queries"]:
             assert q["status"] == "GRAVITY"
 
-    def test_queries_filter_by_domain(self, api_session):
-        data = _j(api_session.get(f"{FTL_URL}/api/queries?domain=gravity.ftl", timeout=5))
+    @pytest.mark.parametrize("domain", ("gravity.ftl", "GrAvItY.FtL.", "GRAVITY.FTL"))
+    def test_queries_filter_by_domain(self, api_session, domain):
+        data = _j(api_session.get(f"{FTL_URL}/api/queries", params={"domain": domain}, timeout=5))
         assert data["recordsFiltered"] > 0
         for q in data["queries"]:
             assert q["domain"] == "gravity.ftl"
@@ -1767,6 +1864,15 @@ class TestQueriesSorted:
         # The order is total, one direction is the other one backwards
         assert order["asc"] == order["desc"][::-1]
 
+    def test_queries_count_up_to_cursor(self, api_session):
+        """Without a filter, recordsFiltered ends at the cursor as well"""
+        whole = _j(api_session.get(f"{FTL_URL}/api/queries?length=11", timeout=5))
+        for sort in ("", _sort("time", "asc"), _sort("domain", "asc")):
+            page = _j(api_session.get(f"{FTL_URL}/api/queries?length=1{sort}"
+                                      f"&cursor={whole['queries'][10]['id']}", timeout=5))
+            assert page["recordsFiltered"] == whole["recordsFiltered"] - 10
+            assert page["recordsTotal"] >= whole["recordsTotal"]
+
     def test_queries_time_range(self, api_session):
         """from is inclusive and until exclusive. Sorted by time, equal times
         come in ID order in the direction of the sort"""
@@ -1815,6 +1921,23 @@ class TestQueriesSorted:
                 page = _j(api_session.get(f"{url}&start={start}&length=7", timeout=5))
                 assert [q["id"] for q in page["queries"]] == ids[start:start + 7], start
                 assert page["recordsFiltered"] == 30
+
+            # Every row has the same status, so the ID breaks ties in both
+            # directions. Follow the actual cursor returned for this disk log.
+            for direction, expected in (("asc", ids[::-1]), ("desc", ids)):
+                ordered = url + _sort("status", direction)
+                first = _j(api_session.get(f"{ordered}&length=7", timeout=5))
+                assert first["cursor"] >= max(ids)
+                assert first["recordsTotal"] >= first["recordsFiltered"] == 30
+                rest = _j(api_session.get(
+                    f"{ordered}&cursor={first['cursor']}&start=7&length=23", timeout=5))
+                assert [q["id"] for q in first["queries"] + rest["queries"]] == expected
+
+            # Without a filter, the count ends at the cursor as well
+            disk = f"{FTL_URL}/api/queries?disk=true&length=1"
+            newest = _j(api_session.get(disk, timeout=5))
+            page = _j(api_session.get(f"{disk}&cursor={ids[10]}", timeout=5))
+            assert page["recordsFiltered"] == newest["recordsFiltered"] - 10
 
             # Another filter narrows the rows and the count
             aaaa = [int(i) for i in sql(f"SELECT q.id {rows} AND q.type = 2 ORDER BY q.id DESC;").split()]

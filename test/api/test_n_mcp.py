@@ -227,6 +227,8 @@ def test_catalog(auth, admin):
     direct.pop("took")
     assert value(call(auth, "blocking")) == direct
     assert len(value(call(auth, "queries", length=1))["queries"]) <= 1
+    history = value(call(auth, "client_history", N=1))["history"]
+    assert history and all(set(slot["data"]) == {"others"} for slot in history)
 
 
 @pytest.mark.parametrize("name,args", [

@@ -29,7 +29,7 @@
 #include <linux/rtnetlink.h>
 // IFA_LINK and friends
 #include <linux/if_addr.h>
-// nlroutes(), nladdrs(), nllinks()
+// nlroutes(), nladdrs(), nllinks(), nladdr_local()
 #include "tools/netlink.h"
 
 int get_gateway(struct ftl_conn *api, cJSON * json, const bool detailed)
@@ -46,7 +46,9 @@ int get_gateway(struct ftl_conn *api, cJSON * json, const bool detailed)
 
 	cJSON *gateway = JSON_NEW_ARRAY();
 	// Search through routes for the default gateway
-	// They are the ones with "dst" == "default"
+	// They are the ones with "dst" == "default". Those of the main routing
+	// table come first
+	int main_gateways = 0;
 	cJSON *route = NULL;
 	cJSON_ArrayForEach(route, routes)
 	{
@@ -86,7 +88,7 @@ int get_gateway(struct ftl_conn *api, cJSON * json, const bool detailed)
 						if(ifamily == NULL || strcmp(ifamily, family) != 0)
 							continue;
 
-						const char *addr_str = cJSON_GetStringValue(cJSON_GetObjectItem(addr, "address"));
+						const char *addr_str = nladdr_local(addr);
 						if(addr_str != NULL)
 							JSON_COPY_STR_TO_ARRAY(local, addr_str);
 					}
@@ -97,7 +99,10 @@ int get_gateway(struct ftl_conn *api, cJSON * json, const bool detailed)
 			// Add local addresses array to gateway object
 			JSON_ADD_ITEM_TO_OBJECT(gwobj, "local", local);
 
-			cJSON_AddItemToArray(gateway, gwobj);
+			if(nlroute_in_main_table(route))
+				cJSON_InsertItemInArray(gateway, main_gateways++, gwobj);
+			else
+				cJSON_AddItemToArray(gateway, gwobj);
 		}
 	}
 
@@ -353,6 +358,29 @@ int api_network_devices(struct ftl_conn *api)
 	}
 }
 
+// Network devices without a MAC use "ip-" followed by the canonical IP.
+// Convert each configured address once, before applying the suggestion limit.
+// MACs and other literal hardware keys pass through unchanged.
+static void client_hwaddr(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+	(void)argc;
+	const char *client = (const char *)sqlite3_value_text(argv[0]);
+	if(client == NULL)
+	{
+		sqlite3_result_error_nomem(ctx);
+		return;
+	}
+
+	const int family = strchr(client, ':') ? AF_INET6 : AF_INET;
+	union { struct in_addr v4; struct in6_addr v6; } addr;
+	char key[3 + INET6_ADDRSTRLEN] = "ip-";
+	if(inet_pton(family, client, &addr) == 1 &&
+	   inet_ntop(family, &addr, key + 3, INET6_ADDRSTRLEN) != NULL)
+		sqlite3_result_text(ctx, key, -1, SQLITE_TRANSIENT);
+	else
+		sqlite3_result_value(ctx, argv[0]);
+}
+
 int api_client_suggestions(struct ftl_conn *api)
 {
 	// Get client suggestions
@@ -403,35 +431,35 @@ int api_client_suggestions(struct ftl_conn *api)
 	                    "FROM network_addresses na "
 	                      "WHERE na.network_id = n.id) "
 	                  "FROM network n "
-	                  "WHERE n.hwaddr NOT IN (SELECT lower(ip) FROM g.client)" // real hardware addresses
-	                    "AND n.hwaddr NOT IN (SELECT CONCAT('ip-',lower(ip)) FROM g.client)" // mock hardware addresses built from IP addresses
+	                  "WHERE n.hwaddr COLLATE NOCASE NOT IN ("
+	                    "SELECT client_hwaddr(ip) FROM g.client) "
 	                  "ORDER BY lastQuery DESC LIMIT ?";
 
-	if(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+	const int flags = SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY;
+	int rc = sqlite3_create_function(db, "client_hwaddr", 1, flags, NULL, client_hwaddr, NULL, NULL);
+	if(rc == SQLITE_OK)
+		rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+	if(rc != SQLITE_OK)
 	{
 		log_web(LOG_ERR, "Failed to prepare SQL statement: %s", sqlite3_errmsg(db));
 		dbclose(&db);
-		return send_json_error(api, 500,
-		                       "database_error",
-		                       "Could not prepare SQL statement",
-		                       sqlite3_errmsg(db));
+		return send_json_error(api, 500, "database_error",
+		                       "Could not prepare SQL statement", sqlite3_errstr(rc));
 	}
 
-	// Bind parameters
-	if(sqlite3_bind_int(stmt, 1, count) != SQLITE_OK)
+	rc = sqlite3_bind_int(stmt, 1, count);
+	if(rc != SQLITE_OK)
 	{
 		log_web(LOG_ERR, "Failed to bind parameter: %s", sqlite3_errmsg(db));
 		sqlite3_finalize(stmt);
 		dbclose(&db);
-		return send_json_error(api, 500,
-		                       "database_error",
-		                       "Could not bind parameter",
-		                       sqlite3_errmsg(db));
+		return send_json_error(api, 500, "database_error",
+		                       "Could not bind parameter", sqlite3_errstr(rc));
 	}
 
 	// Execute SQL statement
 	cJSON *clients = JSON_NEW_ARRAY();
-	while(sqlite3_step(stmt) == SQLITE_ROW)
+	while((rc = sqlite3_step(stmt)) == SQLITE_ROW)
 	{
 		cJSON *client = JSON_NEW_OBJECT();
 		JSON_COPY_STR_TO_OBJECT(client, "hwaddr", sqlite3_column_text(stmt, 0));
@@ -442,8 +470,15 @@ int api_client_suggestions(struct ftl_conn *api)
 		JSON_ADD_ITEM_TO_ARRAY(clients, client);
 	}
 
-	// Finalize query
+	// A partial list is not a successful suggestions page.
 	sqlite3_finalize(stmt);
+	if(rc != SQLITE_DONE)
+	{
+		cJSON_Delete(clients);
+		dbclose(&db);
+		return send_json_error(api, 500, "database_error",
+		                       "Could not read client suggestions", sqlite3_errstr(rc));
+	}
 
 	// Detach gravity database
 	if(!detach_database(db, &message, "g"))

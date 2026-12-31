@@ -31,7 +31,6 @@
 #include "quic_common.h"
 
 #include <openssl/quic.h>
-#include <openssl/bio.h>
 #include <openssl/ssl.h>
 #include <nghttp3/nghttp3.h>
 
@@ -122,6 +121,8 @@ struct quic_pool {
 	struct quic_client_conn **slots;       // max entries, NULL = empty slot
 	int nconns;                            // non-NULL slots (open or connecting)
 	struct dotdoh_stats stats;
+	struct quic_peer peer;                 // address that worked last
+	struct upstream_failures failures;     // atomic, not guarded by the lock
 };
 
 static struct qstream *find_stream(struct quic_client_conn *c, int64_t id)
@@ -491,57 +492,26 @@ static bool conn_submit_request(struct quic_client_conn *c, const struct upstrea
 	                                   &dr, c) == 0;
 }
 
-// Open the UDP socket, run the handshake and set up HTTP/3 on c. On failure,
-// everything is torn down again and false returned.
-static bool conn_connect(struct quic_client_conn *c, const struct upstream_uri *u,
-                         const uint64_t deadline)
+// Connect to the upstream and set up HTTP/3 on c. On failure, everything is torn
+// down again and false returned.
+static bool conn_connect(struct quic_pool *p, struct quic_client_conn *c, const uint64_t deadline)
 {
-	const uint64_t start = quic_now_ms();
+	pthread_mutex_lock(&p->lock);
+	struct quic_peer peer = p->peer;
+	pthread_mutex_unlock(&p->lock);
 
-	// 1. Connected, non-blocking UDP socket to the upstream.
-	int fd = -1;
-	BIO_ADDR *peer = NULL;
-	if(!quic_udp_connect(u->connect_host, u->port, deadline, &fd, &peer))
-	{
-		log_warn("dotdoh: DoH3 connect to %s#%d failed", u->connect_host, u->port);
-		return false;
-	}
-
-	// 2. QUIC connection object over that socket.
-	c->ssl = SSL_new(quic_client_ctx());
-	BIO *bio = c->ssl != NULL ? BIO_new_dgram(fd, BIO_CLOSE) : NULL;
-	if(c->ssl == NULL || bio == NULL)
-	{
-		// SSL_set_bio() has not run, so the SSL does not own the fd: a BIO (BIO_CLOSE)
-		// closes it on BIO_free(), else close it directly; SSL_free() alone leaks it.
-		if(bio != NULL)
-			BIO_free(bio);
-		else
-			close(fd);
-		if(c->ssl != NULL)
-			SSL_free(c->ssl);
-		c->ssl = NULL;
-		BIO_ADDR_free(peer);
-		return false;
-	}
-	SSL_set_bio(c->ssl, bio, bio); // SSL owns the BIO (and the fd via BIO_CLOSE)
-	c->fd = fd;
-
-	// ALPN "h3" (opts into HTTP/3), the initial peer address, non-blocking mode
-	// and manual stream control - we accept and drive every stream by hand.
+	// ALPN "h3" opts into HTTP/3
 	static const unsigned char alpn_h3[] = { 2, 'h', '3' };
-	SSL_set_alpn_protos(c->ssl, alpn_h3, sizeof(alpn_h3));
-	SSL_set1_initial_peer_addr(c->ssl, peer);
-	BIO_ADDR_free(peer);
-	SSL_set_blocking_mode(c->ssl, 0);
-	SSL_set_default_stream_mode(c->ssl, SSL_DEFAULT_STREAM_MODE_NONE);
+	c->ssl = quic_connect(&p->u, alpn_h3, sizeof(alpn_h3), &peer, &p->failures, deadline, &c->fd);
+	if(c->ssl == NULL)
+		return false;
 
-	// Bind the certificate verification name; a failed set is fatal (fail-closed).
-	const bool vok = quic_bind_verify_name(c->ssl, u->verify_name);
+	pthread_mutex_lock(&p->lock);
+	p->peer = peer;
+	pthread_mutex_unlock(&p->lock);
 
-	// 3. Handshake (fail-closed: bad chain/hostname aborts here), then the
-	// HTTP/3 session with its control/QPACK streams.
-	if(!vok || !quic_do_handshake(c->ssl, fd, deadline) || !conn_setup_h3(c))
+	// The HTTP/3 session with its control/QPACK streams
+	if(!conn_setup_h3(c))
 	{
 		conn_teardown(c);
 		return false;
@@ -551,7 +521,7 @@ static bool conn_connect(struct quic_client_conn *c, const struct upstream_uri *
 	if(SSL_get_feature_negotiated_uint(c->ssl, SSL_VALUE_QUIC_IDLE_TIMEOUT, &idle) != 1 || idle == 0)
 		idle = QUIC_IDLE_DEFAULT_MS;
 	c->idle_timeout_ms = idle;
-	c->handshake_ms = quic_now_ms() - start;
+	c->handshake_ms = peer.handshake_ms;
 	return true;
 }
 
@@ -770,7 +740,7 @@ static struct quic_client_conn *borrow(struct quic_pool *p, uint64_t deadline,
 	}
 	pthread_mutex_unlock(&p->lock);
 
-	const bool ok = conn_connect(c, &p->u, deadline);
+	const bool ok = conn_connect(p, c, deadline);
 
 	pthread_mutex_lock(&p->lock);
 	if(!ok)

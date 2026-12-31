@@ -27,6 +27,8 @@ bool nlroutes(cJSON *routes, const bool detailed);
 bool nladdrs(cJSON *interfaces, const bool detailed);
 bool nllinks(cJSON *interfaces, const bool detailed);
 bool nlneigh(cJSON *arp_entries);
+bool nlroute_in_main_table(const cJSON *route) __attribute__((pure));
+const char *nladdr_local(const cJSON *addr) __attribute__((pure));
 void get_gateway_name(char gateway[MAXIFACESTRLEN]);
 
 // Netlink expects that the user buffer will be at least 8kB or a page size of

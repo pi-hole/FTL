@@ -172,8 +172,13 @@ static bool known_host(const char *host)
 	struct in_addr addr4;
 	if(inet_pton(AF_INET, name, &addr4) == 1 ||
 	   strcasecmp(name, "localhost") == 0 ||
-	   strcasecmp(name, "pi.hole") == 0 ||
-	   strcasecmp(name, config.webserver.domain.v.s) == 0)
+	   strcasecmp(name, "pi.hole") == 0)
+		return true;
+
+	char *domain = copy_config_string(&config.webserver.domain);
+	const bool is_domain = domain != NULL && strcasecmp(name, domain) == 0;
+	free(domain);
+	if(is_domain)
 		return true;
 
 	// The machine's hostname, alone or within the local domain
@@ -182,9 +187,14 @@ static bool known_host(const char *host)
 	if(nodelen == 0 || strncasecmp(name, node, nodelen) != 0)
 		return false;
 	const char *suffix = name + nodelen;
-	return suffix[0] == '\0' ||
-	       (suffix[0] == '.' && (strcasecmp(suffix + 1, config.dns.domain.name.v.s) == 0 ||
-	                             strcasecmp(suffix + 1, "local") == 0));
+	if(suffix[0] == '\0' || strcasecmp(suffix, ".local") == 0)
+		return true;
+
+	char *local_domain = copy_config_string(&config.dns.domain.name);
+	const bool is_local = local_domain != NULL && suffix[0] == '.' &&
+	                      strcasecmp(suffix + 1, local_domain) == 0;
+	free(local_domain);
+	return is_local;
 }
 
 // Can we validate this client?
@@ -471,12 +481,13 @@ static int get_all_sessions(struct ftl_conn *api, cJSON *json)
 static int get_session_object(struct ftl_conn *api, cJSON *json, const int user_id, const time_t now)
 {
 	cJSON *session = JSON_NEW_OBJECT();
+	const bool totp = totp_is_set();
 
 	// Authentication not needed
 	if(user_id == API_AUTH_EMPTYPASS)
 	{
 		JSON_ADD_BOOL_TO_OBJECT(session, "valid", true);
-		JSON_ADD_BOOL_TO_OBJECT(session, "totp", strlen(config.webserver.api.totp_secret.v.s) > 0);
+		JSON_ADD_BOOL_TO_OBJECT(session, "totp", totp);
 		JSON_ADD_NULL_TO_OBJECT(session, "sid");
 		JSON_ADD_NUMBER_TO_OBJECT(session, "validity", -1);
 		JSON_REF_STR_IN_OBJECT(session, "message", api->message);
@@ -489,7 +500,7 @@ static int get_session_object(struct ftl_conn *api, cJSON *json, const int user_
 	if(user_id > API_AUTH_UNAUTHORIZED && auth_data[user_id].used)
 	{
 		JSON_ADD_BOOL_TO_OBJECT(session, "valid", true);
-		JSON_ADD_BOOL_TO_OBJECT(session, "totp", strlen(config.webserver.api.totp_secret.v.s) > 0);
+		JSON_ADD_BOOL_TO_OBJECT(session, "totp", totp);
 		JSON_COPY_STR_TO_OBJECT(session, "sid", auth_data[user_id].sid);
 		JSON_COPY_STR_TO_OBJECT(session, "csrf", auth_data[user_id].csrf);
 		JSON_ADD_NUMBER_TO_OBJECT(session, "validity", auth_data[user_id].valid_until - now);
@@ -501,7 +512,7 @@ static int get_session_object(struct ftl_conn *api, cJSON *json, const int user_
 
 	// No valid session
 	JSON_ADD_BOOL_TO_OBJECT(session, "valid", false);
-	JSON_ADD_BOOL_TO_OBJECT(session, "totp", strlen(config.webserver.api.totp_secret.v.s) > 0);
+	JSON_ADD_BOOL_TO_OBJECT(session, "totp", totp);
 	JSON_ADD_NULL_TO_OBJECT(session, "sid");
 	JSON_ADD_NUMBER_TO_OBJECT(session, "validity", -1);
 	JSON_REF_STR_IN_OBJECT(session, "message", api->message);
@@ -710,7 +721,7 @@ int api_auth(struct ftl_conn *api)
 
 		// Check possible 2FA token
 		// Successful login with empty password does not require 2FA
-		if(strlen(config.webserver.api.totp_secret.v.s) > 0 && result == PASSWORD_CORRECT)
+		if(result == PASSWORD_CORRECT && totp_is_set())
 		{
 			// Get 2FA token from payload
 			cJSON *json_totp;

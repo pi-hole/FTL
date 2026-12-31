@@ -292,6 +292,29 @@ wait_for_blocking() {
   assert_output --partial '"blocking":"enabled","timer":null'
 }
 
+@test "Log files moved to another place are written through their symbolic links" {
+  # FTL runs as user pihole here and reopens its logs on SIGUSR2
+  mkdir -p /tmp/moved-logs
+  for log in pihole webserver; do
+    install -o pihole -g pihole -m 0640 /dev/null "/tmp/moved-logs/${log}.log"
+    mv "/var/log/pihole/${log}.log" "/var/log/pihole/${log}.log.saved"
+    ln -s "/tmp/moved-logs/${log}.log" "/var/log/pihole/${log}.log"
+  done
+  kill -USR2 "$(cat /run/pihole-FTL.pid)"
+  dig +short +tries=1 +time=2 moved-log.ftl @127.0.0.1 > /dev/null || true
+  written=0
+  ./pihole-FTL wait-for 'query[A] moved-log.ftl ' /tmp/moved-logs/pihole.log 10 0 > /dev/null || written=$?
+
+  # Put the logs back before checking anything
+  for log in pihole webserver; do
+    rm -f "/var/log/pihole/${log}.log"
+    mv "/var/log/pihole/${log}.log.saved" "/var/log/pihole/${log}.log"
+  done
+  kill -USR2 "$(cat /run/pihole-FTL.pid)"
+  rm -rf /tmp/moved-logs
+  assert_equal "${written}" 0
+}
+
 @test "A config change while FTL starts does not break the TLS certificate" {
   # Each change restarts FTL, the next one arrives while the new process loads
   # the certificate and installs the changed config at the same time
@@ -314,6 +337,33 @@ wait_for_blocking() {
 
   run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep -cE 'dotdoh: could not load|Terminator: loading' || true"
   assert_output "0"
+}
+
+@test "An unanswered DoH3 query does not hold up a restart" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local upstream client ready i start idle
+  wait_for_blocking '"blocking":'
+  start=$SECONDS
+  run restart_ftl
+  assert_success
+  idle=$((SECONDS - start))
+  wait_for_blocking '"blocking":'
+  # Longer than the 12 s DoH waits for dnsmasq
+  ready="${BATS_TEST_TMPDIR}/slow_upstream.ready"
+  python3 test/dotdoh_query.py slowdns 5556 30000 "$ready" 60 > /dev/null 2>&1 3>&- &
+  upstream=$!
+  for i in $(seq 1 100); do [[ -f "$ready" ]] && break; sleep 0.1; done
+  python3 test/dotdoh_query.py doh3abandon 127.0.0.1 443 restart.slow.ftl 4 close 20 > /dev/null 2>&1 3>&- &
+  client=$!
+  sleep 2
+  start=$SECONDS
+  run restart_ftl
+  echo "restarted after $((SECONDS - start)) s, ${idle} s without the query"
+  kill "$client" "$upstream" 2> /dev/null || true
+  assert_success
+  [[ $((SECONDS - start)) -lt $((idle + 7)) ]]
+  # The next test needs the API
+  wait_for_blocking '"blocking":'
 }
 
 @test "The webserver comes back after renewing its certificate while a TCP worker is alive" {
@@ -356,14 +406,22 @@ wait_for_blocking() {
   ./pihole-FTL --config dns.cache.size 10002 >/dev/null
   run patch_restart '{"misc":{"check":{"load":true}}}'
   assert_output "true"
-  # Still waiting for the delay
-  run patch_restart '{"misc":{"check":{"load":false}}}' "?restart=false"
+  # Still waiting for the delay. The edit of the file it takes in is part of
+  # the dnsmasq.conf this save tests and installs
+  ./pihole-FTL --config dns.cache.size 10003 >/dev/null
+  run patch_restart '{"dns":{"tcpLimit":61}}' "?restart=false"
   assert_output "true"
+  run grep -xcE "cache-size=10003|max-tcp-connections=61" /etc/pihole/dnsmasq.conf
+  assert_output "2"
+
+  # Refused by dnsmasq only, for a file it has read already
+  run patch_restart '{"dns":{"cnameRecords":["target.loop.ftl,loop.ftl"]}}'
+  assert_output "null"
 
   # Without a delay, FTL restarts right away
   patch_restart '{"misc":{"restart_delay":0}}'
   before=$(stat -c%s "$FTL_LOG")
-  run patch_restart '{"dns":{"cache":{"size":10000}}}'
+  run patch_restart '{"dns":{"cache":{"size":10000},"tcpLimit":60},"misc":{"check":{"load":false}}}'
   assert_output "true"
   run ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
   assert_success

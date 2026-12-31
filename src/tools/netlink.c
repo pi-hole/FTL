@@ -1399,9 +1399,9 @@ static int nlparsemsg_arp(struct ndmsg *ndm, struct rtattr *rta, int rta_len, cJ
 	cJSON_AddStringToObject(entry, "ip", ip);
 	cJSON_AddStringToObject(entry, "mac", mac);
 	cJSON_AddStringToObject(entry, "iface", ifname);
+	cJSON_AddNumberToObject(entry, "state", ndm->ndm_state);
 	if(config.debug.arp.v.b || config.debug.netlink.v.b)
 	{
-		cJSON_AddNumberToObject(entry, "state", ndm->ndm_state);
 		cJSON_AddNumberToObject(entry, "type", ndm->ndm_type);
 		cJSON_AddNumberToObject(entry, "flags", ndm->ndm_flags);
 
@@ -1696,6 +1696,22 @@ bool nlneigh(cJSON *arp_entries)
 	return nlquery(RTM_GETNEIGH, arp_entries, false);
 }
 
+// Is this route (see nlroutes()) part of the main routing table? IDs above 255
+// are reported as RT_TABLE_COMPAT
+bool nlroute_in_main_table(const cJSON *route)
+{
+	const cJSON *table = cJSON_GetObjectItem(route, "table");
+	return cJSON_IsNumber(table) && table->valueint == RT_TABLE_MAIN;
+}
+
+// Get the interface's own address (see nladdrs()). "address" is the remote end
+// of a point-to-point address, "local" is missing for most IPv6 addresses
+const char *nladdr_local(const cJSON *addr)
+{
+	const char *local = cJSON_GetStringValue(cJSON_GetObjectItem(addr, "local"));
+	return local != NULL ? local : cJSON_GetStringValue(cJSON_GetObjectItem(addr, "address"));
+}
+
 /**
  * @brief Retrieves the name of the default gateway.
  *
@@ -1719,7 +1735,8 @@ void get_gateway_name(char gateway[MAXIFACESTRLEN])
 	nlroutes(routes, false);
 	cJSON_AddItemToObject(json, "routes", routes);
 
-	// Loop through the routes and find the default gateway
+	// Loop through the routes and find the default gateway. Other tables
+	// (VPN, policy routing) only count if the main table has none
 	cJSON *route = NULL;
 	cJSON_ArrayForEach(route, routes)
 	{
@@ -1734,9 +1751,13 @@ void get_gateway_name(char gateway[MAXIFACESTRLEN])
 			cJSON *oif = cJSON_GetObjectItem(route, "oif");
 			if(!cJSON_IsString(oif))
 				continue;
+			const bool main_table = nlroute_in_main_table(route);
+			if(!main_table && gateway[0] != '\0')
+				continue;
 			strncpy(gateway, cJSON_GetStringValue(oif), MAXIFACESTRLEN - 1);
 			gateway[MAXIFACESTRLEN - 1] = '\0';
-			break;
+			if(main_table)
+				break;
 		}
 	}
 

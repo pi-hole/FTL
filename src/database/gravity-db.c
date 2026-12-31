@@ -13,6 +13,8 @@
 #include "events.h"
 #include "sqlite3.h"
 #include "gravity-db.h"
+// idn2_to_ascii_lz()
+#include <idn2.h>
 // struct config
 #include "config/config.h"
 // logging routines
@@ -216,6 +218,7 @@ static sqlite3_stmt *parent_denylist_shared_stmt __attribute__((unused)) = NULL;
 
 // Private prototypes
 static bool gravityDB_open(void);
+static int gravity_step(sqlite3_stmt *stmt);
 static void gravity_remember_open(const struct stat *st);
 
 // Table names corresponding to the enum defined in gravity-db.h
@@ -223,6 +226,16 @@ static const char* tablename[] = { "vw_gravity", "antigravity", "vw_denylist", "
 
 // Prototypes from functions in dnsmasq's source
 extern void rehash(int size);
+
+// SQLite remembers per device and inode which locks its process holds. None of
+// them came along to a fork, another device number gives it a record of its own
+static int fstat_forked(int fd, struct stat *st)
+{
+	const int rc = fstat(fd, st);
+	if(rc == 0)
+		st->st_dev = ~st->st_dev;
+	return rc;
+}
 
 // Initialize gravity subroutines
 void gravityDB_forked(void)
@@ -277,6 +290,10 @@ void gravityDB_forked(void)
 	last_ptr_allowlist = NULL;
 	last_ptr_denylist = NULL;
 
+	sqlite3_vfs *vfs = sqlite3_vfs_find(NULL);
+	if(vfs != NULL && vfs->iVersion >= 3)
+		vfs->xSetSystemCall(vfs, "fstat", (sqlite3_syscall_ptr)fstat_forked);
+
 	// Open the database, remembering the list generation it reflects
 	gravity_generation = counters->regex_change;
 	gravityDB_open();
@@ -300,11 +317,11 @@ static void gravity_check_ABP_format(void)
 	}
 
 	// Execute statement
-	rc = sqlite3_step(stmt);
+	rc = gravity_step(stmt);
 	if( rc != SQLITE_ROW )
 	{
-		// No result
-		gravity_abp_format = false;
+		// No result, an error does not disable the ABP lookups
+		gravity_abp_format = rc != SQLITE_DONE;
 		sqlite3_finalize(stmt);
 		return;
 	}
@@ -316,8 +333,8 @@ static void gravity_check_ABP_format(void)
 	sqlite3_finalize(stmt);
 }
 
-// Helper: check if a table/view has any rows. Returns true if at least one row
-// exists, false otherwise (including on error).
+// Helper: check if a table/view has any rows. An error counts as rows, so the
+// table is looked at for every query and a failure is noticed there
 static bool gravity_table_has_entries(const char *table)
 {
 	char query[128];
@@ -325,9 +342,9 @@ static bool gravity_table_has_entries(const char *table)
 	sqlite3_stmt *stmt = NULL;
 	int rc = sqlite3_prepare_v2(gravity_db, query, -1, &stmt, NULL);
 	if(rc != SQLITE_OK)
-		return false;
-	rc = sqlite3_step(stmt);
-	const bool has = (rc == SQLITE_ROW) && sqlite3_column_int(stmt, 0) != 0;
+		return true;
+	rc = gravity_step(stmt);
+	const bool has = rc != SQLITE_ROW || sqlite3_column_int(stmt, 0) != 0;
 	sqlite3_finalize(stmt);
 	return has;
 }
@@ -387,6 +404,31 @@ static bool gravity_apply_pragmas(sqlite3 *db, const char *func)
 	}
 
 	return true;
+}
+
+// The last time waiting for a list write was in vain
+static time_t last_busy_timeout = 0;
+
+// Perform the first step of a statement. A list write from the API holds the
+// database only while it commits, so wait that out. This runs under the SHM
+// lock, so after one wait was in vain the next ones do not wait again for
+// GRAVITY_BUSY_BACKOFF seconds
+static int gravity_step(sqlite3_stmt *stmt)
+{
+	int rc = sqlite3_step(stmt);
+	if(rc != SQLITE_BUSY || time(NULL) - last_busy_timeout < GRAVITY_BUSY_BACKOFF)
+		return rc;
+
+	for(unsigned int waited = 0; rc == SQLITE_BUSY && waited < GRAVITY_BUSY_WAIT; waited += GRAVITY_BUSY_STEP)
+	{
+		sqlite3_reset(stmt);
+		sleepms(GRAVITY_BUSY_STEP);
+		rc = sqlite3_step(stmt);
+	}
+	if(rc == SQLITE_BUSY)
+		last_busy_timeout = time(NULL);
+
+	return rc;
 }
 
 // Open gravity database (read-write mode)
@@ -452,6 +494,11 @@ static bool gravityDB_open(void)
 		}
 	}
 
+	// Preparing the first statement reads the schema, which has to wait for a
+	// list write like the lookups do, see gravity_step()
+	if(time(NULL) - last_busy_timeout >= GRAVITY_BUSY_BACKOFF)
+		sqlite3_busy_timeout(gravity_db, GRAVITY_BUSY_WAIT);
+
 	// Prepare shared statements using carray() for group filtering.
 	// One statement per process, reused across all clients by rebinding
 	// the carray parameter before each call. EXISTS scans the few groups of
@@ -495,6 +542,8 @@ static bool gravityDB_open(void)
 			{
 				log_err("gravityDB_open(): Failed to prepare %s statement: %s",
 				        shared_stmts[i].name, sqlite3_errstr(rc));
+				if(rc == SQLITE_BUSY)
+					last_busy_timeout = time(NULL);
 				gravityDB_close();
 				return false;
 			}
@@ -568,7 +617,8 @@ static bool gravity_ensure_open(void)
 	static time_t next_attempt = 0;
 	static unsigned int backoff = 1;
 	const time_t now = time(NULL);
-	if(now < next_attempt)
+	// An attempt further away dates from before a backwards clock step
+	if(now < next_attempt && next_attempt - now <= GRAVITY_REOPEN_BACKOFF_MAX)
 		return false;
 
 	if(!gravityDB_open())
@@ -707,7 +757,7 @@ static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 	}
 
 	// Perform query
-	rc = sqlite3_step(table_stmt);
+	rc = gravity_step(table_stmt);
 	int matching_count = 0, chosen_match_id = -1, matching_bits = 0;
 	const char *matching_ids = NULL, *chosen_match_text = NULL;
 	if(rc == SQLITE_ROW)
@@ -841,7 +891,7 @@ static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 		}
 
 		// Perform query
-		rc = sqlite3_step(table_stmt);
+		rc = gravity_step(table_stmt);
 		if(rc == SQLITE_ROW)
 		{
 			// There is a record for this client in the database,
@@ -935,7 +985,7 @@ static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 		}
 
 		// Perform query
-		rc = sqlite3_step(table_stmt);
+		rc = gravity_step(table_stmt);
 		if(rc == SQLITE_ROW)
 		{
 			// There is a record for this client in the database,
@@ -1029,7 +1079,7 @@ static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 		}
 
 		// Perform query
-		rc = sqlite3_step(table_stmt);
+		rc = gravity_step(table_stmt);
 		if(rc == SQLITE_ROW)
 		{
 			// There is a record for this client in the database,
@@ -1111,7 +1161,7 @@ static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 		return false;
 	}
 
-	while((rc = sqlite3_step(table_stmt)) == SQLITE_ROW)
+	while((rc = gravity_step(table_stmt)) == SQLITE_ROW)
 	{
 		if(count >= cap)
 		{
@@ -1381,7 +1431,7 @@ bool gravityDB_getTable(const unsigned char list)
 inline const char* gravityDB_getDomain(int *rowid)
 {
 	// Perform step
-	const int rc = sqlite3_step(table_stmt);
+	const int rc = gravity_step(table_stmt);
 
 	// Valid row
 	if(rc == SQLITE_ROW)
@@ -1492,7 +1542,7 @@ int gravityDB_count(const enum gravity_tables list, const bool total)
 	}
 
 	// Perform query
-	rc = sqlite3_step(table_stmt);
+	rc = gravity_step(table_stmt);
 	if(rc != SQLITE_ROW){
 		log_err("gravityDB_count(%s) - SQL error step %s", querystr, sqlite3_errstr(rc));
 
@@ -1540,23 +1590,8 @@ static enum db_result domain_in_list(const char *domain, sqlite3_stmt *stmt, con
 		return LIST_NOT_AVAILABLE;
 	}
 
-	// Perform step. A list write from the API holds the database only while
-	// it commits, so wait that out before treating the list as unavailable
-	// Lookups run under the SHM lock, so after one wait was in vain the next
-	// ones do not wait again for GRAVITY_BUSY_BACKOFF seconds
-	static time_t last_busy_timeout = 0;
-	rc = sqlite3_step(stmt);
-	if(rc == SQLITE_BUSY && time(NULL) - last_busy_timeout >= GRAVITY_BUSY_BACKOFF)
-	{
-		for(unsigned int waited = 0; rc == SQLITE_BUSY && waited < GRAVITY_BUSY_WAIT; waited += GRAVITY_BUSY_STEP)
-		{
-			sqlite3_reset(stmt);
-			sleepms(GRAVITY_BUSY_STEP);
-			rc = sqlite3_step(stmt);
-		}
-		if(rc == SQLITE_BUSY)
-			last_busy_timeout = time(NULL);
-	}
+	// Perform step
+	rc = gravity_step(stmt);
 	if(rc == SQLITE_BUSY)
 	{
 		// Database is busy
@@ -2013,6 +2048,31 @@ char *strip_url_userinfo(const char *url)
 	return clean;
 }
 
+// Return the spelling an exact domain is stored in: Punycode, lowercase. Rows
+// written by other tools may have a different one. The caller frees the result
+char *gravityDB_exact_domain(const char *domain, int *error)
+{
+	char *stored = NULL;
+	bool ascii = true;
+	for(const char *p = domain; *p && ascii; p++)
+		ascii = (unsigned char)*p <= 0x7f;
+
+	int rc = IDN2_OK;
+	if(!ascii)
+		rc = idn2_to_ascii_lz(domain, &stored, IDN2_NFC_INPUT | IDN2_NONTRANSITIONAL);
+	else if((stored = strdup(domain)) == NULL)
+		rc = IDN2_MALLOC;
+
+	if(error != NULL)
+		*error = rc;
+	if(rc != IDN2_OK)
+		return NULL;
+
+	for(char *p = stored; *p; p++)
+		*p = tolower((unsigned char)*p);
+	return stored;
+}
+
 static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
                        const char **message, const enum http_method method)
 {
@@ -2108,14 +2168,17 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 		else if(listtype == GRAVITY_CLIENTS)
 			querystr = "INSERT INTO client (ip,comment) VALUES (:item,:comment) "\
 			           "ON CONFLICT(ip) DO UPDATE SET comment = CASE WHEN :keep THEN comment ELSE :comment END;";
-		else // domainlist
-			// The row is inserted at the type named in the URI unless
-			// the request points at an existing row of another type,
-			// which the conflict clause then moves to the URI type
-			querystr = "INSERT INTO domainlist (domain,type,enabled,comment) VALUES (:item,"\
-			           "CASE WHEN EXISTS (SELECT 1 FROM domainlist WHERE domain = :item AND type = :oldtype) THEN :oldtype ELSE :type END,"\
-			           ":enabled,:comment) "\
-			           "ON CONFLICT(domain,type) DO UPDATE SET type = :type, enabled = :enabled, comment = CASE WHEN :keep THEN comment ELSE :comment END;";
+		else if(row->type != NULL || row->kind != NULL)
+			// A move changes both parts of the key on the existing row.
+			// Keep its ID, creation time and group memberships. A row
+			// spelled as requested wins over the usual spelling.
+			querystr = "UPDATE domainlist SET domain = :item, type = :type, enabled = :enabled, "
+			           "comment = CASE WHEN :keep THEN comment ELSE :comment END "
+			           "WHERE id = (SELECT id FROM domainlist WHERE type = :oldtype AND domain IN (:olditem, :oldexact) "
+			           "ORDER BY domain = :olditem DESC LIMIT 1);";
+		else
+			querystr = "INSERT INTO domainlist (domain,type,enabled,comment) VALUES (:item,:type,:enabled,:comment) "
+			           "ON CONFLICT(domain,type) DO UPDATE SET enabled = :enabled, comment = CASE WHEN :keep THEN comment ELSE :comment END;";
 	}
 
 	int rc = sqlite3_prepare_v2(db, querystr, -1, &stmt, NULL);
@@ -2165,12 +2228,7 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 	int oldtype = -1;
 	if(oldtype_idx > 0)
 	{
-		if(row->type == NULL && row->kind == NULL)
-		{
-			// User didn't specify oldtype/oldkind, just replace without moving
-			oldtype = row->type_int;
-		}
-		else if(row->type == NULL)
+		if(row->type == NULL)
 		{
 			// Error, one is not meaningful without the other
 			*message = "Field type missing from request";
@@ -2212,11 +2270,17 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 			}
 		}
 
-		// Bind oldtype to database statement
-		if((rc = sqlite3_bind_int(stmt, oldtype_idx, oldtype)) != SQLITE_OK)
+		// Bind the source spelling and list type.
+		char *exact = oldtype < 2 ? gravityDB_exact_domain(row->domain, NULL) : NULL;
+		if((rc = sqlite3_bind_text(stmt, sqlite3_bind_parameter_index(stmt, ":olditem"), row->domain, -1, SQLITE_STATIC)) == SQLITE_OK &&
+		   (rc = sqlite3_bind_text(stmt, sqlite3_bind_parameter_index(stmt, ":oldexact"), exact, -1, SQLITE_TRANSIENT)) == SQLITE_OK)
+			rc = sqlite3_bind_int(stmt, oldtype_idx, oldtype);
+		if(exact != NULL)
+			free(exact);
+		if(rc != SQLITE_OK)
 		{
 			*message = sqlite3_errmsg(db);
-			log_err("gravityDB_addToTable(%d, %s): Failed to bind oldtype (error %d) - %s",
+			log_err("gravityDB_addToTable(%d, %s): Failed to bind source (error %d) - %s",
 			        row->type_int, row->item, rc, *message);
 			sqlite3_finalize(stmt);
 			return false;
@@ -2276,6 +2340,15 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 
 	// Finalize statement and close database handle
 	sqlite3_finalize(stmt);
+
+	// PUT is still an upsert if no source row exists. Retry once as a
+	// plain destination PUT within the same savepoint.
+	if(okay && oldtype_idx > 0 && sqlite3_changes(db) == 0)
+	{
+		tablerow target = *row;
+		target.type = target.kind = NULL;
+		return addToTable(db, listtype, &target, message, method);
+	}
 
 	// Debug output
 	if(config.debug.api.v.b)
@@ -2430,7 +2503,11 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 	sqlite3_finalize(stmt);
 
 	// Prepare statement for inserting items into virtual table
-	if(hasType)
+	if(hasType && !adlists)
+		// A row spelled as requested wins over the usual spelling
+		querystr = "INSERT INTO deltable (type, item) SELECT type, domain FROM domainlist "
+		           "WHERE type = :type AND domain IN (:item, :exact) ORDER BY domain = :item DESC LIMIT 1;";
+	else if(hasType)
 		querystr = "INSERT INTO deltable (type, item) VALUES (:type, :item);";
 	else
 		querystr = "INSERT INTO deltable (item) VALUES (:item);";
@@ -2499,8 +2576,18 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 			return false;
 		}
 
+		// Bind the usual spelling of an exact domain
+		const int exact_idx = sqlite3_bind_parameter_index(stmt, ":exact");
+		if(exact_idx > 0)
+		{
+			char *exact = type_int == 0 || type_int == 1 ? gravityDB_exact_domain(item->valuestring, NULL) : NULL;
+			rc = sqlite3_bind_text(stmt, exact_idx, exact, -1, SQLITE_TRANSIENT);
+			if(exact != NULL)
+				free(exact);
+		}
+
 		// Execute statement
-		if((rc = sqlite3_step(stmt)) != SQLITE_DONE)
+		if(rc != SQLITE_OK || (rc = sqlite3_step(stmt)) != SQLITE_DONE)
 		{
 			*message = sqlite3_errmsg(db);
 			log_err("gravityDB_delFromTable(%d) - SQL error step(\"%s\"): %s",
@@ -2835,7 +2922,11 @@ bool gravityDB_readTable(sqlite3 *db, const enum gravity_list_type listtype,
 		if(item != NULL && item[0] != '\0')
 		{
 			if(exact)
-				filter = " AND domain = :item";
+				filter = " AND (domain = :item OR (d.type IN (0,1) AND domain = :exact))";
+			else if(ids != NULL)
+				// Compiled regex matches follow the textual matches. Exclude
+				// their intersection here, even beyond the response limit.
+				filter = " AND domain NOT LIKE :item ESCAPE '\\'";
 			else
 				filter = " AND domain LIKE :item ESCAPE '\\'";
 		}
@@ -2855,7 +2946,7 @@ bool gravityDB_readTable(sqlite3 *db, const enum gravity_list_type listtype,
 	*read_stmt_p = NULL;
 	int rc = sqlite3_prepare_v2(db, querystr, -1, read_stmt_p, NULL);
 	if( rc != SQLITE_OK ){
-		*message = sqlite3_errmsg(db);
+		*message = keep_message(sqlite3_errmsg(db));
 		log_err("gravityDB_readTable(%d => (%s)) - SQL error prepare (%i): %s => %s",
 		        listtype, type, rc, querystr, *message);
 		if(like_name_allocated)
@@ -2866,9 +2957,19 @@ bool gravityDB_readTable(sqlite3 *db, const enum gravity_list_type listtype,
 
 	// Bind item to prepared statement (if requested)
 	int idx = sqlite3_bind_parameter_index(*read_stmt_p, ":item");
-	if(idx > 0 && (rc = sqlite3_bind_text(*read_stmt_p, idx, like_name, -1, SQLITE_TRANSIENT)) != SQLITE_OK)
+	if(idx > 0)
+		rc = sqlite3_bind_text(*read_stmt_p, idx, like_name, -1, SQLITE_TRANSIENT);
+	idx = sqlite3_bind_parameter_index(*read_stmt_p, ":exact");
+	if(rc == SQLITE_OK && idx > 0)
 	{
-		*message = sqlite3_errmsg(db);
+		char *domain = gravityDB_exact_domain(item, NULL);
+		rc = sqlite3_bind_text(*read_stmt_p, idx, domain, -1, SQLITE_TRANSIENT);
+		if(domain != NULL)
+			free(domain);
+	}
+	if(rc != SQLITE_OK)
+	{
+		*message = keep_message(sqlite3_errmsg(db));
 		log_err("gravityDB_readTable(%d => (%s), %s): Failed to bind item (error %d) - %s",
 		        listtype, type, like_name, rc, *message);
 		sqlite3_finalize(*read_stmt_p);
@@ -2883,7 +2984,7 @@ bool gravityDB_readTable(sqlite3 *db, const enum gravity_list_type listtype,
 	idx = sqlite3_bind_parameter_index(*read_stmt_p, ":ids");
 	if(idx > 0 && (rc = sqlite3_bind_text(*read_stmt_p, idx, ids, -1, SQLITE_STATIC)) != SQLITE_OK)
 	{
-		*message = sqlite3_errmsg(db);
+		*message = keep_message(sqlite3_errmsg(db));
 		log_err("gravityDB_readTable(%d => (%s), %s): Failed to bind ids (error %d) - %s",
 		        listtype, type, like_name, rc, *message);
 		sqlite3_finalize(*read_stmt_p);
@@ -3055,7 +3156,7 @@ bool gravityDB_readTableGetRow(const enum gravity_list_type listtype, tablerow *
 	// SQLITE_DONE (we are finished reading the table)
 	if(rc != SQLITE_DONE)
 	{
-		*message = sqlite3_errmsg(sqlite3_db_handle(read_stmt));
+		*message = keep_message(sqlite3_errmsg(sqlite3_db_handle(read_stmt)));
 		log_err("gravityDB_readTableGetRow() - SQL error step (%i): %s",
 		        rc, *message);
 		return false;
@@ -3501,7 +3602,9 @@ bool gravity_updated(const bool check_timestamp)
 	rc = sqlite3_step(query_stmt);
 	if(rc != SQLITE_ROW)
 	{
-		log_err("gravity_updated(): %s - SQL error step: %s", querystr, sqlite3_errstr(rc));
+		// As above, try again later if the database is busy
+		if(rc != SQLITE_BUSY)
+			log_err("gravity_updated(): %s - SQL error step: %s", querystr, sqlite3_errstr(rc));
 		sqlite3_finalize(query_stmt);
 		sqlite3_close(db);
 		return false;

@@ -119,20 +119,8 @@ int api_history_clients(struct ftl_conn *api)
 		JSON_SEND_OBJECT(json);
 	}
 
-	// Get number of clients to return
-	unsigned int Nc = min(counters->clients, config.webserver.api.maxClients.v.u16);
-	if(api->request->query_string != NULL)
-	{
-		// Does the user request a non-default number of clients
-		get_uint_var(api->request->query_string, "N", &Nc);
-	}
-
-	// Limit the number of clients to the maximum number of clients
-	if(Nc == 0 || Nc > (unsigned int)counters->clients)
-	{
-		// Return all clients
-		Nc = counters->clients;
-	}
+	unsigned int Nc = 0;
+	const bool requested = get_uint_var(api->request->query_string, "N", &Nc);
 
 	// Filter out the clients the user does not want to see, as Top Clients
 	// does. A bad regex is logged and filters nothing, as in get_top_clients()
@@ -141,8 +129,14 @@ int api_history_clients(struct ftl_conn *api)
 	compile_filter_regex(api, &config.webserver.api.excludeClients,
 	                     &regex_clients, &N_regex_clients, NULL);
 
-	// Lock shared memory
 	lock_shm();
+
+	// Resolve the limit against the same snapshot used for ranking. New
+	// clients may have arrived while waiting for the lock during import.
+	if(!requested)
+		Nc = config.webserver.api.maxClients.v.u16;
+	if(Nc == 0)
+		Nc = counters->clients;
 
 	// Allocate memory for the temporary buffer for ranking our clients, and
 	// match the exclude filters once here rather than for every slot

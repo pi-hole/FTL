@@ -67,8 +67,10 @@
 // every slot (a drip of one query per connection re-arms the per-query deadline,
 // so the slow-loris sweep never fires; this is what bounds a single source).
 #define DOT_MAX_CONNS_PER_IP 16
-// Most queries a single connection may serve before we close it (keep-alive bound).
+// Queries a single connection may serve before we close it (keep-alive bound).
+// Those already received by then are still answered, up to DOT_MAX_BURST in all.
 #define DOT_MAX_QUERIES 64
+#define DOT_MAX_BURST 1024
 // Max wall-clock time for one query cycle (handshake, or read+resolve+write),
 // swept each poll wake-up. Bounds a single cycle - a stalled handshake, a
 // slow-drip reader or a hung resolve - defeating slow-loris on any one phase.
@@ -90,11 +92,11 @@
 
 // A single server context, rebuilt in place when the certificate on disk
 // changes. The loop is single-threaded (SSL_new happens on this thread too), so
-// swapping g_ctx needs no lock. g_cert_mtime tracks the loaded certificate's
-// modification time to detect a renewal.
+// swapping g_ctx needs no lock. g_cert_seen is the version of the certificate
+// file last tried, to detect a renewal.
 static SSL_CTX *g_ctx = NULL;
 static bool g_ready = false;
-static time_t g_cert_mtime = 0;
+static struct stat g_cert_seen;
 
 // Human-readable text for the most recent OpenSSL error (init path only, which
 // is single-threaded, so the static buffer inside ERR_error_string is fine).
@@ -144,32 +146,25 @@ fail:
 }
 
 // Build the initial TLS context. Returns false - quietly - while the certificate
-// is not yet readable, so the DoT thread can wait for the webserver to generate
-// it on a fresh install rather than giving up permanently.
+// is not yet readable or still the one that could not be loaded, so the DoT
+// thread can wait for the webserver to generate it on a fresh install, or for
+// the user to fix it, rather than giving up permanently.
 static bool dot_server_init(void)
 {
 	if(g_ready)
 		return true;
 
 	char *cert = dotdoh_cert_path();
-	if(cert == NULL || access(cert, R_OK) != 0)
+	if(cert == NULL || access(cert, R_OK) != 0 || !dotdoh_cert_changed(cert, &g_cert_seen))
 	{
 		free(cert);
-		return false; // not written yet; the caller retries
+		return false; // nothing new to load; the caller retries
 	}
 
 	g_ctx = dot_build_ctx(cert);
-	if(g_ctx == NULL)
-	{
-		free(cert);
-		return false;
-	}
-
-	struct stat st;
-	g_cert_mtime = stat(cert, &st) == 0 ? st.st_mtime : 0;
-	g_ready = true;
+	g_ready = g_ctx != NULL;
 	free(cert);
-	return true;
+	return g_ready;
 }
 
 // Rebuild the context when the certificate file changes (the webserver renews
@@ -181,8 +176,7 @@ static void dot_reload_cert_if_changed(void)
 	char *cert = dotdoh_cert_path();
 	if(cert == NULL)
 		return;
-	struct stat st;
-	if(stat(cert, &st) != 0 || st.st_mtime == g_cert_mtime)
+	if(!dotdoh_cert_changed(cert, &g_cert_seen))
 	{
 		free(cert);
 		return;
@@ -197,7 +191,6 @@ static void dot_reload_cert_if_changed(void)
 
 	SSL_CTX_free(g_ctx);
 	g_ctx = nctx;
-	g_cert_mtime = st.st_mtime;
 	log_info("dotdoh: reloaded DoT certificate from %s", cert);
 	free(cert);
 }
@@ -266,7 +259,7 @@ static void conn_free(struct dot_conn *c)
 		SSL_free(c->ssl); // does not close cfd
 	}
 	if(c->cfd >= 0)
-		close(c->cfd);
+		dotdoh_fd_close(c->cfd);
 	// A loopback socket still held here is mid-exchange (a completed one goes back
 	// to the pool in drive_up_read()), so it is closed rather than pooled.
 	if(c->upfd >= 0)
@@ -290,7 +283,7 @@ static struct dot_conn *conn_new(int cfd, const char *client, const char *dest)
 	{
 		log_debug(DEBUG_TLS, "dotdoh: DoT connection limit (%d) reached, dropping %s",
 		          DOT_MAX_CONNS, client);
-		close(cfd);
+		dotdoh_fd_close(cfd);
 		return NULL;
 	}
 	int same_src = 0;
@@ -301,13 +294,13 @@ static struct dot_conn *conn_new(int cfd, const char *client, const char *dest)
 	{
 		log_debug(DEBUG_TLS, "dotdoh: DoT per-source limit (%d) reached for %s, dropping",
 		          DOT_MAX_CONNS_PER_IP, client);
-		close(cfd);
+		dotdoh_fd_close(cfd);
 		return NULL;
 	}
 	struct dot_conn *c = NULL;
 	for(int i = 0; i < DOT_MAX_CONNS; i++)
 		if(!g_conns[i].used) { c = &g_conns[i]; break; }
-	if(c == NULL) { close(cfd); return NULL; }
+	if(c == NULL) { dotdoh_fd_close(cfd); return NULL; }
 
 	// Preserve any pooled buffers across the reset (conn_free left them attached),
 	// and allocate them only the first time this slot is used.
@@ -323,7 +316,7 @@ static struct dot_conn *conn_new(int cfd, const char *client, const char *dest)
 		c->ssl = NULL;
 		// Leave any successfully-allocated buffers attached for a later retry;
 		// they are released at thread shutdown.
-		close(cfd);
+		dotdoh_fd_close(cfd);
 		return NULL;
 	}
 	SSL_set_fd(c->ssl, cfd); // does not take ownership of the fd
@@ -561,6 +554,9 @@ static int drive_read(struct dot_conn *c)
 		const int r = SSL_read(c->ssl, c->rbuf + c->have, (int)(RBUF_SZ - c->have));
 		if(r > 0) { c->have += (size_t)r; return 1; } // try to deframe again
 		const int e = SSL_get_error(c->ssl, r);
+		// Nothing more received: the keep-alive cap applies
+		if(e == SSL_ERROR_WANT_READ && c->have == 0 && c->served >= DOT_MAX_QUERIES)
+			return -1;
 		if(e == SSL_ERROR_WANT_READ)  { c->active_fd = c->cfd; c->active_ev = POLLIN;  return 0; }
 		if(e == SSL_ERROR_WANT_WRITE) { c->active_fd = c->cfd; c->active_ev = POLLOUT; return 0; }
 		return -1; // clean close_notify (ZERO_RETURN) or a hard error
@@ -819,9 +815,9 @@ static int drive_conn(struct dot_conn *c)
 				if(e == SSL_ERROR_WANT_WRITE) { c->active_fd = c->cfd; c->active_ev = POLLOUT; return 0; }
 				return -1;
 			}
-			// Answer sent. Enforce the keep-alive cap, then wait for the next query
-			// on the same connection (any pipelined bytes are already in rbuf).
-			if(++c->served >= DOT_MAX_QUERIES)
+			// Answer sent, go on with the next query on the same connection. The
+			// keep-alive cap is enforced once all queries received are answered.
+			if(++c->served >= DOT_MAX_BURST)
 				return -1;
 			c->st = DS_READ;
 			c->active_fd = c->cfd;
@@ -831,6 +827,28 @@ static int drive_conn(struct dot_conn *c)
 		}
 		}
 	}
+}
+
+// Answer SERVFAIL to a query dnsmasq has not answered in time, so the client is
+// told and the queries waiting behind it are served. False if the connection is
+// not waiting for dnsmasq, or has to be closed.
+static bool conn_lookup_timeout(struct dot_conn *c)
+{
+	// The query is kept in abuf until the first byte of an answer is read
+	if(c->st != DS_UP_UDP && c->st != DS_UP_CONNECT && c->st != DS_UP_WRITE &&
+	   (c->st != DS_UP_READ || c->agot > 0))
+		return false;
+
+	log_debug(DEBUG_TLS, "dotdoh: DoT query from %s timed out, answering SERVFAIL", c->client);
+	// An answer may still arrive on either socket, so neither is reused
+	if(c->udpfd >= 0)
+		dotdoh_fd_close(c->udpfd);
+	c->udpfd = -1;
+	c->udp_resend = 0;
+	if(c->upfd >= 0)
+		dotdoh_loopback_drop(c->upfd);
+	c->deadline = dot_now() + DOT_QUERY_TIMEOUT_S;
+	return conn_answer_error(c, DOT_RCODE_SERVFAIL) > 0 && drive_conn(c) == 0;
 }
 
 // Create a bound, listening, non-blocking DoT socket for the given family, or -1.
@@ -871,11 +889,12 @@ static int dot_listen_socket(int family)
 	}
 	if(bind(fd, (struct sockaddr *)&ss, slen) != 0 || listen(fd, SOMAXCONN) != 0)
 	{
-		log_debug(DEBUG_TLS, "dotdoh: DoT %s bind/listen on port %d failed: %s",
-		          family == AF_INET ? "IPv4" : "IPv6", DOT_PORT, strerror(errno));
+		dotdoh_log_bind_error("DoT", "dns.dot", family, DOT_PORT);
 		close(fd);
 		return -1;
 	}
+	// A forked dnsmasq TCP worker must not keep the port bound
+	dotdoh_fd_track(fd);
 	return fd;
 }
 
@@ -909,6 +928,9 @@ static void dot_accept_all(int lfd)
 			nanosleep(&backoff, NULL);
 			return;
 		}
+
+		// A forked dnsmasq TCP worker must not keep the connection open
+		dotdoh_fd_track(cfd);
 
 		// Answers are small writes: send each at once instead of letting
 		// Nagle hold it until the client acknowledges the session tickets
@@ -950,7 +972,7 @@ static void dot_accept_all(int lfd)
 		if(!dotdoh_source_allowed(client))
 		{
 			log_debug(DEBUG_TLS, "dotdoh: refused DoT connection from non-local client %s", client);
-			close(cfd);
+			dotdoh_fd_close(cfd);
 			continue;
 		}
 
@@ -1095,12 +1117,15 @@ void *dotdoh_dot_thread(void *val)
 		// Sweep connections that overran their deadline (slow-loris / stalled).
 		const time_t swept = dot_now();
 		for(int i = 0; i < DOT_MAX_CONNS; i++)
-			if(g_conns[i].used &&
-			   (swept >= g_conns[i].deadline || swept >= g_conns[i].hard_deadline))
-			{
-				log_debug(DEBUG_TLS, "dotdoh: DoT connection from %s timed out", g_conns[i].client);
-				conn_free(&g_conns[i]);
-			}
+		{
+			struct dot_conn *c = &g_conns[i];
+			if(!c->used || (swept < c->deadline && swept < c->hard_deadline))
+				continue;
+			if(swept < c->hard_deadline && conn_lookup_timeout(c))
+				continue;
+			log_debug(DEBUG_TLS, "dotdoh: DoT connection from %s timed out", c->client);
+			conn_free(c);
+		}
 	}
 	dot_running = false;
 
@@ -1119,7 +1144,7 @@ void *dotdoh_dot_thread(void *val)
 		g_conns[i].rbuf = g_conns[i].abuf = g_conns[i].wbuf = NULL;
 	}
 	for(int i = 0; i < nlisten; i++)
-		close(lfds[i]);
+		dotdoh_fd_close(lfds[i]);
 	return NULL;
 }
 
