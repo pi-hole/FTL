@@ -58,6 +58,7 @@ int api_padd(struct ftl_conn *api)
 	// Lock shared memory
 	lock_shm();
 
+	const char *blocking = get_blocking_status_str(get_blockingstatus());
 	const int total = get_query_count();
 	const int blocked = get_blocked_count();
 	const unsigned int active_clients = get_active_clients();
@@ -155,7 +156,6 @@ int api_padd(struct ftl_conn *api)
 		percent_blocked = 1e2f*blocked/total;
 
 	// Add the blocking status
-	const char *blocking = get_blocking_status_str(get_blockingstatus());
 	JSON_REF_STR_IN_OBJECT(json, "blocking", blocking);
 
 	// Add query statistics

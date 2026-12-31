@@ -33,6 +33,9 @@ typedef struct {
 		bool inverted :1;
 		bool custom_ip4 :1;
 		bool custom_ip6 :1;
+		// The custom address was looked up for cname_target
+		bool resolved_ip4 :1;
+		bool resolved_ip6 :1;
 		enum reply_type reply;
 		char *cname_target;
 		struct in_addr addr4;
@@ -48,6 +51,7 @@ typedef struct {
 
 #define REGEX_MSG_LEN 256
 bool compile_regex(const char *regexin, regexData *regex, char **message);
+const char *regex_too_complex(const char *re);
 unsigned int get_num_regex(const enum regex_type regexid) __attribute__((pure));
 bool in_regex(const char *domain, DNSCacheData *dns_cache, const int clientID, const enum regex_type regexid);
 void read_regex_from_database(void);

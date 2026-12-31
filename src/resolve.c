@@ -1666,6 +1666,10 @@ void *DNSclient_thread(void *val)
 	thread_sleepms(DNSclient, 2000);
 	double retry = 0.0;
 
+	// Host names only if the resolver is enabled at start, the CNAME targets
+	// of regex are always needed for their replies
+	const bool hostnames = resolve_names();
+
 	// Run as long as this thread is not canceled
 	while(!killed)
 	{
@@ -1677,12 +1681,14 @@ void *DNSclient_thread(void *val)
 			// Try to resolve new client host names
 			// (onlynew=true)
 			// We're not forcing refreshing here
-			resolveClients(RESOLVE_NEW_HOSTNAMES, &retry);
+			if(hostnames)
+				resolveClients(RESOLVE_NEW_HOSTNAMES, &retry);
 			if(new_hosts)
 			{
 				// Try to resolve new upstream destination host names
 				// (onlynew=true)
-				resolveUpstreams(true);
+				if(hostnames)
+					resolveUpstreams(true);
 
 				// Try to resolve regex CNAMEs (if any)
 				resolve_regex_cnames();
@@ -1694,7 +1700,7 @@ void *DNSclient_thread(void *val)
 			break;
 
 		// Local DNS edits only concern clients
-		if(resolver_ready && get_and_clear_event(RESOLVE_LOCAL_HOSTNAMES))
+		if(resolver_ready && get_and_clear_event(RESOLVE_LOCAL_HOSTNAMES) && hostnames)
 			resolveClients(RESOLVE_LOCAL_HOSTNAMES, &retry);
 
 		// Run every hour to update possibly changed client host names
@@ -1711,7 +1717,7 @@ void *DNSclient_thread(void *val)
 		}
 
 		// Process resolver related event queue elements
-		if(get_and_clear_event(RERESOLVE_HOSTNAMES))
+		if(get_and_clear_event(RERESOLVE_HOSTNAMES) && hostnames)
 		{
 			// Try to resolve all client host names
 			// (onlynew=false)

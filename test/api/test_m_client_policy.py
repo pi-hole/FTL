@@ -158,3 +158,118 @@ class TestEmptyExactAllowlist:
                 _put_allow(api_session, entry, True)
             _wait_for(api_session, "allowed", before)
             _wait_for(api_session, "denied", denied)
+
+
+def test_blocking_override_in_existing_tcp_worker(api_session):
+    """An already forked worker sees a pause, its replacement and expiry."""
+    url = f"{FTL_URL}/api/dns/blocking"
+    blocked = _blocked()
+    target = {"client": "127.0.0.2"}
+    with socket.create_connection(("127.0.0.1", 53), timeout=5,
+                                  source_address=(target["client"], 0)) as worker:
+        assert _tcp_query(worker, "gravity.ftl") == blocked
+        try:
+            for delay in (60, 1.5):
+                r = api_session.post(url, json={**target, "blocking": False,
+                                                "timer": delay}, timeout=5)
+                assert r.status_code == 200, r.text
+                data = r.json()
+                assert data["blocking"] == "enabled" and data["timer"] is None
+                assert len(data["overrides"]) == 1
+                rule = data["overrides"][0]
+                assert rule["client"] == target["client"] and not rule["blocking"]
+                assert 0 < rule["timer"] <= delay
+                assert _tcp_query(worker, "gravity.ftl") == "192.168.1.2"
+
+            # Keep the same worker and let the timer thread expire the rule.
+            time.sleep(2)
+            assert _tcp_query(worker, "gravity.ftl") == blocked
+        finally:
+            api_session.post(url, json={**target, "blocking": None}, timeout=5)
+
+
+def test_cname_override_on_combined_queries(api_session):
+    """The first UDP client's exemption must not decide both replies."""
+    url = f"{FTL_URL}/api/dns/blocking"
+    paused, normal = "127.0.0.1", "127.0.0.2"
+    blocked = _blocked()
+    try:
+        r = api_session.post(url, json={"client": paused, "blocking": False, "timer": 60}, timeout=5)
+        assert r.status_code == 200, r.text
+        for first, second in [(paused, normal), (normal, paused)]:
+            name = f"first-{first[-1]}.slow-cname.ftl"
+            cmd = ["dig", "+short", "+tries=1", "+time=3", "@127.0.0.1", name, "-b"]
+            with subprocess.Popen(cmd + [first], stdout=subprocess.PIPE, text=True) as proc:
+                time.sleep(0.05)
+                answers = {second: _dig(name, second)}
+                answers[first] = proc.communicate(timeout=5)[0].splitlines()[0]
+            assert answers[paused] == "gravity.ftl."
+            assert answers[normal] == blocked
+    finally:
+        api_session.post(url, json={"client": paused, "blocking": None}, timeout=5)
+
+
+def test_domain_allowance(api_session):
+    """Only the given name and its chain are allowed, and only for one client."""
+    url = f"{FTL_URL}/api/dns/blocking"
+    ip, other, alias = "127.0.0.1", "127.0.0.2", "cname-1.ftl"
+    blocked = _blocked()
+    assert _dig(alias, ip) == _dig(alias, other) == blocked
+
+    def change(client, domain, timer=None):
+        body = {"client": client, "domain": domain, "blocking": None}
+        if timer is not None:
+            body.update(blocking=False, timer=timer)
+        r = api_session.post(url, json=body, timeout=5)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    try:
+        # An allowed domain wins over an enable for the whole client, which
+        # stays when the allowance is canceled
+        api_session.post(url, json={"client": ip, "blocking": True, "timer": 60}, timeout=5).raise_for_status()
+        state = change(ip, "CNAME-1.FTL.", 60)
+        assert state["blocking"] == "enabled" and state["timer"] is None
+        allowed = state["allowances"][0]
+        assert allowed["client"] == ip and allowed["domain"] == alias and 0 < allowed["timer"] <= 60
+        assert _dig(alias, ip) == "gravity.ftl."
+        assert _dig(alias, other) == _dig("gravity.ftl", ip) == blocked
+        assert len(change(other, alias, 60)["allowances"]) == 2
+        assert len(change(ip, alias)["allowances"]) == 1
+        assert _dig(alias, ip) == blocked
+        assert _dig(alias, other) == "gravity.ftl."
+        state = change(other, alias)
+        assert state["allowances"] == [] and state["overrides"][0]["client"] == ip
+        assert _dig(alias, other) == blocked
+
+        # An already forked worker sees the allowance, its replacement and expiry
+        with socket.create_connection(("127.0.0.1", 53), timeout=5) as worker:
+            assert _tcp_query(worker, "gravity.ftl") == blocked
+            change(ip, "gravity.ftl", 60)
+            assert len(change(ip, "gravity.ftl", 1.5)["allowances"]) == 1
+            assert _tcp_query(worker, "gravity.ftl") == "192.168.1.2"
+            assert _dig("gravity.ftl", other) == blocked
+            time.sleep(2)
+            assert _tcp_query(worker, "gravity.ftl") == blocked
+    finally:
+        for client, domain in [(ip, alias), (other, alias), (ip, "gravity.ftl")]:
+            change(client, domain)
+        api_session.post(url, json={"client": ip, "blocking": None}, timeout=5)
+
+
+def test_invalid_domain_allowance(api_session):
+    """A rejected allowance must not pause anything else instead."""
+    url = f"{FTL_URL}/api/dns/blocking"
+    request = {"client": "127.0.0.1", "domain": "gravity.ftl", "blocking": False, "timer": 30}
+    for fields in [{"domain": ""}, {"domain": None}, {"domain": 3}, {"domain": "."}, {"domain": "x" * 256},
+                   {"timer": 0}, {"timer": None}, {"blocking": True}, {"group": "Default"},
+                   {"blocking": None}]:
+        assert api_session.post(url, json={**request, **fields}, timeout=5).status_code == 400, fields
+    for fields in [{"client": "127.0.0.0/8"}, {"client": "0.0.0.0"}, {"client": "192.0.2.77"},
+                   {"domain": "unknown-allowance.invalid"}, {"domain": "*.ftl"}, {"domain": "hidden"}]:
+        assert api_session.post(url, json={**request, **fields}, timeout=5).status_code == 404, fields
+    del request["client"]
+    assert api_session.post(url, json=request, timeout=5).status_code == 400
+    state = api_session.get(url, timeout=5).json()
+    assert state["blocking"] == "enabled" and state["timer"] is None
+    assert state["allowances"] == state["overrides"] == []

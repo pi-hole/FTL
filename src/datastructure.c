@@ -11,6 +11,7 @@
 #include "FTL.h"
 #include "datastructure.h"
 #include "shmem.h"
+#include "timers.h"
 #include "log.h"
 // enum REGEX
 #include "regex_r.h"
@@ -460,6 +461,8 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	// Configured groups are yet unknown
 	client->flags.found_group = false;
 	client->flags.groups_looked_up = false;
+	client->gravity_id = -1;
+	client->flags.exempt = blocking_exempts(NULL);
 	client->groupspos = 0u;
 	client->firstSeen = now;
 	// Interface is not yet known
@@ -809,6 +812,10 @@ void FTL_reload_all_domainlists(void)
 	if(!gravityDB_reopen())
 		log_warn("Reloading the domainlists failed: gravity database could not be reopened");
 
+	// Group resolution below applies live overrides to the new membership.
+	if(blocking_rules->count > 0)
+		expire_blocking_overrides(blocking_now(), true);
+
 	// Get size of gravity, number of domains, groups, clients, and lists
 	counters->database.gravity = gravityDB_count(GRAVITY_TABLE, false);
 	counters->database.antigravity = gravityDB_count(ANTIGRAVITY_TABLE, false);
@@ -833,6 +840,9 @@ void FTL_reload_all_domainlists(void)
 	// regex filters (only after having called gravityDB_reopen())
 	counters->regex_change++;
 	read_regex_from_database();
+
+	// Look up the CNAME targets of the new regex (if any)
+	set_event(RESOLVE_NEW_HOSTNAMES);
 
 	// Check for inaccessible adlist URLs
 	check_inaccessible_adlists();
@@ -1422,7 +1432,9 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 
 	// Memorize this in the DNS cache if blocked due to the response
 	// We do not cache intermittent statuses as they are subject to change
-	if(!init &&
+	// A reply to a query made during a pause may arrive after it ended.
+	// Keep the last filtered verdict intact, even for these late replies.
+	if(!init && !query->flags.exempt &&
 	   new_status != QUERY_UNKNOWN &&
 	   new_status != QUERY_DBBUSY &&
 	   new_status != QUERY_IN_PROGRESS &&
