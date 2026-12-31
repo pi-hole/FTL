@@ -442,6 +442,11 @@ class TestFilterRegexValidation:
         ("(a|a)*\\1", "back-references are not supported"),
         ("ads{~1}", "approximate matching is not supported"),
         ("ads{1,2#1}", "approximate matching is not supported"),
+        ("(?#[)a{~1}", "approximate matching is not supported"),
+        ("(?#[)(a|a)*\\1", "back-references are not supported"),
+        ("\\Q[\\Ea{~1}", "approximate matching is not supported"),
+        ("\\Q[\\E(a|a)*\\1", "back-references are not supported"),
+        ("[[:alpha:][]a{~1}]", "approximate matching is not supported"),
     ])
     def test_unsupported_filter_regex_is_rejected(self, api_session, key, regex, reason):
         """Filters are matched under the SHM lock, a pattern that can make the

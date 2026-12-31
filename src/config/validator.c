@@ -851,42 +851,14 @@ bool validate_webroot(union conf_value *val, const char *key, char err[VALIDATOR
 
 // Back-references and TRE's approximate matching let a crafted pattern make the
 // matcher work exponentially long, and filters are matched under the SHM lock.
-// Filters need neither, so name the first one found, or return NULL
-const char *filter_regex_unsupported(const char *regex)
+// Filters need neither. TRE reports both from the compiled pattern, whatever
+// syntax they were written in
+const char *filter_regex_unsupported(const regex_t *preg)
 {
-	for(const char *p = regex; *p != '\0'; p++)
-	{
-		if(*p == '\\')
-		{
-			if(p[1] >= '1' && p[1] <= '9')
-				return "back-references are not supported";
-			if(p[1] != '\0')
-				p++;
-			continue;
-		}
-		if(*p == '[')
-		{
-			// Skip a bracket expression, its contents are literal
-			p++;
-			if(*p == '^')
-				p++;
-			if(*p == ']')
-				p++;
-			while(*p != '\0' && *p != ']')
-				p++;
-			if(*p == '\0')
-				break;
-			continue;
-		}
-		if(*p == '{')
-		{
-			// A repetition only holds numbers and a comma, TRE's
-			// approximate matching adds ~, +, -, # and <
-			for(const char *q = p + 1; *q != '\0' && *q != '}'; q++)
-				if(*q == '~' || *q == '+' || *q == '-' || *q == '#' || *q == '<')
-					return "approximate matching is not supported";
-		}
-	}
+	if(tre_have_backrefs(preg))
+		return "back-references are not supported";
+	if(tre_have_approx(preg))
+		return "approximate matching is not supported";
 
 	return NULL;
 }
@@ -894,13 +866,6 @@ const char *filter_regex_unsupported(const char *regex)
 // Validate a single regular expression
 static bool validate_regex(const char *regex, char err[VALIDATOR_ERRBUF_LEN])
 {
-	const char *unsupported = filter_regex_unsupported(regex);
-	if(unsupported != NULL)
-	{
-		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", unsupported);
-		return false;
-	}
-
 	// Compile regex
 	regex_t preg = { 0 };
 	const int ret = regcomp(&preg, regex, REG_EXTENDED);
@@ -911,10 +876,14 @@ static bool validate_regex(const char *regex, char err[VALIDATOR_ERRBUF_LEN])
 		return false;
 	}
 
+	const char *unsupported = filter_regex_unsupported(&preg);
+	if(unsupported != NULL)
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", unsupported);
+
 	// Free regex
 	regfree(&preg);
 
-	return true;
+	return unsupported == NULL;
 }
 
 // Validate array of regexes

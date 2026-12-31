@@ -1354,10 +1354,13 @@ static bool compile_filter_regex_json(struct ftl_conn *api, const char *path, cJ
 
 		// Compile regex. A value from a hand-edited pihole.toml has not
 		// been through the validator
-		const char *unsupported = filter_regex_unsupported(filter->valuestring);
-		int rc = unsupported == NULL ?
-		         regcomp(&(*regex)[i], filter->valuestring, REG_EXTENDED | REG_ICASE | REG_NOSUB) :
-		         REG_BADPAT;
+		int rc = regcomp(&(*regex)[i], filter->valuestring, REG_EXTENDED | REG_ICASE | REG_NOSUB);
+		const char *unsupported = rc == 0 ? filter_regex_unsupported(&(*regex)[i]) : NULL;
+		if(unsupported != NULL)
+		{
+			regfree(&(*regex)[i]);
+			rc = REG_BADPAT;
+		}
 		if(rc != 0)
 		{
 			// Failed to compile regex
