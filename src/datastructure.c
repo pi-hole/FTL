@@ -16,6 +16,10 @@
 #include "regex_r.h"
 // gravityDB_reopen()
 #include "database/gravity-db.h"
+// hold_messages()
+#include "database/message-table.h"
+// bool startup
+#include "main.h"
 // reset_aliasclient()
 #include "database/aliasclients.h"
 // config struct
@@ -794,6 +798,9 @@ void FTL_reset_client_domain_data(const unsigned int clientID)
 // May only be called from the database thread
 void FTL_reload_all_domainlists(void)
 {
+	// Warnings about the lists are stored after releasing the lock, DNS
+	// lookups can already use the new lists while this waits
+	hold_messages();
 	lock_shm();
 
 	// (Re-)open gravity database connection. A warning rather than an error:
@@ -838,6 +845,7 @@ void FTL_reload_all_domainlists(void)
 	FTL_reset_per_client_domain_data();
 
 	unlock_shm();
+	write_held_messages();
 }
 
 const char *get_query_type_str(const enum query_type type, const queriesData *query, char buffer[20])

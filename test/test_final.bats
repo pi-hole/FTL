@@ -3142,6 +3142,68 @@ finally:
   assert_equal "$versions" "misc.check.shmem 13"
 }
 
+@test "DNS keeps answering while a list reload stores its warnings" {
+  # Use private copies so the test cannot change the status of the fixture lists
+  gravity=/etc/pihole/reload-warnings.db
+  db=/etc/pihole/reload-messages.db
+  log=/var/log/pihole/FTL.log
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".backup ${gravity}"
+  ./pihole-FTL sqlite3 "${gravity}" "
+    INSERT INTO adlist(id,address,status,enabled) VALUES (101,'https://first.invalid',3,1),(102,'https://second.invalid',4,1),(103,'https://disabled.invalid',4,0);
+    INSERT OR REPLACE INTO info(property,value) VALUES ('gravity_restored','failed');
+    INSERT INTO domainlist(type,domain) VALUES (3,'it''s[invalid'),(3,'also[invalid');"
+  chown pihole:pihole "${gravity}"
+
+  pos=$(stat -c%s "${log}")
+  run su pihole -s /bin/sh -c "FTLCONF_files_gravity=${gravity} FTLCONF_files_database=${db} FTLCONF_dns_blocking_active=true FTLCONF_dns_blocking_mode=NULL /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "${log}" 30 "${pos}"
+  assert_success
+
+  # Hold the write lock for longer than the reload takes. A late DNS reply
+  # means that the warnings waited for it with the lists still locked
+  run python3 -c 'import os, signal, sqlite3, subprocess, sys, time
+def dig():
+    return subprocess.run(["dig", "+short", "+tries=1", "+time=1", "-b", "127.7.0.1", "@127.0.0.1", "gravity.ftl", "A"],
+                          capture_output=True, text=True).stdout.strip()
+
+assert dig() == "0.0.0.0"
+with open(sys.argv[2]) as log:
+    log.seek(0, 2)
+    db = sqlite3.connect(sys.argv[1])
+    db.execute("DELETE FROM message")
+    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    os.kill(int(open("/run/pihole-FTL.pid").read()), signal.SIGRTMIN)
+    seen, deadline = "", time.monotonic() + 5
+    while "its[invalid" not in seen.replace("\x27", ""):
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+        seen += log.read()
+    assert dig() == "0.0.0.0"
+    db.rollback()' "${db}" "${log}"
+  result=$status
+  printf "%s\n" "${output}"
+  for _ in {1..50}; do
+    messages=$(./pihole-FTL sqlite3 "${db}" ".timeout 5000" "SELECT type,message,blob1,blob2 FROM message WHERE type IN ('LIST','GRAVITY_RESTORED','REGEX') ORDER BY type,message;")
+    [[ -n "${messages}" ]] && break
+    sleep 0.1
+  done
+  pid=$(cat /run/pihole-FTL.pid)
+  kill "${pid}"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "${log}" 30 "${pos}"
+  assert_success
+  rm -f "${gravity}" "${db}"*
+
+  printf "%s\n" "${messages}"
+  assert_equal "${result}" 0
+  assert_equal "${messages}" "GRAVITY_RESTORED|failed||
+LIST|https://first.invalid|101|
+LIST|https://second.invalid|102|
+REGEX|also[invalid|deny|Missing ']'
+REGEX|it's[invalid|deny|Missing ']'"
+}
+
 @test "Host names inherited from the network table expire, do not follow a moved address and stay gone after a flush" {
   # The resolver is off for the main suite. With it on and no PTR record, a
   # new client takes the name its address has in network_addresses.
