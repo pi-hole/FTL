@@ -1270,6 +1270,26 @@ setup() {
   assert_success
 }
 
+@test "Regex Test 68: Repetitions expanding too much are refused before compiling" {
+  for re in '(((){255}){255}){255}' '((a{255}){255}){255}' '(x?{127}){127}' 'x?{5}{5}{5}{5}{5}{5}{5}{5}' '(?#[)(((){255}){255}){255}]' '\Q[\E(((){255}){255}){255}]'; do
+    run ./pihole-FTL regex-test "fbcdn.net" "${re}"
+    assert_line --index 1 "Invalid regex CLI filter \"${re}\": Repetitions expand too much"
+    assert_failure 1
+  done
+}
+
+@test "Regex Test 69: Long chain of optional atoms is refused before compiling" {
+  re="$(printf 'x?%.0s' {1..600})"
+  run ./pihole-FTL regex-test "fbcdn.net" "${re}"
+  assert_line --index 1 "Invalid regex CLI filter \"${re}\": Regex is too complex"
+  assert_failure 1
+}
+
+@test "Regex Test 70: Long regex with bounded repetitions: MATCH" {
+  run bash -c './pihole-FTL regex-test "abc.d-e.example.com" "^([a-z0-9-]{1,63}\.){1,10}example\.com$"'
+  assert_success
+}
+
 @test "API addresses reported correctly by CHAOS TXT domain.api.ftl" {
   run bash -c 'dig CHAOS TXT domain.api.ftl +short @127.0.0.1'
   assert_line --index 0 '"http://pi.hole:80/api/" "https://pi.hole:443/api/" "https://pi.hole:9443/api/"'
