@@ -39,6 +39,15 @@ struct terminator_listener {
 bool terminator_start(struct terminator_listener *listeners, unsigned n_listeners,
                       int backend_port, const char *cert_path);
 
+// True while the TLS terminator accept loop is running.
+bool terminator_is_running(void);
+
+// Reload the TLS certificate/key without closing listeners. Builds the new
+// contexts first; on failure the old certificate keeps serving. Returns false
+// when the certificate cannot be loaded, and true when the terminator is not
+// running (nothing is loaded in memory; the next start reads the file).
+bool terminator_reload_cert(const char *cert_path);
+
 // Stop the terminator and free all resources. Safe to call if never started or already stopped.
 void terminator_stop(void);
 
