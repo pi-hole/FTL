@@ -696,6 +696,17 @@ void compact_strings(void)
 	memset(&cs, 0, sizeof(cs));
 }
 
+// Return a copy of the string pool for use without the SHM lock. String
+// positions read under the same lock stay valid in the copy, even when the pool
+// is compacted later on. Call with the lock held, the caller frees the copy
+char *copy_string_pool(void)
+{
+	char *pool = malloc(shmSettings->next_str_pos);
+	if(pool != NULL)
+		memcpy(pool, shm_strings.ptr, shmSettings->next_str_pos);
+	return pool;
+}
+
 // Add an integer array to shared memory.
 // Storage format: [count:int32][id0:int32][id1:int32]...
 // Returns the position (in int32 units) of the stored array.

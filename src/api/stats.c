@@ -101,7 +101,44 @@ static void heap_sift_down(struct top_entries *heap, const unsigned int size, un
 	}
 }
 
-// Check whether a string matches any of the compiled exclude filters
+// Add an entry to the top-K selection: append until the heap is full, then
+// replace the smallest entry whenever a larger one comes along
+static void heap_add(struct top_entries *heap, unsigned int *size, const unsigned int cap,
+                     bool *ready, const struct top_entries *entry)
+{
+	if(*size < cap)
+	{
+		// Heap not full yet, append directly
+		heap[(*size)++] = *entry;
+		return;
+	}
+
+	// Build min-heap once on first overflow
+	if(!*ready)
+	{
+		for(int j = (int)(*size / 2) - 1; j >= 0; j--)
+			heap_sift_down(heap, *size, (unsigned int)j);
+		*ready = true;
+	}
+
+	// Replace root (minimum) if this entry is larger
+	if(entry->count > heap[0].count)
+	{
+		heap[0] = *entry;
+		heap_sift_down(heap, *size, 0);
+	}
+}
+
+// Domain or client which still has to be checked against the exclude filters
+struct top_candidate {
+	unsigned int id;
+	int count;
+	size_t namepos;
+	size_t ippos;
+};
+
+// Check whether a string matches any of the compiled exclude filters. This can
+// take long and must not be done while holding the SHM lock
 static bool matches_filter(const regex_t *regex, const unsigned int N_regex, const char *str)
 {
 	if(str == NULL)
@@ -262,6 +299,32 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 		return NULL;
 	}
 
+	// Matching the exclude filters can take long and would delay DNS replies if
+	// done under the lock. When filtering, only collect the candidates and a
+	// copy of their strings here and do everything else after unlocking
+	const bool filtering = N_regex_domains > 0 && heap_cap > 0;
+	struct top_candidate *candidates = NULL;
+	char *string_copy = NULL;
+	unsigned int num_candidates = 0;
+	if(filtering)
+	{
+		candidates = calloc(domains, sizeof(*candidates));
+		string_copy = copy_string_pool();
+		if(candidates == NULL || string_copy == NULL)
+		{
+			log_err("Memory allocation failed in %s()", __FUNCTION__);
+			unlock_shm();
+			// FTL's free() warns about NULL pointers
+			if(candidates != NULL)
+				free(candidates);
+			if(string_copy != NULL)
+				free(string_copy);
+			free(top_domains);
+			free_filter_regex(regex_domains, N_regex_domains);
+			return NULL;
+		}
+	}
+
 	unsigned int heap_size = 0;
 	bool heap_ready = false;
 	for(unsigned int domainID = 0; domainID < domains; domainID++)
@@ -295,40 +358,41 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 		if(heap_ready && entry_count <= top_domains[0].count)
 			continue;
 
+		if(filtering)
+		{
+			candidates[num_candidates].count = entry_count;
+			candidates[num_candidates].namepos = domain->domainpos;
+			num_candidates++;
+			continue;
+		}
+
+		const struct top_entries entry = { .count = entry_count, .namepos = domain->domainpos };
+		heap_add(top_domains, &heap_size, heap_cap, &heap_ready, &entry);
+	}
+
+	// Positions are only valid until the string pool is compacted. Read them
+	// from the copy when filtering, otherwise the lock stays held to the end
+	const char *strings = filtering ? string_copy : getstr(0);
+	if(filtering)
+		unlock_shm();
+
+	for(unsigned int i = 0; i < num_candidates; i++)
+	{
+		// An entry too small for the full heap needs no filtering
+		if(heap_ready && candidates[i].count <= top_domains[0].count)
+			continue;
+
 		// Skip domains the user does not want to see. We filter here,
 		// before the heap, so excluded domains cannot occupy heap capacity
 		// and evict genuine top entries (see issue #2946)
-		if(matches_filter(regex_domains, N_regex_domains, domain_name))
+		if(matches_filter(regex_domains, N_regex_domains, strings + candidates[i].namepos))
 			continue;
 
-		if(heap_size < heap_cap)
-		{
-			// Heap not full yet, append directly
-			top_domains[heap_size].count = entry_count;
-			top_domains[heap_size].namepos = domain->domainpos;
-			heap_size++;
-		}
-		else
-		{
-			// Build min-heap once on first overflow
-			if(!heap_ready)
-			{
-				for(int j = (int)(heap_size / 2) - 1; j >= 0; j--)
-					heap_sift_down(top_domains, heap_size, (unsigned int)j);
-				heap_ready = true;
-			}
-			// Replace root (minimum) if this entry is larger
-			if(entry_count > top_domains[0].count)
-			{
-				top_domains[0].count = entry_count;
-				top_domains[0].namepos = domain->domainpos;
-				heap_sift_down(top_domains, heap_size, 0);
-			}
-		}
+		const struct top_entries entry = { .count = candidates[i].count, .namepos = candidates[i].namepos };
+		heap_add(top_domains, &heap_size, heap_cap, &heap_ready, &entry);
 	}
 
-	// Sort the small heap array descending. The lock stays held, the string
-	// positions in it are only valid until the string pool is compacted
+	// Sort the small heap array descending
 	if(heap_size > 1)
 		qsort(top_domains, heap_size, sizeof(*top_domains), cmpdesc_te);
 
@@ -337,7 +401,7 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 
 	for(unsigned int i = 0; i < heap_size; i++)
 	{
-		const char *domain = getstr(top_domains[i].namepos);
+		const char *domain = strings + top_domains[i].namepos;
 
 		if(top_domains[i].count < 1)
 			continue;
@@ -359,8 +423,14 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 			break;
 	}
 
-	// Unlock shared memory
-	unlock_shm();
+	// Unlock shared memory, this has already happened when filtering
+	if(filtering)
+	{
+		free(candidates);
+		free(string_copy);
+	}
+	else
+		unlock_shm();
 
 	// Free temporary array
 	if(top_domains != NULL)
@@ -452,6 +522,32 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 		return 0;
 	}
 
+	// Matching the exclude filters can take long and would delay DNS replies if
+	// done under the lock. When filtering, only collect the candidates and a
+	// copy of their strings here and do everything else after unlocking
+	const bool filtering = N_regex_clients > 0 && heap_cap > 0;
+	struct top_candidate *candidates = NULL;
+	char *string_copy = NULL;
+	unsigned int num_candidates = 0;
+	if(filtering)
+	{
+		candidates = calloc(clients, sizeof(*candidates));
+		string_copy = copy_string_pool();
+		if(candidates == NULL || string_copy == NULL)
+		{
+			log_err("Memory allocation failed in %s()", __FUNCTION__);
+			unlock_shm();
+			// FTL's free() warns about NULL pointers
+			if(candidates != NULL)
+				free(candidates);
+			if(string_copy != NULL)
+				free(string_copy);
+			free(top_clients);
+			free_filter_regex(regex_clients, N_regex_clients);
+			return 0;
+		}
+	}
+
 	unsigned int heap_size = 0;
 	bool heap_ready = false;
 	for(unsigned int clientID = 0; clientID < clients; clientID++)
@@ -499,48 +595,49 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 		if(require_name && client_name[0] == '\0')
 			continue;
 
-		// Skip clients the user does not want to see. We filter here,
-		// before the heap, so excluded clients cannot occupy heap capacity
-		// and evict genuine top entries (see issue #2946)
-		if(matches_filter(regex_clients, N_regex_clients, client_ip) ||
-		   matches_filter(regex_clients, N_regex_clients, client_name))
+		if(filtering)
 		{
-			log_debug(DEBUG_API, "Skipping client %u because it matches a filter", clientID);
+			candidates[num_candidates].id = clientID;
+			candidates[num_candidates].count = entry_count;
+			candidates[num_candidates].ippos = client->ippos;
+			candidates[num_candidates].namepos = client->namepos;
+			num_candidates++;
 			continue;
 		}
 
-		if(heap_size < heap_cap)
+		const struct top_entries entry = { .count = entry_count, .ippos = client->ippos, .namepos = client->namepos };
+		heap_add(top_clients, &heap_size, heap_cap, &heap_ready, &entry);
+	}
+
+	// As in get_top_domains()
+	const char *strings = filtering ? string_copy : getstr(0);
+	if(filtering)
+		unlock_shm();
+
+	for(unsigned int i = 0; i < num_candidates; i++)
+	{
+		// An entry too small for the full heap needs no filtering
+		if(heap_ready && candidates[i].count <= top_clients[0].count)
+			continue;
+
+		// Skip clients the user does not want to see. We filter here,
+		// before the heap, so excluded clients cannot occupy heap capacity
+		// and evict genuine top entries (see issue #2946)
+		if(matches_filter(regex_clients, N_regex_clients, strings + candidates[i].ippos) ||
+		   matches_filter(regex_clients, N_regex_clients, strings + candidates[i].namepos))
 		{
-			// Heap not full yet, append directly
-			top_clients[heap_size].count = entry_count;
-			top_clients[heap_size].ippos = client->ippos;
-			top_clients[heap_size].namepos = client->namepos;
-			heap_size++;
+			log_debug(DEBUG_API, "Skipping client %u because it matches a filter", candidates[i].id);
+			continue;
 		}
-		else
-		{
-			// Build min-heap once on first overflow
-			if(!heap_ready)
-			{
-				for(int j = (int)(heap_size / 2) - 1; j >= 0; j--)
-					heap_sift_down(top_clients, heap_size, (unsigned int)j);
-				heap_ready = true;
-			}
-			// Replace root (minimum) if this entry is larger
-			if(entry_count > top_clients[0].count)
-			{
-				top_clients[0].count = entry_count;
-				top_clients[0].ippos = client->ippos;
-				top_clients[0].namepos = client->namepos;
-				heap_sift_down(top_clients, heap_size, 0);
-			}
-		}
+
+		const struct top_entries entry = { .count = candidates[i].count, .ippos = candidates[i].ippos,
+		                                   .namepos = candidates[i].namepos };
+		heap_add(top_clients, &heap_size, heap_cap, &heap_ready, &entry);
 	}
 
 	log_web_debug(DEBUG_API, "Found %u clients (heap selected from %u)", heap_size, clients);
 
-	// Sort the small heap array descending. The lock stays held, the string
-	// positions in it are only valid until the string pool is compacted
+	// Sort the small heap array descending
 	if(heap_size > 1)
 		qsort(top_clients, heap_size, sizeof(*top_clients), cmpdesc_te);
 
@@ -549,8 +646,8 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 
 	for(unsigned int i = 0; i < heap_size; i++)
 	{
-		const char *client_ip = getstr(top_clients[i].ippos);
-		const char *client_name = getstr(top_clients[i].namepos);
+		const char *client_ip = strings + top_clients[i].ippos;
+		const char *client_name = strings + top_clients[i].namepos;
 
 		if(top_clients[i].count < 1)
 		{
@@ -585,8 +682,14 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 			break;
 	}
 
-	// Unlock shared memory
-	unlock_shm();
+	// Unlock shared memory, this has already happened when filtering
+	if(filtering)
+	{
+		free(candidates);
+		free(string_copy);
+	}
+	else
+		unlock_shm();
 
 	// Free temporary array
 	if(top_clients != NULL)

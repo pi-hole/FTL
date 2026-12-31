@@ -241,6 +241,7 @@ size_t _addstr(const char *str, const char *func, const int line, const char *fi
 #define getstr(pos) _getstr(pos, __FUNCTION__, __LINE__, __FILE__)
 const char *_getstr(const size_t pos, const char *func, const int line, const char *file);
 void compact_strings(void);
+char *copy_string_pool(void);
 unsigned int get_strings_generation(void) __attribute__((pure));
 // Integer array SHM storage — packed as [count:int32, data[0]:int32, ...]
 // Position 0 is reserved for "empty array" (count=0).
