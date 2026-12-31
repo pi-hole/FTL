@@ -2230,7 +2230,17 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 	{
 		log_debug(DEBUG_API, "SQL: %s", querystr);
 		if(item_idx > 0)
-			log_debug(DEBUG_API, "     :item = \"%s\"", row->item);
+		{
+			// Credentials in a subscription URL stay out of the log
+			const bool adlists = listtype == GRAVITY_ADLISTS ||
+			                     listtype == GRAVITY_ADLISTS_BLOCK ||
+			                     listtype == GRAVITY_ADLISTS_ALLOW;
+			char *item = adlists ? strip_url_userinfo(row->item) : NULL;
+			log_debug(DEBUG_API, "     :item = \"%s\"", !adlists ? row->item :
+			          item != NULL ? item : "(unable to display)");
+			if(item != NULL)
+				free(item);
+		}
 		if(type_idx > 0)
 			log_debug(DEBUG_API, "     :type = %i", row->type_int);
 		if(oldtype_idx > 0)
@@ -2461,10 +2471,13 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 			log_debug(DEBUG_API, "SQL: %s", querystr);
 			if(item_idx > 0)
 			{
-				char *escaped = escape_control_chars(item->valuestring);
+				char *clean = adlists ? strip_url_userinfo(item->valuestring) : NULL;
+				char *escaped = escape_control_chars(adlists ? clean : item->valuestring);
 				log_debug(DEBUG_API, "     :item = \"%s\"",
 				          escaped != NULL ? escaped : "(unable to display)");
 				free(escaped);
+				if(clean != NULL)
+					free(clean);
 			}
 			if(type_idx > 0)
 				log_debug(DEBUG_API, "     :type = %i", cJSON_IsNumber(type) ? type->valueint : -1);
