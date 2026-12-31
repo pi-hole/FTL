@@ -591,6 +591,52 @@ static bool gravity_ensure_open(void)
 	return true;
 }
 
+// Resolve an exact API identifier to a gravity row, or look up a row by
+// ID for the status response and gravity reload. The caller holds the SHM
+// lock, so use the resolver's non-waiting connection. Never expand a single
+// address to a matching subnet or a client on the same interface. IPv6 and
+// MAC addresses match regardless of their case, preferably as given.
+int gravityDB_blocking_target(const enum blocking_scope scope, const char *name,
+                              const int32_t id, char **label, int64_t *added)
+{
+	if(!gravity_ensure_open())
+		return -2;
+
+	const bool group = scope == BLOCKING_GROUP;
+	const char *sql = name != NULL
+	                  ? (group ? "SELECT id, name, date_added FROM \"group\" WHERE name = ?"
+	                           : "SELECT id, ip, date_added FROM client WHERE ip = ?1 COLLATE NOCASE ORDER BY ip = ?1 DESC LIMIT 1")
+	                  : (group ? "SELECT id, name, date_added FROM \"group\" WHERE id = ?"
+	                           : "SELECT id, ip, date_added FROM client WHERE id = ?");
+	sqlite3_stmt *stmt = NULL;
+	int rc = sqlite3_prepare_v2(gravity_db, sql, -1, &stmt, NULL);
+	if(rc == SQLITE_OK)
+		rc = name != NULL ? sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC)
+		                  : sqlite3_bind_int(stmt, 1, id);
+	if(rc == SQLITE_OK)
+		rc = sqlite3_step(stmt);
+
+	// Only a definite miss (-1) may remove an override on reload. A busy
+	// database or an ID that does not fit the SHM representation is an error.
+	int result = rc == SQLITE_DONE ? -1 : -2;
+	if(rc == SQLITE_ROW)
+	{
+		const sqlite3_int64 row = sqlite3_column_int64(stmt, 0);
+		if(row >= 0 && row <= INT32_MAX)
+			result = (int)row;
+		if(added != NULL)
+			*added = sqlite3_column_int64(stmt, 2);
+		if(label != NULL)
+		{
+			const char *text = (const char *)sqlite3_column_text(stmt, 1);
+			if(text == NULL || (*label = strdup(text)) == NULL)
+				result = -2;
+		}
+	}
+	sqlite3_finalize(stmt);
+	return result;
+}
+
 // Determine whether to show IP or hardware address
 static const char *show_client_string(const char *hwaddr, const char *hostname,
                                       const char *ip)
@@ -619,6 +665,8 @@ static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 	client->flags.found_group = false;
 	client->flags.groups_looked_up = true;
 	client->groupspos = 0u;
+	client->gravity_id = -1;
+	update_blocking_exemption(client);
 
 	// Do not proceed when database is not available
 	if(!gravityDB_opened && !gravityDB_open())
@@ -1023,6 +1071,8 @@ static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 			return false;
 		}
 		client->flags.found_group = true;
+		client->gravity_id = chosen_match_id;
+		update_blocking_exemption(client);
 
 		return true;
 	}
@@ -1085,6 +1135,8 @@ static bool get_client_groupids(clientsData *client, sqlite3 *ftl_db)
 			return false;
 		}
 		client->flags.found_group = true;
+		client->gravity_id = chosen_match_id;
+		update_blocking_exemption(client);
 	}
 	else
 	{

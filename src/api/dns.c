@@ -12,119 +12,263 @@
 #include "webserver/http-common.h"
 #include "webserver/json_macros.h"
 #include "api.h"
-// {s,g}et_blockingstatus()
-#include "config/setupVars.h"
-// set_temp_blockingstatus()
-#include "timers.h"
-#include "shmem.h"
-// config struct
 #include "config/config.h"
+#include "database/gravity-db.h"
+#include "daemon.h"
+#include "timers.h"
+#include <math.h>
 
-// Location of custom.list
-#include "config/dnsmasq_config.h"
-
-static int get_blocking(struct ftl_conn *api)
+// Report seconds remaining from a single snapshot. The monotonic clock's
+// origin has no meaning to an API client.
+static bool add_timer(cJSON *json, const double expires, const double now)
 {
-	// Return current status
+	return (expires > now ? cJSON_AddNumberToObject(json, "timer", expires - now)
+	                      : cJSON_AddNullToObject(json, "timer")) != NULL;
+}
+
+// Add the host name of a client, null if there is none
+static bool add_name(cJSON *json, const int clientID)
+{
+	const clientsData *client = clientID < 0 ? NULL : getClient(clientID, true);
+	const char *name = client == NULL ? "" : getstr(client->namepos);
+	return (*name != '\0' ? cJSON_AddStringToObject(json, "name", name)
+	                      : cJSON_AddNullToObject(json, "name")) != NULL;
+}
+
+static bool add_allowance(cJSON *allowances, const blocking_override *rule, const double now)
+{
+	const clientsData *client = getClient(rule->id, true);
+	const domainsData *domain = getDomain(rule->domain_id, true);
+	cJSON *item = JSON_NEW_OBJECT();
+	if(client != NULL && domain != NULL && item != NULL &&
+	   cJSON_AddStringToObject(item, "client", getstr(client->ippos)) &&
+	   cJSON_AddStringToObject(item, "domain", getstr(domain->domainpos)) &&
+	   add_timer(item, rule->expires, now) &&
+	   add_name(item, rule->id) &&
+	   cJSON_AddItemToArray(allowances, item))
+		return true;
+
+	JSON_DELETE(item);
+	return false;
+}
+
+// Keep the top-level status global so existing consumers never mistake a
+// pause for one device for a network-wide pause. Caller holds the SHM lock.
+static cJSON *blocking_snapshot(void)
+{
+	const double now = blocking_now();
+	expire_blocking_overrides(now, false);
 	cJSON *json = JSON_NEW_OBJECT();
-	const enum blocking_status blocking = get_blockingstatus();
-	const char *status = get_blocking_status_str(blocking);
-	JSON_REF_STR_IN_OBJECT(json, "blocking", status);
+	if(json == NULL)
+		return NULL;
 
-	// Get timer information (if applicable)
-	const double delay = get_temp_blockingstatus_timer();
-	if(delay > -1)
+	cJSON *overrides = cJSON_AddArrayToObject(json, "overrides");
+	cJSON *allowances = cJSON_AddArrayToObject(json, "allowances");
+	if(overrides == NULL || allowances == NULL)
+		goto fail;
+
+	double expires = 0;
+	for(unsigned int i = 0; i < blocking_rules->count; i++)
 	{
-		JSON_ADD_NUMBER_TO_OBJECT(json, "timer", delay);
-	}
-	else
-	{
-		JSON_ADD_NULL_TO_OBJECT(json, "timer");
+		const blocking_override *rule = &blocking_rules->overrides[i];
+		if(rule->scope == BLOCKING_GLOBAL)
+		{
+			expires = rule->expires;
+			continue;
+		}
+
+		if(rule->domain_id >= 0)
+		{
+			if(!add_allowance(allowances, rule, now))
+				goto fail;
+			continue;
+		}
+
+		char *label = NULL;
+		int clientID = -1;
+		if(rule->scope == BLOCKING_ADDRESS)
+		{
+			clientID = rule->id;
+			const clientsData *client = getClient(clientID, true);
+			if(client != NULL)
+				label = strdup(getstr(client->ippos));
+		}
+		else
+		{
+			// The global status has to stay available without the name
+			const int id = gravityDB_blocking_target(rule->scope, NULL, rule->id, &label, NULL);
+			if(id == -2)
+				log_warn("Cannot read the name of a blocking override from the gravity database");
+			if(id < 0)
+			{
+				if(label != NULL)
+					free(label);
+				continue;
+			}
+			if(rule->scope == BLOCKING_CLIENT)
+				clientID = findClientID(label, false, false, 0);
+		}
+
+		if(label == NULL)
+			goto fail;
+		cJSON *item = JSON_NEW_OBJECT();
+		const char *key = rule->scope == BLOCKING_GROUP ? "group" : "client";
+		const bool ok = item != NULL && cJSON_AddStringToObject(item, key, label) &&
+		                cJSON_AddBoolToObject(item, "blocking", rule->enabled) &&
+		                add_timer(item, rule->expires, now) &&
+		                (rule->scope == BLOCKING_GROUP || add_name(item, clientID)) &&
+		                cJSON_AddItemToArray(overrides, item);
+		free(label);
+		if(!ok)
+		{
+			JSON_DELETE(item);
+			goto fail;
+		}
 	}
 
-	// Send object (HTTP 200 OK)
-	JSON_SEND_OBJECT(json);
+	const char *status = get_blocking_status_str(get_blockingstatus());
+	if(cJSON_AddStringToObject(json, "blocking", status) &&
+	   add_timer(json, expires, now))
+		return json;
+fail:
+	JSON_DELETE(json);
+	return NULL;
+}
+
+// A configured client is identified just as in /api/clients. For an
+// unconfigured IP only use a client already seen by FTL, never create a
+// client record as a side effect of a request or exempt its whole subnet.
+static int resolve_target(enum blocking_scope *scope, const char *name, int64_t *added)
+{
+	int clientID = -1;
+	if(*scope == BLOCKING_CLIENT || *scope == BLOCKING_ADDRESS)
+	{
+		unsigned char addr[sizeof(struct in6_addr)];
+		char ip[INET6_ADDRSTRLEN];
+		const int family = strchr(name, ':') == NULL ? AF_INET : AF_INET6;
+		if(inet_pton(family, name, addr) == 1 && inet_ntop(family, addr, ip, sizeof(ip)) != NULL)
+			clientID = findClientID(ip, false, false, 0);
+	}
+
+	// A domain is allowed for one address, never for all hidden clients
+	if(*scope == BLOCKING_ADDRESS)
+	{
+		const clientsData *client = clientID < 0 ? NULL : getClient(clientID, true);
+		return client == NULL || strcmp(getstr(client->ippos), HIDDEN_CLIENT) == 0 ? -1 : clientID;
+	}
+
+	// An address may have been added to gravity while its timer was running.
+	if(clientID < 0 || !has_address_override(clientID, false))
+	{
+		const int id = gravityDB_blocking_target(*scope, name, 0, NULL, added);
+		if(id != -1 || clientID < 0)
+			return id;
+	}
+	*scope = BLOCKING_ADDRESS;
+	return clientID;
 }
 
 static int set_blocking(struct ftl_conn *api)
 {
-	if(get_blockingstatus() == DNS_FAILED)
-	{
-		return send_json_error(api, 500,
-		                       "dns_failure",
-		                       "DNS resolver is not running",
-		                       NULL);
-	}
+	if(dnsmasq_failed)
+		return send_json_error(api, 500, "dns_failure", "DNS resolver is not running", NULL);
 
-	// Check if the payload is valid JSON
 	const int ret = check_json_payload(api);
 	if(ret != 0)
 		return ret;
 
-	cJSON *elem = cJSON_GetObjectItemCaseSensitive(api->payload.json, "blocking");
-	if (!cJSON_IsBool(elem))
+	const cJSON *body = api->payload.json;
+	const cJSON *client = cJSON_GetObjectItemCaseSensitive(body, "client");
+	const cJSON *group = cJSON_GetObjectItemCaseSensitive(body, "group");
+	const cJSON *domain = cJSON_GetObjectItemCaseSensitive(body, "domain");
+	const cJSON *target = client != NULL ? client : group;
+	const cJSON *state = cJSON_GetObjectItemCaseSensitive(body, "blocking");
+	const cJSON *duration = cJSON_GetObjectItemCaseSensitive(body, "timer");
+
+	// The session ID may be part of the payload, too
+	const bool has_sid = cJSON_GetObjectItemCaseSensitive(body, "sid") != NULL;
+	const int known = (state != NULL) + (target != NULL) + (domain != NULL) + (duration != NULL) + has_sid;
+
+	// Never silently apply a misspelled or ambiguous target globally.
+	if((client != NULL && group != NULL) ||
+	   (target != NULL && (!cJSON_IsString(target) || target->valuestring[0] == '\0')) ||
+	   cJSON_GetArraySize(body) != known)
+		return send_json_error(api, 400, "body_error", "Invalid request: expected at most one client or group", NULL);
+
+	if(!cJSON_IsBool(state) && !cJSON_IsNull(state))
+		return send_json_error(api, 400, "body_error", "Expected a \"blocking\" boolean or null", NULL);
+
+	if(duration != NULL && !cJSON_IsNull(duration) &&
+	   (!cJSON_IsNumber(duration) || !isfinite(duration->valuedouble) ||
+	    duration->valuedouble < 0 || cJSON_IsNull(state)))
+		return send_json_error(api, 400, "body_error", "Invalid request: invalid timer", NULL);
+
+	const double delay = cJSON_IsNumber(duration) ? duration->valuedouble : 0;
+	char name[MAXDOMAINLEN] = "";
+	if(domain != NULL)
 	{
-		return send_json_error(api, 400,
-		                       "body_error",
-		                       "No \"blocking\" boolean in body data",
-		                       NULL);
+		if(client == NULL || !cJSON_IsString(domain) || cJSON_IsTrue(state) ||
+		   (cJSON_IsFalse(state) && delay <= 0))
+			return send_json_error(api, 400, "body_error", "Invalid request: a domain can only be allowed for a client and with a timer", NULL);
+
+		// Queries are stored in lower case and without the trailing dot
+		size_t len = strlen(domain->valuestring);
+		if(len > 0 && domain->valuestring[len - 1] == '.')
+			len--;
+		if(len == 0 || len >= sizeof(name))
+			return send_json_error(api, 400, "body_error", "Invalid request: invalid domain", NULL);
+		strcpy_tolower(name, domain->valuestring, len + 1);
 	}
-	const bool target_status = cJSON_IsTrue(elem);
 
-	// Get (optional) timer
-	double time = -1;
-	elem = cJSON_GetObjectItemCaseSensitive(api->payload.json, "timer");
-	if (cJSON_IsNumber(elem) && elem->valuedouble > 0.0)
-		time = elem->valuedouble;
-
-	if(time > 0)
+	if(target == NULL && !cJSON_IsNull(state))
 	{
-		// Once the timer expires, the configured status applies again,
-		// so that has to be the opposite of the requested one
-		set_temp_blockingstatus(target_status, time);
-		if(config.dns.blocking.active.v.b == target_status)
-			set_blockingstatus(!target_status);
-
-		log_web_debug(DEBUG_API, "%sd Pi-hole for %f seconds", target_status ? "Enable" : "Disable", time);
-	}
-	else
-	{
-		// A status without timer is permanent and ends a temporary one
-		if(config.dns.blocking.active.v.b != target_status)
-			set_blockingstatus(target_status);
-		clear_temp_blockingstatus();
-
-		log_web_debug(DEBUG_API, "%sd Pi-hole", target_status ? "Enable" : "Disable");
+		set_blockingstatus(cJSON_IsTrue(state), delay);
+		log_web_debug(DEBUG_API, "%sd Pi-hole for %f seconds (0 = permanently)", cJSON_IsTrue(state) ? "Enable" : "Disable", delay);
+		return 0;
 	}
 
-	// Return GET property as result of POST/PUT/PATCH action
-	// if no error happened above
+	enum blocking_scope scope = domain != NULL ? BLOCKING_ADDRESS :
+	                            client != NULL ? BLOCKING_CLIENT :
+	                            group != NULL ? BLOCKING_GROUP : BLOCKING_GLOBAL;
+	const enum blocking_status status = cJSON_IsNull(state) ? BLOCKING_UNKNOWN :
+	                                    cJSON_IsTrue(state) ? BLOCKING_ENABLED : BLOCKING_DISABLED;
 	lock_shm();
-	const int status = get_blocking(api);
+	expire_blocking_overrides(blocking_now(), false);
+	int64_t added = 0;
+	const int id = target == NULL ? 0 : resolve_target(&scope, target->valuestring, &added);
+	const int domain_id = domain == NULL || strcmp(name, HIDDEN_DOMAIN) == 0 ? -1 : lookupDomainID(name);
+	const bool unknown = domain != NULL && domain_id < 0;
+	const bool ok = id >= 0 && !unknown && set_blocking_override(scope, id, domain_id, added, status, delay);
 	unlock_shm();
-	return status;
+
+	if(id == -1 || unknown)
+		return send_json_error(api, 404, "not_found", "Not found: unknown blocking target", NULL);
+	if(id < 0)
+		return send_json_error(api, 500, "database_error", "Could not read blocking target", NULL);
+	if(!ok)
+		return send_json_error(api, 409, "override_limit", "Too many blocking overrides", NULL);
+	return 0;
 }
 
 int api_dns_blocking(struct ftl_conn *api)
 {
-	if(api->method == HTTP_GET)
+	if(api->method == HTTP_POST)
 	{
-		lock_shm();
-		const int ret = get_blocking(api);
-		unlock_shm();
-		return ret;
-	}
-	else if(api->method == HTTP_POST)
-	{
-		// set_blocking() takes the SHM lock itself: writing pihole.toml
-		// may install a config, which needs it
+		// A global change may write pihole.toml and install a config.
+		// Always take the config lock before the SHM lock.
 		lock_config();
 		const int ret = set_blocking(api);
 		unlock_config();
-		return ret;
+		if(ret != 0)
+			return ret;
 	}
-	else
-	{
+	else if(api->method != HTTP_GET)
 		return send_json_error(api, 405, "method_not_allowed", "Method not allowed", NULL);
-	}
+
+	lock_shm();
+	cJSON *json = blocking_snapshot();
+	unlock_shm();
+	if(json == NULL)
+		return send_http_internal_error(api);
+	JSON_SEND_OBJECT(json);
 }

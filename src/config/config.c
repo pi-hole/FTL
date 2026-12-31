@@ -37,7 +37,7 @@
 #include "api/api.h"
 // exit_code
 #include "signals.h"
-// get_temp_blockingstatus()
+// refresh_blocking()
 #include "timers.h"
 // validation functions
 #include "config/validator.h"
@@ -939,7 +939,7 @@ void initConfig(struct config *conf)
 
 	// sub-struct dns.blocking
 	conf->dns.blocking.active.k = "dns.blocking.active";
-	conf->dns.blocking.active.h = "Should FTL block queries?\n\n A temporary status set with a timer is kept in memory only and ends when FTL restarts. If the requested mode is the one this setting already holds, the setting is changed to the opposite mode, which applies once the timer has elapsed.";
+	conf->dns.blocking.active.h = "Should FTL block queries?\n\n A temporary status set with a timer is kept in memory only and ends when FTL restarts. If the requested mode is the one this setting already holds, the setting is changed to the opposite mode, which applies once the timer has elapsed.\n\n The status of individual clients and groups is kept in memory as well. It has no effect while blocking is disabled without a timer.";
 	conf->dns.blocking.active.t = CONF_BOOL;
 	// Each node's own, as a timed status lives in this node's memory only:
 	// "Disable blocking" has to reach the same nodes with a timer and without
@@ -2730,40 +2730,25 @@ enum blocking_status get_blockingstatus(void)
 	if(dnsmasq_failed)
 		return DNS_FAILED;
 
-	// A temporary status (set with a timer) overrides the configured one
-	const int temp = get_temp_blockingstatus();
-	if(temp >= 0)
-		return temp ? BLOCKING_ENABLED : BLOCKING_DISABLED;
-
-	return config.dns.blocking.active.v.b ? BLOCKING_ENABLED : BLOCKING_DISABLED;
+	return blocking_exempts(NULL) ? BLOCKING_DISABLED : BLOCKING_ENABLED;
 }
 
-// Act only when the effective status changed, a temporary one masks the setting.
-// Enabling drops answers cached and verdicts recorded while blocking was off,
-// they may cover names that are blocked now. Blocked answers are never cached
-void apply_blockingstatus(const enum blocking_status before)
+// Change the global status, permanently if delay is zero.
+// The caller holds lock_config(), writing may reacquire the SHM lock
+void set_blockingstatus(const bool enabled, const double delay)
 {
-	const enum blocking_status now = get_blockingstatus();
-	if(now == before)
-		return;
+	// Once a timer expires, the configured status applies again, so that has
+	// to be the opposite of the requested one
+	const bool active = delay > 0 ? !enabled : enabled;
+	const enum blocking_status timed = enabled ? BLOCKING_ENABLED : BLOCKING_DISABLED;
 
-	if(now == BLOCKING_ENABLED)
-		raise(SIGHUP);
-	else if(now == BLOCKING_DISABLED)
-		log_info("Blocking status is disabled");
-}
-
-// The caller holds lock_config()
-void set_blockingstatus(bool enabled)
-{
-	// If dnsmasq failed to start, we do not allow to change the blocking status
-	if(dnsmasq_failed)
-		return;
-
-	const enum blocking_status before = get_blockingstatus();
-	config.dns.blocking.active.v.b = enabled;
-	writeFTLtoml(true, NULL);
-	apply_blockingstatus(before);
+	lock_shm();
+	const bool changed = config.dns.blocking.active.v.b != active;
+	config.dns.blocking.active.v.b = active;
+	set_blocking_override(BLOCKING_GLOBAL, 0, -1, 0, delay > 0 ? timed : BLOCKING_UNKNOWN, delay);
+	unlock_shm();
+	if(changed)
+		writeFTLtoml(true, NULL);
 }
 
 const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type)
@@ -3277,7 +3262,7 @@ void replace_config(struct config *newconf)
 
 	config_generation++;
 
-	const enum blocking_status before = get_blockingstatus();
+	const bool was_active = config.dns.blocking.active.v.b;
 
 	// Flag the addresses of changed and removed records, the resolver
 	// is notified once the new hosts file is written
@@ -3319,6 +3304,11 @@ void replace_config(struct config *newconf)
 	// lock is held and the tree it is read from is the live one
 	config_update_derived(&config);
 
+	// A CLI config write has no shared memory. The daemon picks it up
+	// here on reload and updates the TCP workers along with its own clients.
+	if(blocking_rules != NULL && was_active != config.dns.blocking.active.v.b)
+		refresh_blocking();
+
 	// Free old backup struct
 	free_config(&old_conf, false);
 
@@ -3328,10 +3318,6 @@ void replace_config(struct config *newconf)
 	// The CLI only writes pihole.toml, FTL rereads it and ends the sessions
 	if(invalidate_sessions && !cli_mode)
 		delete_all_sessions();
-
-	// The CLI only writes pihole.toml, FTL rereads it and applies the change
-	if(!cli_mode)
-		apply_blockingstatus(before);
 }
 
 // The configuration pihole.toml held when FTL last read or wrote it
