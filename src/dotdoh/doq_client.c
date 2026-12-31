@@ -22,6 +22,8 @@
 
 #include "FTL.h"
 #include "log.h"
+// killed
+#include "signals.h"
 #include "doq_client.h"
 
 // DoQ needs OpenSSL QUIC, but - unlike DoH3 - no HTTP/3 library.
@@ -114,7 +116,7 @@ static bool doq_send_query(SSL *conn, SSL *stream, int fd,
 				return false;
 		}
 		// Blocked (or a zero-byte accept): wait for progress rather than spin.
-		if(quic_now_ms() >= deadline)
+		if(killed || quic_now_ms() >= deadline)
 			return false;
 		quic_wait(conn, fd, deadline);
 		SSL_handle_events(conn);
@@ -156,7 +158,7 @@ static ssize_t doq_read_answer(SSL *conn, SSL *stream, int fd, uint8_t *buf,
 				// connection error - none of them can ever complete.
 				return -1;
 		}
-		if(quic_now_ms() >= deadline)
+		if(killed || quic_now_ms() >= deadline)
 			return -1;
 		quic_wait(conn, fd, deadline);
 		SSL_handle_events(conn);

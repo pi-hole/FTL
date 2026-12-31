@@ -58,7 +58,8 @@ int api_padd(struct ftl_conn *api)
 	// Lock shared memory
 	lock_shm();
 
-	const int total = counters->queries;
+	const char *blocking = get_blocking_status_str(get_blockingstatus());
+	const int total = get_query_count();
 	const int blocked = get_blocked_count();
 	const unsigned int active_clients = get_active_clients();
 	const int num_gravity = counters->database.gravity;
@@ -155,7 +156,6 @@ int api_padd(struct ftl_conn *api)
 		percent_blocked = 1e2f*blocked/total;
 
 	// Add the blocking status
-	const char *blocking = get_blocking_status_str(get_blockingstatus());
 	JSON_REF_STR_IN_OBJECT(json, "blocking", blocking);
 
 	// Add query statistics
@@ -177,7 +177,12 @@ int api_padd(struct ftl_conn *api)
 
 	// info/system
 	cJSON *system = JSON_NEW_OBJECT();
-	get_system_obj(api, system);
+	// On failure, get_system_obj() has answered and may have freed system
+	if(get_system_obj(api, system) != 0)
+	{
+		JSON_DELETE(json);
+		return 500;
+	}
 	JSON_ADD_ITEM_TO_OBJECT(json, "system", system);
 
 	// info/host
@@ -191,7 +196,13 @@ int api_padd(struct ftl_conn *api)
 	{
 		// network/gateway
 		cJSON *gateway_ = JSON_NEW_OBJECT();
-		get_gateway(api, gateway_, true);
+		if(get_gateway(api, gateway_, true) != 0)
+		{
+			// get_gateway() has answered already
+			JSON_DELETE(gateway_);
+			JSON_DELETE(json);
+			return 500;
+		}
 
 		cJSON *gateway = cJSON_GetObjectItemCaseSensitive(gateway_, "gateway");
 		cJSON *interfaces = cJSON_GetObjectItemCaseSensitive(gateway_, "interfaces");
@@ -354,7 +365,12 @@ int api_padd(struct ftl_conn *api)
 
 	// info/sensors -> CPU temp sensor
 	cJSON *sensors = JSON_NEW_OBJECT();
-	get_sensors_obj(api, sensors, false);
+	// On failure, get_sensors_obj() has answered and may have freed sensors
+	if(get_sensors_obj(api, sensors, false) != 0)
+	{
+		JSON_DELETE(json);
+		return 500;
+	}
 	JSON_ADD_ITEM_TO_OBJECT(json, "sensors", sensors);
 
 	JSON_SEND_OBJECT(json);

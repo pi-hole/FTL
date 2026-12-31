@@ -82,6 +82,8 @@ bool cluster_dhcp_held_back(void) __attribute__ ((pure));
 void cluster_dhcp_reread(bool *active);
 // ...and ended by a value set through the API, true if it was in force
 bool cluster_dhcp_release(void);
+// ...and put back in force when that value could not be stored
+void cluster_dhcp_hold_back(void);
 // ...and given up when the cluster thread does not run
 void cluster_dhcp_not_running(void);
 

@@ -11,11 +11,14 @@
 #include "FTL.h"
 #include "datastructure.h"
 #include "shmem.h"
+#include "timers.h"
 #include "log.h"
 // enum REGEX
 #include "regex_r.h"
 // gravityDB_reopen()
 #include "database/gravity-db.h"
+// hold_messages()
+#include "database/message-table.h"
 // bool startup
 #include "main.h"
 // reset_aliasclient()
@@ -458,6 +461,8 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	// Configured groups are yet unknown
 	client->flags.found_group = false;
 	client->flags.groups_looked_up = false;
+	client->gravity_id = -1;
+	client->flags.exempt = blocking_exempts(NULL);
 	client->groupspos = 0u;
 	client->firstSeen = now;
 	// Interface is not yet known
@@ -481,14 +486,6 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	if((unsigned int)clientID == counters->clients)
 		counters->clients++;
 	counters->clients_total++;
-
-	// Give the client a cleared regex row now, sized by the counter above, so
-	// no regex applies before its first query resolves its groups
-	if(!startup && !aliasclient)
-	{
-		add_per_client_regex(clientID);
-		reset_per_client_regex(clientID);
-	}
 
 	// Check if this client is managed by a alias-client
 	if(!aliasclient)
@@ -804,6 +801,9 @@ void FTL_reset_client_domain_data(const unsigned int clientID)
 // May only be called from the database thread
 void FTL_reload_all_domainlists(void)
 {
+	// Warnings about the lists are stored after releasing the lock, DNS
+	// lookups can already use the new lists while this waits
+	hold_messages();
 	lock_shm();
 
 	// (Re-)open gravity database connection. A warning rather than an error:
@@ -811,6 +811,10 @@ void FTL_reload_all_domainlists(void)
 	// pihole -g the file is simply not there yet
 	if(!gravityDB_reopen())
 		log_warn("Reloading the domainlists failed: gravity database could not be reopened");
+
+	// Group resolution below applies live overrides to the new membership.
+	if(blocking_rules->count > 0)
+		expire_blocking_overrides(blocking_now(), true);
 
 	// Get size of gravity, number of domains, groups, clients, and lists
 	counters->database.gravity = gravityDB_count(GRAVITY_TABLE, false);
@@ -837,6 +841,9 @@ void FTL_reload_all_domainlists(void)
 	counters->regex_change++;
 	read_regex_from_database();
 
+	// Look up the CNAME targets of the new regex (if any)
+	set_event(RESOLVE_NEW_HOSTNAMES);
+
 	// Check for inaccessible adlist URLs
 	check_inaccessible_adlists();
 
@@ -848,6 +855,7 @@ void FTL_reload_all_domainlists(void)
 	FTL_reset_per_client_domain_data();
 
 	unlock_shm();
+	write_held_messages();
 }
 
 const char *get_query_type_str(const enum query_type type, const queriesData *query, char buffer[20])
@@ -1082,6 +1090,40 @@ int __attribute__ ((pure)) get_blocking_mode_val(const char *blocking_mode)
 	return -1;
 }
 
+const char * __attribute__ ((const)) get_designated_resolver_mode_str(const enum designated_resolver_mode mode)
+{
+	switch (mode)
+	{
+		case DESIGNATED_RESOLVER_FORWARD:
+			return "FORWARD";
+		case DESIGNATED_RESOLVER_BLOCK:
+			return "BLOCK";
+		case DESIGNATED_RESOLVER_SYNTHESIZE:
+			return "SYNTHESIZE";
+		case DESIGNATED_RESOLVER_MAX:
+		default:
+			return "N/A";
+	}
+}
+
+int __attribute__ ((pure)) get_designated_resolver_mode_val(const char *mode)
+{
+	if(strcasecmp(mode, "FORWARD") == 0)
+		return DESIGNATED_RESOLVER_FORWARD;
+	else if(strcasecmp(mode, "BLOCK") == 0)
+		return DESIGNATED_RESOLVER_BLOCK;
+	else if(strcasecmp(mode, "SYNTHESIZE") == 0)
+		return DESIGNATED_RESOLVER_SYNTHESIZE;
+	// Accept legacy boolean values with the same mapping as the TOML migration
+	else if(strcasecmp(mode, "true") == 0)
+		return DESIGNATED_RESOLVER_BLOCK;
+	else if(strcasecmp(mode, "false") == 0)
+		return DESIGNATED_RESOLVER_FORWARD;
+
+	// Invalid value
+	return -1;
+}
+
 const char * __attribute__ ((const)) get_blocking_status_str(const enum blocking_status blocking)
 {
 	switch(blocking)
@@ -1238,6 +1280,17 @@ const char * __attribute__ ((pure)) get_permitted_statuslist(void)
 	return permitted_list;
 }
 
+// During startup, counters->queries includes empty slots reserved for the
+// import. Only queries already in the statistics have a status.
+unsigned int __attribute__ ((pure)) get_query_count(void)
+{
+	unsigned int total = 0;
+	for(enum query_status status = 0; status < QUERY_STATUS_MAX; status++)
+		total += counters->status[status];
+
+	return total;
+}
+
 unsigned int __attribute__ ((pure)) get_blocked_count(void)
 {
 	int blocked = 0;
@@ -1379,7 +1432,9 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 
 	// Memorize this in the DNS cache if blocked due to the response
 	// We do not cache intermittent statuses as they are subject to change
-	if(!init &&
+	// A reply to a query made during a pause may arrive after it ended.
+	// Keep the last filtered verdict intact, even for these late replies.
+	if(!init && !query->flags.exempt &&
 	   new_status != QUERY_UNKNOWN &&
 	   new_status != QUERY_DBBUSY &&
 	   new_status != QUERY_IN_PROGRESS &&

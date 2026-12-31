@@ -1648,7 +1648,7 @@ void shm_query_log_counts(sqlite3_int64 *newest_id, sqlite3_int64 *total)
 {
 	lock_shm();
 	*newest_id = counters->next_query_id - 1;
-	*total = counters->queries - counters->queries_maxprivacy;
+	*total = get_query_count() - counters->queries_maxprivacy;
 	unlock_shm();
 }
 

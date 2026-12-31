@@ -10,6 +10,8 @@
 #ifndef TOML_WRITER_H
 #define TOML_WRITER_H
 
+struct config;
+bool save_config(struct config *candidate);
 bool writeFTLtoml(const bool verbose, FILE *fp);
 
 #endif //TOML_WRITER_H

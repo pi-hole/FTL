@@ -333,6 +333,17 @@ static int64_t resolver_monotonic_msec(void)
 	return (int64_t)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
 }
 
+// Wait for a DNS reply. A shutdown ends the wait early, as dnsmasq is gone by
+// then and nobody answers. poll() ignores the fd of -1 in the CLI
+static int wait_for_reply(const int sock, const int timeout)
+{
+	struct pollfd fds[] = {
+		{ .fd = sock, .events = POLLIN },
+		{ .fd = shutdown_event_fd, .events = POLLIN },
+	};
+	return poll(fds, ArraySize(fds), timeout);
+}
+
 // Receive exactly len bytes from a stream socket. recv() may return fewer
 // bytes than requested, so keep reading until the full amount has arrived,
 // bounded by one absolute deadline for the entire lookup.
@@ -357,13 +368,9 @@ static bool recv_all(const int sock, void *target, const size_t len,
 			return false;
 		}
 
-		struct pollfd pfd = {
-			.fd = sock,
-			.events = POLLIN,
-			.revents = 0,
-		};
-
-		const int ready = poll(&pfd, 1, (int)remaining);
+		const int ready = wait_for_reply(sock, (int)remaining);
+		if(killed)
+			return false;
 		if(ready < 0)
 		{
 			if(errno == EINTR)
@@ -478,6 +485,10 @@ static bool validate_udp_ptr_response(uint8_t *buf, const size_t response_len,
 	return true;
 }
 
+// Set when a reply came from an expired record in dnsmasq's cache, cleared by
+// the caller. Only used by the resolver thread
+static bool stale_reply = false;
+
 // Perform a name lookup by sending a packet to ourselves
 static bool ngethostbyname(const int sock, const bool tcp,
                            char hostn[MAXDOMAINLEN], const char *host, const char *ipaddr, bool *truncated)
@@ -590,13 +601,9 @@ static bool ngethostbyname(const int sock, const bool tcp,
 				return false;
 			}
 
-			struct pollfd pfd = {
-				.fd = sock,
-				.events = POLLIN,
-				.revents = 0,
-			};
-
-			const int ready = poll(&pfd, 1, (int)remaining);
+			const int ready = wait_for_reply(sock, (int)remaining);
+			if(killed)
+				return false;
 			if(ready < 0)
 			{
 				if(errno == EINTR)
@@ -720,7 +727,9 @@ static bool ngethostbyname(const int sock, const bool tcp,
 	bool have_name = false;
 	struct RES_RECORD answers[20] = { 0 };
 	const unsigned char *bufend = buf + (size_t)response_len;
-	for(uint16_t i = 0; i < min(ntohs(dns.ans_count), ArraySize(answers)); i++)
+	// Negative replies only have an SOA record, in the authority section
+	const unsigned int records = ntohs(dns.ans_count) + ntohs(dns.auth_count);
+	for(uint16_t i = 0; i < min(records, ArraySize(answers)); i++)
 	{
 		// Ensure the read pointer still points within the receive
 		// buffer before parsing the next answer's name
@@ -753,6 +762,11 @@ static bool ngethostbyname(const int sock, const bool tcp,
 		}
 		unsigned char *rdata = reader;
 		reader = reader + rdlen;
+
+		// Expired records are served with a TTL of zero and, unlike
+		// local ones, not as authoritative. Leave out addresses with
+		// several names, their order may change with every lookup
+		stale_reply = !dns.aa && records == 1 && answers[i].resource->ttl == 0;
 
 		// We only care about PTR answers and ignore all others
 		const uint16_t rtype = ntohs(answers[i].resource->type);
@@ -1098,8 +1112,11 @@ enum resolve_result
 
 // Resolve upstream destination host names
 static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos,
-                                                 size_t *newnamepos)
+                                                 size_t *newnamepos, bool *from_database)
 {
+	if(from_database != NULL)
+		*from_database = false;
+
 	// Get IP and host name strings. They are cloned in case shared memory is
 	// resized before the next lock
 	lock_shm();
@@ -1148,6 +1165,13 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	resolved = resolveHostname(udp_sock, false, newname, ipaddr, false, &truncated);
 	close(udp_sock);
 
+	// An aborted lookup says nothing about the name
+	if(!resolved && killed)
+	{
+		*newnamepos = oldnamepos;
+		return RESOLVE_NO_NAME;
+	}
+
 	if(!resolved && truncated)
 	{
 		// Retry with TCP if UDP failed due to truncation (RFC 7766)
@@ -1168,7 +1192,12 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	if(!resolved && config.resolver.networkNames.v.b)
 	{
 		if(getNameFromIP(NULL, newname, ipaddr))
+		{
 			log_debug(DEBUG_RESOLVER, " ---> \"%s\" (provided by database)", newname);
+
+			if(from_database != NULL)
+				*from_database = true;
+		}
 	}
 
 	// Nothing resolved: the caller keeps the old name and retries later
@@ -1197,20 +1226,76 @@ static enum resolve_result resolveAndAddHostname(size_t ippos, size_t oldnamepos
 	return RESOLVE_OK;
 }
 
-// Resolve client host names
-static void resolveClients(const bool onlynew, const bool force_refreshing)
+// A local DNS record answers the PTR, the network table fallback is not
+// needed. Do not wait for a config writer, the lookup is merely postponed
+static bool has_local_ipv6_record(const char *ip)
 {
+	struct in6_addr client;
+	if(inet_pton(AF_INET6, ip, &client) != 1 || !trylock_config())
+		return false;
+
+	bool found = false;
+	const cJSON *entry;
+	cJSON_ArrayForEach(entry, config.dns.hosts.v.json)
+	{
+		const char *line = cJSON_GetStringValue(entry);
+		char addr[INET6_ADDRSTRLEN];
+		struct in6_addr host;
+		if(line != NULL && sscanf(line, "%45s", addr) == 1 &&
+		   inet_pton(AF_INET6, addr, &host) == 1 && IN6_ARE_ADDR_EQUAL(&client, &host))
+		{
+			found = true;
+			break;
+		}
+	}
+	unlock_config();
+	return found;
+}
+
+// Seconds until a client is looked up again, slow routers need some of them
+#define RETRY_LOOKUP 5
+// Seconds until new clients are tried again when no socket could be created
+#define RETRY_NO_SOCKET 60
+
+// Postponed lookups: remember when the first one is due
+static void retry_at(double *retry, const double due)
+{
+	if(*retry <= 0.0 || due < *retry)
+		*retry = due;
+}
+
+// Resolve client host names. *retry is when the resolver thread has to look at
+// the new clients again without waiting for another one (0 if not needed)
+static void resolveClients(const enum events event, double *retry)
+{
+	const bool onlynew = event == RESOLVE_NEW_HOSTNAMES;
+	const bool force_refreshing = event == RERESOLVE_HOSTNAMES_FORCE;
+	// A local DNS edit is not a periodic refresh, apply it to every flagged client
+	const bool local_edit = event == RESOLVE_LOCAL_HOSTNAMES;
 	const double now = double_time();
+	// This pass visits every new client and finds their due times anew
+	if(onlynew)
+		*retry = 0.0;
 	// Lock counter access here, we use a copy in the following loop
 	lock_shm();
 	const unsigned int clientscount = counters->clients;
 	unlock_shm();
 
 	unsigned int skipped = 0;
-	for(unsigned int clientID = 0; clientID < clientscount; clientID++)
+	for(unsigned int clientID = 0; !killed && clientID < clientscount; clientID++)
 	{
+		// Wait for a running config change to install its hosts file,
+		// so this pass cannot consume the flags of that later edit
+		if(local_edit && !trylock_config())
+		{
+			set_event(RESOLVE_LOCAL_HOSTNAMES);
+			break;
+		}
 		// Memory access needs to get locked
 		lock_shm();
+		if(local_edit)
+			unlock_config();
+
 		// Get client pointer for the first time (reading data)
 		clientsData *client = getClient(clientID, true);
 		if(client == NULL)
@@ -1229,7 +1314,22 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			continue;
 		}
 
+		// Clear the flag under the lock, an edit during the lookup flags
+		// the client again for the next pass
+		if(local_edit)
+		{
+			const bool changed = client->flags.local_name_changed;
+			client->flags.local_name_changed = false;
+			if(!changed)
+			{
+				unlock_shm();
+				skipped++;
+				continue;
+			}
+		}
+
 		bool newflag = client->flags.new;
+		const bool unnamed_ipv6 = client->flags.unnamed_ipv6;
 		size_t ippos = client->ippos;
 		size_t oldnamepos = client->namepos;
 		const unsigned int strgen = get_strings_generation();
@@ -1246,7 +1346,7 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 		// Only try to resolve host names of clients which were recently active if we are re-resolving
 		// Limit for a "recently active" client is two hours ago
-		if(!force_refreshing && !onlynew && client->lastQuery < now - 2*60*60)
+		if(!force_refreshing && !onlynew && !local_edit && client->lastQuery < now - 2*60*60)
 		{
 			log_debug(DEBUG_RESOLVER, "Skipping client %s -> \"%s\" because it was inactive for %i seconds",
 			          getstr(ippos), getstr(oldnamepos), (int)(now - client->lastQuery));
@@ -1282,10 +1382,13 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// slightly to ensure the network table has had time to possibly
 		// correlate the IPv6 address via a related other address (e.g.,
 		// IPv4 address) though an identical MAC address.
-		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now)
+		// There is nothing to wait for without this fallback or with a local DNS record
+		if(onlynew && newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION > now &&
+		   config.resolver.networkNames.v.b && !has_local_ipv6_record(ipaddr))
 		{
 			log_debug(DEBUG_RESOLVER, "Postponing resolution of new client %s (IPv6) for at least %.0f more seconds",
-			          ipaddr, now - firstSeen + DELAY_V6_RESOLUTION);
+			          ipaddr, firstSeen + DELAY_V6_RESOLUTION - now);
+			retry_at(retry, firstSeen + DELAY_V6_RESOLUTION);
 
 			skipped++;
 			continue;
@@ -1301,9 +1404,10 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		// - still new,
 		// - IPv6, and
 		// - need to be resolved
-		const bool new_ipv6_needs_resolve = newflag && IPv6 && firstSeen + DELAY_V6_RESOLUTION <= now;
+		//   or had no name when they were
+		const bool new_ipv6_needs_resolve = IPv6 && (unnamed_ipv6 || (newflag && firstSeen + DELAY_V6_RESOLUTION <= now));
 
-		if(onlynew == false && !new_ipv6_needs_resolve &&
+		if(onlynew == false && !local_edit && !new_ipv6_needs_resolve &&
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_NONE ||
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_IPV4_ONLY && IPv6) ||
 		   (config.resolver.refreshNames.v.refresh_hostnames == REFRESH_UNKNOWN && oldnamepos != 0)))
@@ -1329,11 +1433,18 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 
 		// Obtain/update hostname of this client
 		size_t newnamepos = 0;
-		const enum resolve_result res = resolveAndAddHostname(ippos, oldnamepos, &newnamepos);
+		bool from_database = false;
+		stale_reply = false;
+		const enum resolve_result res = resolveAndAddHostname(ippos, oldnamepos,
+		                                                      &newnamepos, &from_database);
 		if(res == RESOLVE_NO_SOCKET)
 		{
 			log_err("Unable to create DNS resolver socket, client host name resolution failed");
-			return;
+			// Come back for the clients not visited. An edit only
+			// concerns a few clients, mark all of them for this below
+			retry_at(retry, double_time() + RETRY_NO_SOCKET);
+			if(!local_edit)
+				return;
 		}
 
 		lock_shm();
@@ -1357,17 +1468,32 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 		if(client->ippos != ippos || get_strings_generation() != strgen)
 		{
 			log_debug(DEBUG_RESOLVER, "Client ID %u no longer is %s, skipping the result", clientID, ipaddr);
+			if(local_edit)
+				client->flags.new = true;
+			retry_at(retry, double_time() + RETRY_LOOKUP);
 			skipped++;
 			unlock_shm();
 			continue;
 		}
 
-		if(res != RESOLVE_OK)
-		{
-			// We could not resolve the hostname, so we keep the old one
-			// and mark the entry as not new - it will be retried later
-			client->flags.new = false;
+		// Mark entry as not new. Look once more if the reply was expired, as
+		// dnsmasq is updating it right now, or if an edit gave no other name,
+		// as it may be the old one from the network table after a timeout
+		const bool unchanged = res != RESOLVE_OK || newnamepos == oldnamepos;
+		client->flags.new = !onlynew && (stale_reply || (local_edit && unchanged));
+		if(client->flags.new)
+			retry_at(retry, double_time() + RETRY_LOOKUP);
 
+		// The name may still arrive through another address of the device
+		client->flags.unnamed_ipv6 = onlynew && IPv6 && res != RESOLVE_OK;
+
+		// An inherited name nothing provides any longer is dropped
+		if(res == RESOLVE_NO_NAME && client->flags.nameFromDB)
+			newnamepos = 0;
+		else if(res != RESOLVE_OK)
+		{
+			// We could not resolve the hostname, so we keep the old
+			// one - it will be retried later
 			log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" could not be resolved, retrying later",
 			          getstr(ippos), getstr(oldnamepos));
 
@@ -1393,8 +1519,10 @@ static void resolveClients(const bool onlynew, const bool force_refreshing)
 			// get_client_groupids()).
 			client->flags.found_group = false;
 		}
-		// Mark entry as not new
-		client->flags.new = false;
+		// Record where the name came from, also when the name itself did
+		// not change: a name we only read back from network_addresses
+		// must not be mirrored into that table again
+		client->flags.nameFromDB = from_database;
 
 		log_debug(DEBUG_RESOLVER, "Client %s -> \"%s\" is new", getstr(ippos), getstr(newnamepos));
 
@@ -1415,7 +1543,7 @@ static void resolveUpstreams(const bool onlynew)
 	unlock_shm();
 
 	int skipped = 0;
-	for(int upstreamID = 0; upstreamID < upstreams; upstreamID++)
+	for(int upstreamID = 0; !killed && upstreamID < upstreams; upstreamID++)
 	{
 		// Memory access needs to get locked
 		lock_shm();
@@ -1473,7 +1601,7 @@ static void resolveUpstreams(const bool onlynew)
 
 		// Obtain/update hostname of this client
 		size_t newnamepos = 0;
-		const enum resolve_result res = resolveAndAddHostname(ippos, oldnamepos, &newnamepos);
+		const enum resolve_result res = resolveAndAddHostname(ippos, oldnamepos, &newnamepos, NULL);
 		if(res == RESOLVE_NO_SOCKET)
 		{
 			log_err("Unable to create DNS resolver socket, upstream host name resolution failed");
@@ -1536,29 +1664,44 @@ void *DNSclient_thread(void *val)
 
 	// Initial delay until we first try to resolve anything
 	thread_sleepms(DNSclient, 2000);
+	double retry = 0.0;
+
+	// Host names only if the resolver is enabled at start, the CNAME targets
+	// of regex are always needed for their replies
+	const bool hostnames = resolve_names();
 
 	// Run as long as this thread is not canceled
 	while(!killed)
 	{
 		// Run whenever necessary to resolve only new clients and
 		// upstream servers
-		if(resolver_ready && get_and_clear_event(RESOLVE_NEW_HOSTNAMES))
+		const bool new_hosts = resolver_ready && get_and_clear_event(RESOLVE_NEW_HOSTNAMES);
+		if(new_hosts || (retry > 0.0 && double_time() >= retry))
 		{
 			// Try to resolve new client host names
 			// (onlynew=true)
 			// We're not forcing refreshing here
-			resolveClients(true, false);
-			// Try to resolve new upstream destination host names
-			// (onlynew=true)
-			resolveUpstreams(true);
+			if(hostnames)
+				resolveClients(RESOLVE_NEW_HOSTNAMES, &retry);
+			if(new_hosts)
+			{
+				// Try to resolve new upstream destination host names
+				// (onlynew=true)
+				if(hostnames)
+					resolveUpstreams(true);
 
-			// Try to resolve regex CNAMEs (if any)
-			resolve_regex_cnames();
+				// Try to resolve regex CNAMEs (if any)
+				resolve_regex_cnames();
+			}
 		}
 
 		// Intermediate cancellation-point
 		if(killed)
 			break;
+
+		// Local DNS edits only concern clients
+		if(resolver_ready && get_and_clear_event(RESOLVE_LOCAL_HOSTNAMES) && hostnames)
+			resolveClients(RESOLVE_LOCAL_HOSTNAMES, &retry);
 
 		// Run every hour to update possibly changed client host names
 		if(resolver_ready && (time(NULL) % RERESOLVE_INTERVAL == 0))
@@ -1574,11 +1717,11 @@ void *DNSclient_thread(void *val)
 		}
 
 		// Process resolver related event queue elements
-		if(get_and_clear_event(RERESOLVE_HOSTNAMES))
+		if(get_and_clear_event(RERESOLVE_HOSTNAMES) && hostnames)
 		{
 			// Try to resolve all client host names
 			// (onlynew=false)
-			resolveClients(false, force_refreshing);
+			resolveClients(force_refreshing ? RERESOLVE_HOSTNAMES_FORCE : RERESOLVE_HOSTNAMES, &retry);
 
 			// Intermediate cancellation-point
 			if(killed)

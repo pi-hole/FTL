@@ -116,13 +116,177 @@ wait_for_blocking() {
   assert_output "0"
 }
 
+@test "A temporary status works while blocking is disabled permanently" {
+  blocked=$(dig +short gravity.ftl @127.0.0.1)
+  [[ -n "$blocked" && "$blocked" != "192.168.1.2" ]]
+  set_blocking '{"blocking":false}' >/dev/null
+  # An explicit enable of one client has no effect now
+  set_blocking '{"blocking":true,"client":"127.0.0.1"}' >/dev/null
+  run dig +short gravity.ftl @127.0.0.1
+  assert_output "192.168.1.2"
+  set_blocking '{"blocking":null,"client":"127.0.0.1"}' >/dev/null
+
+  # Enabled for a while, then disabled again
+  run set_blocking '{"blocking":true,"timer":60}'
+  assert_output --partial '"blocking":"enabled","timer":'
+  run dig +short gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+  run set_blocking '{"blocking":null}'
+  assert_output --partial '"blocking":"disabled","timer":null'
+
+  # Disabled for a while, then enabled. The timer already runs while
+  # pihole.toml is written before the reply
+  run set_blocking '{"blocking":false,"timer":5}'
+  assert_output --partial '"blocking":"disabled","timer":'
+  run toml_active
+  assert_output --partial "active = true"
+  run wait_for_blocking '"blocking":"enabled","timer":null'
+  assert_success
+  run dig +short gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+}
+
+@test "A session ID in the payload is accepted" {
+  run set_blocking '{"sid":"invalid","blocking":true}'
+  assert_output --partial '"blocking":"enabled","timer":null'
+}
+
+@test "A scoped timer expires independently and restores the underlying group decision" {
+  blocked=$(dig +short gravity.ftl @127.0.0.1)
+  [[ -n "$blocked" && "$blocked" != "192.168.1.2" ]]
+  run set_blocking '{"blocking":false,"group":"Second test group","timer":60}'
+  assert_success
+  echo "$output" | jq -e '.blocking == "enabled" and .timer == null and
+    .overrides[0].group == "Second test group" and .overrides[0].timer > 0 and
+    (.overrides[0] | has("name") | not)' >/dev/null
+  run dig +short -b 127.0.0.2 gravity.ftl @127.0.0.1
+  assert_output "192.168.1.2"
+  run dig +short gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+
+  # An explicit enable wins while its own timer is running. Poll DNS
+  # directly so reading the API cannot be what expires the timer.
+  run set_blocking '{"blocking":true,"client":"127.0.0.2","timer":1.5}'
+  echo "$output" | jq -e '.overrides[] | select(.client == "127.0.0.2") |
+    has("name") and .blocking == true and .timer > 0 and .timer <= 1.5' >/dev/null
+  run dig +short +tcp -b 127.0.0.2 gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+  for i in $(seq 1 50); do
+    run dig +short -b 127.0.0.2 gravity.ftl @127.0.0.1
+    [[ "$output" == "192.168.1.2" ]] && break
+    sleep 0.1
+  done
+  assert_output "192.168.1.2"
+  set_blocking '{"blocking":null,"group":"Second test group"}' >/dev/null
+  run dig +short -b 127.0.0.2 gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+}
+
+@test "A pause follows group changes and a client can override a global pause" {
+  blocked=$(dig +short gravity.ftl @127.0.0.1)
+  set_blocking '{"blocking":false,"group":"Second test group","timer":60}' >/dev/null
+  # First seen after the timer started, 127.0.0.81 initially uses Default.
+  run dig +short -b 127.0.0.81 gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+  before=$(stat -c%s "$FTL_LOG")
+  curl -fsS -X POST -d '{"client":"127.0.0.81","groups":[0,2]}' "$FTL_URL/api/clients" >/dev/null
+  ./pihole-FTL wait-for "deny regex for" "$FTL_LOG" 10 "$before"
+  run dig +short -b 127.0.0.81 gravity.ftl @127.0.0.1
+  assert_output "192.168.1.2"
+  set_blocking '{"blocking":true,"group":"Default","timer":60}' >/dev/null
+  run dig +short -b 127.0.0.81 gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+  set_blocking '{"blocking":null,"group":"Default"}' >/dev/null
+  before=$(stat -c%s "$FTL_LOG")
+  curl -fsS -X DELETE "$FTL_URL/api/clients/127.0.0.81" >/dev/null
+  ./pihole-FTL wait-for "deny regex for" "$FTL_LOG" 10 "$before"
+  run dig +short -b 127.0.0.81 gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+  set_blocking '{"blocking":null,"group":"Second test group"}' >/dev/null
+
+  set_blocking '{"blocking":false,"timer":60}' >/dev/null
+  set_blocking '{"blocking":true,"client":"127.0.0.81"}' >/dev/null
+  run dig +short -b 127.0.0.81 gravity.ftl @127.0.0.1
+  assert_output "$blocked"
+  run dig +short gravity.ftl @127.0.0.1
+  assert_output "192.168.1.2"
+  set_blocking '{"blocking":null,"client":"127.0.0.81"}' >/dev/null
+  set_blocking '{"blocking":true}' >/dev/null
+}
+
+@test "A pause follows a renamed group but not another one imported under its ID" {
+  set_blocking '{"blocking":false,"group":"Second test group"}' >/dev/null
+  before=$(stat -c%s "$FTL_LOG")
+  curl -fsS -X PUT -d '{"name":"Renamed group"}' "$FTL_URL/api/groups/Second%20test%20group" >/dev/null
+  ./pihole-FTL wait-for "deny regex for" "$FTL_LOG" 10 "$before"
+  curl -fsS "$FTL_URL/api/dns/blocking" | jq -e '.overrides[0].group == "Renamed group"' >/dev/null
+
+  # A Teleporter archive or another cluster node brings its own rows
+  added=$(./pihole-FTL sqlite3 /etc/pihole/gravity.db "SELECT date_added FROM \"group\" WHERE name = 'Renamed group';")
+  before=$(stat -c%s "$FTL_LOG")
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "UPDATE \"group\" SET name = 'Second test group', date_added = 1 WHERE name = 'Renamed group';"
+  kill -HUP "$(cat /run/pihole-FTL.pid)"
+  ./pihole-FTL wait-for "deny regex for" "$FTL_LOG" 10 "$before"
+  run curl -fsS "$FTL_URL/api/dns/blocking"
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "UPDATE \"group\" SET date_added = $added WHERE name = 'Second test group';"
+  echo "$output" | jq -e '.overrides == []' >/dev/null
+}
+
+@test "A configured client is found in either case and may be gone from the database" {
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "INSERT INTO client (ip) VALUES ('2001:DB8::81');"
+  set_blocking '{"blocking":false,"client":"2001:DB8::81"}' >/dev/null
+  run set_blocking '{"blocking":null,"client":"2001:db8::81"}'
+  echo "$output" | jq -e '.overrides == []' >/dev/null
+
+  set_blocking '{"blocking":false,"client":"2001:db8::81"}' >/dev/null
+  before=$(stat -c%s "$FTL_LOG")
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "DELETE FROM client WHERE ip = '2001:DB8::81';"
+  run curl -fsS "$FTL_URL/api/dns/blocking"
+  echo "$output" | jq -e '.overrides == []' >/dev/null
+  kill -HUP "$(cat /run/pihole-FTL.pid)"
+  ./pihole-FTL wait-for "deny regex for" "$FTL_LOG" 10 "$before"
+  run bash -c "tail -c +$((before + 1)) $FTL_LOG | grep 'NULL pointer'"
+  assert_failure
+}
+
+@test "A scoped pause cannot leave a CNAME allowed in another client's cache" {
+  run dig +short -b 127.0.0.82 a.ftl @127.0.0.1
+  assert_output "192.168.1.1"
+  set_blocking '{"blocking":false,"client":"127.0.0.82","timer":30}' >/dev/null
+  run dig +short -b 127.0.0.82 cname-1.ftl @127.0.0.1
+  assert_output --partial "192.168.1.2"
+  run dig +short -b 127.0.0.83 cname-1.ftl @127.0.0.1
+  refute_output --partial "192.168.1.2"
+  set_blocking '{"blocking":null,"client":"127.0.0.82"}' >/dev/null
+  run dig +short -b 127.0.0.82 cname-1.ftl @127.0.0.1
+  refute_output --partial "192.168.1.2"
+}
+
+@test "An invalid target never becomes a global pause" {
+  for payload in '{"blocking":false,"client":3}' '{"blocking":false,"group":""}' \
+                 '{"blocking":false,"clients":"127.0.0.1"}' '{"blocking":false,"timer":-1}' \
+                 '{"blocking":false,"group":"Default","client":"127.0.0.1"}'; do
+    run curl -s -o /dev/null -w '%{http_code}' -d "$payload" "$FTL_URL/api/dns/blocking"
+    assert_output "400"
+  done
+  run curl -s -o /dev/null -w '%{http_code}' -d '{"blocking":false,"group":"nonexistent group"}' "$FTL_URL/api/dns/blocking"
+  assert_output "404"
+  run wait_for_blocking '"blocking":"enabled","timer":null'
+  assert_success
+}
+
 @test "A temporary blocking status ends when FTL restarts" {
+  dig +short gravity.ftl @127.0.0.1 >/dev/null
+  set_blocking '{"client":"127.0.0.1","domain":"gravity.ftl","blocking":false,"timer":300}' |
+    jq -e '.allowances[0].domain == "gravity.ftl"' >/dev/null
+  set_blocking '{"blocking":true,"group":"Default"}' >/dev/null
   run set_blocking '{"blocking":false,"timer":300}'
   assert_output --partial '"blocking":"disabled"'
   run restart_ftl
   assert_success
   run wait_for_blocking '"blocking":"enabled","timer":null'
   assert_success
+  curl -fsS "$FTL_URL/api/dns/blocking" | jq -e '.overrides == [] and .allowances == []' >/dev/null
 }
 
 @test "DNS Insights keeps hourly measurements separate from the new process" {
@@ -237,6 +401,41 @@ wait_for_blocking() {
   assert_output "up"
 }
 
+@test "PATCH /api/config tells whether FTL restarts" {
+  patch_restart() {  # $1 = config object, $2 = query string
+    curl -s -X PATCH -d "{\"config\":$1}" "${FTL_URL}/api/config$2" | jq -c .restart
+  }
+  for _ in $(seq 1 150); do
+    curl -s -o /dev/null --max-time 2 "${FTL_URL}/api/auth" && break
+    sleep 0.2
+  done
+  # Long enough that nothing restarts before the end of this test
+  run patch_restart '{"misc":{"restart_delay":60}}'
+  assert_output "false"
+
+  # A rejected change
+  run patch_restart '{"dns":{"cache":{"size":"many"}}}'
+  assert_output "null"
+  run patch_restart '{"dns":{"cache":{"size":10001}}}' "?restart=false"
+  assert_output "false"
+
+  # This save itself needs no restart, but the edit of the file it takes in does
+  ./pihole-FTL --config dns.cache.size 10002 >/dev/null
+  run patch_restart '{"misc":{"check":{"load":true}}}'
+  assert_output "true"
+  # Still waiting for the delay
+  run patch_restart '{"misc":{"check":{"load":false}}}' "?restart=false"
+  assert_output "true"
+
+  # Without a delay, FTL restarts right away
+  patch_restart '{"misc":{"restart_delay":0}}'
+  before=$(stat -c%s "$FTL_LOG")
+  run patch_restart '{"dns":{"cache":{"size":10000}}}'
+  assert_output "true"
+  run ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
+  assert_success
+}
+
 @test "A stop wins over a delayed restart that falls due at the same time" {
   # FTL is frozen until the restart is due and the stop is pending, so the
   # housekeeping thread meets both in the same round
@@ -247,9 +446,11 @@ wait_for_blocking() {
     sleep 0.2
   done
   pid=$(cat /run/pihole-FTL.pid)
-  curl -s -o /dev/null -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config"
+  curl -fsS -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config" |
+    jq -e '.restart == false' >/dev/null
   before=$(stat -c%s "$FTL_LOG")
-  curl -s -o /dev/null -X PATCH -d '{"config":{"dns":{"cache":{"size":10001}}}}' "${FTL_URL}/api/config"
+  curl -fsS -X PATCH -d '{"config":{"dns":{"cache":{"size":10001}}}}' "${FTL_URL}/api/config" |
+    jq -e '.restart == true' >/dev/null
   run ./pihole-FTL wait-for "Restart requested" "$FTL_LOG" 10 "$before"
   assert_success
   kill -STOP "$pid"

@@ -33,6 +33,9 @@ typedef struct {
 		bool inverted :1;
 		bool custom_ip4 :1;
 		bool custom_ip6 :1;
+		// The custom address was looked up for cname_target
+		bool resolved_ip4 :1;
+		bool resolved_ip6 :1;
 		enum reply_type reply;
 		char *cname_target;
 		struct in_addr addr4;
@@ -40,16 +43,17 @@ typedef struct {
 		uint32_t query_type;
 	} ext;
 	int database_id;
+	unsigned int num_groups;
+	int32_t *groups;
 	char *string;
 	regex_t regex;
 } regexData;
 
 #define REGEX_MSG_LEN 256
 bool compile_regex(const char *regexin, regexData *regex, char **message);
+const char *regex_too_complex(const char *re);
 unsigned int get_num_regex(const enum regex_type regexid) __attribute__((pure));
 bool in_regex(const char *domain, DNSCacheData *dns_cache, const int clientID, const enum regex_type regexid);
-void allocate_regex_client_enabled(clientsData *client, const int clientID);
-void reload_per_client_regex(clientsData *client, sqlite3 *ftl_db);
 void read_regex_from_database(void);
 bool regex_get_redirect(const int regexID, struct in_addr *addr4, struct in6_addr *addr6);
 void free_regex(void);

@@ -41,7 +41,7 @@
 #include "gc.h"
 
 /// The version of shared memory used
-#define SHARED_MEMORY_VERSION 27
+#define SHARED_MEMORY_VERSION 28
 
 // Every struct below is stored in shared memory, so a change to any of their
 // layouts makes a segment written by an older build unreadable and needs the
@@ -51,7 +51,7 @@
 // The sizes are not the same everywhere. size_t members make them follow the
 // word size, and a 32-bit target aligns double to either 8 (ARM EABI) or 4
 // (i386), which moves the members after it again - clientsData is 688 bytes on
-// 64-bit, 672 on armhf and 668 on i386. All three are pinned rather than only
+// 64-bit, 672 on both armhf and i386. All three are pinned rather than only
 // the one this happens to be compiled for. sizeof and _Alignof are constant
 // expressions, so this needs no per-architecture #ifdef
 #define SHM_STRUCT_SIZE(w64, arm32, x86_32) \
@@ -63,7 +63,7 @@
 
 ASSERT_SHM_SIZE(queriesData,            64,     64,     64);
 ASSERT_SHM_SIZE(domainsData,            48,     40,     40);
-ASSERT_SHM_SIZE(clientsData,           688,    672,    668);
+ASSERT_SHM_SIZE(clientsData,           688,    672,    672);
 ASSERT_SHM_SIZE(upstreamsData,        4416,   4416,   4416);
 ASSERT_SHM_SIZE(DNSCacheData,           40,     40,     40);
 // overTimeData is the one of these that ends in a time_t, whose alignment is 8
@@ -77,8 +77,10 @@ _Static_assert(sizeof(overTimeData) ==
                "overTimeData changed size - bump SHARED_MEMORY_VERSION");
 ASSERT_SHM_SIZE(struct lookup_table,     8,      8,      8);
 ASSERT_SHM_SIZE(fifologData,        565280, 557088, 557072);
-ASSERT_SHM_SIZE(ShmSettings,           152,    140,    140);
-ASSERT_SHM_SIZE(countersStruct,        408,    408,    404);
+ASSERT_SHM_SIZE(blocking_override,      32,     32,     28);
+ASSERT_SHM_SIZE(blocking_overrides,   8200,   8200,   7172);
+ASSERT_SHM_SIZE(ShmSettings,          8352,   8344,   7312);
+ASSERT_SHM_SIZE(countersStruct,        400,    400,    400);
 
 /// The name of the shared memory. Use this when connecting to the shared memory.
 #define SHMEM_PATH "/dev/shm"
@@ -92,7 +94,6 @@ ASSERT_SHM_SIZE(countersStruct,        408,    408,    404);
 #define SHARED_OVERTIME_NAME "overTime"
 #define SHARED_SETTINGS_NAME "settings"
 #define SHARED_DNS_CACHE "dns-cache"
-#define SHARED_PER_CLIENT_REGEX "per-client-regex"
 #define SHARED_CLIENTS_LOOKUP_NAME "clients-lookup"
 #define SHARED_DOMAINS_LOOKUP_NAME "domains-lookup"
 #define SHARED_DNS_CACHE_LOOKUP_NAME "dns-cache-lookup"
@@ -116,6 +117,7 @@ static bool shm_pressure_mode = false;
 
 // Global counters struct
 countersStruct *counters = NULL;
+blocking_overrides *blocking_rules = NULL;
 #define SHARED_FIFO_LOG_NAME "fifo-log"
 
 /// The pointer in shared memory to the shared string buffer
@@ -129,7 +131,6 @@ static SharedMemory shm_upstreams = { 0 };
 static SharedMemory shm_overTime = { 0 };
 static SharedMemory shm_settings = { 0 };
 static SharedMemory shm_dns_cache = { 0 };
-static SharedMemory shm_per_client_regex = { 0 };
 static SharedMemory shm_fifo_log = { 0 };
 static SharedMemory shm_clients_lookup = { 0 };
 static SharedMemory shm_domains_lookup = { 0 };
@@ -147,7 +148,6 @@ static SharedMemory *sharedMemories[] = { &shm_lock,
                                           &shm_overTime,
                                           &shm_settings,
                                           &shm_dns_cache,
-                                          &shm_per_client_regex,
                                           &shm_fifo_log,
                                           &shm_clients_lookup,
                                           &shm_domains_lookup,
@@ -825,9 +825,6 @@ static void remap_shm(void)
 	realloc_shm(&shm_dns_cache, counters->dns_cache_MAX, sizeof(DNSCacheData), false);
 	dns_cache = (DNSCacheData*)shm_dns_cache.ptr;
 
-	realloc_shm(&shm_per_client_regex, counters->per_client_regex_MAX, sizeof(bool), false);
-	// per-client-regex bools are not exposed by a global pointer
-
 	realloc_shm(&shm_strings, counters->strings_MAX, sizeof(char), false);
 	// strings are not exposed by a global pointer
 
@@ -1071,6 +1068,8 @@ bool init_shmem()
 
 	shmSettings = (ShmSettings*)shm_settings.ptr;
 	shmSettings->version = SHARED_MEMORY_VERSION;
+	blocking_rules = &shmSettings->blocking;
+	blocking_rules->master_disabled = blocking_rules->global_exempt = !config.dns.blocking.active.v.b;
 	shmSettings->global_shm_counter = 0;
 	shmSettings->pid = shmem_pid = getpid();
 
@@ -1156,15 +1155,6 @@ bool init_shmem()
 
 	dns_cache = (DNSCacheData*)shm_dns_cache.ptr;
 	counters->dns_cache_MAX = size;
-
-	/****************************** shared per-client regex buffer ******************************/
-	size = pagesize; // Allocate one pagesize initially. This may be expanded later on
-	// Try to create shared memory object
-	create_shm(SHARED_PER_CLIENT_REGEX, &shm_per_client_regex, size);
-	if(shm_per_client_regex.ptr == NULL)
-		return false;
-
-	counters->per_client_regex_MAX = size;
 
 	/****************************** shared fifo_buffer struct ******************************/
 	// Try to create shared memory object
@@ -1770,76 +1760,6 @@ static void shm_ensure_size(void)
 			exit(EXIT_FAILURE);
 		}
 	}
-}
-
-void reset_per_client_regex(const unsigned int clientID)
-{
-	const unsigned int num_regex_tot = get_num_regex(REGEX_MAX); // total number
-	for(unsigned int i = 0u; i < num_regex_tot; i++)
-	{
-		// Zero-initialize/reset (= false) all regex (allow + deny)
-		set_per_client_regex(clientID, i, false);
-	}
-}
-
-void add_per_client_regex(const unsigned int clientID)
-{
-	const unsigned int num_regex_tot = get_num_regex(REGEX_MAX); // total number
-	const size_t size = get_optimal_object_size(1, (size_t)counters->clients * num_regex_tot);
-	if(size > shm_per_client_regex.size &&
-	   realloc_shm(&shm_per_client_regex, 1, size, true))
-	{
-		reset_per_client_regex(clientID);
-		counters->per_client_regex_MAX = size;
-	}
-}
-
-bool get_per_client_regex(const unsigned int clientID, const unsigned int regexID)
-{
-	const unsigned int num_regex_tot = get_num_regex(REGEX_MAX); // total number
-	const unsigned int id = clientID * num_regex_tot + regexID;
-	const size_t maxval = shm_per_client_regex.size / sizeof(bool);
-	if(id >= maxval)
-	{
-		log_err("get_per_client_regex(%u, %u): Out of bounds (%u >= %u * %u, shm_per_client_regex.size = %zu)!",
-		        clientID, regexID,
-		        id, counters->clients, num_regex_tot, maxval);
-		return false;
-	}
-	return ((bool*) shm_per_client_regex.ptr)[id];
-}
-
-// Returns a pointer to the start of clientID's row in the per-client regex
-// bool array, performing the offset arithmetic and bounds check once.
-// Use this before a per-client regex loop to avoid recomputing the row
-// offset on every iteration. Returns NULL on out-of-bounds.
-const bool *get_client_regex_row(const unsigned int clientID)
-{
-	const unsigned int num_regex_tot = get_num_regex(REGEX_MAX);
-	const unsigned int base = clientID * num_regex_tot;
-	const size_t maxval = shm_per_client_regex.size / sizeof(bool);
-	if(base >= maxval)
-	{
-		log_err("get_client_regex_row(%u): base offset %u out of bounds (max %zu)",
-		        clientID, base, maxval);
-		return NULL;
-	}
-	return ((const bool*) shm_per_client_regex.ptr) + base;
-}
-
-void set_per_client_regex(const unsigned int clientID, const unsigned int regexID, const bool value)
-{
-	const unsigned int num_regex_tot = get_num_regex(REGEX_MAX); // total number
-	const unsigned int id = clientID * num_regex_tot + regexID;
-	const size_t maxval = shm_per_client_regex.size / sizeof(bool);
-	if(id >= maxval)
-	{
-		log_err("set_per_client_regex(%u, %u, %s): Out of bounds (%u >= %u * %u, shm_per_client_regex.size = %zu)!",
-		        clientID, regexID, value ? "true" : "false",
-		        id, counters->clients, num_regex_tot, maxval);
-		return;
-	}
-	((bool*) shm_per_client_regex.ptr)[id] = value;
 }
 
 static inline bool check_range(unsigned int ID, unsigned int MAXID, const char *type, const char *func, int line, const char *file)

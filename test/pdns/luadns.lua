@@ -1,6 +1,7 @@
 refused_ede15 = newDN("refused.ede15.ftl")
 nxdomain_ede15 = newDN("nxdomain.ede15.ftl")
 null_ede15 = newDN("null.ede15.ftl")
+slow_cname = newDN("slow-cname.ftl")
 slow_blocked = newDN("slow-blocked.ftl")
 cname_inspect = newDN("cname-inspect.ftl")
 ede_answer = newDN("ede-answer.ftl")
@@ -50,6 +51,14 @@ function preresolve(dq)
                 pdnslog("Answering NXDOMAIN with EDE 18 for "..dq.qname:toString())
                 dq.extendedErrorCode = 18
                 dq.rcode = pdns.NXDOMAIN
+                return true
+        end
+
+        if dq.qname:isPartOf(slow_cname) then
+                -- Give dnsmasq time to combine the clients' UDP questions
+                local start = os.clock()
+                while os.clock() - start < 0.3 do end
+                dq:addAnswer(pdns.CNAME, "gravity.ftl.")
                 return true
         end
 

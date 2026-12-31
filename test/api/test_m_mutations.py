@@ -14,6 +14,7 @@ Usage:
 """
 
 import json
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -107,6 +108,24 @@ class TestConcurrentConfigMutations:
             f"Entries returned after their DELETE was acked: {resurrected}"
         assert sorted(after) == sorted(before), \
             f"Config changed: {sorted(before)} -> {sorted(after)}"
+
+    def test_cli_change_survives_the_next_request(self, api_session):
+        """An API change takes in what the CLI just wrote to pihole.toml."""
+        config = f"{FTL_URL}/api/config"
+        days = api_session.get(f"{config}/database/maxDBdays", timeout=10).json()["config"]["database"]["maxDBdays"]
+        before = self._entries(api_session)
+        subprocess.run(["./pihole-FTL", "--config", "database.maxDBdays", str(days + 1)],
+                       check=True, capture_output=True, timeout=30)
+        try:
+            r = api_session.put(f"{self.BASE}/pytest-cli.test", timeout=20)
+            assert r.status_code == 201, r.text
+            assert "pytest-cli.test" in self._entries(api_session)
+            r = api_session.get(f"{config}/database/maxDBdays", timeout=10)
+            assert r.json()["config"]["database"]["maxDBdays"] == days + 1
+        finally:
+            r = api_session.patch(config, timeout=20, json={"config": {
+                "database": {"maxDBdays": days}, "webserver": {"api": {"excludeDomains": before}}}})
+            assert r.status_code == 200, r.text
 
 
 # ---------------------------------------------------------------------------
@@ -1185,32 +1204,56 @@ class TestConfigPatchRoundTrip:
         assert r.status_code == 200
         assert _j(r)["config"]["dns"]["CNAMEdeepInspect"] == orig_val
 
-    def test_patch_integer_config_round_trip(self, api_session):
-        """PATCH an integer config value, verify, then restore."""
+    def test_config_etag_scope(self, api_session):
+        """Conditional edits are limited to the exact view that was read."""
         url = f"{FTL_URL}/api/config/dns/blockTTL"
+        tagged = api_session.get(url, timeout=5)
+        tag = tagged.headers["ETag"]
+        assert tag.startswith('"') and tag.endswith('"')
+        assert api_session.get(url, timeout=5).headers["ETag"] == tag
 
-        # Read original
-        original = _j(api_session.get(url, timeout=5))
-        orig_val = original["config"]["dns"]["blockTTL"]
+        payload = {"config": {"dns": {"blockTTL": 5}}}
+        for target, match in [(url, '"other"'), (url, tag[:-2] + '"'), (url + "?detailed=true", tag),
+                              (f"{FTL_URL}/api/config", tag)]:
+            r = api_session.patch(target, headers={"If-Match": match}, json=payload, timeout=5)
+            assert r.status_code == 412
 
-        # Change
+        # Proxies that compress the answer change the tag on the way
+        current = {"config": {"dns": {"blockTTL": tagged.json()["config"]["dns"]["blockTTL"]}}}
+        for match in ["W/" + tag, tag[:-1] + '-gzip"', '"other", ' + tag, "*"]:
+            r = api_session.patch(url, headers={"If-Match": match}, json=current, timeout=5)
+            assert r.status_code == 200, match
+
+        payload["config"]["dns"]["upstreams"] = []
+        r = api_session.patch(url, headers={"If-Match": tag}, json=payload, timeout=5)
+        assert r.status_code == 400
+
+    def test_patch_integer_config_round_trip(self, api_session):
+        """The second writer cannot undo the first writer's change using a stale tag."""
+        url = f"{FTL_URL}/api/config/dns/blockTTL"
+        original = api_session.get(url, timeout=5)
+        tag = original.headers["ETag"]
+        orig_val = original.json()["config"]["dns"]["blockTTL"]
+
         new_val = orig_val + 10
-        r = api_session.patch(url,
+        r = api_session.patch(url, headers={"If-Match": tag},
                               json={"config": {"dns": {"blockTTL": new_val}}},
                               timeout=20)
         assert r.status_code == 200, f"PATCH failed: {r.status_code} {r.text}"
         assert _j(r)["config"]["dns"]["blockTTL"] == new_val
+        assert r.headers["ETag"] != tag
 
-        # Verify via GET
-        data = _j(api_session.get(url, timeout=5))
-        assert data["config"]["dns"]["blockTTL"] == new_val
+        restore = {"config": {"dns": {"blockTTL": orig_val}}}
+        stale = api_session.patch(url, headers={"If-Match": tag}, json=restore, timeout=5)
+        assert stale.status_code == 412
+        assert stale.json()["error"]["key"] == "precondition_failed"
+        assert api_session.get(url, timeout=5).json()["config"]["dns"]["blockTTL"] == new_val
 
-        # Restore
-        r = api_session.patch(url,
-                              json={"config": {"dns": {"blockTTL": orig_val}}},
-                              timeout=20)
+        # A client that omits If-Match can still save unconditionally.
+        r = api_session.patch(url, json=restore, timeout=20)
         assert r.status_code == 200
         assert _j(r)["config"]["dns"]["blockTTL"] == orig_val
+        assert r.headers["ETag"] == tag
 
 
 # ---------------------------------------------------------------------------
@@ -1378,6 +1421,42 @@ class TestRegexArrayValidation:
         r = api_session.get(f"{FTL_URL}/api/domains/deny/regex", timeout=5)
         assert r.status_code == 200, \
             f"FTL did not answer after a rejected regex array: {r.status_code}"
+
+
+# ---------------------------------------------------------------------------
+# Regexes TRE would need too much memory for are refused before compiling
+# ---------------------------------------------------------------------------
+
+class TestRegexTooComplex:
+    """Repetitions expanding too much are answered with a 400 in time."""
+
+    PATTERNS = ["(((){255}){255}){255}", "(x?{127}){127}",
+                "x?{5}{5}{5}{5}{5}{5}{5}{5}"]
+    HINT = "Repetitions expand too much"
+
+    @pytest.mark.parametrize("pattern", PATTERNS)
+    def test_domain_regex_returns_400(self, api_session, pattern):
+        r = api_session.post(f"{FTL_URL}/api/domains/deny/regex",
+                             json={"domain": pattern}, timeout=5)
+        assert r.status_code == 400, f"Expected 400, got {r.status_code} {r.text}"
+        error = _j(r)["error"]
+        assert error["key"] == "regex_error"
+        assert error["hint"] == self.HINT
+
+        r = api_session.get(f"{FTL_URL}/api/domains/deny/regex", timeout=5)
+        assert r.status_code == 200, f"FTL did not answer: {r.status_code}"
+
+    @pytest.mark.parametrize("pattern", PATTERNS)
+    def test_filter_regex_returns_400(self, api_session, pattern):
+        base = f"{FTL_URL}/api/config/webserver/api/excludeDomains"
+        before = _j(api_session.get(base, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+
+        r = api_session.put(f"{base}/{quote(pattern, safe='')}?restart=false", timeout=5)
+        assert r.status_code == 400, f"Expected 400, got {r.status_code} {r.text}"
+        assert self.HINT in (_j(r)["error"].get("hint") or "")
+
+        after = _j(api_session.get(base, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+        assert after == before
 
 
 # ---------------------------------------------------------------------------
