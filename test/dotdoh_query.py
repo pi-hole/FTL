@@ -29,10 +29,22 @@
 #                                                 <suffix> from each of <sources>
 #                                                 clients 127.0.0.2..., then time
 #                                                 one for <domain> from the next
-#   doh3abandon <host> <port> <suffix> <count> <close|reset> <secs>
+#   doh3nodata <host> <port> <domain>             DoH3 AAAA query answered NODATA
+#   doh3abandon <host> <port> <suffix> <count> <close|reset> <domain>
 #                                                 <count> DoH3 POSTs from 127.0.0.2,
 #                                                 then close the connection or
-#                                                 cancel each request, and wait
+#                                                 cancel each request, and print the
+#                                                 status of one for <domain>
+#   doh3limit <host> <port>                       keep 100 requests open and send
+#                                                 more on one HTTP/3 connection
+#   h3unread <host> <port>                        send 300 requests on one HTTP/3
+#                                                 connection without accepting the
+#                                                 responses, print how many of
+#                                                 them FTL allows
+#   h3refused <host> <port> <src> <count>         open <count> HTTP/3 connections and
+#                                                 one more, print how these end
+#   h3closed <host> <port> <ready> <secs>         open an HTTP/3 connection, create
+#                                                 <ready>, print how FTL closes it
 #   doh3cancel <host> <port> <download|upload>    cancel requests, then print the
 #                                                 status of one more on the same
 #                                                 HTTP/3 connection
@@ -352,6 +364,23 @@ def dot_exchange_multi(host, port, qname, source, cafile, count):
     return answers
 
 
+def dot_pipeline(host, port, source, cafile, names):
+    """Send one query per name at once over one DoT connection and return the
+    RCODEs of the answers in order until the server closes it."""
+    raw = socket.create_connection((host, port), timeout=15, source_address=(source, 0))
+    rcodes = []
+    with _dot_ctx(cafile).wrap_socket(raw, server_hostname="pi.hole") as conn:
+        queries = [build_query(name) for name in names]
+        conn.sendall(b"".join(struct.pack("!H", len(q)) + q for q in queries))
+        while len(rcodes) < len(names):
+            hdr = recvall(conn, 2)
+            answer = recvall(conn, struct.unpack("!H", hdr)[0]) if hdr else None
+            if answer is None:
+                break
+            rcodes.append(answer[3] & 0x0f)
+    return rcodes
+
+
 def dot_garbage(host, port, source, cafile):
     """Send a length-prefixed non-DNS payload over DoT; the server must not crash
     (it should drop/close). Read whatever (if anything) comes back and ignore it."""
@@ -439,13 +468,13 @@ def doh2_order(host, port, source, cafile, expected_ip):
         print(*order)
 
 
-def doh3(host, port, qname, expected_ip, announced=0):
+def doh3(host, port, qname, expected_ip, announced=0, qtype=1):
     """POST a DNS query over DoH/HTTP/3 (RFC 9114 + RFC 8484) using aioquic and
     validate the answer. curl in CI is built without HTTP/3, so we drive an aioquic
     client against FTL's QUIC terminator directly. Exits with a SKIP marker when
     aioquic is not installed so the bats test can skip cleanly. With announced,
     send that many queries over one connection, each after a PRIORITY_UPDATE for
-    its stream (RFC 9218, section 7.2)."""
+    its stream (RFC 9218, section 7.2). An expected_ip of None expects NODATA."""
     try:
         import asyncio
         import ssl as _ssl
@@ -458,7 +487,7 @@ def doh3(host, port, qname, expected_ip, announced=0):
     except Exception as exc:
         sys.exit("SKIP: aioquic unavailable (%s)" % (exc,))
 
-    query = build_query(qname)
+    query = build_query(qname, qtype)
 
     class H3Client(QuicConnectionProtocol):
         def __init__(self, *args, **kwargs):
@@ -518,7 +547,10 @@ def doh3(host, port, qname, expected_ip, announced=0):
     status, answer = asyncio.run(run())
     if status != "200":
         sys.exit("DoH3: HTTP status %s" % (status,))
-    validate(answer, expected_ip)
+    if expected_ip is None:
+        validate_nodata(answer)
+    else:
+        validate(answer, expected_ip)
 
 
 def private_options(query, qend):
@@ -622,6 +654,7 @@ def doh3_client(host, port):
     from aioquic.h3.events import DataReceived, HeadersReceived
     from aioquic.quic.configuration import QuicConfiguration
     from aioquic.quic.connection import QuicConnection
+    from aioquic.quic.events import ConnectionTerminated
 
     class H3Client(QuicConnectionProtocol):
         def __init__(self, *args, **kwargs):
@@ -629,8 +662,11 @@ def doh3_client(host, port):
             self.http = None
             self.status = {}
             self.done = {}
+            self.closed = None
 
         def quic_event_received(self, event):
+            if isinstance(event, ConnectionTerminated):
+                self.closed = event.error_code
             if self.http is None:
                 return
             for e in self.http.handle_event(event):
@@ -682,9 +718,11 @@ def doh3_client(host, port):
             self._quic.stop_stream(sid, 0x10c)
             self.transmit()
 
-    async def open_client(source):
+    async def open_client(source, max_data=None):
         cfg = QuicConfiguration(is_client=True, alpn_protocols=["h3"])
         cfg.verify_mode = _ssl.CERT_NONE
+        if max_data is not None:
+            cfg.max_data = max_data
         cfg.server_name = "pi.hole"
         loop = asyncio.get_running_loop()
         _, client = await loop.create_datagram_endpoint(
@@ -728,10 +766,11 @@ def doh3_fair(host, port, suffix, sources, count, domain):
     return asyncio.run(run())
 
 
-def doh3_abandon(host, port, suffix, count, how, secs):
+def doh3_abandon(host, port, suffix, count, how, domain):
     """Send count DoH3 POSTs for distinct names under suffix from 127.0.0.2 and,
-    half a second later, close the connection or cancel every request. Then
-    wait secs, with the connection still open when cancelling."""
+    half a second later, close the connection or cancel every request. Returns
+    the status of one more for domain from the same address, sent on the same
+    connection when cancelling."""
     import asyncio
 
     open_client = doh3_client(host, port)
@@ -743,13 +782,117 @@ def doh3_abandon(host, port, suffix, count, how, secs):
         await asyncio.sleep(0.5)
         if how == "close":
             a.close()
+            await asyncio.sleep(0.5)
+            a = await open_client("127.0.0.2")
         else:
             for sid in sids:
                 a.cancel(sid)
-        await asyncio.sleep(secs)
+            await asyncio.sleep(0.5)
+        status = await a.wait(a.post(domain))
         a.close()
+        return status
 
-    asyncio.run(run())
+    return asyncio.run(run())
+
+
+def doh3_limit(host, port):
+    """Keep 100 requests open on one HTTP/3 connection by sending only their first
+    byte and send 20 more. Then cancel the first ones. Returns how many of the
+    others were answered before and after that."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        a = await open_client("127.0.0.2")
+        held = []
+        for _ in range(100):
+            held.append(a._quic.get_next_available_stream_id())
+            a._quic.send_stream_data(held[-1], b"\x01")
+        a.transmit()
+        await asyncio.sleep(0.5)
+        more = [a.request(b"GET", b"/api/info/login") for _ in range(20)]
+        await asyncio.sleep(1)
+        before = sum(1 for sid in more if a.status.get(sid) == "200")
+        for sid in held:
+            a.cancel(sid)
+        after = 0
+        for sid in more:
+            if await a.wait(sid) == "200":
+                after += 1
+        a.close()
+        return before, after
+
+    return asyncio.run(run())
+
+
+def h3_unread(host, port):
+    """Send 300 requests on one HTTP/3 connection that accepts 10000 bytes of all
+    responses together and never grants more. Returns how many requests FTL has
+    allowed the client to open."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        a = await open_client("127.0.0.2", 10000)
+        # Keep aioquic from extending the limit
+        a._quic._write_connection_limits = lambda *args, **kwargs: None
+        for _ in range(300):
+            a.request(b"GET", b"/api/docs/pi-hole.js")
+        for _ in range(100):
+            if a._quic._remote_max_streams_bidi >= 200:
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(1)
+        n = a._quic._remote_max_streams_bidi
+        a.close()
+        return n
+
+    return asyncio.run(run())
+
+
+def h3_refused(host, port, source, count):
+    """Open count HTTP/3 connections from source and one more. Returns how many
+    of the first ones stay open and the code the last one is closed with."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        kept = [await open_client(source) for _ in range(count)]
+        last = await open_client(source)
+        for _ in range(50):
+            if last.closed is not None:
+                break
+            await asyncio.sleep(0.1)
+        n = sum(1 for c in kept if c.closed is None)
+        for c in kept + [last]:
+            c.close()
+        return n, last.closed
+
+    return asyncio.run(run())
+
+
+def h3_closed(host, port, readyfile, secs):
+    """Open an HTTP/3 connection, send a request, create readyfile and return the
+    code the connection is closed with within secs."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        a = await open_client("127.0.0.2")
+        await a.wait(a.request(b"GET", b"/api/info/login"))
+        open(readyfile, "w").close()
+        end = time.monotonic() + secs
+        while a.closed is None and time.monotonic() < end:
+            await asyncio.sleep(0.1)
+        code = a.closed
+        a.close()
+        return code
+
+    return asyncio.run(run())
 
 
 def doh3_cancel(host, port, how):
@@ -1351,12 +1494,13 @@ def doq_cycle(host, port, source):
         c.close()
 
 
-def doh_proxy(host, port, qname, client_ip, source, method="POST", pad=0, drip=0.0, ssl=True):
+def doh_proxy(host, port, qname, client_ip, source, method="POST", pad=0, drip=0.0, ssl=True,
+              qtype=1):
     """Plaintext DoH request as a reverse proxy at address source sends it: a
     PROXY v2 header announcing client_ip, over TLS unless ssl is False. POST
     carries the query as body, any other method as the GET "dns" parameter.
     Returns (HTTP status, lowercased response headers, body)."""
-    query = build_query(qname)
+    query = build_query(qname, qtype)
     if method == "POST":
         req = (b"POST /dns-query HTTP/1.1\r\nHost: pi.hole\r\n"
                b"Content-Type: application/dns-message\r\n"
@@ -1508,6 +1652,9 @@ def main():
         for a in answers:
             validate(a, expected_ip)
         print("OK")
+    elif cmd == "dotpipeline":
+        # <host> <port> <source> <cafile> <name>...
+        print(*dot_pipeline(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6:]))
     elif cmd == "dotgarbage":
         _, _, host, port, source, cafile = sys.argv[:6]
         dot_garbage(host, int(port), source, cafile)
@@ -1534,6 +1681,14 @@ def main():
         print("OK")
         if cmd == "dohproxyget":
             print("cache-control: %s" % headers.get("cache-control", ""))
+    elif cmd == "dohproxynodata":
+        _, _, host, port, domain, client_ip, source = sys.argv[:8]
+        status, _, answer = doh_proxy(host, int(port), domain, client_ip, source, qtype=28)
+        if status != "200":
+            print("HTTP %s" % status)
+            return
+        validate_nodata(answer)
+        print("OK")
     elif cmd in ("dohproxypad", "dohproxydrip"):
         # dohproxy with another TLV of <arg> bytes, or with the header after its
         # fixed part dripped one byte per <arg> seconds
@@ -1571,6 +1726,10 @@ def main():
         _, _, host, port, domain, expected_ip = sys.argv[:6]
         doh3(host, int(port), domain, expected_ip, int(sys.argv[6]) if len(sys.argv) > 6 else 0)
         print("OK")
+    elif cmd == "doh3nodata":
+        _, _, host, port, domain = sys.argv[:5]
+        doh3(host, int(port), domain, None, qtype=28)
+        print("OK")
     elif cmd == "slowdns":
         _, _, port, delay_ms, readyfile, secs = sys.argv[:6]
         logfile = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "-" else None
@@ -1583,9 +1742,20 @@ def main():
         print("last client %s after %.2f s, the others %d/%d answered"
               % (status, elapsed, answered, int(sources) * int(count)))
     elif cmd == "doh3abandon":
-        _, _, host, port, suffix, count, how, secs = sys.argv[:8]
-        doh3_abandon(host, int(port), suffix, int(count), how, float(secs))
-        print("OK")
+        _, _, host, port, suffix, count, how, domain = sys.argv[:8]
+        print(doh3_abandon(host, int(port), suffix, int(count), how, domain))
+    elif cmd == "doh3limit":
+        _, _, host, port = sys.argv[:4]
+        print("answered %d before and %d after" % doh3_limit(host, int(port)))
+    elif cmd == "h3unread":
+        _, _, host, port = sys.argv[:4]
+        print("%d allowed" % h3_unread(host, int(port)))
+    elif cmd == "h3refused":
+        _, _, host, port, source, count = sys.argv[:6]
+        print("kept %d open, closed %s" % h3_refused(host, int(port), source, int(count)))
+    elif cmd == "h3closed":
+        _, _, host, port, readyfile, secs = sys.argv[:6]
+        print("closed %s" % h3_closed(host, int(port), readyfile, float(secs)))
     elif cmd == "doh3cancel":
         _, _, host, port, how = sys.argv[:5]
         print(doh3_cancel(host, int(port), how))

@@ -22,6 +22,7 @@ components:
                 schema:
                   allOf:
                     - $ref: 'network.yaml#/components/schemas/gateway'
+                    - $ref: 'network.yaml#/components/schemas/gateway_detailed'
                     - $ref: 'common.yaml#/components/schemas/took'
           '401':
             description: Unauthorized
@@ -158,6 +159,7 @@ components:
       properties:
         gateway:
           type: array
+          description: Default routes, those of the main routing table come first
           items:
             type: object
             properties:
@@ -188,6 +190,14 @@ components:
               address: "fe80::3587:2fff:f11a:1"
               local:
                 - "fe80::3587:2fff:f11a:4321"
+    gateway_detailed:
+      type: object
+      description: Only present with `detailed=true`
+      properties:
+        routes:
+          $ref: 'network.yaml#/components/schemas/routes/properties/routes'
+        interfaces:
+          $ref: 'network.yaml#/components/schemas/interfaces/properties/interfaces'
     routes:
       type: object
       properties:

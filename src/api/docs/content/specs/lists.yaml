@@ -13,11 +13,12 @@ components:
           - "List management"
         operationId: "get_lists"
         description: |
-          `{list}` is optional. Specifying it will result in only the requested list being returned.
+          An address can have both an allowlist and a blocklist subscription. Set `type` to select one of them.
 
           Valid combinations are:
           - `/api/lists` (all lists)
-          - `/api/lists/my_list` (list identical to `my_list`)
+          - `/api/lists/my_list` (all subscriptions to `my_list`)
+          - `/api/lists/my_list?type=allow` (the allowlist subscription to `my_list`)
         responses:
           '200':
             description: OK
@@ -30,6 +31,10 @@ components:
                 examples:
                   lists:
                     $ref: 'lists.yaml#/components/examples/lists'
+          '400':
+            $ref: 'common.yaml#/components/responses/bad_request'
+          '500':
+            $ref: 'search.yaml#/components/responses/database_error'
           '401':
             description: Unauthorized
             content:
@@ -48,7 +53,8 @@ components:
           - "List management"
         operationId: "replace_lists"
         description: |
-          Items may be updated by replacing them. `{list}` and `{listtype}` are required.
+          Items may be updated by replacing them. Both the address and `type` are required.
+          The `Location` response header includes the list type.
 
           Ensure to send all the required parameters (such as `comment`) to ensure these properties are retained.
           The read-only fields `id` and `date_added` are preserved, `date_modified` is automatically updated on success.
@@ -68,6 +74,9 @@ components:
                     - $ref: 'lists.yaml#/components/schemas/lists/get' # identical to GET
                     - $ref: 'lists.yaml#/components/schemas/lists_processed'
                     - $ref: 'common.yaml#/components/schemas/took'
+            headers:
+              Location:
+                $ref: 'common.yaml#/components/headers/Location'
           '400':
             description: Bad request
             content:
@@ -85,6 +94,8 @@ components:
                     $ref: 'lists.yaml#/components/examples/errors/bad_request/no_payload'
                   duplicate:
                     $ref: 'lists.yaml#/components/examples/errors/database_error/duplicate'
+          '500':
+            $ref: 'common.yaml#/components/responses/list_write_error'
           '401':
             description: Unauthorized
             content:
@@ -149,7 +160,7 @@ components:
 
           This is the collection form of `GET /api/lists/{list}` (see `get_lists`)
           and returns the same array schema without requiring a `{list}` path parameter.
-          With the `item` query parameter, only that item is returned.
+          Use `item` to filter by address. When the same address is subscribed to twice, use `type` to select the allowlist or blocklist.
         responses:
           '200':
             description: OK
@@ -162,6 +173,10 @@ components:
                 examples:
                   lists:
                     $ref: 'lists.yaml#/components/examples/lists'
+          '400':
+            $ref: 'common.yaml#/components/responses/bad_request'
+          '500':
+            $ref: 'search.yaml#/components/responses/database_error'
           '401':
             description: Unauthorized
             content:
@@ -178,13 +193,8 @@ components:
         description: |
           Creates a new list in the `lists` object. The `{list}` itself is specified in the request body (POST JSON).
 
-          lists may be described either by their IP addresses (IPv4 and IPv6 are supported),
-          IP subnets (CIDR notation, like `192.168.2.0/24`), their MAC addresses (like `12:34:56:78:9A:BC`), by their hostnames (like `localhost`), or by the interface they are connected to (prefaced with a colon, like `:eth0`).</p>
-
-          Note that list recognition by IP addresses (incl. subnet ranges) is preferred over MAC address, host name or interface recognition as the two latter will only be available after some time.
-          Furthermore, MAC address recognition only works for devices at most one networking hop away from your Pi-hole.
-
-          On success, a new resource is created at `/lists/{list}`.
+          Supply the subscription address in the body and `type=allow` or `type=block` in the query.
+          On success, the `Location` response header identifies the last successfully added list by address and type.
 
           The `database_error` with message `The item is already present` error indicates that this list already exists.
         parameters:
@@ -221,6 +231,8 @@ components:
                     $ref: 'lists.yaml#/components/examples/errors/bad_request/no_payload'
                   duplicate:
                     $ref: 'lists.yaml#/components/examples/errors/database_error/duplicate'
+          '500':
+            $ref: 'common.yaml#/components/responses/list_write_error'
           '401':
             description: Unauthorized
             content:
@@ -236,7 +248,7 @@ components:
           - $ref: 'common.yaml#/components/parameters/item_required'
           - $ref: 'lists.yaml#/components/parameters/listtype'
         description: |
-          Identical to `PUT /api/lists/{list}`, except that the list is named by the `item` query parameter instead of by a path segment. `{listtype}` stays required. The `Location` header of the reply uses the `item` query parameter as well.
+          Identical to `PUT /api/lists/{list}`, except that the list is named by the `item` query parameter instead of by a path segment. `{listtype}` stays required. The `Location` header includes both `item` and `type`.
 
           This is the only way to reach a list address that is literally `.` or `..`, as browsers remove such a path segment while they resolve a URL.
       delete:
@@ -387,6 +399,8 @@ components:
           default: [0]
           items:
             type: integer
+            minimum: 0
+            maximum: 2147483647
     enabled:
       type: object
       properties:
