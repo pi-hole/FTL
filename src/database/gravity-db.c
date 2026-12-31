@@ -3106,7 +3106,14 @@ static bool edit_groups(sqlite3 *db, const enum gravity_list_type listtype, cJSO
 	if(config.debug.api.v.b)
 	{
 		log_debug(DEBUG_API, "SQL: %s", get_querystr);
-		log_debug(DEBUG_API, "     :item = \"%s\"", row->item);
+		const bool adlists = listtype == GRAVITY_ADLISTS ||
+		                     listtype == GRAVITY_ADLISTS_BLOCK ||
+		                     listtype == GRAVITY_ADLISTS_ALLOW;
+		char *item = adlists ? strip_url_userinfo(row->item) : NULL;
+		log_debug(DEBUG_API, "     :item = \"%s\"", !adlists ? row->item :
+		          item != NULL ? item : "(unable to display)");
+		if(item != NULL)
+			free(item);
 		log_debug(DEBUG_API, "     :type = \"%d\"", row->type_int);
 	}
 
