@@ -228,6 +228,13 @@ print(len(q), q[0]["reply"]["type"] if q else "-")' "$out"
   assert_output "1 IP"
 }
 
+@test "dotdoh-server: a pending HTTP/2 lookup does not hold up the next stream" {
+  start_dropping_upstream
+  run python3 test/dotdoh_query.py doh2order 127.0.0.1 443 "$CLIENT" "$(pwd)/test/test_ca.crt" "$EXPECT_IP"
+  assert_success
+  assert_output "3 1"
+}
+
 @test "dotdoh-server: a DoH3 query whose upstream query is lost is answered once" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   local name="drop-doh3.slow.ftl"
@@ -395,6 +402,13 @@ print(q[0]["status"] if q else "-")' "$out"
   # so an aioquic client drives the QUIC listener directly; skip if aioquic is absent.
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   run python3 test/dotdoh_query.py doh3 127.0.0.1 443 "$DOMAIN" "$EXPECT_IP"
+  assert_output "OK"
+}
+
+@test "dotdoh-server: HTTP/3 accepts a PRIORITY_UPDATE ahead of its request" {
+  # More requests than the 100 streams a client may open at first
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doh3 127.0.0.1 443 "$DOMAIN" "$EXPECT_IP" 120
   assert_output "OK"
 }
 
@@ -729,6 +743,11 @@ print(q[0]["status"] if q else "-")' "$out"
   # test/pihole.toml adds 9443s next to the default 443
   run curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:9443/api/info/login"
   assert_output "200"
+  # A bare entry is IPv4 only
+  if ipv6_loopback_available; then
+    run curl -sk -o /dev/null -w '%{http_code}' "https://[::1]:9443/api/info/login"
+    assert_output "000"
+  fi
 }
 
 @test "dotdoh-server: HTTP/3 is served on every configured TLS port" {
@@ -741,6 +760,11 @@ print(q[0]["status"] if q else "-")' "$out"
   # 192.0.2.1:9444s could not bind, so it has no QUIC listener to advertise
   run bash -c 'curl -sk --http2 -D - -o /dev/null "https://127.0.0.1:9443/api/info/login" | grep -i "^alt-svc:" | tr -d "\r"'
   assert_output 'alt-svc: h3=":443"; ma=86400, h3=":9443"; ma=86400'
+  # 9443s is IPv4 only, so an IPv6 client is not pointed there
+  if ipv6_loopback_available; then
+    run bash -c 'curl -sk --http2 -D - -o /dev/null "https://[::1]:443/api/info/login" | grep -i "^alt-svc:" | tr -d "\r"'
+    assert_output 'alt-svc: h3=":443"; ma=86400'
+  fi
 }
 
 @test "dotdoh-server: a TLS port that cannot be bound is reported as such" {
@@ -757,7 +781,7 @@ print(q[0]["status"] if q else "-")' "$out"
   assert_success
   run grep -F "Ignoring malformed TLS entry '443xs' in webserver.port" /var/log/pihole/FTL.log
   assert_success
-  run grep -F "TLS terminator listening on *#44," /var/log/pihole/FTL.log
+  run grep -E "TLS terminator listening on [^ ]+#44," /var/log/pihole/FTL.log
   assert_failure
 }
 
@@ -846,6 +870,98 @@ print(q[0]["status"] if q else "-")' "$out"
   run ./pihole-FTL --config webserver.trustedProxies '["127.0.0.1/24x"]'
   assert_line --index 0 'Invalid value: webserver.trustedProxies[0]: not a valid IPv4 CIDR ("24x")'
   assert_failure 3
+}
+
+# test/pihole.toml trusts 127.0.0.4 in webserver.trustedProxies
+doh_via_trusted_proxy() {
+  local q; q="${BATS_FILE_TMPDIR}/tp_q.bin"
+  python3 test/dotdoh_query.py emit "$DOMAIN" "$q"
+  curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/dns-message' \
+       --data-binary "@$q" "$@" "http://127.0.0.1/dns-query"
+}
+
+@test "dotdoh-server: DoH from a trusted proxy is served and attributed to the forwarded client" {
+  local out i
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: 127.0.0.9, 127.0.0.5'
+  assert_output "200"
+  # The rightmost untrusted hop counts, 127.0.0.9 may have been forged
+  for i in $(seq 1 10); do
+    out=$(curl -s "${FTL_URL}/api/queries?client_ip=127.0.0.5")
+    grep -qF "$DOMAIN" <<< "$out" && break
+    sleep 0.3
+  done
+  run bash -c 'grep -F "$1" <<< "$2"' _ "$DOMAIN" "$out"
+  assert_success
+  run bash -c 'curl -s "$1/api/queries?client_ip=127.0.0.9" | grep -F "$2"' _ "$FTL_URL" "$DOMAIN"
+  assert_failure
+}
+
+@test "dotdoh-server: DoH from a trusted proxy without X-Forwarded-Proto https is refused (426)" {
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "426"
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: http' \
+          -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "426"
+}
+
+@test "dotdoh-server: X-Forwarded-Proto lines from a trusted proxy form one list, the last entry counts" {
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-Proto: http' -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "426"
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: http' \
+          -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "200"
+}
+
+@test "dotdoh-server: forwarding headers from an untrusted peer are ignored (426)" {
+  run doh_via_trusted_proxy --interface "$CLIENT" -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "426"
+}
+
+@test "dotdoh-server: a malformed X-Forwarded-For from a trusted proxy is rejected (400)" {
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: not-an-address'
+  assert_output "400"
+}
+
+@test "dotdoh-server: an IPv4-mapped webserver.trustedProxies entry trusts that IPv4 proxy with either header" {
+  # test/pihole.toml lists 127.0.0.13 as ::ffff:127.0.0.13 and 127.0.0.14 as ::ffff:7f00:e
+  local src
+  for src in 127.0.0.13 127.0.0.14; do
+    run python3 test/dotdoh_query.py dohproxy 127.0.0.1 80 "$DOMAIN" 127.0.0.3 "$src" "$EXPECT_IP"
+    assert_output "OK"
+    run doh_via_trusted_proxy --interface "$src" -H 'X-Forwarded-Proto: https' \
+            -H 'X-Forwarded-For: 127.0.0.5'
+    assert_output "200"
+  done
+}
+
+@test "dotdoh-server: IPv4-mapped X-Forwarded-For hops of trusted proxies are skipped" {
+  local out i
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: 127.0.0.12, ::ffff:7f00:4, ::ffff:127.0.0.13'
+  assert_output "200"
+  for i in $(seq 1 10); do
+    out=$(curl -s "${FTL_URL}/api/queries?client_ip=127.0.0.12")
+    grep -qF "$DOMAIN" <<< "$out" && break
+    sleep 0.3
+  done
+  run bash -c 'grep -F "$1" <<< "$2"' _ "$DOMAIN" "$out"
+  assert_success
+}
+
+@test "dotdoh-server: a plaintext DoH request gets 404 while dns.doh is disabled without a restart" {
+  # The same as once the restart leaves /dns-query without a handler
+  local malformed plain
+  curl -s -o /dev/null -X PATCH "${FTL_URL}/api/config?restart=false" -d '{"config":{"dns":{"doh":false}}}'
+  malformed=$(doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+                  -H 'X-Forwarded-For: not-an-address')
+  plain=$(doh_via_trusted_proxy --interface "$CLIENT")
+  curl -s -o /dev/null -X PATCH "${FTL_URL}/api/config?restart=false" -d '{"config":{"dns":{"doh":true}}}'
+  [[ "$malformed" == "404" ]]
+  [[ "$plain" == "404" ]]
 }
 
 @test "dotdoh-server: DoH rejects a non-POST/GET method (405)" {
@@ -1228,6 +1344,14 @@ slow_upstream() {
   count=$(sort -u "$log" | grep -c "closed.slow.ftl")
   echo "upstream got ${count} of 12"
   [[ "$count" -le 4 ]]
+}
+
+@test "dotdoh-server: an HTTP/3 connection stays usable after cancelled requests" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doh3cancel 127.0.0.1 443 download
+  assert_output "200"
+  run python3 test/dotdoh_query.py doh3cancel 127.0.0.1 443 upload
+  assert_output "200"
 }
 
 @test "dotdoh-server: cancelled DoH3 requests are not resolved" {

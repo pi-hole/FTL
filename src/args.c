@@ -69,6 +69,8 @@
 #include "webserver/webserver.h"
 // cJSON_Version()
 #include "webserver/cJSON/cJSON.h"
+// TOMLC17_RELEASE_AFTER
+#include "config/tomlc17/tomlc17.h"
 #include "config/cli.h"
 #include "config/config.h"
 // compression functions
@@ -101,6 +103,10 @@
 #include "config/inotify.h"
 // get_all_supported_ciphersuites()
 #include "webserver/webserver.h"
+#ifdef HAVE_CURL
+// curl_version_info()
+#include <curl/curl.h>
+#endif
 // mmap(), PROT_NONE, MAP_PRIVATE, MAP_ANONYMOUS — used for intentional crash
 // test
 #include <sys/mman.h>
@@ -1258,9 +1264,34 @@ void parse_args(int argc, char *argv[])
 #endif
 			printf("\n");
 #endif /* HAVE_TLS */
+#ifdef HAVE_CURL
+			// libcurl is the cluster's HTTP client. Ask the library in use, not
+			// its headers, as a shared one may be a different build
+			const curl_version_info_data *curl = curl_version_info(CURLVERSION_NOW);
+			const int cf = curl->features;
+			printf("****************************** %s%slibcurl%s ******************************\n",
+			       yellow, bold, normal);
+			printf("Version:         %s%s%s%s\n", green, bold, curl->version, normal);
+			if(curl->ssl_version != NULL)
+				printf("TLS backend:     %s\n", curl->ssl_version);
+			else
+				printf("TLS backend:     %sNo%s\n", red, normal);
+			printf("Features:        libz: %s%s%s, HTTP/2: %s%s%s, HTTP/3: %s%s%s, IPv6: %s%s%s, Async DNS: %s%s%s\n",
+			       cf & CURL_VERSION_LIBZ ? green : red, cf & CURL_VERSION_LIBZ ? "Yes" : "No", normal,
+			       cf & CURL_VERSION_HTTP2 ? green : red, cf & CURL_VERSION_HTTP2 ? "Yes" : "No", normal,
+			       cf & CURL_VERSION_HTTP3 ? green : red, cf & CURL_VERSION_HTTP3 ? "Yes" : "No", normal,
+			       cf & CURL_VERSION_IPV6 ? green : red, cf & CURL_VERSION_IPV6 ? "Yes" : "No", normal,
+			       cf & CURL_VERSION_ASYNCHDNS ? green : red, cf & CURL_VERSION_ASYNCHDNS ? "Yes" : "No", normal);
+			printf("\n");
+#endif /* HAVE_CURL */
 			printf("****************************** %s%scJSON%s ********************************\n",
 			       yellow, bold, normal);
 			printf("Version:         %s%s%s%s\n", green, bold, cJSON_Version(), normal);
+			printf("\n");
+			printf("***************************** %s%stomlc17%s *******************************\n",
+			       yellow, bold, normal);
+			// The version macro is not updated for every tag and may lag behind
+			printf("Version:         %s%snewer than R%s%s\n", green, bold, TOMLC17_RELEASE_AFTER, normal);
 			printf("\n");
 			exit(EXIT_SUCCESS);
 		}
@@ -1838,6 +1869,16 @@ void suggest_complete(const int argc, char *argv[])
 							}
 							break;
 
+						case CONF_ENUM_DESIGNATED_RESOLVER:
+							// Provide matching suggestions
+							for(size_t j = 0; j < DESIGNATED_RESOLVER_MAX; j++)
+							{
+								const char *mode = get_designated_resolver_mode_str(j);
+								if(strStartsWithIgnoreCase(mode, last_word) || strlen(last_word) == 0)
+									puts(mode);
+							}
+							break;
+
 						case CONF_ENUM_REFRESH_HOSTNAMES:
 							// Provide matching suggestions
 							for(size_t j = 0; j < REFRESH_MAX; j++)
@@ -1887,6 +1928,16 @@ void suggest_complete(const int argc, char *argv[])
 								const char *temp = get_temp_unit_str(j);
 								if(strStartsWithIgnoreCase(temp, last_word) || strlen(last_word) == 0)
 									puts(temp);
+							}
+							break;
+
+						case CONF_ENUM_TLS_VERSION:
+							// Provide matching suggestions
+							for(size_t j = 0; j < TLS_VERSION_MAX; j++)
+							{
+								const char *version = get_tls_version_str(j);
+								if(strStartsWith(version, last_word) || strlen(last_word) == 0)
+									puts(version);
 							}
 							break;
 

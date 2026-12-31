@@ -28,9 +28,11 @@ int api_logs(struct ftl_conn *api)
 	if(api->request->query_string != NULL)
 	{
 		// Does the user request an ID to sent from? An ID that is no longer
-		// in the buffer gets all of it, one not reached yet gets nothing
+		// in the buffer gets all of it, as does one ahead of next_id: an
+		// internal restart starts over at 0 with the same PID
 		unsigned int nextID;
-		if(get_uint_var(api->request->query_string, "nextID", &nextID) && nextID > first)
+		if(get_uint_var(api->request->query_string, "nextID", &nextID) &&
+		   nextID > first && nextID <= next_id)
 			first = nextID;
 	}
 
@@ -42,8 +44,8 @@ int api_logs(struct ftl_conn *api)
 		const unsigned int i = id % LOG_SIZE;
 		if(fifo_log->logs[api->opts.which].timestamp[i] < 1.0)
 		{
-			// Uninitialized buffer entry
-			break;
+			// Empty since the last log flush
+			continue;
 		}
 
 		cJSON *entry = JSON_NEW_OBJECT();

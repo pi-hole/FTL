@@ -22,10 +22,13 @@
 // dotdoh_source_allowed(), dotdoh_doh_enabled(), and DNS_MSG_MAX
 #include "dotdoh/server.h"
 #include "dotdoh/framing.h"
+#include "dotdoh/edns_pad.h"
 // log_err(), log_info(), log_warn()
 #include "log.h"
 // webserver_acl_allows()
 #include "webserver/webserver.h"
+// tls_apply_server_policy()
+#include "webserver/x509.h"
 
 // The terminator is entirely OpenSSL-based; without TLS it does not exist. Guard
 // the whole body (like tls_client.c) so a no-TLS build still compiles. webserver.c
@@ -203,6 +206,26 @@ bool terminator_proxy_token_hex(char *out, size_t outsz)
 	return true;
 }
 
+#ifndef HAVE_HTTP3
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return false;
+}
+
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	(void)port;
+	return false;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 // Passed to each detached handler: the client fd plus our own reference to the
 // SSL_CTX, taken while it is live, so terminator_stop() can free the context
 // without racing a handler that has not yet reached SSL_new().
@@ -236,6 +259,19 @@ static unsigned n_quic_fds = 0;
 static pthread_t quic_tid;
 static bool quic_tid_valid = false;
 static volatile bool quic_running = false;
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=pure"
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return quic_running;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 // Where each QUIC socket is bound, so Alt-Svc on an h2 connection only names
 // the HTTP/3 ports reachable on the address that connection arrived on.
 static struct sockaddr_in6 quic_addrs[TERMINATOR_MAX_LISTENERS];
@@ -243,6 +279,16 @@ static bool quic_v6only[TERMINATOR_MAX_LISTENERS];
 // The OpenSSL QUIC listener on each socket, created before the event loop
 // starts and freed by it
 static SSL *quic_listeners[TERMINATOR_MAX_LISTENERS];
+
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	if(!quic_running)
+		return false;
+	for(unsigned i = 0; i < n_quic_fds; i++)
+		if(ntohs(quic_addrs[i].sin6_port) == port)
+			return true;
+	return false;
+}
 
 #ifdef HAVE_HTTP2
 // Build the Alt-Svc value for the TCP connection on fd: every HTTP/3 port whose
@@ -343,7 +389,11 @@ static SSL_CTX *create_server_ctx(const char *cert_path)
 		log_ssl_errors("SSL_CTX_new() failed");
 		return NULL;
 	}
-	SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+	if(!tls_apply_server_policy(c, false, "Terminator"))
+	{
+		SSL_CTX_free(c);
+		return NULL;
+	}
 	// The PEM carries both the certificate (chain) and the private key.
 	if(SSL_CTX_use_certificate_chain_file(c, cert_path) != 1 ||
 	   SSL_CTX_use_PrivateKey_file(c, cert_path, SSL_FILETYPE_PEM) != 1 ||
@@ -395,7 +445,7 @@ static bool fill_bind_addr(struct sockaddr_in6 *sa, const char *addr, int port)
 
 // Whether addr is an explicit IPv6 literal. Such an entry is bound IPv6-only, so
 // "0.0.0.0:443" and "[::]:443" can coexist as the two halves of one port, while a
-// bare port (empty addr) stays dual-stack and covers both. This matches the
+// "+port" entry (empty addr) is dual-stack and covers both. This matches the
 // webserver.port semantics documented for CivetWeb, where "[::]:80" is IPv6 only.
 static bool addr_is_v6_literal(const char *addr)
 {
@@ -414,8 +464,8 @@ static int set_nonblocking(int fd)
 	return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-// Bind a TCP listener for the given address and port: dual-stack for a bare
-// port, IPv6-only for an explicit IPv6 literal. Returns the fd or -1.
+// Bind a TCP listener for the given address and port: dual-stack for a "+port"
+// entry (empty addr), IPv6-only for an explicit IPv6 literal. Returns the fd or -1.
 static int bind_listener(const char *addr, int port, bool optional)
 {
 	// SOCK_CLOEXEC so the fd is not inherited across FTL's execvp() self-restart,
@@ -429,8 +479,8 @@ static int bind_listener(const char *addr, int port, bool optional)
 
 	const int on = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-	// A bare port accepts both IPv4 (as v4-mapped) and IPv6 on this one socket;
-	// an explicit IPv6 literal is bound IPv6-only.
+	// A "+port" entry accepts both IPv4 (as v4-mapped) and IPv6 on this one
+	// socket; an explicit IPv6 literal is bound IPv6-only.
 	const int v6only = addr_is_v6_literal(addr) ? 1 : 0;
 	setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
 
@@ -1554,8 +1604,11 @@ struct h2_stream {
 	// Inbound DoH served natively in the terminator (no backend). The POST body /
 	// GET dns= query accrues in be.req_out; the DNS answer is pushed to be.body_buf.
 	bool is_doh;
+	bool doh_padded;
+	uint8_t doh_id[2];
+	int64_t doh_resend, doh_deadline; // monotonic ms, resend cleared after one retry
 
-	// Backend connection (non-blocking)
+	// Backend connection or a pending DoH loopback UDP query
 	int be_fd;
 	bool be_connecting;
 
@@ -1625,12 +1678,23 @@ static size_t __attribute__((pure)) h2_conn_buffered(const struct h2_conn *c)
 	return total;
 }
 
+// An abandoned UDP socket can still receive a late answer. Never pool it.
+static void h2_close_fd(struct h2_stream *s)
+{
+	if(s->be_fd < 0)
+		return;
+	if(s->is_doh)
+		dotdoh_fd_close(s->be_fd);
+	else
+		close(s->be_fd);
+	s->be_fd = -1;
+}
+
 static void h2_stream_free(struct h2_stream *s)
 {
 	if(s == NULL)
 		return;
-	if(s->be_fd >= 0)
-		close(s->be_fd);
+	h2_close_fd(s);
 	be_free(&s->be);
 	free(s);
 }
@@ -1641,11 +1705,7 @@ static void h2_stream_free(struct h2_stream *s)
 // so failing to do this would slowly shrink the shared connection window.
 static void h2_be_close(struct h2_stream *s)
 {
-	if(s->be_fd >= 0)
-	{
-		close(s->be_fd);
-		s->be_fd = -1;
-	}
+	h2_close_fd(s);
 	s->be_connecting = false;
 	if(s->body_uncredited > 0)
 	{
@@ -1677,9 +1737,6 @@ static void h2_gateway_error(struct h2_stream *s, const char *status3)
 	}
 }
 
-// Serve one native DoH request; defined after the h2 data provider it feeds.
-static void h2_doh_serve(struct h2_stream *s);
-
 // Once the request headers are complete, decide the request body framing, open
 // the backend connection, and queue the PROXY header and HTTP/1.1 request head.
 static void h2_start_backend(struct h2_stream *s, bool has_body)
@@ -1698,9 +1755,7 @@ static void h2_start_backend(struct h2_stream *s, bool has_body)
 	if(dotdoh_doh_enabled() && path_is_doh(s->path))
 	{
 		s->is_doh = true;
-		if(!has_body)          // GET: END_STREAM already arrived on the HEADERS frame
-			h2_doh_serve(s);
-		return;                // POST: body accrues in h2_on_data_chunk, served at END_STREAM
+		return; // Both GET and POST start resolving at END_STREAM
 	}
 
 	if(!has_body)
@@ -1773,20 +1828,21 @@ static nghttp2_ssize h2_body_read(nghttp2_session *session, int32_t stream_id,
 	return (nghttp2_ssize)n;
 }
 
-// Resolve a native DoH request and submit the h2 response. Called for GET at
-// header time and for POST once the body is complete. The DNS answer flows out
-// through the same be.body_buf -> h2_body_read path a proxied response uses, so
-// no backend socket is ever opened for this stream. Runs on the connection's own
-// handler thread, so the blocking resolve only stalls this one connection.
+static void h2_doh_reply(struct h2_stream *s, const uint8_t *answer, ssize_t alen);
+
+// One scratch buffer per connection. Only the attributed query must outlive
+// the callback, so each stream keeps that in its existing request buffer.
+static uint8_t *h2_doh_buf(void)
+{
+	static _Thread_local uint8_t *bufs = NULL;
+	return dotdoh_thread_buf(&bufs, 2 * DNS_MSG_MAX + 2);
+}
+
 static void h2_doh_serve(struct h2_stream *s)
 {
-	// Off the small handler-thread stack and out of static TLS, like the
-	// CivetWeb DoH path's buffers
-	static _Thread_local uint8_t *bufs = NULL;
-	uint8_t *query = dotdoh_thread_buf(&bufs, 2 * DNS_MSG_MAX);
+	uint8_t *query = h2_doh_buf();
 	if(query == NULL)
 	{ h2_gateway_error(s, "500"); return; }
-	uint8_t *answer = query + DNS_MSG_MAX;
 	size_t qlen = 0;
 
 	if(strcmp(s->method, "POST") == 0)
@@ -1846,10 +1902,86 @@ static void h2_doh_serve(struct h2_stream *s)
 	if(!dotdoh_source_allowed(client))
 	{ h2_gateway_error(s, "403"); return; }
 
+	// Send now and let the connection poll for this answer alongside all
+	// other streams. A cache miss must not hold up an unrelated cache hit.
+	uint8_t *framed = query + DNS_MSG_MAX;
+	const ssize_t flen = dotdoh_prepare_query(query, qlen, client, dest[0] != '\0' ? dest : NULL,
+	                                         framed, DNS_MSG_MAX + 2);
+	if(flen < 0)
+	{ h2_gateway_error(s, flen == DOTDOH_MALFORMED ? "400" : "500"); return; }
+
+	if((size_t)flen - 2 > FTL_dnsmasq_query_max())
+	{ h2_gateway_error(s, "500"); return; }
+	if((size_t)flen - 2 <= FTL_dnsmasq_udp_query_max())
+	{
+		s->be.req_out_len = s->be.req_out_off = 0;
+		if(be_req_push(&s->be, (const char *)framed, (size_t)flen) != 0)
+		{ h2_gateway_error(s, "500"); return; }
+		s->be_fd = dotdoh_udp_take();
+		if(s->be_fd >= 0 && dotdoh_udp_send(s->be_fd, (uint8_t *)s->be.req_out + 2,
+		                                    (size_t)flen - 2, s->doh_id))
+		{
+			s->doh_padded = edns_has_padding_option(query, qlen);
+			const int64_t now = dotdoh_msec();
+			s->doh_resend = now + LOOPBACK_UDP_RESEND_MS;
+			s->doh_deadline = now + LOOPBACK_IO_TIMEOUT_S * 1000;
+			return;
+		}
+		h2_close_fd(s);
+	}
+
+	// Oversized query or no UDP socket. Keep the existing blocking fallback.
 	const ssize_t alen = dotdoh_server_resolve(client, dest[0] != '\0' ? dest : NULL,
-	                                           query, qlen, answer, DNS_MSG_MAX);
-	if(alen == DOTDOH_MALFORMED)
-	{ h2_gateway_error(s, "400"); return; }
+	                                           query, qlen, framed, DNS_MSG_MAX);
+	h2_doh_reply(s, framed, alen);
+}
+
+static void h2_doh_step(struct h2_stream *s, short events)
+{
+	uint8_t *framed = (uint8_t *)s->be.req_out;
+	const size_t flen = s->be.req_out_len;
+	uint8_t *answer = h2_doh_buf();
+	if(answer == NULL)
+	{ h2_gateway_error(s, "500"); return; }
+	ssize_t alen = DOTDOH_UDP_PENDING;
+	if(events)
+		alen = dotdoh_udp_recv(s->be_fd, framed + 2, flen - 2, s->doh_id, answer, DNS_MSG_MAX);
+	if(alen == DOTDOH_UDP_PENDING)
+	{
+		const int64_t now = dotdoh_msec();
+		if(now >= s->doh_deadline)
+		{ h2_gateway_error(s, "500"); return; }
+		if(s->doh_resend && now >= s->doh_resend)
+		{
+			dotdoh_udp_send(s->be_fd, framed + 2, flen - 2, NULL);
+			s->doh_resend = 0;
+		}
+		return;
+	}
+
+	if(alen >= 0)
+	{
+		dotdoh_udp_give(s->be_fd);
+		s->be_fd = -1;
+	}
+	else
+		h2_close_fd(s);
+
+	// A truncated answer or a UDP read error needs the TCP handoff.
+	if(alen <= 0)
+	{
+		alen = dotdoh_tcp_exchange(framed, flen, answer, DNS_MSG_MAX);
+		if(alen < 2)
+		{ h2_gateway_error(s, "500"); return; }
+		memcpy(answer, s->doh_id, 2);
+	}
+	if(s->doh_padded)
+		alen = (ssize_t)edns_pad_response(answer, (size_t)alen, DNS_MSG_MAX);
+	h2_doh_reply(s, answer, alen);
+}
+
+static void h2_doh_reply(struct h2_stream *s, const uint8_t *answer, ssize_t alen)
+{
 	if(alen <= 0)
 	{ h2_gateway_error(s, "500"); return; }
 
@@ -2294,10 +2426,7 @@ static int h2_on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame
 		if(s != NULL && !s->error)
 		{
 			if(s->is_doh)
-			{
-				if(!s->resp_headers_sent)  // POST body complete (a GET is served earlier)
-					h2_doh_serve(s);
-			}
+				h2_doh_serve(s);
 			else if(s->be.req_mode == REQ_CHUNKED && s->be_fd >= 0)
 				be_req_push(&s->be, "0\r\n\r\n", 5);
 		}
@@ -2491,13 +2620,22 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 
 		// Aggregate body buffered across the connection, for the per-connection cap.
 		const size_t conn_buffered = h2_conn_buffered(&conn);
+		int timeout = IO_TIMEOUT_SEC * 1000;
 		nfds_t nfds = 1;
 		for(struct h2_stream *s = conn.streams; s != NULL; s = s->next)
 		{
 			if(s->be_fd < 0)
 				continue;
 			short ev = 0;
-			if(s->be_connecting)
+			if(s->is_doh)
+			{
+				ev = POLLIN;
+				const int64_t next = s->doh_resend ? s->doh_resend : s->doh_deadline;
+				const int64_t left = next - dotdoh_msec();
+				if(left < timeout)
+					timeout = left > 0 ? (int)left : 0;
+			}
+			else if(s->be_connecting)
 				ev |= POLLOUT; // wait for connect() to complete
 			else
 			{
@@ -2524,14 +2662,14 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 		// drained the pollfds carry POLLOUT and we wait for the client.
 		const bool more_to_pump = conn.wlen == conn.woff && !conn.ssl_want_write &&
 		                          nghttp2_session_want_write(conn.session);
-		const int pr = poll(conn.pfds, nfds, more_to_pump ? 0 : (IO_TIMEOUT_SEC * 1000));
+		const int pr = poll(conn.pfds, nfds, more_to_pump ? 0 : timeout);
 		if(pr < 0)
 		{
 			if(errno == EINTR)
 				continue;
 			break;
 		}
-		if(pr == 0)
+		if(pr == 0 && timeout == IO_TIMEOUT_SEC * 1000 && !more_to_pump)
 			break; // idle timeout
 
 		// Service backend fds first. These never free stream state, so the pmap
@@ -2541,6 +2679,11 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 			struct h2_stream *s = conn.pmap[i];
 			if(s == NULL || s->be_fd < 0)
 				continue;
+			if(s->is_doh)
+			{
+				h2_doh_step(s, conn.pfds[i].revents);
+				continue;
+			}
 			if(conn.pfds[i].revents & POLLOUT)
 				h2_be_writable(s);
 			if(conn.pfds[i].revents & (POLLIN | POLLHUP | POLLERR))
@@ -2563,9 +2706,15 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 		conn.streams = s->next;
 		h2_stream_free(s);
 	}
-	free(conn.wbuf);
-	free(conn.pfds);
-	free(conn.pmap);
+	dotdoh_udp_release();
+	// Not all of them exist when the client left before the first poll, and
+	// FTL's free() warns on NULL
+	if(conn.wbuf != NULL)
+		free(conn.wbuf);
+	if(conn.pfds != NULL)
+		free(conn.pfds);
+	if(conn.pmap != NULL)
+		free(conn.pmap);
 }
 #endif /* HAVE_HTTP2 */
 
@@ -2654,13 +2803,16 @@ struct h3_stream {
 	bool error;              // gateway error: backend torn down, stream ending
 	bool reset;              // QUIC RESET_STREAM sent, stop writing this stream
 	bool send_concluded;     // response FIN queued (SSL_stream_conclude called)
+	bool write_blocked;      // QUIC takes no more response data for now
 };
 
 struct h3_conn {
 	struct h3_conn *next;
 	SSL *ssl;              // OpenSSL QUIC connection object
 	nghttp3_conn *h3;
+	int h3_err;            // nghttp3 error that made the connection dead
 	struct h3_stream *streams;
+	uint64_t requests;     // request streams accepted so far
 	bool dead;             // scheduled for teardown
 	// Real QUIC client (source) and local UDP (destination) addresses, captured
 	// at accept time so each backend request can carry a PROXY v2 header.
@@ -3483,8 +3635,17 @@ static int h3_cb_stream_close(nghttp3_conn *h3, int64_t stream_id,
 	return 0;
 }
 
+// The client gave up on a request before it was complete. No response would ever
+// end the stream, so end it here. One that is already under way still ends it
+static void h3_request_aborted(struct h3_stream *s)
+{
+	if(SSL_get_stream_type(s->ssl) == SSL_STREAM_TYPE_BIDI &&
+	   !s->resp_headers_sent && !s->resolving)
+		h3_reset_stream(s);
+}
+
 // Read all currently available bytes from a stream and feed them to nghttp3.
-// Returns 0 normally, -1 on a fatal nghttp3 error (connection must be torn down).
+// Returns 0 normally, an nghttp3 error if the connection must be torn down.
 static int h3_stream_pump_read(struct h3_stream *s)
 {
 	uint8_t buf[16384];
@@ -3494,9 +3655,10 @@ static int h3_stream_pump_read(struct h3_stream *s)
 		const int r = SSL_read_ex(s->ssl, buf, sizeof(buf), &nread);
 		if(r == 1 && nread > 0)
 		{
-			if(nghttp3_conn_read_stream2(s->conn->h3, s->id, buf, nread, 0,
-			                             h3_now()) < 0)
-				return -1;
+			const nghttp3_ssize rc = nghttp3_conn_read_stream2(s->conn->h3, s->id, buf,
+			                                                   nread, 0, h3_now());
+			if(rc < 0)
+				return (int)rc;
 			continue;
 		}
 		const int err = SSL_get_error(s->ssl, r);
@@ -3505,23 +3667,36 @@ static int h3_stream_pump_read(struct h3_stream *s)
 		if(err == SSL_ERROR_ZERO_RETURN)
 		{
 			// Clean end of the receiving side. Feed FIN to nghttp3 only for a
-			// graceful finish; a reset just stops reads.
+			// graceful finish.
 			s->read_done = true;
-			if(SSL_get_stream_read_state(s->ssl) == SSL_STREAM_STATE_FINISHED &&
-			   nghttp3_conn_read_stream2(s->conn->h3, s->id, NULL, 0, 1,
-			                             h3_now()) < 0)
-				return -1;
-			return 0;
+			if(SSL_get_stream_read_state(s->ssl) != SSL_STREAM_STATE_FINISHED)
+			{
+				h3_request_aborted(s);
+				return 0;
+			}
+			const nghttp3_ssize rc = nghttp3_conn_read_stream2(s->conn->h3, s->id, NULL,
+			                                                   0, 1, h3_now());
+			return rc < 0 ? (int)rc : 0;
 		}
 		// Reset or connection-level error: stop reading this stream.
 		s->read_done = true;
+		h3_request_aborted(s);
 		return 0;
 	}
 }
 
-// Drain nghttp3's pending stream writes to the QUIC streams. Returns 0 or -1.
+// Drain nghttp3's pending stream writes to the QUIC streams. Returns 0 or an
+// nghttp3 error.
 static int h3_conn_pump_write(struct h3_conn *c)
 {
+	for(struct h3_stream *s = c->streams; s != NULL; s = s->next)
+	{
+		if(!s->write_blocked)
+			continue;
+		s->write_blocked = false;
+		nghttp3_conn_unblock_stream(c->h3, s->id);
+	}
+
 	for(;;)
 	{
 		nghttp3_vec vec[16];
@@ -3530,7 +3705,7 @@ static int h3_conn_pump_write(struct h3_conn *c)
 		const nghttp3_ssize n = nghttp3_conn_writev_stream(c->h3, &sid, &fin,
 		                                                   vec, 16);
 		if(n < 0)
-			return -1;
+			return (int)n;
 		if(n == 0 && sid == -1)
 			break; // nothing more to write right now
 
@@ -3543,13 +3718,14 @@ static int h3_conn_pump_write(struct h3_conn *c)
 		}
 
 		size_t total = 0;
-		bool blocked = false;
-		for(nghttp3_ssize i = 0; i < n && !blocked; i++)
+		bool blocked = false, stopped = false;
+		for(nghttp3_ssize i = 0; i < n && !blocked && !stopped; i++)
 		{
 			size_t off = 0;
 			while(off < vec[i].len)
 			{
 				size_t written = 0;
+				ERR_clear_error();
 				const int r = SSL_write_ex(s->ssl, vec[i].base + off,
 				                           vec[i].len - off, &written);
 				if(r == 1)
@@ -3559,27 +3735,45 @@ static int h3_conn_pump_write(struct h3_conn *c)
 				}
 				else
 				{
-					// Stream send buffer full or not yet writable: retry later.
-					blocked = true;
+					// Send buffer full or handshake not finished: retry later.
+					// Any other error is final, e.g., the client does not
+					// want the rest
+					const int err = SSL_get_error(s->ssl, r);
+					blocked = err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ;
+					stopped = !blocked;
 					break;
 				}
 			}
 		}
 
-		if(nghttp3_conn_add_write_offset(c->h3, sid, total) != 0)
-			return -1;
+		if(stopped)
+		{
+			// The connection cannot go on without its control streams
+			if(s->uni_local)
+				return NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM;
+			h3_reset_stream(s);
+			continue;
+		}
+
+		int rc = nghttp3_conn_add_write_offset(c->h3, sid, total);
 		// OpenSSL owns retransmission once bytes are accepted, so nghttp3 may
 		// release its copy immediately.
-		if(total > 0 && nghttp3_conn_add_ack_offset(c->h3, sid, total) != 0)
-			return -1;
+		if(rc == 0 && total > 0)
+			rc = nghttp3_conn_add_ack_offset(c->h3, sid, total);
+		if(rc != 0)
+			return rc;
 
 		if(fin && !blocked)
 		{
 			SSL_stream_conclude(s->ssl, 0); // send FIN once all data is flushed
 			s->send_concluded = true;
 		}
+		// Go on with the other streams
 		if(blocked)
-			break;
+		{
+			nghttp3_conn_block_stream(c->h3, sid);
+			s->write_blocked = true;
+		}
 	}
 	return 0;
 }
@@ -3592,12 +3786,20 @@ static void h3_accept_streams(struct h3_conn *c)
 		SSL *st = SSL_accept_stream(c->ssl, SSL_ACCEPT_STREAM_NO_BLOCK);
 		if(st == NULL)
 			break;
+		if(SSL_get_stream_type(st) == SSL_STREAM_TYPE_BIDI)
+			c->requests++;
 		if(h3_stream_new(c, st, false) == NULL)
 		{
 			SSL_free(st);
-			break;
+			return;
 		}
 	}
+
+	// A PRIORITY_UPDATE may arrive before its request (RFC 9218, section 7.2),
+	// nghttp3 accepts it only for streams the client is allowed to open
+	uint64_t avail = 0;
+	if(SSL_get_quic_stream_bidi_remote_avail(c->ssl, &avail) == 1)
+		nghttp3_conn_set_max_client_streams_bidi(c->h3, c->requests + avail);
 }
 
 static const nghttp3_callbacks h3_callbacks = {
@@ -4241,18 +4443,24 @@ static void *quic_accept_loop(void *arg)
 			{
 				if(!h3_stream_wants_read(s))
 					continue;
-				if(h3_stream_pump_read(s) < 0)
-				{
-					c->dead = true;
+				c->h3_err = h3_stream_pump_read(s);
+				if(c->h3_err != 0)
 					break;
-				}
 			}
-			if(c->dead)
-				continue;
-			if(h3_conn_pump_write(c) < 0)
-				c->dead = true;
-			else
+			if(c->h3_err == 0)
+				c->h3_err = h3_conn_pump_write(c);
+			if(c->h3_err == 0)
+			{
 				h3_conn_reap_streams(c); // reclaim finished request streams
+				continue;
+			}
+			// Tell the client, it would otherwise wait for its idle timeout
+			c->dead = true;
+			const SSL_SHUTDOWN_EX_ARGS args = {
+				.quic_error_code = nghttp3_err_infer_quic_app_error_code(c->h3_err),
+			};
+			SSL_shutdown_ex(c->ssl, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_BLOCK,
+			                &args, sizeof(args));
 		}
 
 		// Send what the streams queued above
@@ -4327,6 +4535,11 @@ static SSL_CTX *create_quic_server_ctx(const char *cert_path)
 	if(c == NULL)
 	{
 		log_ssl_errors("QUIC SSL_CTX_new() failed");
+		return NULL;
+	}
+	if(!tls_apply_server_policy(c, true, "Terminator (HTTP/3)"))
+	{
+		SSL_CTX_free(c);
 		return NULL;
 	}
 	if(SSL_CTX_use_certificate_chain_file(c, cert_path) != 1 ||
@@ -4925,5 +5138,23 @@ bool terminator_proxy_token_hex(char *out, size_t outsz)
 		out[0] = '\0';
 	return false;
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return false;
+}
+
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	(void)port;
+	return false;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #endif // HAVE_TLS

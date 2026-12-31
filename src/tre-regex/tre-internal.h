@@ -24,9 +24,11 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <stdint.h>
 
 #include "tre.h"
 
+#define TRE_MAX_NAME	63
 #define TRE_MAX_RE	(1<<16)
 #define TRE_MAX_STRING	INT_MAX
 #define TRE_MAX_STACK	(1<<20)
@@ -119,9 +121,16 @@ typedef short tre_cint_t;
 
 #endif /* !TRE_WCHAR */
 
+/* Do not use the system iswctype() / wctype() on Windows, where they get
+   the "blank" character class wrong.  With MSVC, iswctype() does not put
+   a tab in it, so [[:blank:]] matches a space only.  mingw-w64's wctype()
+   does not know the class at all, so [[:blank:]] fails with REG_ECTYPE.
+   TRE's own class table in tre-parse.c handles both. */
+#if !defined(WIN32)
 #if defined(TRE_WCHAR) && defined(HAVE_ISWCTYPE) && defined(HAVE_WCTYPE)
 #define TRE_USE_SYSTEM_WCTYPE 1
 #endif
+#endif /* !WIN32 */
 
 #ifdef TRE_USE_SYSTEM_WCTYPE
 /* Use system provided iswctype() and wctype(). */
@@ -137,11 +146,18 @@ tre_ctype_t tre_ctype(const char *name);
 
 typedef enum { STR_WIDE, STR_BYTE, STR_MBS, STR_USER } tre_str_type_t;
 
+/* The alignment unit for memory TRE carves up with ALIGN(): as wide
+   as the widest type stored there. */
+typedef union {
+  void *ptr;
+  long l;
+} tre_align_t;
+
 /* Returns number of bytes to add to (char *)ptr to make it
    properly aligned for the type. */
 #define ALIGN(ptr, type) \
-  ((((long)ptr) % sizeof(type)) \
-   ? (sizeof(type) - (((long)ptr) % sizeof(type))) \
+  ((((uintptr_t)ptr) % sizeof(type)) \
+   ? (sizeof(type) - (((uintptr_t)ptr) % sizeof(type))) \
    : 0)
 
 #undef MAX

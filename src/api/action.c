@@ -88,8 +88,9 @@ static int run_and_stream_command(struct ftl_conn *api, const char *path, const 
 	pid_t cpid = fork();
 	int code = -1;
 	bool crashed = false;
-	// Cleared once the client stops taking the output
-	bool sending = true;
+	// Cleared once the client stops taking the output. MCP only gets the exit
+	// status, as the output can contain subscription URLs.
+	bool sending = api->capture == NULL;
 	if(cpid == -1)
 	{
 		// Neither branch below tests for this, and the parent one ends in
@@ -183,7 +184,8 @@ static int run_and_stream_command(struct ftl_conn *api, const char *path, const 
 		close(statusfd[1]);
 
 		// Send 200 OK with chunked size (-1)
-		mg_send_http_ok(api->conn, "text/plain", -1);
+		if(sending)
+			mg_send_http_ok(api->conn, "text/plain", -1);
 
 		// Stream the redirected STDOUT/STDERR until EOF. A chunk that
 		// cannot be sent means the client went away or stopped reading
@@ -238,6 +240,13 @@ static int run_and_stream_command(struct ftl_conn *api, const char *path, const 
 
 		// Close the reading end of the pipe
 		close(pipefd[0]);
+	}
+
+	if(api->capture != NULL)
+	{
+		if(code != EXIT_SUCCESS || crashed)
+			return send_json_error(api, 500, "gravity_failed", "Gravity update failed", NULL);
+		return send_json_success(api);
 	}
 
 	// Report a failure inside the stream, while it can still reach the client.
@@ -296,7 +305,15 @@ int api_action_restartDNS(struct ftl_conn *api)
 		                       "Restarting DNS is not allowed",
 		                       "Check setting webserver.api.allow_destructive");
 
-	restart_ftl("API action request");
+	// Send the enclosing JSON-RPC response before restarting FTL.
+	if(api->capture != NULL)
+	{
+		api->ftl.restart = true;
+		api->ftl.restart_now = true;
+		api->ftl.restart_reason = "MCP action request";
+	}
+	else
+		restart_ftl("API action request");
 
 	return send_json_success(api);
 }

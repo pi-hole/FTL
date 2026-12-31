@@ -500,6 +500,31 @@ static void test_empty_optional_fields_decompress(void)
 	free_blob(&blob);
 }
 
+static void test_compressor_writes_little_endian_footer(void)
+{
+	static const unsigned char payload[] = "payload for the compressor";
+	const mz_ulong payload_size = sizeof(payload) - 1u;
+
+	struct gzip_blob blob = { 0 };
+	if(!deflate_buffer(payload, payload_size, &blob.data, &blob.size))
+	{
+		free_blob(&blob);
+		failf("deflate_buffer failed: %s", last_log);
+		return;
+	}
+
+	// CRC32 and ISIZE are stored least-significant byte first (RFC 1952)
+	// regardless of the byte order of the host
+	unsigned char footer[GZIP_FOOTER_SIZE];
+	write_le32(footer, (uint32_t)mz_crc32(MZ_CRC32_INIT, payload, payload_size));
+	write_le32(footer + 4, (uint32_t)payload_size);
+	expect(memcmp(blob.data + blob.size - GZIP_FOOTER_SIZE, footer, sizeof(footer)) == 0,
+	       "gzip footer is little-endian");
+
+	expect_inflate_success_payload(&blob, payload, payload_size);
+	free_blob(&blob);
+}
+
 static const struct gzip_test tests[] = {
 	{ "short_stream_is_rejected", test_short_stream_is_rejected },
 	{ "extra_field_overlapping_footer_is_rejected", test_extra_field_overlapping_footer_is_rejected },
@@ -510,6 +535,7 @@ static const struct gzip_test tests[] = {
 	{ "comment_field_missing_nul_before_footer_is_rejected", test_comment_field_missing_nul_before_footer_is_rejected },
 	{ "crc32_high_bit_decompresses", test_crc32_high_bit_decompresses },
 	{ "empty_optional_fields_decompress", test_empty_optional_fields_decompress },
+	{ "compressor_writes_little_endian_footer", test_compressor_writes_little_endian_footer },
 };
 
 static int run_test(const struct gzip_test *test)

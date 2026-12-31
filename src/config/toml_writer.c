@@ -29,6 +29,8 @@
 #include "version.h"
 // sanitize_dns_hosts()
 #include "config/validator.h"
+// cluster_dhcp_held_back()
+#include "cluster/dhcp.h"
 // request_restart()
 #include "signals.h"
 
@@ -119,7 +121,7 @@ static void release_install_lock(int *fd)
 	*fd = -1;
 }
 
-static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
+static bool write_config_file(const bool verbose, FILE *fp, bool *restart, struct config *candidate)
 {
 	// Read-only mode keeps an existing file as it is. A missing one is still
 	// written, pihole-FTL --config and the Teleporter need it
@@ -129,8 +131,8 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 
 		// An edit of the file must still reach the running config
 		if(fp == NULL)
-			*restart = merge_config_file();
-		return true;
+			*restart = merge_config_file(NULL);
+		return candidate == NULL;
 	}
 
 	// Serialise the whole write-and-install against another writer. The lock
@@ -160,11 +162,11 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 	// wrote the file. Under the install lock, nobody can make another one
 	if(opened)
 	{
-		*restart = merge_config_file();
+		*restart = merge_config_file(candidate);
 		if(config.misc.readOnly.v.b && file_exists(GLOBALTOMLPATH))
 		{
 			release_install_lock(&install_lock);
-			return true;
+			return candidate == NULL;
 		}
 	}
 
@@ -194,6 +196,7 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 	fputs(timestring, fp);
 	fputs("\n\n", fp);
 
+	struct config *conf = candidate != NULL ? candidate : &config;
 	// Iterate over configuration and store it into the file
 	char *last_path = (char*)"";
 	unsigned int modified = 0;
@@ -201,7 +204,7 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 	{
 		// Get pointer to memory location of this conf_item
-		struct conf_item *conf_item = get_conf_item(&config, i);
+		struct conf_item *conf_item = get_conf_item(conf, i);
 
 		// Skip write-only items
 		if(conf_item->f & FLAG_PSEUDO_ITEM)
@@ -237,12 +240,18 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 		fprintf(fp, "%s = ", conf_item->p[level-1]);
 
 		// Sanitize dns.hosts entries before writing them to TOML
-		if(conf_item == &config.dns.hosts)
+		if(conf_item == &conf->dns.hosts)
 		{
 			sanitize_dns_hosts(&conf_item->v);
 		}
 
-		writeTOMLvalue(fp, level-1, conf_item->t, &conf_item->v);
+		// DHCP held back for the cluster is off in the running configuration
+		// only, the file keeps what was set
+		union conf_value value = conf_item->v;
+		if(conf_item == &conf->dhcp.active && cluster_dhcp_held_back())
+			value.b = true;
+
+		writeTOMLvalue(fp, level-1, conf_item->t, &value);
 
 		// Compare with default value and add a comment on difference
 		bool changed = false;
@@ -251,7 +260,7 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 		else if(conf_item->t == CONF_JSON_STRING_ARRAY)
 			changed = !cJSON_Compare(conf_item->v.json, conf_item->d.json, true);
 		else
-			changed = memcmp(&conf_item->v, &conf_item->d, sizeof(conf_item->v)) != 0;
+			changed = memcmp(&value, &conf_item->d, sizeof(value)) != 0;
 
 		if(changed)
 		{
@@ -374,6 +383,8 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 
 	if(!sha256sum(GLOBALTOMLPATH, last_checksum, false))
 		log_err("Unable to create checksum of %s", GLOBALTOMLPATH);
+	if(candidate != NULL)
+		replace_config(candidate);
 	remember_config(&config);
 
 	release_install_lock(&install_lock);
@@ -385,7 +396,20 @@ bool writeFTLtoml(const bool verbose, FILE *fp)
 	// Restart only once the change at hand is written and the lock is released.
 	// The file may be written setting by setting, so collect these like API changes
 	bool restart = false;
-	const bool ok = write_config_file(verbose, fp, &restart);
+	const bool ok = write_config_file(verbose, fp, &restart, NULL);
+	if(restart)
+		request_restart("pihole.toml change");
+	return ok;
+}
+
+// Write the candidate to pihole.toml and only then make it the running config.
+// Takes ownership of the candidate, the caller holds lock_config()
+bool save_config(struct config *candidate)
+{
+	bool restart = false;
+	const bool ok = write_config_file(true, NULL, &restart, candidate);
+	if(!ok)
+		free_config(candidate, false);
 	if(restart)
 		request_restart("pihole.toml change");
 	return ok;

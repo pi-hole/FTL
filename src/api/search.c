@@ -50,7 +50,7 @@ static int search_table(struct ftl_conn *api, sqlite3 *db, const char *item,
 	}
 
 	tablerow table;
-	while(gravityDB_readTableGetRow(listtype, &table, &sql_msg, stmt))
+	while(gravityDB_readTableGetRow(listtype, *N < limit ? &table : NULL, &sql_msg, stmt))
 	{
 		if(++(*N) > limit)
 			continue;

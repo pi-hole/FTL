@@ -181,7 +181,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			char *pwhash = strlen(value) > 0 ? create_password(value) : strdup("");
 
 			// Verify that the password hash is either valid or empty
-			const enum password_result status = verify_password(value, pwhash, false);
+			const enum password_result status = verify_password(value, pwhash, false, NULL);
 			if(status != PASSWORD_CORRECT && status != NO_PASSWORD_SET)
 			{
 				log_err("Failed to create password hash (verification failed), password remains unchanged");
@@ -233,6 +233,21 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			const int blocking_mode = get_blocking_mode_val(value);
 			if(blocking_mode != -1)
 				conf_item->v.blocking_mode = blocking_mode;
+			else
+			{
+				char *allowed = NULL;
+				CONFIG_ITEM_ARRAY(conf_item->a, allowed);
+				log_err("Config setting %s is invalid, allowed options are: %s", conf_item->k, allowed);
+				free(allowed);
+				return false;
+			}
+			break;
+		}
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+		{
+			const int mode = get_designated_resolver_mode_val(value);
+			if(mode != -1)
+				conf_item->v.designated_resolver_mode = mode;
 			else
 			{
 				char *allowed = NULL;
@@ -305,6 +320,21 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			const int temp_unit = get_temp_unit_val(value);
 			if(temp_unit != -1)
 				conf_item->v.temp_unit = temp_unit;
+			else
+			{
+				char *allowed = NULL;
+				CONFIG_ITEM_ARRAY(conf_item->a, allowed);
+				log_err("Config setting %s is invalid, allowed options are: %s", conf_item->k, allowed);
+				free(allowed);
+				return false;
+			}
+			break;
+		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			const int tls_version = get_tls_version_val(value);
+			if(tls_version != -1)
+				conf_item->v.tls_version = tls_version;
 			else
 			{
 				char *allowed = NULL;
@@ -513,11 +543,20 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	{
 		// Config item changed
 
-		// Validate new value(if validation function is defined)
-		if(new_item->c != NULL)
+		// Set through the password or the hash itself
+		if(strcmp(newconf.webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+			revoke_mcp_token(&newconf);
+
+		// Validate new value (if validation function is defined)
 		{
 			char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-			if(!new_item->c(&new_item->v, new_item->k, errbuf))
+			if(config_array_too_large(new_item, errbuf))
+			{
+				free_config(&newconf, false);
+				log_err("Invalid value: %s", errbuf);
+				return 3;
+			}
+			if(new_item->c != NULL && !new_item->c(&new_item->v, new_item->k, errbuf))
 			{
 				free_config(&newconf, false);
 				log_err("Invalid value: %s", errbuf);
@@ -547,12 +586,6 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 				return DNSMASQ_TEST_FAILED;
 			}
 		}
-		else if(conf_item == &config.dns.hosts && !test_only)
-		{
-			// We need to rewrite the custom.list file but do not
-			// need to restart dnsmasq
-			write_custom_list();
-		}
 
 		// Test mode stops here: nothing is installed, nothing is written
 		if(test_only)
@@ -565,6 +598,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 
 		// Install new configuration
 		replace_config(&newconf);
+		config_stamp_local_change();
 
 		// Print value
 		writeTOMLvalue(stdout, -1, new_item->t, &new_item->v);
@@ -586,8 +620,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	}
 
 	putchar('\n');
-	writeFTLtoml(false, NULL);
-	return OKAY;
+	return writeFTLtoml(false, NULL) ? OKAY : FAIL;
 }
 
 int get_config_from_CLI(const char *key, const bool quiet)

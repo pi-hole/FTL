@@ -23,6 +23,8 @@
 #include <limits.h>
 // openFTLtoml()
 #include "config/toml_helper.h"
+// config_array_too_large()
+#include "config/validator.h"
 // escape_control_chars()
 #include "webserver/http-common.h"
 struct env_item
@@ -465,6 +467,20 @@ bool __attribute__((nonnull(1,2,3))) readEnvValue(struct conf_item *conf_item, s
 			}
 			break;
 		}
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+		{
+			const int mode = get_designated_resolver_mode_val(envvar);
+			if(mode != -1)
+			{
+				conf_item->v.designated_resolver_mode = mode;
+				item->valid = true;
+			}
+			else
+			{
+				invalid_enum_item(envvar, conf_item, item);
+			}
+			break;
+		}
 		case CONF_ENUM_REFRESH_HOSTNAMES:
 		{
 			const int refresh_hostnames = get_refresh_hostnames_val(envvar);
@@ -516,6 +532,21 @@ bool __attribute__((nonnull(1,2,3))) readEnvValue(struct conf_item *conf_item, s
 			if(temp_unit != -1)
 			{
 				conf_item->v.temp_unit = temp_unit;
+				item->valid = true;
+			}
+			else
+			{
+
+				invalid_enum_item(envvar, conf_item, item);
+			}
+			break;
+		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			const int tls_version = get_tls_version_val(envvar);
+			if(tls_version != -1)
+			{
+				conf_item->v.tls_version = tls_version;
 				item->valid = true;
 			}
 			else
@@ -641,7 +672,8 @@ bool __attribute__((nonnull(1,2,3))) readEnvValue(struct conf_item *conf_item, s
 
 	// Validate enum value if it is valid and validation function is defined
 	char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-	if(conf_item->c != NULL && !conf_item->c(&conf_item->v, conf_item->k, errbuf))
+	const bool array_too_large = config_array_too_large(conf_item, errbuf);
+	if(array_too_large || (conf_item->c != NULL && !conf_item->c(&conf_item->v, conf_item->k, errbuf)))
 	{
 		log_debug(DEBUG_CONFIG, "Config item validation failed for %s: %s", conf_item->k, errbuf);
 

@@ -41,6 +41,8 @@
 
 // Size of the buffer used to report possible errors during config validation
 #define VALIDATOR_ERRBUF_LEN 256
+// Must not exceed ARRAY_MAX in the vendored tomlc17 parser
+#define CONF_ARRAY_MAX (1 << 14)
 
 // Location of the legacy (pre-v6.0) config file
 #define GLOBALCONFFILE_LEGACY PIHOLE_INSTALL_DIR "/pihole-FTL.conf"
@@ -69,7 +71,9 @@ union conf_value {
 	enum listening_mode listeningMode;          // enum listening_mode value
 	enum web_theme web_theme;                   // enum web_theme value
 	enum temp_unit temp_unit;                   // enum temp_unit value
+	enum tls_version tls_version;               // enum tls_version value
 	enum edns_mode edns_mode;                   // enum edns_mode value
+	enum designated_resolver_mode designated_resolver_mode; // enum designated_resolver_mode value
 	struct in_addr in_addr;                     // struct in_addr value
 	struct in6_addr in6_addr;                   // struct in6_addr value
 	cJSON *json;                                // cJSON * value
@@ -94,6 +98,8 @@ enum conf_type {
 	CONF_ENUM_WEB_THEME,
 	CONF_ENUM_BLOCKING_EDNS_MODE,
 	CONF_ENUM_TEMP_UNIT,
+	CONF_ENUM_TLS_VERSION,
+	CONF_ENUM_DESIGNATED_RESOLVER,
 	CONF_STRUCT_IN_ADDR,
 	CONF_STRUCT_IN6_ADDR,
 	CONF_JSON_STRING_ARRAY,
@@ -117,6 +123,18 @@ enum conf_type {
 // everyone with a legitimate use for them already has, and a web session on its
 // own should not be enough.
 #define FLAG_API_READ_ONLY         (1 << 8)
+// Never leaves this node and is never taken from a peer. The nodes of a
+// cluster are meant to be interchangeable, so everything is synchronized
+// except what cannot be: a credential, something that is a configuration
+// language rather than a setting, something that names this machine only, and
+// what the cluster itself owns and every node holds a different view of. The
+// sender leaves these out and the receiver refuses them, so neither a mistake
+// on one node nor a peer with different ideas can move them
+#define FLAG_NO_CLUSTER            (1 << 9)
+// Travels between the nodes of a cluster only while cluster.sync.credentials is
+// set. These are the credentials themselves, so the choice is the
+// administrator's rather than ours - see cluster_syncable()
+#define FLAG_CREDENTIAL            (1 << 10)
 
 struct conf_item {
 	const char *k;        // item Key
@@ -170,6 +188,7 @@ struct config {
 		struct conf_item dohReverseProxy;
 		struct conf_item dot;
 		struct conf_item doq;
+		struct conf_item tcpLimit;
 		struct {
 			struct conf_item name;
 			struct conf_item local;
@@ -248,6 +267,30 @@ struct config {
 	} ntp;
 
 	struct {
+		struct conf_item enabled;
+		struct conf_item name;
+		struct conf_item members;
+		struct conf_item priority;
+		struct conf_item preempt;
+		struct conf_item loadAware;
+		struct conf_item avoidGravity;
+		struct conf_item interval;
+		struct {
+			struct conf_item ca;
+		} tls;
+		struct {
+			struct conf_item credentials;
+		} sync;
+		struct {
+			struct conf_item failover;
+		} dhcp;
+		struct {
+			struct conf_item address;
+			struct conf_item interface;
+		} vip;
+	} cluster;
+
+	struct {
 		struct conf_item resolveIPv4;
 		struct conf_item resolveIPv6;
 		struct conf_item macNames;
@@ -282,6 +325,8 @@ struct config {
 		struct {
 			struct conf_item cert;
 			struct conf_item validity;
+			struct conf_item minVersion;
+			struct conf_item groups;
 		} tls;
 		struct {
 			struct conf_item webroot;
@@ -311,6 +356,13 @@ struct config {
 				struct conf_item limit;
 				struct conf_item unit;
 			} temp;
+			struct {
+				struct conf_item tokenHash;
+				struct conf_item blocking;
+				struct conf_item management;
+				struct conf_item config;
+				struct conf_item maintenance;
+			} mcp;
 		} api;
 	} webserver;
 
@@ -383,6 +435,7 @@ struct config {
 		struct conf_item timing;
 		struct conf_item performance;
 		struct conf_item dotdoh;
+		struct conf_item cluster;
 		// all must be the last item in this struct
 		struct conf_item all;
 	} debug;
@@ -410,18 +463,100 @@ void unlock_config(void);
 void duplicate_config(struct config *dst, struct config *src);
 void free_config(struct config *conf, const bool terminating);
 bool compare_config_item(const enum conf_type t, const union conf_value *val1, const union conf_value *val2);
+bool cluster_syncable(const struct conf_item *item) __attribute__ ((pure));
+bool cluster_hashable_ignoring_transport(const struct conf_item *item) __attribute__ ((pure));
+
+// Whether the credentials are part of what this node keeps in step at all. Not
+// a property of one item: it depends on the member list, so it can change
+// without anybody having configured this node
+bool cluster_credentials_syncable(void) __attribute__ ((pure));
+void cluster_pinned_items(const bool credentials, char *out, const size_t outlen);
+bool config_env_pinned(const struct conf_item *item) __attribute__ ((pure));
+
+// Recompute what is answered from the configuration rather than read out of it
+// on every call. Called wherever a configuration becomes the live one
+void config_update_derived(struct config *conf);
 char **gen_config_path(const char *pathin, const char delim);
 void free_config_path(char **paths);
 bool check_paths_equal(char **paths1, char **paths2, unsigned int max_level) __attribute__ ((pure));
 const char *get_conf_type_str(const enum conf_type type) __attribute__ ((const));
 void replace_config(struct config *newconf);
+
+// What applying a JSON configuration document to a copy of the configuration
+// came to. The caller installs the copy with config_install() afterwards
+// Why applying an item failed, so a caller can say the same thing it always did
+enum config_apply_error {
+	CONFIG_APPLY_OK = 0,
+	CONFIG_APPLY_INVALID,      // the value is not what the item holds
+	CONFIG_APPLY_VALIDATION,   // the value did not pass the item's validator
+	CONFIG_APPLY_READ_ONLY,    // the item can only be set in pihole.toml
+	CONFIG_APPLY_API_READ_ONLY, // the item can only be set on the host
+	CONFIG_APPLY_ENV_VAR       // the item is pinned through the environment
+};
+
+struct config_apply {
+	bool changed;              // at least one item took a new value
+	bool dnsmasq_changed;      // an item requiring a restart changed
+	bool rewrite_hosts;        // the custom HOSTS file has to be written again
+	bool privacy_decreased;    // hidden queries have to be read back in
+	bool dhcp_decided;         // dhcp.active was named while the cluster held it back
+	const char *failed_key;    // the item that made this fail, NULL if none
+	enum config_apply_error failure;
+	char error[VALIDATOR_ERRBUF_LEN];
+};
+
+// Decide whether an item takes part in this document at all. NULL takes every
+// item the document carries
+typedef bool (*config_accept_fn)(const struct conf_item *item, void *ctx);
+// ...and be told about one left at its current value without strict, and why
+typedef void (*config_refuse_fn)(const struct conf_item *item, const char *why, void *ctx);
+
+// Apply the items of a JSON configuration document to newconf, which the caller
+// obtained from duplicate_config(). Values are judged on a copy first, so an
+// item this node refuses never reaches newconf - with strict set, one such item
+// fails the whole document, without it the item is left at its current value.
+// Returns false only when strict rejected something
+bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wanted,
+                       config_refuse_fn refused, void *ctx, const bool strict,
+                       struct config_apply *result);
+
+// Install a configuration prepared by config_apply_json(): write the dnsmasq
+// configuration, persist it, replace the running one and rewrite what is
+// generated from it. from_cluster marks a configuration a peer handed us, which
+// is not a change made on this node: changed carries, per item, the time it was
+// changed at on whichever node that was, and zero for an item not taken.
+// Returns false if the configuration is not usable or could not be written, and
+// the running one stays. *written (unless NULL) is false for the latter
+bool config_install(struct config *newconf, const struct config_apply *result,
+                    const bool from_cluster, const double *changed, char *errbuf,
+                    bool *written);
+
+// Bumped whenever the configuration is replaced, so a reader can tell that
+// something changed without comparing anything
+extern volatile unsigned long config_generation;
+// ...and the one the last change made on this node produced
+extern volatile unsigned long config_local_generation;
+
+// Date what changed, item by item - here, or on the peer we took it from. This
+// decides who catches up whom when two nodes were out of touch and come back
+// with different configurations. An item starts at zero, so a node nobody has
+// configured yields to one somebody has, and the stamps are persisted, so a
+// setting that asks FTL to restart does not lose them
+void config_stamp_local_change(void);
+void config_stamp_rewrite(void);
+
+// Write the running configuration out, complaining if the file did not take it
+bool config_write(void);
+void config_stamp_baseline(const bool which[CONFIG_ELEMENTS]);
+void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS]);
 void reread_config(void);
 void remember_config(struct config *conf);
-bool merge_config_file(void);
+bool merge_config_file(struct config *candidate);
 bool reread_config_deferred(void);
 bool validate_config(struct config *conf, const bool reset, char err[VALIDATOR_ERRBUF_LEN]);
 // Restore a single config item to its compiled-in default
 void reset_config_default(struct conf_item *conf_item);
+void revoke_mcp_token(struct config *conf);
 bool create_migration_target_v6(void);
 bool create_default_config(const char *filename);
 
@@ -436,7 +571,9 @@ void set_blockingstatus(bool enabled);
 	for(unsigned int i = 0; i < ArraySize(opts); i++) \
 	{ \
 		cJSON *jopt = cJSON_CreateObject(); \
-		if(opts[i].item[0] >= '0' && opts[i].item[0] <= '9') \
+		/* A single digit is a numeric option (privacy levels), anything else */ \
+		/* is a string, even if it starts with a digit (TLS versions) */ \
+		if(opts[i].item[0] >= '0' && opts[i].item[0] <= '9' && opts[i].item[1] == '\0') \
 			cJSON_AddItemToObject(jopt, "item", cJSON_CreateNumber(opts[i].item[0] - '0')); \
 		else \
 			cJSON_AddItemToObject(jopt, "item", cJSON_CreateStringReference(opts[i].item)); \

@@ -9,6 +9,8 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
+// atomic_uint
+#include <stdatomic.h>
 // struct mg_connection
 #include "webserver/civetweb/civetweb.h"
 #include "webserver/http-common.h"
@@ -38,8 +40,10 @@ static struct {
 	// URI as well, naming it in "?item=" instead. The more specific row above
 	// is what serves such a request, the methods are repeated on the row
 	// without arguments so /api/endpoints reports the URI actually usable.
+	{ "/api/mcp",                               "",                           api_mcp,                               { API_MCP, 0                                }, true,  HTTP_POST },
 	{ "/api/auth/sessions",                     "",                           api_auth_sessions,                     { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/auth/session",                      "/{id}",                      api_auth_session_delete,               { API_PARSE_JSON, 0                         }, true,  HTTP_DELETE },
+	{ "/api/auth/mcp",                          "",                           api_mcp_token,                         { API_FLAG_NONE, 0                          }, true,  HTTP_POST | HTTP_DELETE },
 	{ "/api/auth/app",                          "",                           generateAppPw,                         { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/auth/totp",                         "",                           generateTOTP,                          { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/auth",                              "",                           api_auth,                              { API_PARSE_JSON, 0                         }, false, HTTP_GET | HTTP_POST | HTTP_DELETE },
@@ -94,7 +98,7 @@ static struct {
 	{ "/api/stats/database/upstreams",          "",                           api_stats_database_upstreams,          { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/config/_properties",                "",                           api_config_properties,                 { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/config",                            "",                           api_config,                            { API_PARSE_JSON, 0                         }, true,  HTTP_GET | HTTP_PATCH },
-	{ "/api/config",                            "/{element}",                 api_config,                            { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
+	{ "/api/config",                            "/{element}",                 api_config,                            { API_PARSE_JSON, 0                         }, true,  HTTP_GET | HTTP_PATCH },
 	{ "/api/config",                            "/{element}/{value}",         api_config,                            { API_PARSE_JSON, 0                         }, true,  HTTP_DELETE | HTTP_PUT },
 	{ "/api/network/gateway",                   "",                           api_network_gateway,                   { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/network/routes",                    "",                           api_network_routes,                    { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
@@ -109,9 +113,36 @@ static struct {
 	{ "/api/action/restartdns",                 "",                           api_action_restartDNS,                 { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
 	{ "/api/action/flush/logs",                 "",                           api_action_flush_logs,                 { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
 	{ "/api/action/flush/network",              "",                           api_action_flush_network,              { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
+	{ "/api/cluster/lists",                     "",                           api_cluster_lists,                     { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
+	{ "/api/cluster/leases",                    "",                           api_cluster_leases,                    { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
+	{ "/api/cluster/discover",                  "",                           api_cluster_discover,                  { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
+	{ "/api/cluster/enroll",                    "",                           api_cluster_enroll,                    { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
+	{ "/api/cluster/join",                      "",                           api_cluster_join,                      { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
+	{ "/api/cluster/leave",                     "",                           api_cluster_leave,                     { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
+	{ "/api/cluster/status",                    "",                           api_cluster_status,                    { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/padd",                              "",                           api_padd,                              { API_PARSE_JSON, 0                         }, true,  HTTP_GET },
 	{ "/api/docs",                              "",                           api_docs,                              { API_PARSE_JSON, 0                         }, false, HTTP_GET },
 };
+
+// Only called with a fixed route from the MCP tool table, after authenticating
+// the outer request. Reuse the handler and its options (e.g. API_DOMAINS).
+int api_tool_call(struct ftl_conn *api, const char *route)
+{
+	if(!(api->opts.flags & API_MCP) || api->capture == NULL)
+		return 401;
+
+	for(unsigned int i = 0; i < ArraySize(api_request); i++)
+	{
+		if(strcmp(api_request[i].uri, route) == 0 &&
+		   (api_request[i].methods & api->method) &&
+		   (api_request[i].opts.flags & API_PARSE_JSON) && api_request[i].require_auth)
+		{
+			api->opts = api_request[i].opts;
+			return api_request[i].func(api);
+		}
+	}
+	return 404;
+}
 
 // Format the methods an endpoint accepts as an Allow header value, e.g.
 // "GET, POST, OPTIONS". OPTIONS is answered for every endpoint by the handler
@@ -134,13 +165,15 @@ static void format_allowed_methods(char *buffer, const size_t size, const enum h
 	}
 }
 
-int api_handler(struct mg_connection *conn, void *ignored)
-{
-	// Unused, but required by CivetWeb
-	// This is a no-op but suppresses the warning "unused parameter
-	// 'ignored'" on modern compilers
-	(void)ignored;
+static atomic_uint active_requests = 0;
 
+bool api_requests_active(void)
+{
+	return atomic_load(&active_requests) != 0;
+}
+
+static int handle_request(struct mg_connection *conn)
+{
 	// Prepare API info struct
 	struct ftl_conn api = {
 		conn,
@@ -154,7 +187,8 @@ int api_handler(struct mg_connection *conn, void *ignored)
 		{ false, NULL, NULL, NULL, 0u },
 		{ false },
 		{ 0 },
-		{ API_FLAG_NONE, 0 }
+		{ API_FLAG_NONE, 0 },
+		NULL
 	};
 
 	if(config.debug.api.v.b)
@@ -182,6 +216,17 @@ int api_handler(struct mg_connection *conn, void *ignored)
 		// Check if the requested URI starts with the API endpoint
 		if((api.item = startsWith(api_request[i].uri, &api)) != NULL)
 		{
+			// The MCP endpoint authenticates a dedicated bearer token instead of
+			// creating, checking or refreshing a Pi-hole web session.
+			if(api_request[i].opts.flags & API_MCP)
+			{
+				if(api.item[0] != '\0')
+					break;
+				ret = mcp_authorize(&api);
+				if(ret != 0)
+					break;
+			}
+
 			// The URI exists. Remember every method its rows accept, for
 			// OPTIONS and for a 405. The rows describe the documented shapes
 			// of a URI, not all a handler takes, so they are not told apart
@@ -220,9 +265,30 @@ int api_handler(struct mg_connection *conn, void *ignored)
 			}
 
 			// Verify requesting client is allowed to see this resource
-			if(api_request[i].require_auth && check_client_auth(&api, true) == API_AUTH_UNAUTHORIZED)
+			if(api_request[i].require_auth && !(api.opts.flags & API_MCP) &&
+			   check_client_auth(&api, true) == API_AUTH_UNAUTHORIZED)
 			{
 				unauthorized = true;
+				break;
+			}
+
+			// A peer of our cluster reads what we publish about
+			// ourselves and hands us its configuration. It has no
+			// business anywhere else, so a stolen cluster secret
+			// reads neither the password hashes in /api/config nor
+			// the Teleporter archive that carries them. It can still
+			// replace them while cluster.sync.credentials is on
+			const bool cluster_read = api.method == HTTP_GET &&
+			    strncmp(api.request->local_uri_raw, "/api/cluster/", sizeof("/api/cluster/") - 1) == 0 &&
+			    strcmp(api.request->local_uri_raw, "/api/cluster/discover") != 0;
+			const bool cluster_push = api.method == HTTP_PATCH &&
+			    strcmp(api.request->local_uri_raw, "/api/config") == 0;
+			if(api.session.used && api.session.cluster && !cluster_read && !cluster_push)
+			{
+				ret = send_json_error(&api, 403,
+				                      "forbidden",
+				                      "Cluster requests are confined to synchronization",
+				                      "A peer reads /api/cluster and hands us its configuration through PATCH /api/config, and needs nothing beyond that");
 				break;
 			}
 
@@ -272,7 +338,7 @@ int api_handler(struct mg_connection *conn, void *ignored)
 	// but instead return the allowed methods for the requested endpoint
 	// in the Allow header.
 	// See https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods/OPTIONS
-	if(api.method == HTTP_OPTIONS)
+	if(api.method == HTTP_OPTIONS && ret == 0)
 	{
 		char allow[128];
 		format_allowed_methods(allow, sizeof(allow), allowed_methods);
@@ -327,6 +393,17 @@ int api_handler(struct mg_connection *conn, void *ignored)
 			request_restart(api.ftl.restart_reason);
 	}
 
+	return ret;
+}
+
+// Include all return paths, including a restart action that asks FTL to
+// stop before it has sent its HTTP response.
+int api_handler(struct mg_connection *conn, void *ignored)
+{
+	(void)ignored;
+	atomic_fetch_add(&active_requests, 1);
+	const int ret = handle_request(conn);
+	atomic_fetch_sub(&active_requests, 1);
 	return ret;
 }
 

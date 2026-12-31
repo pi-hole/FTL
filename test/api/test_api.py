@@ -13,6 +13,7 @@ import itertools
 import json
 import os
 import re
+import subprocess
 import time
 from urllib.parse import quote
 
@@ -32,10 +33,10 @@ FTL_URL = "http://127.0.0.1"
 # DNSSEC-dependent counters below flaky.  If you add or remove queries in
 # test_suite.bats, update these.
 
-TOTAL       = 134
-FORWARDED   = 41
-DNSKEY      = 4
-TOP_DOMAIN  = "localhost"
+TOTAL       = 157
+FORWARDED   = 46
+DNSKEY      = 5
+TOP_DOMAIN  = "_dns.resolver.arpa"
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +375,18 @@ class TestDomainSearch:
         assert search["parameters"]["partial"] is True
         assert search["results"]["total"] > 0, \
             f"Expected partial matches for 'gravity':\n{json.dumps(data, indent=2)}"
+
+    @pytest.mark.parametrize("limit", [0, 1])
+    def test_partial_matching_limit(self, api_session, limit):
+        """The per-type limit trims the rows but preserves all match counts."""
+        url = f"{FTL_URL}/api/search/gravity"
+        full = _j(api_session.get(url, params={"partial": "true"}, timeout=5))["search"]
+        data = _j(api_session.get(url, params={"partial": "true", "N": limit}, timeout=5))["search"]
+        assert data["results"] == full["results"]
+        for kind in ("block", "allow"):
+            rows = [g for g in full["gravity"] if g["type"] == kind]
+            assert len(rows) > limit
+            assert [g for g in data["gravity"] if g["type"] == kind] == rows[:limit]
 
     def test_partial_matching_abp_subdomain(self, api_session):
         """Partial matching must resolve ABP-style entries like exact matching.
@@ -831,22 +844,24 @@ class TestStatsSummary:
         data = _j(api_session.get(f"{FTL_URL}/api/stats/summary", timeout=5), dump="stats_summary")
         q = data["queries"]
         assert q["total"] == TOTAL, json.dumps(data, indent=2)
-        assert q["blocked"] == 52
+        assert sum(q["status"].values()) == q["total"]
+        assert sum(q["replies"].values()) == q["total"]
+        assert q["blocked"] == 55
         assert q["forwarded"] == FORWARDED
-        assert q["cached"] == 41
-        assert q["unique_domains"] == 72
+        assert q["cached"] == 56
+        assert q["unique_domains"] == 79
         assert q["status"]["UNKNOWN"] == 0
         assert q["status"]["GRAVITY"] == 7
         assert q["status"]["FORWARDED"] == FORWARDED
-        assert q["status"]["CACHE"] == 41
+        assert q["status"]["CACHE"] == 56
         assert q["status"]["REGEX"] == 21
         assert q["status"]["DENYLIST"] == 5
-        assert q["status"]["SPECIAL_DOMAIN"] == 2
-        assert q["types"]["A"] == 71
-        assert q["types"]["AAAA"] == 19
+        assert q["status"]["SPECIAL_DOMAIN"] == 5
+        assert q["types"]["A"] == 79
+        assert q["types"]["AAAA"] == 21
 
-        assert data["clients"]["active"] == 11
-        assert data["clients"]["total"] == 11
+        assert data["clients"]["active"] == 12
+        assert data["clients"]["total"] == 12
         assert data["gravity"]["domains_being_blocked"] == 8
 
 
@@ -864,7 +879,7 @@ class TestStatsTopDomains:
         assert counts == sorted(counts, reverse=True), \
             f"Not sorted descending: {counts}"
         assert data["total_queries"] == TOTAL
-        assert data["blocked_queries"] == 52
+        assert data["blocked_queries"] == 55
 
     def test_top_domains_blocked(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/top_domains?blocked=true", timeout=5))
@@ -962,11 +977,11 @@ class TestStatsUpstreams:
         assert data["forwarded_queries"] == FORWARDED
 
         blocklist = next(u for u in upstreams if u["ip"] == "blocklist")
-        assert blocklist["count"] == 52
+        assert blocklist["count"] == 55
         assert blocklist["port"] == -1
 
         cache = next(u for u in upstreams if u["ip"] == "cache")
-        assert cache["count"] == 41
+        assert cache["count"] == 56
         assert cache["port"] == -1
 
 
@@ -979,9 +994,9 @@ class TestStatsQueryTypes:
     def test_query_types(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/query_types", timeout=5), dump="query_types")
         assert data["types"] == {
-            "A": 71, "AAAA": 19, "ANY": 3, "SRV": 1, "SOA": 0,
-            "PTR": 8, "TXT": 11, "NAPTR": 1, "MX": 1, "DS": 6,
-            "RRSIG": 0, "DNSKEY": DNSKEY, "NS": 0, "SVCB": 3, "HTTPS": 3,
+            "A": 79, "AAAA": 21, "ANY": 3, "SRV": 1, "SOA": 0,
+            "PTR": 8, "TXT": 12, "NAPTR": 1, "MX": 1, "DS": 7,
+            "RRSIG": 0, "DNSKEY": DNSKEY, "NS": 0, "SVCB": 13, "HTTPS": 3,
             "OTHER": 1,
         }, json.dumps(data, indent=2)
 
@@ -994,7 +1009,7 @@ class TestStatsRecentBlocked:
 
     def test_recent_blocked(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/recent_blocked", timeout=5))
-        assert "denied.ftl" in data["blocked"], json.dumps(data, indent=2)
+        assert "foo.resolver.arpa" in data["blocked"], json.dumps(data, indent=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1213,6 +1228,35 @@ class TestMethodNotAllowed:
 
 
 # ---------------------------------------------------------------------------
+# Embedded API documentation
+# ---------------------------------------------------------------------------
+
+class TestDocs:
+
+    def test_files_referenced_by_index_are_served(self, api_session):
+        """Every file index.html loads is embedded, scripts as JavaScript.
+
+        Browsers refuse to run a module script served with any other type.
+        """
+        r = api_session.get(f"{FTL_URL}/api/docs/", timeout=5)
+        assert r.status_code == 200, \
+            f"Expected 200, got {r.status_code} {r.text}"
+        # RapiDoc is an ES module, a classic script fails on its export
+        assert '<script type="module" src="external/rapidoc-min.js">' in r.text, \
+            f"Unexpected index.html:\n{r.text}"
+        refs = re.findall(r'(?:src|href|spec-url)\s*=\s*"([^"]+)"', r.text)
+        assert "specs/main.yaml" in refs, f"Unexpected index.html:\n{r.text}"
+        for ref in refs:
+            f = api_session.get(f"{FTL_URL}/api/docs/{ref}", timeout=5)
+            assert f.status_code == 200, \
+                f"{ref}: expected 200, got {f.status_code}"
+            if ref.endswith(".js"):
+                mime = f.headers["Content-Type"].split(";")[0].strip()
+                assert mime in ("application/javascript", "text/javascript"), \
+                    f"{ref}: unexpected Content-Type {f.headers['Content-Type']}"
+
+
+# ---------------------------------------------------------------------------
 # Info endpoints
 # ---------------------------------------------------------------------------
 
@@ -1231,8 +1275,8 @@ class TestInfo:
         assert db["regex"]["allowed"] == {"total": 2, "enabled": 2}
         assert db["regex"]["denied"] == {"total": 11, "enabled": 11}
         assert ftl["privacy_level"] == 0
-        assert ftl["clients"]["total"] == 11
-        assert ftl["clients"]["active"] == 11
+        assert ftl["clients"]["total"] == 12
+        assert ftl["clients"]["active"] == 12
 
     def test_info_login(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/info/login", timeout=5))
@@ -1381,6 +1425,9 @@ class TestLogs:
         assert tail[:10] == log[-10:], json.dumps(tail[:10], indent=2)
         oldest = _j(api_session.get(f"{url}?nextID=0", timeout=5))["log"]
         assert len(oldest) == 512, len(oldest)
+        # An ID from before an internal restart
+        ahead = _j(api_session.get(f"{url}?nextID={next_id + 10000}", timeout=5))["log"]
+        assert len(ahead) == 512, len(ahead)
         newer = _j(api_session.get(f"{url}?nextID={next_id}", timeout=5))["log"]
         assert all(entry["timestamp"] >= stamps[-1] for entry in newer)
 
@@ -1395,13 +1442,13 @@ class TestPADD:
         data = _j(api_session.get(f"{FTL_URL}/api/padd", timeout=5), dump="padd")
         assert data["blocking"] == "enabled"
         assert data["gravity_size"] == 8
-        assert data["active_clients"] == 11
+        assert data["active_clients"] == 12
         assert data["top_domain"] == TOP_DOMAIN
         assert data["top_blocked"] == "denied.ftl"
         assert data["top_client"] == "127.0.0.1"
         q = data["queries"]
         assert q["total"] == TOTAL, json.dumps(data, indent=2)
-        assert q["blocked"] == 52
+        assert q["blocked"] == 55
         cache = data["cache"]
         assert cache["size"] == 10000
 
@@ -1500,6 +1547,10 @@ class TestInfoAdditional:
         assert "list" in sensors
         assert isinstance(sensors["list"], list)
         assert "unit" in sensors
+        # PADD gets the same CPU sensor without the list
+        padd = _j(api_session.get(f"{FTL_URL}/api/padd", timeout=5))["sensors"]
+        assert "list" not in padd
+        assert (padd["cpu_temp"] is None) == (sensors["cpu_temp"] is None)
 
     def test_info_metrics(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/info/metrics", timeout=5))
@@ -1712,6 +1763,70 @@ class TestQueriesSorted:
             data = _j(api_session.get(url + sort, timeout=5))
             assert [q["id"] for q in data["queries"]] == ids, sort
             assert data["recordsFiltered"] == len(ids) > 0
+
+    def test_queries_on_disk_filtered_pages(self, api_session):
+        """Filtered and sorted pages of the on-disk query log hold the rows
+        SQLite selects for them, and recordsFiltered counts all matches. The
+        thirty queries are two days old, so only the database has them"""
+        def sql(statement):
+            return subprocess.run(["./pihole-FTL", "sqlite3", "/etc/pihole/pihole-FTL.db",
+                                   ".timeout 5000", statement],
+                                  capture_output=True, text=True, timeout=30, check=True).stdout
+
+        domains = ",".join(f"('p{n}.paging.ftl')" for n in range(10))
+        sql("INSERT OR IGNORE INTO client_by_id (ip) VALUES ('127.0.0.99');"
+            f"INSERT OR IGNORE INTO domain_by_id (domain) VALUES {domains};"
+            "INSERT INTO query_storage (timestamp, type, status, domain, client) "
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 29) "
+            "SELECT CAST(strftime('%s', 'now') AS INTEGER) - 172800 + i, 1 + i % 2, 2, "
+            "(SELECT id FROM domain_by_id WHERE domain = 'p' || (i % 10) || '.paging.ftl'), "
+            "(SELECT id FROM client_by_id WHERE ip = '127.0.0.99' AND name IS NULL) FROM n;")
+        try:
+            rows = ("FROM query_storage q JOIN domain_by_id d ON q.domain = d.id "
+                    "WHERE d.domain GLOB 'p*.paging.ftl'")
+            url = f"{FTL_URL}/api/queries?disk=true&domain=*.paging.ftl&client_ip=127.0.0.99"
+
+            # Newest first, the default order
+            ids = [int(i) for i in sql(f"SELECT q.id {rows} ORDER BY q.id DESC;").split()]
+            assert len(ids) == 30
+            for start in (0, 7, 28):
+                page = _j(api_session.get(f"{url}&start={start}&length=7", timeout=5))
+                assert [q["id"] for q in page["queries"]] == ids[start:start + 7], start
+                assert page["recordsFiltered"] == 30
+
+            # Another filter narrows the rows and the count
+            aaaa = [int(i) for i in sql(f"SELECT q.id {rows} AND q.type = 2 ORDER BY q.id DESC;").split()]
+            page = _j(api_session.get(f"{url}&type=AAAA&start=5&length=5", timeout=5))
+            assert [q["id"] for q in page["queries"]] == aaaa[5:10]
+            assert page["recordsFiltered"] == len(aaaa) == 15
+
+            # Sorted by a column with equal keys, the pages add up to all rows
+            # once each, in the order of a single request
+            sort = _sort("domain", "asc")
+            whole = _j(api_session.get(f"{url}{sort}&length=30", timeout=5))
+            pages = [q["id"] for start in range(0, 30, 7)
+                     for q in _j(api_session.get(f"{url}{sort}&start={start}&length=7", timeout=5))["queries"]]
+            assert pages == [q["id"] for q in whole["queries"]]
+            assert sorted(pages) == sorted(ids)
+            assert [q["domain"] for q in whole["queries"]] == sorted(f"p{n}.paging.ftl" for n in range(10) for _ in range(3))
+
+            # Last 7 Days sends no "until", so a query stored with a time
+            # in the future counts as well
+            since = int(time.time()) - 7 * 86400
+            sql(f"UPDATE query_storage SET timestamp = {since + 8 * 86400} WHERE id = {ids[0]};")
+            count = ("SELECT COUNT(*) FROM query_storage q JOIN domain_by_id d ON q.domain = d.id "
+                     f"JOIN client_by_id c ON q.client = c.id WHERE q.timestamp >= {since};")
+            # FTL may store new queries in between
+            before = int(sql(count))
+            page = _j(api_session.get(f"{FTL_URL}/api/queries?disk=true&from={since}"
+                                      f"&length=1{_sort('time', 'desc')}", timeout=5))
+            assert 30 <= before <= page["recordsFiltered"] <= int(sql(count))
+            assert [q["id"] for q in page["queries"]] == [ids[0]]
+        finally:
+            sql("DELETE FROM query_storage WHERE domain IN "
+                "(SELECT id FROM domain_by_id WHERE domain GLOB 'p*.paging.ftl');"
+                "DELETE FROM domain_by_id WHERE domain GLOB 'p*.paging.ftl';"
+                "DELETE FROM client_by_id WHERE ip = '127.0.0.99';")
 
 
 # ---------------------------------------------------------------------------
