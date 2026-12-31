@@ -285,6 +285,7 @@ static uint64_t mono_ms(void)
 // Terminator state. There is a single terminator instance for the whole
 // process, mirroring the single CivetWeb context in webserver.c.
 static SSL_CTX *ssl_ctx = NULL;
+static pthread_mutex_t ssl_ctx_mtx = PTHREAD_MUTEX_INITIALIZER;
 static int listen_fds[TERMINATOR_MAX_LISTENERS];
 static unsigned n_listen_fds = 0;
 static int backend_port = 0;
@@ -332,6 +333,20 @@ bool terminator_h3_running_on_port(const in_port_t port)
 			return true;
 	return false;
 }
+
+// Current certificate material for QUIC. Only accessed on the QUIC event-loop
+// thread, so handshakes and reloads never race.
+static SSL_CTX *quic_cert_src = NULL;
+
+// Certificate reload requested by terminator_reload_cert(). The event loop
+// swaps quic_cert_src so only new connections use the new certificate while
+// existing QUIC connections and listeners keep running.
+static pthread_mutex_t quic_reload_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t quic_reload_cv = PTHREAD_COND_INITIALIZER;
+static SSL_CTX *quic_reload_new_ctx = NULL;
+static volatile bool quic_reload_pending = false;
+static bool quic_reload_done = false;
+static bool quic_reload_ok = false;
 
 #ifdef HAVE_HTTP2
 // Build the Alt-Svc value for the TCP connection on fd: every HTTP/3 port whose
@@ -4826,6 +4841,37 @@ static void *quic_accept_loop(void *arg)
 		{ uint64_t v; if(read(h3_wake_fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) { /* EAGAIN */ } }
 		h3_drain_resolved(conns);
 
+		// Apply a requested certificate reload on this thread, so the QUIC
+		// context is only touched by the thread that drives it.
+		if(quic_reload_pending)
+		{
+			SSL_CTX *new_ctx = NULL;
+			pthread_mutex_lock(&quic_reload_mtx);
+			if(quic_reload_pending)
+			{
+				new_ctx = quic_reload_new_ctx;
+				X509 *cert = new_ctx != NULL ? SSL_CTX_get0_certificate(new_ctx) : NULL;
+				EVP_PKEY *key = new_ctx != NULL ? SSL_CTX_get0_privatekey(new_ctx) : NULL;
+				const bool ok = quic_ctx != NULL && cert != NULL && key != NULL;
+				if(ok)
+				{
+					SSL_CTX *old = quic_cert_src;
+					quic_cert_src = new_ctx;
+					new_ctx = old; // free the previous source below
+				}
+				else
+					log_ssl_errors("loading QUIC TLS certificate/key failed");
+				quic_reload_ok = ok;
+				quic_reload_done = true;
+				quic_reload_pending = false;
+				quic_reload_new_ctx = NULL;
+				pthread_cond_signal(&quic_reload_cv);
+			}
+			pthread_mutex_unlock(&quic_reload_mtx);
+			if(new_ctx != NULL)
+				SSL_CTX_free(new_ctx);
+		}
+
 		// Service the backend sockets first. Streams are reaped only at the end of
 		// the iteration (h3_conn_reap_streams), so the pmap stays valid here; this
 		// may parse a response and submit it, or resume a parked data reader.
@@ -4934,6 +4980,22 @@ static void *quic_accept_loop(void *arg)
 		SSL_free(listeners[l]);
 		listeners[l] = NULL;
 	}
+
+	pthread_mutex_lock(&quic_reload_mtx);
+	quic_running = false;
+	if(quic_reload_pending)
+	{
+		if(quic_reload_new_ctx != NULL)
+		{
+			SSL_CTX_free(quic_reload_new_ctx);
+			quic_reload_new_ctx = NULL;
+		}
+		quic_reload_ok = false;
+		quic_reload_done = true;
+		quic_reload_pending = false;
+	}
+	pthread_cond_broadcast(&quic_reload_cv);
+	pthread_mutex_unlock(&quic_reload_mtx);
 	return NULL;
 }
 
@@ -4960,8 +5022,27 @@ static int alpn_select_h3_cb(SSL *ssl, const unsigned char **out, unsigned char 
 	return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
-// Build the QUIC server SSL_CTX (certificate/key + ALPN "h3" only).
-static SSL_CTX *create_quic_server_ctx(const char *cert_path)
+// Serve the current certificate/key on new QUIC handshakes. Running on the
+// QUIC event-loop thread lets reloads swap quic_cert_src without racing.
+static int quic_cert_cb(SSL *ssl, void *arg)
+{
+	(void)arg;
+	SSL_CTX *src = quic_cert_src;
+	if(src == NULL)
+		return 0;
+	X509 *cert = SSL_CTX_get0_certificate(src);
+	EVP_PKEY *key = SSL_CTX_get0_privatekey(src);
+	STACK_OF(X509) *chain = NULL;
+	(void)SSL_CTX_get0_chain_certs(src, &chain);
+	if(cert == NULL || key == NULL)
+		return 0;
+	return SSL_use_cert_and_key(ssl, cert, key, chain, 1) == 1 ? 1 : 0;
+}
+
+// Build the QUIC server SSL_CTX (ALPN "h3" + cert callback). The certificate
+// itself comes from quic_cert_src so it can be reloaded without replacing the
+// listener context.
+static SSL_CTX *create_quic_listener_ctx(void)
 {
 	SSL_CTX *c = SSL_CTX_new(OSSL_QUIC_server_method());
 	if(c == NULL)
@@ -4974,15 +5055,8 @@ static SSL_CTX *create_quic_server_ctx(const char *cert_path)
 		SSL_CTX_free(c);
 		return NULL;
 	}
-	if(SSL_CTX_use_certificate_chain_file(c, cert_path) != 1 ||
-	   SSL_CTX_use_PrivateKey_file(c, cert_path, SSL_FILETYPE_PEM) != 1 ||
-	   SSL_CTX_check_private_key(c) != 1)
-	{
-		log_ssl_errors("loading QUIC TLS certificate/key failed");
-		SSL_CTX_free(c);
-		return NULL;
-	}
 	SSL_CTX_set_alpn_select_cb(c, alpn_select_h3_cb, NULL);
+	SSL_CTX_set_cert_cb(c, quic_cert_cb, NULL);
 	return c;
 }
 
@@ -5017,12 +5091,26 @@ static int bind_udp(const char *addr, int port, bool optional)
 
 // Start the HTTP/3 listener alongside the TCP terminator. HTTP/3 is optional, so
 // a failure here is logged and the terminator keeps serving HTTP/1.1 and HTTP/2.
+// Takes ownership of ctx and cert_src on success; frees them on failure.
 static void terminator_quic_start(const struct terminator_listener *listeners, unsigned n,
-                                  const char *cert_path)
+                                  SSL_CTX *ctx, SSL_CTX *cert_src)
 {
-	quic_ctx = create_quic_server_ctx(cert_path);
-	if(quic_ctx == NULL)
+	quic_ctx = ctx;
+	quic_cert_src = cert_src;
+	if(quic_ctx == NULL || quic_cert_src == NULL)
+	{
+		if(quic_ctx != NULL)
+		{
+			SSL_CTX_free(quic_ctx);
+			quic_ctx = NULL;
+		}
+		if(quic_cert_src != NULL)
+		{
+			SSL_CTX_free(quic_cert_src);
+			quic_cert_src = NULL;
+		}
 		return;
+	}
 	// Serve HTTP/3 on every TLS port the TCP listener came up on, never on one
 	// whose TCP bind failed
 	unsigned nq = 0;
@@ -5052,6 +5140,8 @@ static void terminator_quic_start(const struct terminator_listener *listeners, u
 	{
 		SSL_CTX_free(quic_ctx);
 		quic_ctx = NULL;
+		SSL_CTX_free(quic_cert_src);
+		quic_cert_src = NULL;
 		return;
 	}
 	n_quic_fds = nq;
@@ -5091,6 +5181,8 @@ static void terminator_quic_start(const struct terminator_listener *listeners, u
 		n_quic_fds = 0;
 		SSL_CTX_free(quic_ctx);
 		quic_ctx = NULL;
+		SSL_CTX_free(quic_cert_src);
+		quic_cert_src = NULL;
 		return;
 	}
 	quic_tid_valid = true;
@@ -5115,7 +5207,10 @@ static void terminator_quic_stop(void)
 			pthread_join(h3_workers[i], NULL);
 		h3_workers_n = 0;
 
+		pthread_mutex_lock(&quic_reload_mtx);
 		quic_running = false;
+		pthread_cond_broadcast(&quic_reload_cv);
+		pthread_mutex_unlock(&quic_reload_mtx);
 		// Wake the event loop so it sees the flag before its poll() times out
 		if(h3_wake_fd >= 0)
 		{
@@ -5155,6 +5250,11 @@ static void terminator_quic_stop(void)
 	{
 		SSL_CTX_free(quic_ctx);
 		quic_ctx = NULL;
+	}
+	if(quic_cert_src != NULL)
+	{
+		SSL_CTX_free(quic_cert_src);
+		quic_cert_src = NULL;
 	}
 }
 #endif /* HAVE_HTTP3 */
@@ -5351,8 +5451,8 @@ static bool accept_ready(int lfd, pthread_attr_t *attr)
 		}
 
 		// Hand the detached handler its own SSL_CTX reference, taken now while
-		// the context is live, so terminator_stop() can free it without racing a
-		// handler that has not yet reached SSL_new().
+		// the context is live, so terminator_stop() and terminator_reload_cert()
+		// can swap it without racing a handler that has not yet reached SSL_new().
 		struct handler_arg *ha = malloc(sizeof(*ha));
 		if(ha == NULL)
 		{
@@ -5361,10 +5461,22 @@ static bool accept_ready(int lfd, pthread_attr_t *attr)
 			close(client_fd);
 			continue;
 		}
+		pthread_mutex_lock(&ssl_ctx_mtx);
+		SSL_CTX *ctx = ssl_ctx;
+		if(ctx != NULL)
+			SSL_CTX_up_ref(ctx);
+		pthread_mutex_unlock(&ssl_ctx_mtx);
+		if(ctx == NULL)
+		{
+			ip_release(ipkey);
+			atomic_fetch_sub(&active_handlers, 1);
+			free(ha);
+			close(client_fd);
+			continue;
+		}
 		memcpy(ha->ipkey, ipkey, 16);
 		ha->client_fd = client_fd;
-		SSL_CTX_up_ref(ssl_ctx);
-		ha->ctx = ssl_ctx;
+		ha->ctx = ctx;
 
 		pthread_t tid;
 		if(pthread_create(&tid, attr, handle_conn, ha) != 0)
@@ -5499,8 +5611,91 @@ bool terminator_start(struct terminator_listener *listeners, unsigned n_listener
 #ifdef HAVE_HTTP3
 	// Serve HTTP/3 over QUIC (UDP) on the same ports. Optional: on failure the
 	// terminator keeps serving HTTP/1.1 and HTTP/2.
-	terminator_quic_start(listeners, n_listeners, cert_path);
+	SSL_CTX *qctx = create_quic_listener_ctx();
+	if(qctx != NULL)
+	{
+		// Reuse the already-loaded certificate so the file is read only once
+		// and both sides serve the same material.
+		SSL_CTX_up_ref(ssl_ctx);
+		terminator_quic_start(listeners, n_listeners, qctx, ssl_ctx);
+	}
 #endif
+	return true;
+}
+
+bool terminator_is_running(void)
+{
+	return running;
+}
+
+// Reload the TLS certificate/key without closing listeners. Builds the new
+// contexts first; on any load failure the old certificate keeps serving and the
+// caller may retry when the file changes again.
+bool terminator_reload_cert(const char *cert_path)
+{
+	if(cert_path == NULL)
+		return false;
+	if(!running)
+		return true; // nothing loaded in memory; next start reads the file
+
+	SSL_CTX *new_ctx = create_server_ctx(cert_path);
+	if(new_ctx == NULL)
+		return false;
+
+#ifdef HAVE_HTTP3
+	// Reuse the same validated certificate for QUIC so the file is read only
+	// once and both sides serve identical material.
+	const bool quic_active = quic_running && quic_ctx != NULL;
+	if(quic_active)
+		SSL_CTX_up_ref(new_ctx);
+#endif
+
+	// Swap the TCP context. In-flight handlers hold their own reference and
+	// keep serving with the old context until they finish.
+	pthread_mutex_lock(&ssl_ctx_mtx);
+	SSL_CTX *old = ssl_ctx;
+	ssl_ctx = new_ctx;
+	pthread_mutex_unlock(&ssl_ctx_mtx);
+	if(old != NULL)
+		SSL_CTX_free(old);
+
+#ifdef HAVE_HTTP3
+	// Reload the QUIC certificate in place on the event-loop thread so listeners
+	// and existing connections keep running; only new connections use the new
+	// certificate.
+	if(quic_active)
+	{
+		pthread_mutex_lock(&quic_reload_mtx);
+		quic_reload_new_ctx = new_ctx;
+		quic_reload_done = false;
+		quic_reload_ok = false;
+		quic_reload_pending = true;
+		pthread_mutex_unlock(&quic_reload_mtx);
+
+		// Wake the event loop so it applies the reload promptly.
+		if(h3_wake_fd >= 0)
+		{
+			const uint64_t one = 1;
+			if(write(h3_wake_fd, &one, sizeof(one)) != (ssize_t)sizeof(one))
+			{ /* the loop also drains every iteration */ }
+		}
+
+		pthread_mutex_lock(&quic_reload_mtx);
+		while(!quic_reload_done && quic_running)
+			pthread_cond_wait(&quic_reload_cv, &quic_reload_mtx);
+		const bool ok = quic_reload_done && quic_reload_ok;
+		// If the loop never consumed the context (e.g. it exited), free it here.
+		if(quic_reload_new_ctx != NULL)
+		{
+			SSL_CTX_free(quic_reload_new_ctx);
+			quic_reload_new_ctx = NULL;
+		}
+		pthread_mutex_unlock(&quic_reload_mtx);
+		if(!ok)
+			return false;
+	}
+#endif
+
 	return true;
 }
 
