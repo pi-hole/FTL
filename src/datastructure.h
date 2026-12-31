@@ -111,6 +111,13 @@ typedef struct {
 		bool rate_limited:1;
 		bool in_database:1;
 		bool groups_looked_up:1; // get_client_groupids() ran at least once
+		// Name was inherited from network_addresses or from the previous
+		// owner of the address, not resolved via PTR. Such a name must
+		// not be written back to the table, it would keep refreshing its
+		// own expiry timestamp. It is dropped once nothing provides it.
+		bool nameFromDB:1;
+		bool local_name_changed:1; // re-resolve after a dns.hosts edit
+		bool unnamed_ipv6:1; // no name yet, look once more when refreshing
 		bool hidden_only:1; // only hidden queries have counted this client
 	} flags;
 	int count;
@@ -222,6 +229,7 @@ bool is_forwarded(const enum query_status status) __attribute__ ((const));
 const char *get_blocked_statuslist(void) __attribute__ ((pure));
 const char *get_cached_statuslist(void) __attribute__ ((pure));
 const char *get_permitted_statuslist(void) __attribute__ ((pure));
+unsigned int get_query_count(void) __attribute__ ((pure));
 unsigned int get_blocked_count(void) __attribute__ ((pure));
 unsigned int get_forwarded_count(void) __attribute__ ((pure));
 unsigned int get_cached_count(void) __attribute__ ((pure));
@@ -241,7 +249,6 @@ int query_get_ede(const queriesData *query) __attribute__((pure));
 void query_set_ede(queriesData *query, const int ede);
 
 void change_clientcount(clientsData *client, const int total, const int blocked, const int overTimeIdx, const int overTimeMod, const bool hidden);
-unsigned int get_visible_query_count(void) __attribute__ ((pure));
 unsigned int get_visible_client_count(void);
 unsigned int get_visible_domain_count(void);
 const char *get_query_type_str(const enum query_type type, const queriesData *query, char buffer[20]);
@@ -252,6 +259,8 @@ const char *get_refresh_hostnames_str(const enum refresh_hostnames refresh) __at
 int get_refresh_hostnames_val(const char *refresh_hostnames) __attribute__ ((pure));
 const char *get_blocking_mode_str(const enum blocking_mode mode) __attribute__ ((const));
 int get_blocking_mode_val(const char *blocking_mode) __attribute__ ((pure));
+const char *get_designated_resolver_mode_str(const enum designated_resolver_mode mode) __attribute__ ((const));
+int get_designated_resolver_mode_val(const char *mode) __attribute__ ((pure));
 const char * __attribute__ ((const)) get_blocking_status_str(const enum blocking_status blocking);
 const char *get_ptr_type_str(const enum ptr_type piholePTR) __attribute__ ((const));
 int get_ptr_type_val(const char *piholePTR) __attribute__ ((pure));

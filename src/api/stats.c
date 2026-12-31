@@ -112,16 +112,16 @@ static bool matches_filter(const regex_t *regex, const unsigned int N_regex, con
 	return false;
 }
 
-static int get_query_types_obj(struct ftl_conn *api, cJSON *types)
+static int get_query_types_obj(struct ftl_conn *api, cJSON *types, const unsigned int *counts)
 {
 	for(unsigned int i = TYPE_A; i < TYPE_MAX; i++)
 	{
 		// We add the collective OTHER type at the end
 		if(i == TYPE_OTHER)
 			continue;
-		JSON_ADD_NUMBER_TO_OBJECT(types, get_query_type_str(i, NULL, NULL), counters->querytype[i]);
+		JSON_ADD_NUMBER_TO_OBJECT(types, get_query_type_str(i, NULL, NULL), counts[i]);
 	}
-	JSON_ADD_NUMBER_TO_OBJECT(types, "OTHER", counters->querytype[TYPE_OTHER]);
+	JSON_ADD_NUMBER_TO_OBJECT(types, "OTHER", counts[TYPE_OTHER]);
 
 	return 0;
 }
@@ -149,13 +149,13 @@ int api_stats_summary(struct ftl_conn *api)
 	// Lock shared memory
 	lock_shm();
 
+	const unsigned int total = get_query_count();
 	const int blocked = get_blocked_count();
 	const int forwarded = get_forwarded_count();
 	const int cached = get_cached_count();
-	const int total = get_visible_query_count();
-	const int num_gravity = counters->database.gravity;
-	const int num_clients = get_visible_client_count();
-	const int num_domains = get_visible_domain_count();
+	const countersStruct snapshot = *counters;
+	const unsigned int num_clients = get_visible_client_count();
+	const unsigned int num_domains = get_visible_domain_count();
 
 	// Count clients that have been active within the most recent 24 hours
 	unsigned int activeclients = get_active_clients();
@@ -180,19 +180,19 @@ int api_stats_summary(struct ftl_conn *api)
 	JSON_ADD_NUMBER_TO_OBJECT(queries, "frequency", get_qps());
 
 	cJSON *types = JSON_NEW_OBJECT();
-	int ret = get_query_types_obj(api, types);
+	int ret = get_query_types_obj(api, types, snapshot.querytype);
 	if(ret != 0)
 		return ret;
 	JSON_ADD_ITEM_TO_OBJECT(queries, "types", types);
 
 	cJSON *statuses = JSON_NEW_OBJECT();
 	for(enum query_status status = 0; status < QUERY_STATUS_MAX; status++)
-		JSON_ADD_NUMBER_TO_OBJECT(statuses, get_query_status_str(status), counters->status[status]);
+		JSON_ADD_NUMBER_TO_OBJECT(statuses, get_query_status_str(status), snapshot.status[status]);
 	JSON_ADD_ITEM_TO_OBJECT(queries, "status", statuses);
 
 	cJSON *replies = JSON_NEW_OBJECT();
 	for(enum reply_type reply = 0; reply <QUERY_REPLY_MAX; reply++)
-		JSON_ADD_NUMBER_TO_OBJECT(replies, get_query_reply_str(reply), counters->reply[reply]);
+		JSON_ADD_NUMBER_TO_OBJECT(replies, get_query_reply_str(reply), snapshot.reply[reply]);
 	JSON_ADD_ITEM_TO_OBJECT(queries, "replies", replies);
 
 	cJSON *clients = JSON_NEW_OBJECT();
@@ -200,7 +200,7 @@ int api_stats_summary(struct ftl_conn *api)
 	JSON_ADD_NUMBER_TO_OBJECT(clients, "total", num_clients);
 
 	cJSON *gravity = JSON_NEW_OBJECT();
-	JSON_ADD_NUMBER_TO_OBJECT(gravity, "domains_being_blocked", num_gravity);
+	JSON_ADD_NUMBER_TO_OBJECT(gravity, "domains_being_blocked", snapshot.database.gravity);
 	JSON_ADD_NUMBER_TO_OBJECT(gravity, "last_update", gravity_last_updated());
 
 	cJSON *json = JSON_NEW_OBJECT();
@@ -244,7 +244,7 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 	lock_shm();
 
 	const unsigned int domains = counters->domains;
-	const unsigned int total_queries = get_visible_query_count();
+	const unsigned int total_queries = get_query_count();
 	const unsigned int blocked_count = get_blocked_count();
 
 	// Heap-based top-K selection: allocate only for the top entries
@@ -433,7 +433,7 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 	lock_shm();
 
 	const unsigned int clients = counters->clients;
-	const int total_queries = get_visible_query_count();
+	const int total_queries = get_query_count();
 	const int blocked_count = get_blocked_count();
 
 	// Heap-based top-K selection: allocate only for the top entries
@@ -627,7 +627,7 @@ cJSON *get_top_upstreams(struct ftl_conn *api, const bool upstreams_only)
 {
 	const int upstreams = counters->upstreams;
 	const int forwarded_count = get_forwarded_count();
-	const int total_queries = get_visible_query_count();
+	const int total_queries = get_query_count();
 	struct top_entries *top_upstreams = calloc(upstreams, sizeof(struct top_entries));
 	if(top_upstreams == NULL)
 	{
@@ -786,7 +786,7 @@ int api_stats_query_types(struct ftl_conn *api)
 	lock_shm();
 
 	cJSON *types = JSON_NEW_OBJECT();
-	int ret = get_query_types_obj(api, types);
+	int ret = get_query_types_obj(api, types, counters->querytype);
 	if(ret != 0)
 	{
 		unlock_shm();

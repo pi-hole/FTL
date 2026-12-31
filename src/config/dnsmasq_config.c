@@ -14,6 +14,8 @@
 #include "dnsmasq_config.h"
 // logging routines
 #include "log.h"
+// set_event()
+#include "events.h"
 // get_blocking_mode_str()
 #include "datastructure.h"
 // struct config
@@ -27,6 +29,8 @@
 #include "dotdoh/registry.h"
 // directory_exists()
 #include "files.h"
+// gettid()
+#include "daemon.h"
 // trim_whitespace()
 // cluster_peer_ipv4(), cluster_peer_address()
 #include "cluster/cluster.h"
@@ -319,6 +323,64 @@ static const char *invalid_host_address(const struct in_addr addr, const uint32_
 	return NULL;
 }
 
+// dnsmasq writes the PCAP header itself and refuses an existing empty or
+// non-PCAP file, so mirror its checks without leaving an empty file behind
+static bool pcap_writeable(const char *path, const bool test_only)
+{
+	// Same access mode as dnsmasq, which also reads an existing file. On Linux,
+	// O_RDWR opens a named pipe without a reader, a socket fails with ENXIO
+	const int flags = O_RDWR | O_APPEND | O_NONBLOCK | O_NOCTTY;
+	bool link = false, created = false;
+	int fd = open(path, flags | O_NOFOLLOW);
+	if(fd < 0 && errno == ELOOP)
+	{
+		// Open through a symlink, but never create its target
+		link = true;
+		fd = open(path, flags);
+	}
+	else if(fd < 0 && errno == ENOENT)
+	{
+		// O_EXCL never follows a symlink created in the meantime
+		created = true;
+		fd = open(path, flags | O_CREAT | O_EXCL, 0644);
+	}
+	if(fd < 0)
+		return false;
+
+	bool ok = false;
+	struct stat st;
+	if(created)
+		ok = unlink(path) == 0;
+	else if(fstat(fd, &st) != 0)
+		ok = false;
+	else if(S_ISFIFO(st.st_mode))
+		ok = true;
+	else if(!S_ISREG(st.st_mode))
+		ok = false;
+	else if(st.st_size == 0)
+	{
+		// Testing a config must not change the filesystem it checks. An empty
+		// target behind a symlink is not ours to remove
+		if(link)
+			ok = false;
+		else
+			ok = test_only || unlink(path) == 0;
+	}
+	else
+	{
+		// dnsmasq reads the full header and checks the magic in host byte order
+		unsigned char hdr[24];
+		uint32_t magic;
+		if(pread(fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr))
+		{
+			memcpy(&magic, hdr, sizeof(magic));
+			ok = magic == 0xa1b2c3d4;
+		}
+	}
+	close(fd);
+	return ok;
+}
+
 // Can a DHCP server be run from this configuration at all? Asked before writing
 // the dnsmasq configuration, and asked by the cluster before it tells its peers
 // it could take DHCP over - a node that answers yes and then cannot write its
@@ -481,9 +543,13 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	fprintf(pihole_conf, "cache-size=%u\n", conf->dns.cache.size.v.ui);
 	fputs("\n", pihole_conf);
 
-	fputs("# Maximum number of concurrent TCP connections\n", pihole_conf);
-	fprintf(pihole_conf, "max-tcp-connections=%u\n", conf->dns.tcpLimit.v.ui);
-	fputs("\n", pihole_conf);
+	// The default is passed on the command line, see set_default_tcp_limit()
+	if(conf->dns.tcpLimit.v.ui != conf->dns.tcpLimit.d.ui)
+	{
+		fputs("# Maximum number of concurrent TCP connections\n", pihole_conf);
+		fprintf(pihole_conf, "max-tcp-connections=%u\n", conf->dns.tcpLimit.v.ui);
+		fputs("\n", pihole_conf);
+	}
 
 	if(conf->dns.localise.v.b)
 	{
@@ -1089,7 +1155,7 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	// Add option for PCAP file recording
 	if(strlen(conf->files.pcap.v.s) > 0)
 	{
-		if(file_writeable(conf->files.pcap.v.s))
+		if(pcap_writeable(conf->files.pcap.v.s, mode == DNSMASQ_TEST_ONLY))
 		{
 			fputs("# PCAP network traffic recording\n", pihole_conf);
 			fprintf(pihole_conf, "dumpmask=0xFFFF\n");
@@ -1461,20 +1527,25 @@ bool write_custom_list(void)
 		}
 	}
 
-	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing");
-	const int list_fd = create_new_file(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", 0666);
+	// pihole-FTL --config and the running FTL may write at the same time, a
+	// file per thread keeps each from installing or removing the other's
+	char tmpfile[sizeof(DNSMASQ_CUSTOM_LIST_LEGACY".tmp.") + 12];
+	snprintf(tmpfile, sizeof(tmpfile), DNSMASQ_CUSTOM_LIST_LEGACY".tmp.%d", (int)gettid());
+
+	log_debug(DEBUG_CONFIG, "Opening %s for writing", tmpfile);
+	const int list_fd = create_new_file(tmpfile, 0666);
 	FILE *custom_list = list_fd >= 0 ? fdopen(list_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!custom_list)
 	{
-		log_err("Cannot open "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing, unable to update custom.list: %s", strerror(errno));
+		log_err("Cannot open %s for writing, unable to update custom.list: %s", tmpfile, strerror(errno));
 		if(list_fd >= 0)
 			close(list_fd);
 		return false;
 	}
 
 	// Lock file, may block if the file is currently opened
-	const bool locked = lock_file(custom_list, DNSMASQ_CUSTOM_LIST_LEGACY".tmp");
+	const bool locked = lock_file(custom_list, tmpfile);
 
 	write_config_header(custom_list, "Custom DNS entries (HOSTS file)");
 	fputc('\n', custom_list);
@@ -1508,7 +1579,7 @@ bool write_custom_list(void)
 
 	// Unlock file
 	if(locked)
-		unlock_file(custom_list, DNSMASQ_CUSTOM_LIST_LEGACY".tmp");
+		unlock_file(custom_list, tmpfile);
 
 	// Close file
 	if(fclose(custom_list) != 0)
@@ -1520,7 +1591,7 @@ bool write_custom_list(void)
 	// Leave the half-written temporary file behind rather than installing it
 	if(write_failed)
 	{
-		if(remove(DNSMASQ_CUSTOM_LIST_LEGACY".tmp") != 0)
+		if(remove(tmpfile) != 0)
 			log_err("Cannot remove incomplete custom.list: %s", strerror(errno));
 
 		return false;
@@ -1528,20 +1599,21 @@ bool write_custom_list(void)
 
 	// Check if the new config file is different from the old one
 	// Skip the first 24 lines as they contain the header
-	if(files_different(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", DNSMASQ_CUSTOM_LIST, 24))
+	if(files_different(tmpfile, DNSMASQ_CUSTOM_LIST, 24))
 	{
-		if(rename(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", DNSMASQ_CUSTOM_LIST) != 0)
+		if(rename(tmpfile, DNSMASQ_CUSTOM_LIST) != 0)
 		{
 			log_err("Cannot install custom.list: %s", strerror(errno));
 			return false;
 		}
 		log_debug(DEBUG_CONFIG, "HOSTS file written to "DNSMASQ_CUSTOM_LIST);
+		set_event(RESOLVE_LOCAL_HOSTNAMES);
 	}
 	else
 	{
 		log_debug(DEBUG_CONFIG, "custom.list unchanged");
 		// Remove temporary config file
-		if(remove(DNSMASQ_CUSTOM_LIST_LEGACY".tmp") != 0)
+		if(remove(tmpfile) != 0)
 		{
 			log_err("Cannot remove temporary custom.list: %s", strerror(errno));
 			return false;
