@@ -4755,10 +4755,12 @@ void FTL_multiple_replies(const int id, int *firstID)
 		duplicated_query->list_id = source_query->list_id;
 
 		// The list is unknown in the DNS cache if only the original query
-		// was checked, e.g., before a list reload. Check the next query
+		// was checked, and a verdict from before a list reload must not
+		// stay in it. Check the next query in both cases
 		const int cacheID = findCacheID(duplicated_query->domainID, duplicated_query->clientID, duplicated_query->type, false);
 		DNSCacheData *dns_cache = cacheID < 0 ? NULL : getDNSCache(cacheID, true);
-		if(dns_cache != NULL && dns_cache->list_id == -1)
+		if(dns_cache != NULL && (dns_cache->list_id == -1 ||
+		                         source_query->db < counters->first_cacheable_query_id))
 			dns_cache->blocking_status = QUERY_UNKNOWN;
 	}
 

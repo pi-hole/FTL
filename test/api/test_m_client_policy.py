@@ -255,3 +255,50 @@ def test_duplicate_across_reload(api_session):
         finally:
             api_session.delete(url, timeout=5)
             _wait_for(api_session, "denied", before)
+
+
+def test_allowed_duplicate_across_reload(api_session):
+    """A retry after allowing the domain does not keep the old CNAME block."""
+    question = b"\x07allowed\x07delayed\x03ftl\0" + struct.pack(">HH", 1, 1)
+    # The fixture blocks this target only for A queries
+    target = b"\x07regex-a\0"
+    answers = b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, 60, len(target)) + target
+    answers += target + struct.pack(">HHIHI", 1, 1, 60, 4, 0xc0000207)
+    url = f"{FTL_URL}/api/domains/allow/exact/allowed.delayed.ftl"
+    before = _info_domains(api_session)["allowed"]["enabled"]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        upstream.bind(("127.0.0.1", 5559))
+        upstream.settimeout(5)
+        client.settimeout(5)
+
+        def ask(qid):
+            client.sendto(struct.pack(">HHHHHH", qid, 0x0110, 1, 0, 0, 0) + question,
+                          ("127.0.0.1", 53))
+
+        def answer():
+            request, peer = upstream.recvfrom(4096)
+            upstream.sendto(request[:2] + struct.pack(">HHHHH", 0x8180, 1, 2, 0, 0) +
+                            question + answers, peer)
+
+        ask(1)
+        select.select([upstream], [], [], 5)
+        try:
+            r = api_session.put(url, json={"groups": [0], "enabled": True}, timeout=5)
+            assert r.status_code in (200, 201), r.text
+            _wait_for(api_session, "allowed", before + 1)
+            ask(2)
+            time.sleep(0.2)
+            answer()
+            assert {client.recv(4096)[:2] for _ in range(2)} == {b"\0\x01", b"\0\x02"}
+
+            # The domain is allowed now, so the CNAME target must not block it
+            ask(3)
+            if upstream in select.select([upstream, client], [], [], 5)[0]:
+                answer()
+            reply = client.recv(4096)
+            assert reply[:2] == b"\0\x03"
+            assert b"\xc0\x00\x02\x07" in reply
+        finally:
+            api_session.delete(url, timeout=5)
+            _wait_for(api_session, "allowed", before)
