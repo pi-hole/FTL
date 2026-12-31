@@ -571,12 +571,6 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 				return DNSMASQ_TEST_FAILED;
 			}
 		}
-		else if(conf_item == &config.dns.hosts && !test_only)
-		{
-			// We need to rewrite the custom.list file but do not
-			// need to restart dnsmasq
-			write_custom_list();
-		}
 
 		// Test mode stops here: nothing is installed, nothing is written
 		if(test_only)
@@ -611,8 +605,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	}
 
 	putchar('\n');
-	writeFTLtoml(false, NULL);
-	return OKAY;
+	return writeFTLtoml(false, NULL) ? OKAY : FAIL;
 }
 
 int get_config_from_CLI(const char *key, const bool quiet)
