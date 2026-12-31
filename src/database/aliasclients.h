@@ -13,6 +13,8 @@
 // type clientsData
 #include "datastructure.h"
 
+// Stored as the address of an alias-client, followed by its database ID
+#define ALIASCLIENT_PREFIX "aliasclient-"
 
 bool create_aliasclients_table(sqlite3 *db);
 bool import_aliasclients(sqlite3 *db);

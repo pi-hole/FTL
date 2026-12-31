@@ -269,11 +269,7 @@ static bool binds_privileged_port(void)
 	if(config.dns.doq.v.b && DOQ_PORT < 1024)
 		return true;
 
-	const char *list = config.webserver.port.v.s;
-	if(list == NULL)
-		return false;
-
-	char *copy = strdup(list);
+	char *copy = copy_config_string(&config.webserver.port);
 	if(copy == NULL)
 		return false;
 

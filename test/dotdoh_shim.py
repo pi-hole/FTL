@@ -115,6 +115,13 @@ def resolve(wire):
     try:
         s.sendto(wire, BACKEND)
         data, _ = s.recvfrom(65535)
+        # Names starting with "padded-" get an answer padded to 468 bytes (RFC
+        # 8467) in an OPT record of its own
+        if qname(wire).startswith("padded-"):
+            end = data.index(b"\x00", 12) + 5
+            data = data[:4] + struct.pack("!HHHH", 1, 0, 0, 1) + data[12:end]
+            pad = 468 - len(data) - 15
+            data += struct.pack("!BHHIHHH", 0, 41, 1232, 0, pad + 4, 12, pad) + bytes(pad)
         return data
     finally:
         s.close()

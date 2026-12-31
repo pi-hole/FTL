@@ -872,20 +872,30 @@ int run_performance_test(void)
 	return EXIT_SUCCESS;
 }
 
+static bool password_matches(const char *password, const char *pwhash)
+{
+	return (strlen(password) == 0 && strlen(pwhash) == 0) ||
+	       verify_password(password, pwhash, false, NULL) == PASSWORD_CORRECT;
+}
+
 bool set_and_check_password(struct conf_item *conf_item, const char *password)
 {
 	// Check if the user wants to set an empty password but the password is
 	// already empty, or if the newly set password is the same as the old
-	// one
-	if((strlen(password) == 0 && strlen(config.webserver.api.pwhash.v.s) == 0) ||
-	   verify_password(password, config.webserver.api.pwhash.v.s, false, NULL) == PASSWORD_CORRECT)
+	// one. The hash precedes the password in the config being built
+	if(password_matches(password, (conf_item - 1)->v.s))
 	{
 		log_debug(DEBUG_CONFIG, "Password unchanged, not updating");
 		return true;
 	}
 
-	// Get password hash as allocated string (an empty string is hashed to an empty string)
-	char *pwhash = strlen(password) > 0 ? create_password(password) : strdup("");
+	// Get password hash as allocated string (an empty string is hashed to an
+	// empty string). The running hash stays valid, and with it all sessions,
+	// if it is for the same password
+	const char *running = config.webserver.api.pwhash.v.s;
+	const bool keep = strcmp(running, (conf_item - 1)->v.s) != 0 && password_matches(password, running);
+	char *pwhash = keep ? strdup(running) :
+	               strlen(password) > 0 ? create_password(password) : strdup("");
 
 	// Verify that the password hash is valid or that no password is set
 	const enum password_result status = verify_password(password, pwhash, false, NULL);

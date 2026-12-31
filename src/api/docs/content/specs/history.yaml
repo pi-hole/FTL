@@ -46,6 +46,8 @@ components:
                   allOf:
                     - $ref: 'history.yaml#/components/schemas/total_history'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '400':
+            $ref: 'common.yaml#/components/responses/bad_request'
           '401':
             description: Unauthorized
             content:
@@ -54,6 +56,8 @@ components:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '500':
+            $ref: 'stats.yaml#/components/responses/database_error'
 
     clients:
       get:
@@ -62,11 +66,17 @@ components:
           - Metrics
         operationId: "get_client_metrics"
         description: |
-          Request data needed to generate the \"Client activity over last 24 hours\" graph.
-          This endpoint returns the top N clients, sorted by total number of queries within 24 hours. If N is set to 0, all clients will be returned.
-          The client name is only available if the client's IP address can be resolved to a hostname.
+          Return the client activity graph for the configured history window.
+          By default, clients are ranked by their total query counts. When
+          `webserver.api.client_history_global_max` is false, each time slot
+          ranks its clients independently and `clients` lists all client names.
 
-          The last client returned is a special client that contains the total number of queries that were not sent by any of the other shown clients , i.e. queries that were sent by clients that are not in the top N. This client is always present, even if it has 0 queries and can be identified by the special name "other clients" (mind the space in the hostname) and the IP address "0.0.0.0".
+          `N` limits the number of series in each slot. Zero selects all clients.
+          When more than `N` clients are available, the first `N - 1` have
+          their own series. The `others` series combines the remaining counts.
+          Each slot includes `data.others`, with zero when all clients fit.
+          The `clients.others` entry named "other clients" appears only when
+          clients were grouped. It contains the sum of those counts.
 
           Note that, due to privacy settings, the returned data may also be empty.
         parameters:
@@ -95,7 +105,10 @@ components:
           - Metrics
         operationId: "get_client_metrics_database"
         description: |
-          Request long-term data needed to generate the client activity graph
+          Return long-term client activity grouped by IP address. Queries from
+          the same address contribute to one series even if the name changed.
+          The label is the lexicographically greatest non-null name seen in the
+          selected range. The newest time slot is returned first.
         parameters:
           - $ref: 'common.yaml#/components/parameters/database/from'
           - $ref: 'common.yaml#/components/parameters/database/until'
@@ -108,6 +121,28 @@ components:
                   allOf:
                     - $ref: 'history.yaml#/components/schemas/client_history'
                     - $ref: 'common.yaml#/components/schemas/took'
+                examples:
+                  database_clients:
+                    summary: Two time slots in descending order, grouped by IP
+                    value:
+                      history:
+                        - timestamp: 1511820000
+                          data:
+                            "192.0.2.1": 10
+                            "2001:db8::1": 44
+                        - timestamp: 1511819400
+                          data:
+                            "192.0.2.1": 35
+                      clients:
+                        "192.0.2.1":
+                          name: laptop
+                          total: 45
+                        "2001:db8::1":
+                          name: null
+                          total: 44
+                      took: 0.003
+          '400':
+            $ref: 'common.yaml#/components/responses/bad_request'
           '401':
             description: Unauthorized
             content:
@@ -116,6 +151,8 @@ components:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '500':
+            $ref: 'stats.yaml#/components/responses/database_error'
 
   schemas:
     total_history:
@@ -172,17 +209,17 @@ components:
           example:
             "127.0.0.1":
               name: localhost
-              total: 13428
+              total: 145
             "::1":
               name: ip6-localnet
-              total: 2100
+              total: 107
             "192.168.1.1":
               name: null
-              total: 254
+              total: 76
             "::":
               name: "pi.hole"
-              total: 29
-            "0.0.0.0":
+              total: 61
+            "others":
               name: "other clients"
               total: 14
         history:
@@ -201,24 +238,25 @@ components:
                   type: integer
                   description: Number of queries for the corresponding client
           example:
-            - timestamp: 1511819900.539157
+            - timestamp: 1511819400
               data:
-                "127.0.0.1": 35
+                "127.0.0.1": 135
                 "::1": 63
                 "192.168.1.1": 20
                 "::": 9
-                "0.0.0.0": 0
-            - timestamp: 1511820500.583821
+                "others": 0
+            - timestamp: 1511820000
               data:
                 "127.0.0.1": 10
                 "::1": 44
                 "192.168.1.1": 56
                 "::": 52
+                "others": 14
   parameters:
     clients:
       N:
         in: query
-        description: Maximum number of clients to return, setting this to 0 will return all clients
+        description: Maximum number of series per time slot, including any grouped clients. Zero selects all clients.
         name: N
         schema:
           type: integer

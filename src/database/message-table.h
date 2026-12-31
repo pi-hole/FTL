@@ -20,6 +20,8 @@ bool delete_message(cJSON *ids, int *deleted);
 bool flush_message_table(void);
 void hold_messages(void);
 void write_held_messages(void);
+void init_queued_warnings(void);
+void write_queued_warnings(void);
 void logg_regex_warning(const char *type, const char *warning, const int dbindex, const char *regex);
 void logg_subnet_warning(const char *ip, const int matching_count, const char *matching_ids,
                          const int matching_bits, const char *chosen_match_text,

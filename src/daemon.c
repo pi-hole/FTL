@@ -374,7 +374,8 @@ static void terminate_threads(void)
 
 	// Abort a long-running statement on the query database (the initial
 	// query import) so its thread can see the flag above and return
-	interrupt_import();
+	if(threads[DB] != 0)
+		interrupt_import();
 
 	// Idle workers are awake by now and return on their own. Cancelling is
 	// the last resort, as the thread may hold a lock

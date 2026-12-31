@@ -58,8 +58,41 @@ uint64_t gettime64(void)
 	return (U2LFP(unix_time));
 }
 
+// Turn the control data received with a request into that of its reply, so the
+// reply comes from the address the client has asked
+static void set_reply_source(struct msghdr *msg)
+{
+	struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg);
+	if(cmsg != NULL && cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO)
+	{
+		// ipi_spec_dst is a local address also for a broadcast request.
+		// Leave the choice of the interface to the routing table
+		struct in_pktinfo info;
+		memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
+		info.ipi_ifindex = 0;
+		memcpy(CMSG_DATA(cmsg), &info, sizeof(info));
+	}
+	else if(cmsg != NULL && cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO)
+	{
+		// Only a link-local address needs its interface
+		struct in6_pktinfo info6;
+		memcpy(&info6, CMSG_DATA(cmsg), sizeof(info6));
+		if(IN6_IS_ADDR_MULTICAST(&info6.ipi6_addr))
+			info6.ipi6_addr = in6addr_any;
+		else if(!IN6_IS_ADDR_LINKLOCAL(&info6.ipi6_addr))
+			info6.ipi6_ifindex = 0;
+		memcpy(CMSG_DATA(cmsg), &info6, sizeof(info6));
+	}
+	else
+	{
+		// The kernel selects the source address
+		msg->msg_control = NULL;
+		msg->msg_controllen = 0;
+	}
+}
+
 // Create and send an NTP reply to the client
-static bool ntp_reply(const int socket_fd, const struct sockaddr *saddr_p, const socklen_t saddrlen,
+static bool ntp_reply(const int socket_fd, struct msghdr *msg,
                       const unsigned char recv_buf[], const uint64_t *recv_time)
 {
 	// Buffer for the response
@@ -247,8 +280,12 @@ static bool ntp_reply(const int socket_fd, const struct sockaddr *saddr_p, const
 //                      Figure 8: Packet Header Format
 
 	// Send the response
+	set_reply_source(msg);
+	msg->msg_iov->iov_base = send_buf;
+	msg->msg_iov->iov_len = sizeof(send_buf);
+	msg->msg_flags = 0;
 	errno = 0;
-	if(sendto(socket_fd, send_buf, sizeof(send_buf), 0, saddr_p, saddrlen) < 48)
+	if(sendmsg(socket_fd, msg, 0) < 48)
 	{
 		log_err("NTP send error: %s", strerror(errno));
 		return false;
@@ -265,10 +302,22 @@ static void request_process_loop(const int fd, const char *ipstr, const int prot
 	{
 		unsigned char buf[48];
 		struct sockaddr_storage src_addr;
-		socklen_t src_addrlen = sizeof(src_addr);
+		union {
+			struct cmsghdr align;
+			char buf[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+		} control;
+		struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+		struct msghdr msg = {
+			.msg_name = &src_addr,
+			.msg_namelen = sizeof(src_addr),
+			.msg_iov = &iov,
+			.msg_iovlen = 1,
+			.msg_control = &control,
+			.msg_controllen = sizeof(control)
+		};
 
 		// Receive packet
-		ssize_t received = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src_addr, &src_addrlen);
+		const ssize_t received = recvmsg(fd, &msg, 0);
 		if(received != 48)
 		{
 			log_debug(DEBUG_NTP, "Received invalid NTP packet size: %zd", received);
@@ -307,7 +356,7 @@ static void request_process_loop(const int fd, const char *ipstr, const int prot
 		}
 
 		// Handle the request
-		if (!ntp_reply(fd, (struct sockaddr *)&src_addr, src_addrlen, buf, &recv_time)) {
+		if (!ntp_reply(fd, &msg, buf, &recv_time)) {
 			log_debug(DEBUG_NTP, "Failed to send NTP reply");
 		} else {
 			log_debug(DEBUG_NTP, "NTP reply sent");
@@ -354,6 +403,13 @@ static void *ntp_bind_and_listen(void *param)
 	// NTP requests
 	const int recvbuf = 1024;
 	setsockopt(s, SOL_SOCKET, SO_RCVBUF, &recvbuf, sizeof(recvbuf));
+
+	// Receive the address a request was sent to, the reply is sent from there
+	const int pktinfo = 1;
+	if(protocol == AF_INET)
+		setsockopt(s, IPPROTO_IP, IP_PKTINFO, &pktinfo, sizeof(pktinfo));
+	else
+		setsockopt(s, IPPROTO_IPV6, IPV6_RECVPKTINFO, &pktinfo, sizeof(pktinfo));
 
 	// Bind the socket to the NTP port
 	char ipstr[INET6_ADDRSTRLEN + 1];

@@ -7,13 +7,12 @@
 *
 *  Binds one UDP+TCP listener pair per encrypted upstream on a per-process
 *  randomised loopback tuple in 127.0.0.0/8 (dotdoh_tuple_addr()/_port()). A pair
-*  is only reported active once BOTH sockets are owned exclusively, and
-*  SO_REUSEADDR / SO_REUSEPORT is never set, so a local squatter cannot co-bind
-*  our tuple. Randomising the tuple across the whole /8 x ~64k ports means an
-*  attacker cannot pre-bind it. It is defence-in-depth, not the guarantee: the
-*  fail-closed guarantee comes from dnsmasq's FTL_is_forward_available() gate,
-*  which skips any tuple the proxy did not actually arm, so an unowned tuple is
-*  never forwarded to in plaintext.
+*  is only reported active once BOTH sockets are owned exclusively, so a local
+*  squatter cannot co-bind our tuple. Randomising the tuple across the whole /8 x
+*  ~64k ports means an attacker cannot pre-bind it. It is defence-in-depth, not
+*  the guarantee: the fail-closed guarantee comes from dnsmasq's
+*  FTL_is_forward_available() gate, which skips any tuple the proxy did not
+*  actually arm, so an unowned tuple is never forwarded to in plaintext.
 *
 *  This file is copyright under the latest version of the EUPL.
 *  Please see LICENSE file for your rights under this license. */
@@ -119,6 +118,19 @@ void dotdoh_tuple_redraw(int index)
 	fill_slot(index);
 }
 
+bool dotdoh_tuple_adopt(int index, const char *ip, int port)
+{
+	struct in_addr addr;
+	if(index < 0 || index >= DOTDOH_MAX_UPSTREAMS || port < 1024 || port > 65535 ||
+	   inet_pton(AF_INET, ip, &addr) != 1 || (ntohl(addr.s_addr) >> 24) != 127)
+		return false;
+	if(!g_tuple_ready)
+		init_tuples();
+	g_tuple_addr[index] = ntohl(addr.s_addr);
+	g_tuple_port[index] = port;
+	return true;
+}
+
 uint32_t dotdoh_tuple_addr(int index)
 {
 	if(index < 0 || index >= DOTDOH_MAX_UPSTREAMS)
@@ -145,7 +157,8 @@ void dotdoh_tuple_ip(int index, char *buf, size_t buflen)
 }
 
 // Bind a single socket of the given type to ip:port. Deliberately does NOT set
- // SO_REUSEADDR/SO_REUSEPORT. Returns fd or -1.
+// SO_REUSEPORT. SO_REUSEADDR is for TCP only, which has one listener with it as
+// well: lingering connections must not block an adopted tuple. Returns fd or -1.
 static int bind_one(const char *ip, int port, int socktype)
 {
 	// SOCK_CLOEXEC so the listener fd is not inherited across FTL's execvp()
@@ -164,7 +177,10 @@ static int bind_one(const char *ip, int port, int socktype)
 		close(fd);
 		return -1;
 	}
-	if(bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0)
+	const int on = 1;
+	if((socktype == SOCK_STREAM &&
+	    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0) ||
+	   bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0)
 	{
 		close(fd);
 		return -1;
@@ -194,8 +210,7 @@ bool proxy_listener_bind(int index, struct proxy_listener *l)
 		return false;
 
 	// The tuple matches what dnsmasq was pointed at (same per-process table), so we
-	// bind both transports or leave the upstream disabled for the gate to skip. No
-	// SO_REUSEADDR, so a squatter cannot co-bind.
+	// bind both transports or leave the upstream disabled for the gate to skip.
 	const int ufd = bind_one(ip, port, SOCK_DGRAM);
 	if(ufd < 0)
 		return false;

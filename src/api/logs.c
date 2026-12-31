@@ -50,7 +50,11 @@ int api_logs(struct ftl_conn *api)
 
 		cJSON *entry = JSON_NEW_OBJECT();
 		JSON_ADD_NUMBER_TO_OBJECT(entry, "timestamp", fifo_log->logs[api->opts.which].timestamp[i]);
-		JSON_REF_STR_IN_OBJECT(entry, "message", fifo_log->logs[api->opts.which].message[i]);
+		// New messages may overwrite the slot at any time. The last byte of a
+		// slot is always zero, so a copy of all of it is terminated
+		char message[MAX_MSG_FIFO];
+		memcpy(message, fifo_log->logs[api->opts.which].message[i], sizeof(message));
+		JSON_COPY_STR_TO_OBJECT(entry, "message", message);
 		JSON_REF_STR_IN_OBJECT(entry, "prio", fifo_log->logs[api->opts.which].prio[i]);
 		JSON_ADD_ITEM_TO_ARRAY(log, entry);
 	}

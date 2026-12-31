@@ -33,15 +33,19 @@
 #include "signals.h"
 // get_path_usage()
 #include "files.h"
+// statvfs()
+#include <sys/statvfs.h>
 // log_resource_shortage()
 #include "database/message-table.h"
 // struct lookup_table
 #include "lookup-table.h"
 // request_pressure_gc()
 #include "gc.h"
+// name_history_count(), name_history_move_strings()
+#include "name-history.h"
 
 /// The version of shared memory used
-#define SHARED_MEMORY_VERSION 24
+#define SHARED_MEMORY_VERSION 26
 
 // Every struct below is stored in shared memory, so a change to any of their
 // layouts makes a segment written by an older build unreadable and needs the
@@ -80,7 +84,7 @@ ASSERT_SHM_SIZE(fifologData,        565280, 557088, 557072);
 ASSERT_SHM_SIZE(blocking_override,      32,     32,     28);
 ASSERT_SHM_SIZE(blocking_overrides,   8200,   8200,   7172);
 ASSERT_SHM_SIZE(ShmSettings,          8352,   8344,   7312);
-ASSERT_SHM_SIZE(countersStruct,        400,    400,    400);
+ASSERT_SHM_SIZE(countersStruct,        408,    408,    404);
 
 /// The name of the shared memory. Use this when connecting to the shared memory.
 #define SHMEM_PATH "/dev/shm"
@@ -114,6 +118,10 @@ ASSERT_SHM_SIZE(countersStruct,        400,    400,    400);
 // Set once /dev/shm reached the usage above. The objects do not shrink again,
 // so the garbage collection then makes room before they have to grow
 static bool shm_pressure_mode = false;
+
+// Set once /dev/shm exceeds misc.check.shmem when an object grows, until
+// report_shm_shortage() has warned about it
+static _Atomic bool shm_shortage = false;
 
 // Global counters struct
 countersStruct *counters = NULL;
@@ -392,6 +400,39 @@ static int get_dev_shm_usage(char buffer[64])
 	return percentage;
 }
 
+// Warn about a shortage found while the SHM lock was held. Called by the garbage
+// collection thread without the lock, storing the message may have to wait
+void report_shm_shortage(void)
+{
+	if(!shm_shortage)
+		return;
+	shm_shortage = false;
+
+	char df[64] = { 0 };
+	const int percentage = get_dev_shm_usage(df);
+	log_resource_shortage(-1.0, 0, percentage, -1, SHMEM_PATH, df);
+}
+
+// Bytes FTL can still take in /dev/shm before the garbage collection makes
+// room, less an eighth for the queries to come
+size_t get_shm_room(void)
+{
+	// No limit is known without a size, e.g., tmpfs mounted with size=0
+	struct statvfs f;
+	if(statvfs(SHMEM_PATH, &f) != 0 || f.f_blocks == 0)
+		return SIZE_MAX;
+
+	const uint64_t limit = (uint64_t)f.f_blocks * f.f_frsize / 100 * SHM_PRESSURE_PERCENTAGE;
+	const uint64_t used = (uint64_t)(f.f_blocks - f.f_bavail) * f.f_frsize;
+	const uint64_t room = used < limit ? (limit - used) / 8 * 7 : 0;
+	return room < SIZE_MAX ? (size_t)room : SIZE_MAX;
+}
+
+bool __attribute__((pure)) is_shm_running_full(void)
+{
+	return shm_pressure_mode;
+}
+
 // chown_shmem() changes the file ownership of a given shared memory object
 static bool chown_shmem(SharedMemory *sharedMemory, struct passwd *ent_pw)
 {
@@ -580,7 +621,7 @@ void compact_strings(void)
 {
 	// Every string position field, each needs one slot in the map
 	size_t fields = 2*counters->upstreams + 3*counters->clients +
-	                counters->domains + counters->dns_cache_size;
+	                counters->domains + counters->dns_cache_size + name_history_count();
 	cs.cap = 1;
 	while(cs.cap < 2*fields + 2)
 		cs.cap <<= 1;
@@ -608,6 +649,8 @@ void compact_strings(void)
 	for(unsigned int i = 0; fits && i < counters->dns_cache_size; i++)
 		if(dns_cache[i].magic != 0x00)
 			fits = dns_cache[i].cname_strpos == 0 || move_string(dns_cache[i].cname_strpos) != 0;
+	if(fits)
+		fits = name_history_move_strings(move_string, false);
 
 	// Only worth it if it frees at least a tenth of the pool
 	if(fits && cs.end <= cs.max / 10 * 9)
@@ -634,6 +677,7 @@ void compact_strings(void)
 		for(unsigned int i = 0; i < counters->dns_cache_size; i++)
 			if(dns_cache[i].magic != 0x00)
 				dns_cache[i].cname_strpos = (uint32_t)move_string(dns_cache[i].cname_strpos);
+		name_history_move_strings(move_string, true);
 
 		log_info("Compacted the string pool from %zu to %zu bytes", cs.max, cs.end);
 		memcpy(shm_strings.ptr, cs.buf, cs.end);
@@ -1059,6 +1103,7 @@ bool init_shmem()
 		return false;
 
 	counters = (countersStruct*)shm_counters.ptr;
+	share_blocking_settings();
 
 	/****************************** shared settings struct ******************************/
 	// Try to create shared memory object
@@ -1441,8 +1486,10 @@ static bool realloc_shm(SharedMemory *sharedMemory, const size_t size1, const si
 		          sharedMemory->name, elem_before, size2, sharedMemory->size, size1, size2, new_size);
 	}
 
+	// Like the pressure below, a shortage first seen by a forked process is
+	// found again when the main process remaps the segment
 	if(config.misc.check.shmem.v.ui > 0 && percentage > config.misc.check.shmem.v.ui)
-		log_resource_shortage(-1.0, 0, percentage, -1, SHMEM_PATH, df);
+		shm_shortage = true;
 
 	// Have the garbage collection make room before /dev/shm is full. A
 	// segment grown by a forked process is seen here when it is remapped

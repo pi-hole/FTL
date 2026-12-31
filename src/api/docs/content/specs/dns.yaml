@@ -25,6 +25,8 @@ components:
                     - $ref: 'dns.yaml#/components/schemas/blocking'
                     - $ref: 'dns.yaml#/components/schemas/timer'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '401':
+            $ref: 'common.yaml#/components/responses/unauthorized'
       post:
         summary: Change current blocking status
         tags:

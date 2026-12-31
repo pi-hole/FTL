@@ -326,19 +326,6 @@ bool inflate_file(const char *infilename, const char *outfilename, bool verbose)
 		return false;
 	}
 
-	// Create compressed file
-	FILE *outfile = fopen(outfilename, "wb");
-	if(outfile == NULL)
-	{
-		log_warn("Failed to open %s: %s", outfilename, strerror(errno));
-		fclose(infile);
-		return false;
-	}
-
-	// Restrict permissions to owner read/write only
-	if(fchmod(fileno(outfile), S_IRUSR | S_IWUSR) != 0)
-		log_warn("Unable to set permissions on file \"%s\": %s", outfilename, strerror(errno));
-
 	// Get file size
 	fseek(infile, 0, SEEK_END);
 	const long sc = ftell(infile);
@@ -346,7 +333,6 @@ bool inflate_file(const char *infilename, const char *outfilename, bool verbose)
 	{
 		log_warn("Failed to get file size of %s", infilename);
 		fclose(infile);
-		fclose(outfile);
 		return false;
 	}
 	const mz_ulong size_compressed = (mz_ulong)sc;
@@ -358,14 +344,12 @@ bool inflate_file(const char *infilename, const char *outfilename, bool verbose)
 	{
 		log_warn("Failed to allocate %lu bytes of memory", (unsigned long)size_compressed);
 		fclose(infile);
-		fclose(outfile);
 		return false;
 	}
 	if(fread(buffer_compressed, 1, size_compressed, infile) != size_compressed)
 	{
 		log_warn("Failed to read %lu bytes from %s", (unsigned long)size_compressed, infilename);
 		fclose(infile);
-		fclose(outfile);
 		free(buffer_compressed);
 		return false;
 	}
@@ -383,9 +367,21 @@ bool inflate_file(const char *infilename, const char *outfilename, bool verbose)
 	{
 		log_warn("Failed to uncompress %s", infilename);
 		free(buffer_uncompressed);
-		fclose(outfile);
 		return false;
 	}
+
+	// Open the output only now, a failure above leaves an existing file alone
+	FILE *outfile = fopen(outfilename, "wb");
+	if(outfile == NULL)
+	{
+		log_warn("Failed to open %s: %s", outfilename, strerror(errno));
+		free(buffer_uncompressed);
+		return false;
+	}
+
+	// Restrict permissions to owner read/write only
+	if(fchmod(fileno(outfile), S_IRUSR | S_IWUSR) != 0)
+		log_warn("Unable to set permissions on file \"%s\": %s", outfilename, strerror(errno));
 
 	// Write uncompressed file to disk
 	if(fwrite(buffer_uncompressed, sizeof(char), size_uncompressed, outfile) != size_uncompressed)
@@ -423,19 +419,6 @@ bool deflate_file(const char *infilename, const char *outfilename, bool verbose)
 		return false;
 	}
 
-	// Create compressed file
-	FILE* outfile = fopen(outfilename, "wb");
-	if(outfile == NULL)
-	{
-		log_warn("Failed to open %s for writing: %s", outfilename, strerror(errno));
-		fclose(infile);
-		return false;
-	}
-
-	// Restrict permissions to owner read/write only
-	if(fchmod(fileno(outfile), S_IRUSR | S_IWUSR) != 0)
-		log_warn("Unable to set permissions on file \"%s\": %s", outfilename, strerror(errno));
-
 	// Get file size
 	fseek(infile, 0, SEEK_END);
 	const long size_uncompressed = ftell(infile);
@@ -447,14 +430,12 @@ bool deflate_file(const char *infilename, const char *outfilename, bool verbose)
 	{
 		log_warn("Failed to allocate %lu bytes of memory", (unsigned long)size_uncompressed);
 		fclose(infile);
-		fclose(outfile);
 		return false;
 	}
 	if(fread(buffer_uncompressed, 1, size_uncompressed, infile) != (size_t)size_uncompressed)
 	{
 		log_warn("Failed to read %lu bytes from %s", (unsigned long)size_uncompressed, infilename);
 		fclose(infile);
-		fclose(outfile);
 		free(buffer_uncompressed);
 		return false;
 	}
@@ -474,9 +455,21 @@ bool deflate_file(const char *infilename, const char *outfilename, bool verbose)
 		log_warn("Failed to compress %s", infilename);
 		if(buffer_compressed)
 			free(buffer_compressed);
-		fclose(outfile);
 		return false;
 	}
+
+	// Open the output only now, a failure above leaves an existing file alone
+	FILE* outfile = fopen(outfilename, "wb");
+	if(outfile == NULL)
+	{
+		log_warn("Failed to open %s for writing: %s", outfilename, strerror(errno));
+		free(buffer_compressed);
+		return false;
+	}
+
+	// Restrict permissions to owner read/write only
+	if(fchmod(fileno(outfile), S_IRUSR | S_IWUSR) != 0)
+		log_warn("Unable to set permissions on file \"%s\": %s", outfilename, strerror(errno));
 
 	// Write compressed data to file
 	if(fwrite(buffer_compressed, sizeof(char), size_compressed, outfile) != size_compressed)
