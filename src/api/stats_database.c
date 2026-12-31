@@ -57,15 +57,17 @@ static sqlite3_int64 row_id(sqlite3_stmt *stmt, const int col, const sqlite3_int
 	return id >= 0 && id <= max ? id : -1;
 }
 
+static bool database_range(const char *qs, double *from, double *until)
+{
+	return get_double_var(qs, "from", from) && get_double_var(qs, "until", until);
+}
+
 int api_history_database(struct ftl_conn *api)
 {
 	double from = 0, until = 0;
 	const int interval = 600;
 
-	// Check if we received the required information
-	if(api->request->query_string == NULL ||
-	  (!get_double_var(api->request->query_string, "from", &from) ||
-	   !get_double_var(api->request->query_string, "until", &until)))
+	if(!database_range(api->request->query_string, &from, &until))
 	{
 		return send_json_error(api, 400,
 		                       "bad_request",
@@ -84,7 +86,7 @@ int api_history_database(struct ftl_conn *api)
 	// Read the rows in time order and count them below, a GROUP BY would
 	// sort every row of the range first
 	const char *querystr = "SELECT (CAST(timestamp AS INTEGER)/:interval)*:interval interval,status,1 FROM query_storage "
-	                       "WHERE (status != 0) AND timestamp >= :from AND timestamp <= :until "
+	                       "WHERE timestamp >= :from AND timestamp <= :until "
 	                       "ORDER BY timestamp";
 
 
@@ -154,7 +156,7 @@ int api_history_database(struct ftl_conn *api)
 		const time_t timestamp = sqlite3_column_int64(stmt, 0);
 		const time_t timeslot = timestamp - timestamp % interval;
 		// Begin new array item for each new timeslot
-		if(timeslot != previous_timeslot)
+		if(item == NULL || timeslot != previous_timeslot)
 		{
 			previous_timeslot = timeslot;
 			if(item != NULL)
@@ -162,7 +164,7 @@ int api_history_database(struct ftl_conn *api)
 				// Add and reset total counter
 				JSON_ADD_NUMBER_TO_OBJECT(item, "total", total);
 				total = 0;
-				// Add and reset totacachedl counter
+				// Add and reset cached counter
 				JSON_ADD_NUMBER_TO_OBJECT(item, "cached", cached);
 				cached = 0;
 				// Add and reset blocked counter
@@ -192,6 +194,17 @@ int api_history_database(struct ftl_conn *api)
 			forwarded += count;
 	}
 
+	// Finalize statement and close (= unlock) database connection
+	sqlite3_finalize(stmt);
+	dbclose(&db);
+
+	if(rc != SQLITE_DONE)
+	{
+		cJSON_Delete(item);
+		cJSON_Delete(history);
+		return send_json_error(api, 500, "internal_error", "Failed to read query history", sqlite3_errstr(rc));
+	}
+
 	// Append final timeslot at the end if applicable
 	if(total > 0 && item != NULL)
 	{
@@ -205,10 +218,6 @@ int api_history_database(struct ftl_conn *api)
 		JSON_ADD_NUMBER_TO_OBJECT(item, "forwarded", forwarded);
 		JSON_ADD_ITEM_TO_ARRAY(history, item);
 	}
-
-	// Finalize statement and close (= unlock) database connection
-	sqlite3_finalize(stmt);
-	dbclose(&db);
 
 	cJSON *json = JSON_NEW_OBJECT();
 	JSON_ADD_ITEM_TO_OBJECT(json, "history", history);
@@ -252,6 +261,37 @@ static int cmp_uint(const void *a, const void *b)
 	return (x > y) - (x < y);
 }
 
+// Every row of client_by_id with the number of its address, the rows of one
+// address together and the one with the largest name first
+#define CLIENT_ADDRESSES "SELECT id,DENSE_RANK() OVER (ORDER BY ip) FROM client_by_id " \
+                         "ORDER BY ip,name DESC,id"
+
+// Move the counts of all rows of an address to the first one with queries.
+// Returns the number of counts merged this way, or -1 on error
+static int merge_client_counts(sqlite3 *db, unsigned int *counts, const sqlite3_int64 max_id)
+{
+	sqlite3_stmt *stmt = NULL;
+	int rc = sqlite3_prepare_v2(db, CLIENT_ADDRESSES, -1, &stmt, NULL), merged = 0;
+	sqlite3_int64 address = 0, first = -1;
+	while(stmt != NULL && (rc = sqlite3_step(stmt)) == SQLITE_ROW)
+	{
+		const sqlite3_int64 id = row_id(stmt, 0, max_id);
+		if(id < 0 || counts[id] == 0)
+			continue;
+		if(first >= 0 && sqlite3_column_int64(stmt, 1) == address)
+		{
+			counts[first] += counts[id];
+			counts[id] = 0;
+			merged++;
+			continue;
+		}
+		address = sqlite3_column_int64(stmt, 1);
+		first = id;
+	}
+	sqlite3_finalize(stmt);
+	return rc == SQLITE_DONE ? merged : -1;
+}
+
 int api_stats_database_top_items(struct ftl_conn *api)
 {
 	unsigned int count = 10;
@@ -264,10 +304,6 @@ int api_stats_database_top_items(struct ftl_conn *api)
 	// Get parameters from query string
 	if(api->request->query_string != NULL)
 	{
-		// Get time interval from query string
-		get_double_var(api->request->query_string, "from", &from);
-		get_double_var(api->request->query_string, "until", &until);
-
 		// Get blocked queries not only for .../top_blocked
 		// but also for .../top_domains?blocked=true
 		// Note: this may overwrite the blocked property from the URL
@@ -278,8 +314,7 @@ int api_stats_database_top_items(struct ftl_conn *api)
 		get_uint_var(api->request->query_string, "count", &count);
 	}
 
-	// Check if we received the required information
-	if(from < 1.0 || until < 1.0)
+	if(!database_range(api->request->query_string, &from, &until))
 	{
 		return send_json_error(api, 400,
 		                       "bad_request",
@@ -295,7 +330,9 @@ int api_stats_database_top_items(struct ftl_conn *api)
 		                       "Failed to open long-term database",
 		                       NULL);
 
-	// Highest ID of the linking table, the counts are indexed by it
+	// Highest ID of the linking table in the snapshot held by dbopen_history().
+	// The counts are indexed by it, including when a new export adds IDs
+	// while we are reading.
 	const int max_id = db_query_int(db, domains ? "SELECT IFNULL(MAX(id),0) FROM domain_by_id" :
 	                                              "SELECT IFNULL(MAX(id),0) FROM client_by_id");
 	unsigned int *counts = max_id >= 0 ? calloc((size_t)max_id + 1, sizeof(*counts)) : NULL;
@@ -330,7 +367,21 @@ int api_stats_database_top_items(struct ftl_conn *api)
 	}
 	sqlite3_finalize(stmt);
 	if(rc != SQLITE_DONE)
-		total_num = blocked_num = DB_FAILED;
+	{
+		free(counts);
+		dbclose(&db);
+		return send_json_error(api, 500, "internal_error", "Failed to read query history", sqlite3_errstr(rc));
+	}
+
+	// A client has one row for each of its names
+	const int merged = domains ? 0 : merge_client_counts(db, counts, max_id);
+	if(merged < 0)
+	{
+		free(counts);
+		dbclose(&db);
+		return send_json_error(api, 500, "internal_error", "Failed to read the clients", NULL);
+	}
+	n_top -= merged;
 
 	struct top_entry *top = calloc(n_top + 1, sizeof(*top));
 	if(top == NULL)
@@ -365,10 +416,14 @@ int api_stats_database_top_items(struct ftl_conn *api)
 	const int limit = (int)count;
 	int n = 0;
 	cJSON *top_items = JSON_NEW_ARRAY();
+	rc = SQLITE_OK;
 	for(unsigned int i = 0; i < n_top && (limit < 0 || n < limit); i++)
 	{
-		sqlite3_bind_int(stmt, 1, top[i].id);
-		if(sqlite3_step(stmt) == SQLITE_ROW)
+		rc = sqlite3_bind_int(stmt, 1, top[i].id);
+		if(rc != SQLITE_OK)
+			break;
+		rc = sqlite3_step(stmt);
+		if(rc == SQLITE_ROW)
 		{
 			cJSON *item = JSON_NEW_OBJECT();
 			if(domains)
@@ -386,10 +441,20 @@ int api_stats_database_top_items(struct ftl_conn *api)
 			JSON_ADD_ITEM_TO_ARRAY(top_items, item);
 			n++;
 		}
-		sqlite3_reset(stmt);
+		else if(rc != SQLITE_DONE)
+			break;
+		rc = sqlite3_reset(stmt);
+		if(rc != SQLITE_OK)
+			break;
 	}
 	sqlite3_finalize(stmt);
 	free(top);
+	if(rc != SQLITE_OK)
+	{
+		cJSON_Delete(top_items);
+		dbclose(&db);
+		return send_json_error(api, 500, "internal_error", "Failed to read query history", sqlite3_errstr(rc));
+	}
 
 	cJSON *json = JSON_NEW_OBJECT();
 	JSON_ADD_ITEM_TO_OBJECT(json, (domains ? "domains" : "clients"), top_items);
@@ -403,14 +468,7 @@ int api_stats_database_top_items(struct ftl_conn *api)
 int api_stats_database_summary(struct ftl_conn *api)
 {
 	double from = 0, until = 0;
-	if(api->request->query_string != NULL)
-	{
-		get_double_var(api->request->query_string, "from", &from);
-		get_double_var(api->request->query_string, "until", &until);
-	}
-
-	// Check if we received the required information
-	if(from < 1.0 || until < 1.0)
+	if(!database_range(api->request->query_string, &from, &until))
 	{
 		return send_json_error(api, 400,
 		                       "bad_request",
@@ -431,7 +489,7 @@ int api_stats_database_summary(struct ftl_conn *api)
 	// column (legacy text rows) needs SQLite's COUNT(DISTINCT) after all
 	int sum_queries = 0, sum_blocked = 0, total_clients = 0, rc = SQLITE_ERROR;
 	bool distinct_sql = false;
-	unsigned char *seen = NULL;
+	unsigned int *seen = NULL;
 	size_t n_seen = 0;
 	sqlite3_stmt *stmt = range_scan(db, "SELECT status,client FROM query_storage "
 	                                    "WHERE timestamp >= ?1 AND timestamp <= ?2", from, until);
@@ -449,13 +507,13 @@ int api_stats_database_summary(struct ftl_conn *api)
 		if((size_t)id >= n_seen)
 		{
 			const size_t n = (size_t)id + 1 > 2 * n_seen ? (size_t)id + 1 : 2 * n_seen;
-			unsigned char *grown = realloc(seen, n);
+			unsigned int *grown = realloc(seen, n * sizeof(*seen));
 			if(grown == NULL)
 			{
 				rc = SQLITE_NOMEM;
 				break;
 			}
-			memset(grown + n_seen, 0, n - n_seen);
+			memset(grown + n_seen, 0, (n - n_seen) * sizeof(*seen));
 			seen = grown;
 			n_seen = n;
 		}
@@ -466,14 +524,20 @@ int api_stats_database_summary(struct ftl_conn *api)
 		}
 	}
 	sqlite3_finalize(stmt);
+	// Several names of one address are one client
+	const int merged = rc == SQLITE_DONE ? merge_client_counts(db, seen, (sqlite3_int64)n_seen - 1) : -1;
 	if(seen != NULL)
 		free(seen);
-	if(rc != SQLITE_DONE)
+	if(merged < 0)
 		sum_queries = DB_FAILED;
 	else if(distinct_sql)
-		total_clients = db_query_int_from_until(db, "SELECT COUNT(DISTINCT client) FROM query_storage "
+		total_clients = db_query_int_from_until(db, "SELECT COUNT(DISTINCT COALESCE("
+		                                            "(SELECT ip FROM client_by_id WHERE id = client),client)) "
+		                                            "FROM query_storage "
 		                                            "WHERE timestamp >= :from AND timestamp <= :until",
 		                                        from, until);
+	else
+		total_clients -= merged;
 
 	// Calculate percentage of blocked queries, substituting 0.0 if there
 	// are no blocked queries
@@ -511,14 +575,7 @@ int api_history_database_clients(struct ftl_conn *api)
 {
 	double from = 0, until = 0;
 	const int interval = 600;
-	if(api->request->query_string != NULL)
-	{
-		get_double_var(api->request->query_string, "from", &from);
-		get_double_var(api->request->query_string, "until", &until);
-	}
-
-	// Check if we received the required information
-	if(from < 1.0 || until < 1.0)
+	if(!database_range(api->request->query_string, &from, &until))
 	{
 		return send_json_error(api, 400,
 		                       "bad_request",
@@ -696,14 +753,7 @@ int api_history_database_clients(struct ftl_conn *api)
 int api_stats_database_query_types(struct ftl_conn *api)
 {
 	double from = 0, until = 0;
-	if(api->request->query_string != NULL)
-	{
-		get_double_var(api->request->query_string, "from", &from);
-		get_double_var(api->request->query_string, "until", &until);
-	}
-
-	// Check if we received the required information
-	if(from < 1.0 || until < 1.0)
+	if(!database_range(api->request->query_string, &from, &until))
 	{
 		return send_json_error(api, 400,
 		                       "bad_request",
@@ -734,7 +784,8 @@ int api_stats_database_query_types(struct ftl_conn *api)
 	// The database stores the enum value for the mapped types and
 	// 100 + the DNS type for everything else (TYPE_OTHER)
 	unsigned int counts[TYPE_MAX] = { 0 };
-	while(sqlite3_step(stmt) == SQLITE_ROW)
+	int rc;
+	while((rc = sqlite3_step(stmt)) == SQLITE_ROW)
 	{
 		int type = sqlite3_column_int(stmt, 0);
 		if(type >= 100)
@@ -744,6 +795,11 @@ int api_stats_database_query_types(struct ftl_conn *api)
 	}
 
 	sqlite3_finalize(stmt);
+	if(rc != SQLITE_DONE)
+	{
+		dbclose(&db);
+		return send_json_error(api, 500, "internal_error", "Failed to read query history", sqlite3_errstr(rc));
+	}
 
 	// Same layout as the in-memory endpoint: OTHER comes last
 	cJSON *types = JSON_NEW_OBJECT();
@@ -768,14 +824,7 @@ int api_stats_database_query_types(struct ftl_conn *api)
 int api_stats_database_upstreams(struct ftl_conn *api)
 {
 	double from = 0, until = 0;
-	if(api->request->query_string != NULL)
-	{
-		get_double_var(api->request->query_string, "from", &from);
-		get_double_var(api->request->query_string, "until", &until);
-	}
-
-	// Check if we received the required information
-	if(from < 1.0 || until < 1.0)
+	if(!database_range(api->request->query_string, &from, &until))
 	{
 		return send_json_error(api, 400,
 		                       "bad_request",
@@ -836,7 +885,7 @@ int api_stats_database_upstreams(struct ftl_conn *api)
 
 	cJSON *upstreams = JSON_NEW_ARRAY();
 	int forwarded_queries = 0;
-	while(sqlite3_step(stmt) == SQLITE_ROW)
+	while((rc = sqlite3_step(stmt)) == SQLITE_ROW)
 	{
 		const sqlite3_int64 id = sqlite3_column_int64(stmt, 0);
 		if(id < 0 || id > max_id || counts[id] == 0)
@@ -874,6 +923,12 @@ int api_stats_database_upstreams(struct ftl_conn *api)
 	}
 	sqlite3_finalize(stmt);
 	free(counts);
+	if(rc != SQLITE_DONE)
+	{
+		cJSON_Delete(upstreams);
+		dbclose(&db);
+		return send_json_error(api, 500, "internal_error", "Failed to read query history", sqlite3_errstr(rc));
+	}
 
 	// Add cache and blocklist as upstreams
 	cJSON *cached = JSON_NEW_OBJECT();

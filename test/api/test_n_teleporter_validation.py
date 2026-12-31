@@ -25,9 +25,12 @@ Usage:
 """
 
 import io
+import json
 import os
 import re
+import sqlite3
 import tarfile
+import threading
 import time
 import zipfile
 
@@ -37,6 +40,7 @@ from libs.FTLAPI import AuthenticationMethods
 
 PIHOLE_TOML = "/etc/pihole/pihole.toml"
 BACKUP_DIR = "/etc/pihole/config_backups"
+DHCP_LEASES = "/etc/pihole/dhcp.leases"
 FTL_LOG = "/var/log/pihole/FTL.log"
 RESTART_MARKER = "CLI password set and stored in file"
 STARTED_MARKER = "########## FTL started on"
@@ -168,6 +172,65 @@ def test_invalid_value_is_refused(ftl, key, value, expected_item):
     # A refused import must not have changed anything
     assert _current_toml() == before, \
         f"{expected_item}: configuration was modified by a refused import"
+
+
+def test_import_not_written(ftl):
+    """An import that cannot be written to pihole.toml is reported as a
+    failure and leaves the running configuration alone."""
+    before = _current_toml()
+    limit = ftl.GET("/api/config/dns/blockTTL")["config"]["dns"]["blockTTL"]
+    archive = _replace(_replace(before, "hosts", "[]"), "blockTTL", str(limit + 1))
+
+    # A directory in place of the temporary file keeps even root from writing
+    os.mkdir(PIHOLE_TOML + ".tmp")
+    try:
+        response = _import(ftl, archive)
+    finally:
+        os.rmdir(PIHOLE_TOML + ".tmp")
+
+    assert response.get("error", {}).get("key") == "internal_error", response
+    assert "Could not save" in response["error"]["hint"], response
+    assert _current_toml() == before
+    assert ftl.GET("/api/config/dns/blockTTL")["config"]["dns"]["blockTTL"] == limit
+
+
+def test_import_failing_after_config(ftl):
+    """pihole.toml is installed before a broken gravity.db ends the import, so
+    FTL restarts to use it."""
+    buf = io.BytesIO(_archive(_current_toml()))
+    with zipfile.ZipFile(buf, "a") as zf:
+        zf.writestr("etc/pihole/gravity.db", "not a database " * 10)
+    pos = _log_end()
+    response = ftl.POST("/api/teleporter", None, AuthenticationMethods.HEADER,
+                        {"file": ("teleporter.zip", buf.getvalue(), "application/zip")})
+    assert response.get("error", {}).get("key") == "bad_request", response
+    assert "gravity.db" in response["error"]["hint"], response
+    assert "were imported" in response["error"]["hint"], response
+    _wait_for_restart(pos)
+
+
+def test_import_waits_for_a_locked_gravity(ftl_url, api_session):
+    """A list edit or gravity lookup running at the same time does not fail
+    the import of the lists."""
+    r = api_session.get(f"{ftl_url}/api/teleporter", timeout=30)
+    assert r.status_code == 200, r.text
+
+    pos = _log_end()
+    db = sqlite3.connect("/etc/pihole/gravity.db", isolation_level=None,
+                         check_same_thread=False)
+    db.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.3, lambda: db.execute("ROLLBACK"))
+    release.start()
+    try:
+        r = api_session.post(f"{ftl_url}/api/teleporter", timeout=30,
+                             data={"import": json.dumps({"gravity": {"group": True}})},
+                             files={"file": ("teleporter.zip", r.content, "application/zip")})
+    finally:
+        release.join()
+        db.close()
+    assert r.status_code == 200, r.text
+    assert r.json()["files"] == ["etc/pihole/gravity.db->group"]
+    _wait_for_restart(pos)
 
 
 def test_file_name_with_space(ftl):
@@ -418,6 +481,58 @@ def test_import_refused_in_read_only_mode(ftl, ftl_url, api_session):
         if accepted:
             _wait_for_restart(pos)
         _set_read_only(ftl, before, was_read_only)
+
+
+def test_import_restores_only_what_is_selected(ftl, ftl_url, api_session):
+    """A v5 archive whose configuration is not selected leaves pihole.toml and
+    its backups alone, and an import that restores nothing does not restart."""
+    v5 = _v5_archive_with_files("PRIVACYLEVEL=3\n", {
+        "dhcp.leases": "1999999999 aa:bb:cc:dd:ee:ff 192.168.1.50 host1 *\n"})
+    toml, backups = _current_toml(), _backups()
+    with open(DHCP_LEASES, "rb") as fp:
+        leases = fp.read()
+
+    def upload(name, archive, selection):
+        r = api_session.post(f"{ftl_url}/api/teleporter", timeout=30,
+                             data={"import": json.dumps(selection)},
+                             files={"file": (name, archive, "application/octet-stream")})
+        assert r.status_code == 200, r.text
+        return r.json()["files"]
+
+    pos = _log_end()
+    nothing = {"config": False, "dhcp_leases": False, "gravity": {"group": False}}
+    try:
+        assert upload("teleporter.zip", _archive(toml), nothing) == []
+        assert upload("teleporter.tar.gz", v5, nothing) == []
+        assert upload("teleporter.tar.gz", v5, dict(nothing, dhcp_leases=True)) == [DHCP_LEASES]
+        _wait_for_v5_restart(ftl, pos)
+    finally:
+        with open(DHCP_LEASES, "wb") as fp:
+            fp.write(leases)
+
+    with open(FTL_LOG, "r") as f:
+        f.seek(pos)
+        assert f.read().count("Restarting FTL: ") == 1
+    assert _current_toml() == toml
+    assert _backups() == backups
+
+
+def test_v5_groups_are_restored_unchanged(ftl, ftl_url, api_session):
+    """Groups imported from a v5 archive match it, including the default group."""
+    def groups():
+        with sqlite3.connect("file:/etc/pihole/gravity.db?mode=ro", uri=True) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute(
+                'SELECT id,enabled,name,date_added,date_modified,description FROM "group"')]
+
+    before, pos = groups(), _log_end()
+    archive = _v5_archive_with_files("PRIVACYLEVEL=3\n", {"group.json": json.dumps(before)})
+    r = api_session.post(f"{ftl_url}/api/teleporter", timeout=30,
+                         data={"import": json.dumps({"gravity": {"group": True}})},
+                         files={"file": ("teleporter.tar.gz", archive, "application/gzip")})
+    assert r.json().get("files") == ["group.json"], r.text
+    _wait_for_v5_restart(ftl, pos)
+    assert groups() == before
 
 
 # ---------------------------------------------------------------------------

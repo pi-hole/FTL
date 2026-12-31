@@ -611,6 +611,8 @@ void readTOMLvalue(struct conf_item *conf_item, const char* key, toml_datum_t to
 			const toml_datum_t val = toml_table_find(toml, key);
 			if(val.type == TOML_FP64)
 				conf_item->v.d = val.u.fp64;
+			else if(val.type == TOML_INT64)
+				conf_item->v.d = (double)val.u.int64;
 			else
 				log_absent_or_wrong_type(val, conf_item, "double");
 			break;

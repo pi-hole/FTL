@@ -307,8 +307,40 @@ static void test_registry(void)
 
 	// Exclusivity: our owned tuple cannot be co-bound.
 	int again = occupy(l0.ip, l0.port, SOCK_STREAM);
-	EXPECT(again < 0, "owned tuple is exclusive (no SO_REUSEADDR)");
+	EXPECT(again < 0, "owned tuple is exclusive");
 	if(again >= 0) close(again);
+
+	// Only a tuple dnsmasq.conf can have is adopted
+	EXPECT(!dotdoh_tuple_adopt(2, "10.0.0.1", 5301), "no adoption outside 127.0.0.0/8");
+	EXPECT(!dotdoh_tuple_adopt(2, "127.1.2.3", 53), "no adoption of a privileged port");
+	EXPECT(!dotdoh_tuple_adopt(DOTDOH_MAX_UPSTREAMS, "127.1.2.3", 5301), "no adoption out of range");
+
+	// An adopted tuple binds although a connection of its previous owner lingers
+	char ip2[INET_ADDRSTRLEN];
+	dotdoh_tuple_ip(2, ip2, sizeof(ip2));
+	const int p2 = dotdoh_tuple_port(2);
+	struct sockaddr_in sa2 = { .sin_family = AF_INET, .sin_port = htons((uint16_t)p2) };
+	EXPECT(inet_pton(AF_INET, ip2, &sa2.sin_addr) == 1, "slot 2 address");
+	struct proxy_listener l2;
+	EXPECT(proxy_listener_bind(2, &l2), "bind slot 2");
+	const int peer = socket(AF_INET, SOCK_STREAM, 0);
+	EXPECT(connect(peer, (struct sockaddr *)&sa2, sizeof(sa2)) == 0, "connect to slot 2");
+	const int conn = accept(l2.tcp_fd, NULL, NULL);
+	EXPECT(conn >= 0, "accept on slot 2");
+	close(conn);
+	proxy_listener_close(&l2);
+	close(peer);
+	EXPECT(dotdoh_tuple_adopt(2, ip2, p2), "adopt slot 2");
+	EXPECT(proxy_listener_bind(2, &l2), "bind the adopted slot 2");
+	again = occupy(ip2, p2, SOCK_STREAM);
+	EXPECT(again < 0, "adopted tuple is exclusive");
+	if(again >= 0) close(again);
+	again = socket(AF_INET, SOCK_STREAM, 0);
+	const int on = 1;
+	setsockopt(again, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+	EXPECT(bind(again, (struct sockaddr *)&sa2, sizeof(sa2)) != 0, "adopted tuple is exclusive with SO_REUSEADDR");
+	close(again);
+	proxy_listener_close(&l2);
 
 	proxy_listener_close(&l0);
 	proxy_listener_close(&l1);

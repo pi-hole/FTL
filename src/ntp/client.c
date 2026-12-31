@@ -794,8 +794,11 @@ static void *ntp_client_thread(void *arg)
 		// Get time before NTP sync
 		const double before = double_time();
 
-		// Run NTP client
-		const bool success = ntp_client(config.ntp.sync.server.v.s, true, false);
+		// Run NTP client on a copy of the server name, a config change
+		// meanwhile frees the string
+		char *server = copy_config_string(&config.ntp.sync.server);
+		const bool success = server != NULL && ntp_client(server, true, false);
+		free(server);
 
 		// Get time after NTP sync
 		const double after = double_time();
@@ -817,8 +820,10 @@ static void *ntp_client_thread(void *arg)
 		const unsigned int interval = config.ntp.sync.interval.v.ui;
 		unsigned int sleep_time = time_delta >= interval ? 0 : interval - (unsigned int)time_delta;
 
-		// Set first run to false
-		first_run = false;
+		// A failed attempt leaves the clock as it was, the first step is
+		// still to come
+		if(!ntp_first_sync)
+			first_run = false;
 
 		if(!ntp_server_started)
 		{

@@ -44,9 +44,12 @@ components:
           - "Pi-hole configuration"
         operationId: "post_teleporter"
         description: |
-          Upload a Pi-hole Teleporter archive to (partially) restore from it. Note that this will overwrite your current configuration.
+          Upload a Pi-hole Teleporter archive to restore the selected files and list tables.
+          A list-only or lease-only restore preserves the configuration and its backups, including for v5 archives.
+          If no selected entries are restored, the response contains an empty `files` array and no restart is requested.
           Authentication via header or cookie is required for the endpoint.
           Imports are refused while the configuration is in read-only mode (`misc.readOnly`).
+          A node that is part of a cluster keeps its `cluster` settings.
         requestBody:
           content:
             multipart/form-data:
@@ -126,6 +129,17 @@ components:
                     $ref: 'teleporter.yaml#/components/examples/errors/bad_request/invalid_archive'
                   no_file:
                     $ref: 'teleporter.yaml#/components/examples/errors/bad_request/no_file'
+          '500':
+            description: |
+              FTL could not install the selected configuration. The error hint indicates
+              whether pihole.toml was saved before a derived file failed to update.
+              A retry can install the remaining files.
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'cluster.yaml#/components/errors/internal_error'
+                    - $ref: 'common.yaml#/components/schemas/took'
           '401':
             description: Unauthorized
             content:

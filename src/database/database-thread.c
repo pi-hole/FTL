@@ -30,6 +30,7 @@
 #include "files.h"
 // gravity_updated(), gravityDB_dump_perf_stats()
 #include "database/gravity-db.h"
+#include "database/message-table.h"
 // FTL_dump_cache_stats() - forward declaration to avoid pulling in dnsmasq headers
 extern void FTL_dump_cache_stats(void);
 // parse_proc_meminfo()
@@ -150,10 +151,15 @@ void *DB_thread(void *val)
 	unlock_shm();
 
 	// Signify that the import is done, so garbage collection will run and
-	// the query log is read from shared memory. An import that was aborted
-	// because FTL terminates is not: main() skips the final export then
+	// the query log is read from shared memory, unless the termination of
+	// FTL aborted it
 	if(!killed)
 		db_import_done = true;
+
+	// Disk statistics remain available with the import disabled. Do the
+	// count after switching to shared memory so live queries are visible.
+	if(!config.database.DBimport.v.b)
+		count_disk_queries();
 
 	// Log some information about the imported queries (if any)
 	log_counter_info();
@@ -210,7 +216,7 @@ void *DB_thread(void *val)
 			lastGravityStats = now;
 		}
 
-		const bool new_second = now > before;
+		const bool new_second = now != before;
 		if(new_second)
 			before = now;
 
@@ -226,8 +232,9 @@ void *DB_thread(void *val)
 		if(killed)
 			break;
 
-		// Store queries in on-disk database
-		if(now - lastDBsave >= (time_t)config.database.DBinterval.v.ui)
+		// Store queries in on-disk database. A last time in the future
+		// dates from before a backwards clock step
+		if(now < lastDBsave || now - lastDBsave >= (time_t)config.database.DBinterval.v.ui)
 		{
 			// Update lastDBsave timer
 			lastDBsave = now - now%config.database.DBinterval.v.ui;
@@ -330,6 +337,8 @@ void *DB_thread(void *val)
 		if(get_and_clear_event(RELOAD_GRAVITY))
 			TIMED_DB_OP(FTL_reload_all_domainlists());
 
+		write_queued_warnings();
+
 		// Intermediate cancellation-point
 		BREAK_IF_KILLED();
 
@@ -340,6 +349,9 @@ void *DB_thread(void *val)
 	// Close database handle if still open
 	if(db)
 		dbclose(&db);
+
+	// Warnings queued since the last run of the loop
+	write_queued_warnings();
 
 	// The termination cut a deletion of old queries short
 	if(deleting)

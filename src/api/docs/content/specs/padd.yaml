@@ -145,6 +145,7 @@ components:
                 name:
                   type: string
                   description: "Interface name"
+                  nullable: true # there may be no default route
                   example: "eth0"
                 gw_addr:
                   type: string
@@ -167,6 +168,7 @@ components:
                 name:
                   type: string
                   description: "Interface name"
+                  nullable: true # there may be no default route
                   example: "eth0"
                 gw_addr:
                   type: string

@@ -175,6 +175,8 @@ components:
                   allOf:
                     - $ref: 'info.yaml#/components/schemas/database'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '401':
+            $ref: 'common.yaml#/components/responses/unauthorized'
     version:
       get:
         summary: Get Pi-hole version
@@ -192,6 +194,8 @@ components:
                   allOf:
                     - $ref: 'info.yaml#/components/schemas/version'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '401':
+            $ref: 'common.yaml#/components/responses/unauthorized'
     messages:
       get:
         summary: Get Pi-hole diagnosis messages
@@ -209,6 +213,8 @@ components:
                   allOf:
                     - $ref: 'info.yaml#/components/schemas/messages'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '401':
+            $ref: 'common.yaml#/components/responses/unauthorized'
     messages_with_id:
       delete:
         summary: Delete Pi-hole diagnosis message
@@ -266,6 +272,8 @@ components:
                   allOf:
                     - $ref: 'info.yaml#/components/schemas/count'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '401':
+            $ref: 'common.yaml#/components/responses/unauthorized'
     metrics:
       get:
         summary: Get metrics info

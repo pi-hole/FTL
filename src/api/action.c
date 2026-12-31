@@ -23,6 +23,8 @@
 #include "signals.h"
 // flush_network_table()
 #include "database/network-table.h"
+// db_import_done
+#include "gc.h"
 #include "config/config.h"
 // gravity_running
 #include "daemon.h"
@@ -325,6 +327,14 @@ int api_action_flush_logs(struct ftl_conn *api)
 		                       "forbidden",
 		                       "Flushing the logs is not allowed",
 		                       "Check setting webserver.api.allow_destructive");
+
+	// runGC() cannot remove queries during the startup import. Leave the
+	// file, log buffer and database untouched until the import finishes.
+	if(!db_import_done)
+		return send_json_error(api, 503,
+		                       "service_unavailable",
+		                       "Query import is still in progress",
+		                       "Retry after the import finishes");
 
 	log_web(LOG_INFO, "Received API request to flush the logs");
 

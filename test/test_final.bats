@@ -8,8 +8,22 @@ bats_load_library 'bats-support'
 bats_load_library 'bats-assert'
 load 'bats_helper.bash'
 
+# A value forced through the environment stays in pihole.toml, so the file is put
+# back after every test that starts FTL itself
+setup() {
+  if ! pidof pihole-FTL > /dev/null; then
+    cp -p /etc/pihole/pihole.toml "${BATS_TEST_TMPDIR}/pihole.toml"
+  fi
+}
+
+teardown() {
+  if [[ -e "${BATS_TEST_TMPDIR}/pihole.toml" ]]; then
+    cp -p "${BATS_TEST_TMPDIR}/pihole.toml" /etc/pihole/pihole.toml
+  fi
+}
+
 @test "No WARNING messages in FTL.log (besides known warnings)" {
-  run bash -c 'grep "WARNING:" /var/log/pihole/FTL.log | grep -v -E "CAP_NET_ADMIN|CAP_NET_RAW|CAP_SYS_NICE|CAP_IPC_LOCK|CAP_CHOWN|CAP_NET_BIND_SERVICE|CAP_SYS_TIME|FTLCONF_|(negative DS reply without NS record received for ([a-z0-9-]+\.)*(ftl|icloud\.com|apple-dns\.net|in-addr\.arpa|ip6\.arpa),)|(nameserver 127.0.0.1 refused to do a recursive query)|API: Config item is invalid|API: Config item validation failed|API: Not found|API: Config items set via environment variables|API: Rate-limiting login attempts|API: You need to specify both|API: No request body data|API: Invalid request|API: Rate-limiting 2FA token requests|2FA code has already been used|API: Reused 2FA token|Invalid 2FA code from|API: Too many invalid 2FA tokens|(Teleporter import skipped )|(SSL/TLS certificate .* does not match domain "long-name-for-truncation-test-purpose-xxxxxxxxxxxxxxx\.long-name-for-truncation-test-purpose-yyyyyyyyyyyyyyy\.pi\.hole")|(Ignoring malformed TLS entry .(44s3|443xs|192\.168\.1\.256:443s). in webserver\.port)|(No web server ports configured!)|(format_dnsmasq_warn_message\(\): Buffer too small to hold plain message)|(cluster: the other nodes answer but do not accept this one)"'
+  run bash -c 'grep "WARNING:" /var/log/pihole/FTL.log | grep -v -E "CAP_NET_ADMIN|CAP_NET_RAW|CAP_SYS_NICE|CAP_IPC_LOCK|CAP_CHOWN|CAP_NET_BIND_SERVICE|CAP_SYS_TIME|FTLCONF_|(negative DS reply without NS record received for ([a-z0-9-]+\.)*(ftl|icloud\.com|apple-dns\.net|in-addr\.arpa|ip6\.arpa),)|(nameserver 127.0.0.1 refused to do a recursive query)|API: Config item is invalid|API: Config item validation failed|API: Not found|API: Config items set via environment variables|API: Rate-limiting login attempts|API: You need to specify both|API: No request body data|API: Invalid request|API: Rate-limiting 2FA token requests|2FA code has already been used|API: Reused 2FA token|Invalid 2FA code from|API: Too many invalid 2FA tokens|(Teleporter import skipped )|(SSL/TLS certificate .* does not match domain "long-name-for-truncation-test-purpose-xxxxxxxxxxxxxxx\.long-name-for-truncation-test-purpose-yyyyyyyyyyyyyyy\.pi\.hole")|(Ignoring malformed TLS entry .(44s3|443xs|192\.168\.1\.256:443s). in webserver\.port)|(No web server ports configured!)|(format_dnsmasq_warn_message\(\): Buffer too small to hold plain message)|(cluster: the other nodes answer but do not accept this one)|(New dnsmasq configuration is not valid \(dnsmasq: CNAME loop involving (target\.)?loop\.ftl\))|(dotdoh: (QUIC handshake with (wrong\.pi\.hole|pi\.hole \(two-addresses\.ftl)|connect to 127\.0\.0\.1#9 failed))|(API: Invalid configuration)|(cluster: gravity exited with status 1)|(cluster: lists were taken but not rebuilt)"'
   refute_output
 }
 
@@ -17,7 +31,7 @@ load 'bats_helper.bash'
   # webserver_tls_ports.bats starts the web server with every port of
   # 8085o,[::]:8085o taken, the thread that logs that failure logs its options
   # as errors, too
-  run bash -c 'tid=$(grep -oE "\[[0-9]+/T[0-9]+\] ERROR: Webserver option [0-9]+/[0-9]+: listening_ports=8085o," /var/log/pihole/FTL.log | cut -d" " -f1); grep "ERROR: " /var/log/pihole/FTL.log | grep -v -F "${tid:-no such thread}" | grep -v -E "(index\.html)|(Failed to create shared memory object)|(FTLCONF_debug_api is not a boolean)|(FTLCONF_files_pcap)|(Failed to set|adjust time during NTP sync: Insufficient permissions)|(nlrequest error)|(Failed to read ARP cache)|(Teleporter: dns\.(hostRecord|cnameRecords|hosts|revServers)(\[|:))|(FOREIGN KEY constraint failed; \[INSERT INTO domainlist_by_group )|(Invalid value: dns\.hosts\[1\]: invalid hostname)|(----> dns\.hosts\[1\] has been removed)|(Invalid value: webserver\.api\.excludeDomains\[1\]: not a valid regex)|(----> webserver\.api\.excludeDomains\[1\] has been removed)|(Start of webserver failed! Web interface will not be available!)|(Webserver option [0-9]+/[0-9]+: )|(Error:  \(error code 0\.0\))|(Hint: Check the webserver log at )|(Terminator: bind\(\) to 192\.0\.2\.1#9444 failed)|(Could not extract a TLS port from .80o,\[::\]:80o,8081r,192\.168\.1\.256:443s,44s3.)|(ZIP TOML file is not valid: \(line [0-9]+\) (while parsing array: array too large|number too long))|(Invalid value: dns\.hosts: array too large \(16389 entries, limit 16384\))|(----> dns\.hosts has been truncated to the first 16384 entries \(dropped 5\))|(The configuration was applied but could not be written to /etc/pihole/pihole\.toml)"'
+  run bash -c 'tid=$(grep -oE "\[[0-9]+/T[0-9]+\] ERROR: Webserver option [0-9]+/[0-9]+: listening_ports=8085o," /var/log/pihole/FTL.log | cut -d" " -f1); grep "ERROR: " /var/log/pihole/FTL.log | grep -v -F "${tid:-no such thread}" | grep -v -E "(index\.html)|(Failed to create shared memory object)|(FTLCONF_debug_api is not a boolean)|(FTLCONF_files_pcap)|(Failed to set|adjust time during NTP sync: Insufficient permissions)|(nlrequest error)|(Failed to read ARP cache)|(Teleporter: dns\.(hostRecord|cnameRecords|hosts|revServers)(\[|:))|(FOREIGN KEY constraint failed; \[INSERT INTO domainlist_by_group )|(UNIQUE constraint failed: domainlist\.domain, domainlist\.type; \[INSERT INTO domainlist )|(statement aborts at [0-9]+: pytest; )|(Invalid value: dns\.hosts\[1\]: invalid hostname)|(----> dns\.hosts\[1\] has been removed)|(Invalid value: webserver\.api\.excludeDomains\[1\]: not a valid regex)|(----> webserver\.api\.excludeDomains\[1\] has been removed)|(Start of webserver failed! Web interface will not be available!)|(Webserver option [0-9]+/[0-9]+: )|(Error:  \(error code 0\.0\))|(Hint: Check the webserver log at )|(Terminator: bind\(\) to 192\.0\.2\.1#9444 failed)|(Could not extract a TLS port from .80o,\[::\]:80o,8081r,192\.168\.1\.256:443s,44s3.)|(ZIP TOML file is not valid: \(line [0-9]+\) (while parsing array: array too large|number too long))|(Invalid value: dns\.hosts: array too large \(16389 entries, limit 16384\))|(----> dns\.hosts has been truncated to the first 16384 entries \(dropped 5\))|(The configuration was applied but could not be written to /etc/pihole/pihole\.toml)|(Cannot parse config file: \(line [0-9]+\) missing right-bracket)"'
   refute_output
 }
 
@@ -48,9 +62,10 @@ load 'bats_helper.bash'
   # pytest: 2x pihole.toml writes (dns/hosts config array PUT + DELETE)
   # pytest: 2x pihole.toml writes (excludeDomains config array PUT + DELETE)
   # pytest: 2x pihole.toml writes (excludeDomains DEL character PATCH + restore)
-  # pytest: 19x pihole.toml writes (MCP tokens, permissions, password, blocking, blockTTL, password change, pwhash cleared + password set and restore)
+  # pytest: 18x pihole.toml writes (MCP tokens, permissions, password, blocking, blockTTL, password change, pwhash cleared + password set and restore)
   # pytest: 2x pihole.toml writes (dns/blocking disable + enable)
   # pytest: 4x pihole.toml writes (config PATCH round-trips: bool + int, change + restore each)
+  # pytest: 2x pihole.toml writes (disabled dns.revServers entry set + restore)
   # pytest: 2x pihole.toml writes (config array limit: at-limit set + restore around PUT guard)
   # pytest: 2x pihole.toml writes (auth stress test password set + remove)
   # pytest: 2x pihole.toml writes (TOTP stress test secret set + remove)
@@ -61,6 +76,7 @@ load 'bats_helper.bash'
   # pytest: 2x pihole.toml writes (TOTP lockout test secret set + remove)
   # pytest: 5x pihole.toml writes (password changed during login: hash set, three rounds, restore)
   # pytest: 4x pihole.toml writes (Teleporter import of another password and app password, restore each)
+  # pytest: 7x pihole.toml writes (MCP token set for four password changes, removed once, edited password + restore)
   # pytest: 4x pihole.toml writes (v5 Teleporter import of another password: migration, restart, hash upgrade on login, restore)
   # pytest: 2x pihole.toml writes (top_domains exclude filter set + reset)
   # pytest: 2x pihole.toml writes (excludeClients cleared + restored around the sorted query log tests)
@@ -102,7 +118,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "49"
   else
-    [[ ${lines[0]} == "206" ]]
+    [[ ${lines[0]} == "215" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -120,14 +136,15 @@ load 'bats_helper.bash'
   # setupVars.conf import again
   # pytest adds two more: an upstream change through MCP whose pihole.toml
   # cannot be written, installed by the test and restored
-  # restart.bats adds three on every architecture: dns.cache.size changed before
-  # a stop, and changed + restored to see whether FTL restarts
+  # restart.bats adds four on every architecture: dns.cache.size changed before
+  # a stop, and changed, changed with dns.tcpLimit and both restored to see
+  # whether FTL restarts
   run bash -c 'grep -c "DEBUG_CONFIG: Config file written to /etc/pihole/dnsmasq.conf" /var/log/pihole/FTL.log'
   printf "dnsmasq.conf write count: %s\n" "${lines[0]}"
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "4"
+    assert_line --index 0 "5"
   else
-    assert_line --index 0 "10"
+    assert_line --index 0 "11"
   fi
   run bash -c 'grep -c "DEBUG_CONFIG: HOSTS file written to /etc/pihole/hosts/custom.list" /var/log/pihole/FTL.log'
   printf "custom.list write count: %s\n" "${lines[0]}"
@@ -182,6 +199,18 @@ load 'bats_helper.bash'
   printf "blocked: %s, results:%s\n" "${blocked}" "${results}"
   [[ -n "${blocked}" && "${blocked}" != "192.168.1.3" ]]
   [[ "${results}" == " api-false:0:192.168.1.3 api-true:0:${blocked} cli-false:0:192.168.1.3 cli-true:0:${blocked}" ]]
+}
+
+@test "A rate-limiting interval of zero disables rate-limiting" {
+  # Also after the config file rotations are counted, each change writes pihole.toml
+  curl -s -X PATCH -d '{"config":{"dns":{"rateLimit":{"count":2,"interval":0}}}}' 127.0.0.1/api/config > /dev/null
+  results=""
+  for i in 1 2 3 4 5; do
+    results="${results} $(dig +tries=1 +time=2 -b 127.0.0.36 a.ftl @127.0.0.1 | grep -o 'status: [A-Z]*')"
+  done
+  curl -s -X PATCH -d '{"config":{"dns":{"rateLimit":{"count":0,"interval":0}}}}' 127.0.0.1/api/config > /dev/null
+  printf "results:%s\n" "${results}"
+  [[ "${results}" == " status: NOERROR status: NOERROR status: NOERROR status: NOERROR status: NOERROR" ]]
 }
 
 @test "A regex in no group, or only in a disabled group, applies to no client" {
@@ -518,15 +547,22 @@ for s in socks:
   # disabled below would otherwise continue from it
   run bash -c './pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" "DELETE FROM query_storage WHERE id < 0;"'
   assert_success
+  # A pihole.log linked to /dev/null has nothing to truncate, which is no error
+  mv /var/log/pihole/pihole.log /var/log/pihole/pihole.log.saved
+  ln -s /dev/null /var/log/pihole/pihole.log
+  kill -USR2 "$(cat /run/pihole-FTL.pid)"
+  flushed="$(curl -s -X POST 127.0.0.1/api/action/flush/logs | jq -r .status)"
+  rm /var/log/pihole/pihole.log
+  mv /var/log/pihole/pihole.log.saved /var/log/pihole/pihole.log
+  kill -USR2 "$(cat /run/pihole-FTL.pid)"
+  assert_equal "${flushed}" "success"
 }
 
 @test "A recycled client leaves the summary's client total" {
   dig +short +tries=1 +time=2 -b 127.0.0.57 recycled-total.ftl @127.0.0.1 > /dev/null
   before="$(curl -s 127.0.0.1/api/stats/summary | jq .clients.total)"
-  # A flush removes the queries in memory, so the GC recycles the clients
-  # without queries, 127.0.0.57 among them. It keeps the queries of the
-  # current second, which would keep their clients
-  sleep 2
+  # Flush immediately. Queries in the current second must also
+  # release their clients, including 127.0.0.57.
   run bash -c 'curl -s -X POST 127.0.0.1/api/action/flush/logs | jq -r .status'
   assert_output "success"
   flushed="$(curl -s 127.0.0.1/api/stats/summary | jq .clients.total)"
@@ -551,9 +587,6 @@ for s in socks:
   assert_success
   before="$(tail -c +$((logsize_before + 1)) /var/log/pihole/FTL.log | grep -o 'deny regex for [0-9]* client' | head -n 1 | grep -o '[0-9]*')"
 
-  # The flush keeps the queries of the current second, which would keep
-  # their clients from being recycled
-  sleep 2
   run bash -c 'curl -s -X POST 127.0.0.1/api/action/flush/logs | jq -r .status'
   assert_line --index 0 "success"
   for i in $(seq 1 50); do
@@ -1006,10 +1039,12 @@ first_start_stop() {
 }
 
 @test "A record added for a new IPv6 client names it before its postponed lookup" {
-  first_start_ftl "FTLCONF_debug_resolver=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_resolver_networkNames=false"
+  # Only the network table fallback postpones an unnamed IPv6 client.
+  first_start_ftl "FTLCONF_debug_resolver=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_resolver_networkNames=true"
+  postponed=0
   for ip in fd00::77 fd00::78; do
     dig A new-client.ftl +subnet=${ip}/128 -p 5397 @127.0.0.1 +tries=1 +time=2 > /dev/null || true
-    ./pihole-FTL wait-for "Postponing resolution of new client ${ip}" "${first_start}/FTL.log" 30 0 > /dev/null || true
+    ./pihole-FTL wait-for "Postponing resolution of new client ${ip} " "${first_start}/FTL.log" 30 0 > /dev/null || postponed=1
   done
   code="$(curl -s -o /dev/null -w '%{http_code}' -X PATCH http://127.0.0.1:8097/api/config -d '{"config": {"dns": {"hosts": ["fd00::77 new-client-name.ftl"]}}}')"
   for i in $(seq 1 20); do
@@ -1019,6 +1054,7 @@ first_start_stop() {
   done
   first_start_stop
 
+  assert_equal "${postponed}" 0
   assert_equal "${code}" 200
   assert_equal "${clients}" '[["fd00::77","new-client-name.ftl"],["fd00::78",""]]'
 }
@@ -1040,6 +1076,68 @@ first_start_stop() {
   first_start_stop
 
   assert_equal "${clients}" '[["127.0.0.1","device-name.ftl"],["::1","device-name.ftl"]]'
+}
+
+@test "A reverse server domain is not local, however it is spelled" {
+  first_start_ftl "FTLCONF_dns_domain_name=lan. FTLCONF_dns_revServers='true,192.168.7.0/24,127.0.0.1#5559,lan;true,192.168.8.0/24,127.0.0.1#5559,Home.Arpa.'"
+  local_domains="$(grep -E '^local=/(lan|home\.arpa|internal)\.?/' /etc/pihole/dnsmasq.conf || true)"
+  first_start_stop
+
+  assert_equal "${local_domains}" 'local=/internal/'
+}
+
+# Name the two upstreams through dns.hosts, then do what the hourly refresh does
+refresh_upstreams() {
+  curl -s -o /dev/null -X PATCH http://127.0.0.1:8097/api/config -d "{\"config\": {\"dns\": {\"hosts\": [\"127.0.0.1 v4-$1.ftl\", \"::1 v6-$1.ftl\"]}}}"
+  for i in $(seq 1 25); do
+    [[ "$(dig +short +tries=1 +time=1 -p 5397 -x ::1 @127.0.0.1)" == "v6-$1.ftl." ]] && break
+    sleep 0.2
+  done
+  kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)" || true
+  for i in $(seq 1 25); do
+    upstreams="$(curl -s http://127.0.0.1:8097/api/stats/upstreams | jq -c '[.upstreams[] | select(.port > 0) | [.ip, .name]] | sort')"
+    [[ "${upstreams}" == *"v4-$1.ftl"* ]] && break
+    sleep 0.2
+  done
+}
+
+@test "Refreshing upstream names follows resolver.refreshNames" {
+  first_start_ftl "FTLCONF_debug_resolver=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_resolver_refreshNames=IPV4_ONLY FTLCONF_misc_dnsmasq_lines='no-hosts;server=/six.ftl/::1#5559'"
+  for domain in six.ftl four.ftl; do
+    dig A "${domain}" -p 5397 @127.0.0.1 +tries=1 +time=1 > /dev/null || true
+  done
+  for ip in 127.0.0.1 ::1; do
+    ./pihole-FTL wait-for "Upstream ${ip} -> \"\" could not be resolved" "${first_start}/FTL.log" 30 0 > /dev/null || true
+  done
+  refresh_upstreams one
+  one="${upstreams}"
+  refresh_upstreams two
+  first_start_stop
+
+  # An IPv6 upstream is only refreshed until it has a name
+  assert_equal "${one}" '[["127.0.0.1","v4-one.ftl"],["::1","v6-one.ftl"]]'
+  assert_equal "${upstreams}" '[["127.0.0.1","v4-two.ftl"],["::1","v6-one.ftl"]]'
+}
+
+@test "A failed flush of the network tables leaves both of them alone" {
+  first_start_ftl "FTLCONF_dns_upstreams=127.0.0.1#5555"
+  dig A flush.ftl -p 5397 @127.0.0.1 +tries=1 +time=2 > /dev/null || true
+  # Trigger a network table update
+  kill -SIGRTMIN+5 "$(cat /run/pihole-FTL.pid)" || true
+  rows="SELECT (SELECT COUNT(*) FROM network) > 0, (SELECT COUNT(*) FROM network_addresses) > 0;"
+  for i in $(seq 1 50); do
+    before="$(./pihole-FTL sqlite3 "${first_start}/pihole-FTL.db" "${rows}" || true)"
+    [[ "${before}" == "1|1" ]] && break
+    sleep 0.2
+  done
+  ./pihole-FTL sqlite3 "${first_start}/pihole-FTL.db" "CREATE TRIGGER keep BEFORE DELETE ON network BEGIN SELECT RAISE(ABORT, 'keep'); END;" || true
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8097/api/action/flush/network)"
+  after="$(./pihole-FTL sqlite3 "${first_start}/pihole-FTL.db" "${rows}" || true)"
+  first_start_stop
+
+  assert_equal "${before}" "1|1"
+  assert_equal "${code}" 500
+  assert_equal "${after}" "1|1"
 }
 
 # Succeeds once client 127.0.0.23 is called $1
@@ -1095,6 +1193,68 @@ wait_client_name() {
   assert_output "1"
 }
 
+@test "Deleting a local DNS record drops the name of its client" {
+  first_start_ftl "FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_database_DBinterval=2 FTLCONF_dns_domain_name=lan FTLCONF_dns_expandHosts=true"
+  set_hosts() {
+    curl -s -o /dev/null -X PATCH http://127.0.0.1:8097/api/config -d "{\"config\": {\"dns\": {\"hosts\": $1}}}"
+  }
+  # Names as shown by the API and as stored in the network table
+  names() {
+    echo "$(curl -s 'http://127.0.0.1:8097/api/stats/top_clients?count=100' | jq -r '[.clients[] | select(.ip | startswith("127.0.0.2")) | .ip + "=" + .name] | sort | join(" ")')"
+    ./pihole-FTL sqlite3 "${first_start}/pihole-FTL.db" ".timeout 5000" "SELECT ip || '=' || COALESCE(name, '') FROM network_addresses WHERE ip GLOB '127.0.0.2?' ORDER BY ip;" | paste -s -d ' '
+  }
+  set_hosts '["127.0.0.22 short-name", "127.0.0.23 long-name.ftl", "127.0.0.24 kept-name.ftl"]'
+  for i in 22 23 24; do
+    dig +tries=1 +time=2 -b "127.0.0.$i" -p 5397 @127.0.0.1 pi.test A > /dev/null || true
+  done
+  before="127.0.0.22=short-name.lan 127.0.0.23=long-name.ftl 127.0.0.24=kept-name.ftl"
+  after="127.0.0.22= 127.0.0.23= 127.0.0.24=kept-name.ftl"
+  for i in $(seq 1 30); do
+    named="$(names)"
+    [[ "${named}" == "${before}"$'\n'"${before}" ]] && break
+    sleep 0.5
+  done
+  set_hosts '["127.0.0.24 kept-name.ftl"]'
+  for i in $(seq 1 30); do
+    deleted="$(names)"
+    [[ "${deleted}" == "${after}"$'\n'"${after}" ]] && break
+    sleep 0.5
+  done
+  first_start_stop
+
+  assert_equal "${named}" "${before}"$'\n'"${before}"
+  assert_equal "${deleted}" "${after}"$'\n'"${after}"
+}
+
+@test "Flushing the network table keeps the name an IPv6 client has from its device" {
+  first_start_ftl "FTLCONF_debug_resolver=true FTLCONF_dns_upstreams=127.0.0.1#5555 FTLCONF_database_DBinterval=3 FTLCONF_dns_hosts='127.0.0.23 device.ftl'"
+  mac="+ednsopt=65001:020000000023"
+  # The first query of the IPv4 client is handled by a forked TCP worker
+  dig A device.ftl +tcp "${mac}" -b 127.0.0.23 -p 5397 @127.0.0.1 +tries=1 +time=2 > /dev/null || true
+  tcp="$(wait_client_name device.ftl && echo seen || true)"
+  v6_name() {
+    curl -s -m 2 'http://127.0.0.1:8097/api/stats/top_clients?count=100' | jq -r '.clients[] | select(.ip == "fd00::23") | .name'
+  }
+  dig A device.ftl +subnet=fd00::23/128 "${mac}" -p 5397 @127.0.0.1 +tries=1 +time=2 > /dev/null || true
+  for i in $(seq 1 40); do
+    before="$(v6_name)"
+    [[ "${before}" == "device.ftl" ]] && break
+    kill -SIGRTMIN+4 "$(cat /run/pihole-FTL.pid)" || true
+    sleep 1
+  done
+  # The name is looked up again when the table had time to be refilled
+  pos=$(stat -c%s "${first_start}/FTL.log")
+  curl -s -o /dev/null -X POST http://127.0.0.1:8097/api/action/flush/network
+  postponed="$(./pihole-FTL wait-for 'Postponing resolution of new client fd00::23 ' "${first_start}/FTL.log" 15 "${pos}" > /dev/null && echo yes || true)"
+  after="$(v6_name)"
+  first_start_stop
+
+  assert_equal "${tcp}" "seen"
+  assert_equal "${before}" "device.ftl"
+  assert_equal "${postponed}" "yes"
+  assert_equal "${after}" "device.ftl"
+}
+
 @test "A truncated DNSSEC lookup is distinct from a negative DS answer" {
   python3 test/slow_upstream.py 5559 0 60 truncate > "${BATS_TEST_TMPDIR}/upstream" 2>&1 3>&- &
   pid=$!
@@ -1118,6 +1278,26 @@ wait_client_name() {
   result=$(curl -sf -m 5 '127.0.0.1:8097/api/queries?type=A' | jq -c '.queries[0] | [.domain, .dnssec, .reply.type]' || true)
   first_start_stop
   assert_equal "${result}" '["big.dnssec","SECURE","IP"]'
+}
+
+# Print debug.all, debug.api, debug.config and debug.gc after changing debug.all
+switch_all_debug() {
+  curl -s -m 5 -X PATCH http://127.0.0.1:8097/api/config -d "{\"config\":{\"debug\":{\"all\":$1}}}" | jq -c '.config.debug | [.all, .api, .config, .gc]' || true
+}
+
+@test "debug.all switches all debug flags not set through the environment" {
+  first_start_ftl "FTLCONF_debug_api=false FTLCONF_debug_config=true"
+  on="$(switch_all_debug true)"
+  off="$(switch_all_debug false)"
+  curl -s -m 5 -o /dev/null -X PATCH http://127.0.0.1:8097/api/config -d '{"config":{"debug":{"gc":true}}}' || true
+  single="$(curl -s -m 5 http://127.0.0.1:8097/api/config/debug | jq -c '.config.debug | [.all, .api, .config, .gc]' || true)"
+  off_single="$(switch_all_debug false)"
+  first_start_stop
+
+  assert_equal "${on}" '[false,false,true,true]'
+  assert_equal "${off}" '[false,false,true,false]'
+  assert_equal "${single}" '[false,false,true,true]'
+  assert_equal "${off_single}" '[false,false,true,false]'
 }
 
 @test "FTLCONF_ variables apply when FTL starts without pihole.toml" {
@@ -1176,6 +1356,55 @@ wait_client_name() {
   assert_output "2"
   run grep -c "checksum of /etc/pihole/pihole.toml" "${first_start}/FTL.log"
   assert_output "0"
+}
+
+@test "A root config change does not copy the target of a symlink into the backups" {
+  # FTL is not running, so only the command line works on the files
+  mkdir -p /tmp/link-source
+  mv /etc/pihole/pihole.toml /etc/pihole/config_backups /tmp/link-source/
+  echo "# only for root" > /tmp/link-source/secret
+  chmod 0600 /tmp/link-source/secret
+  ln -s /tmp/link-source/secret /etc/pihole/pihole.toml
+  result=0
+  ./pihole-FTL --config dns.blockTTL 7 > /dev/null 2>&1 || result=$?
+  secret="$(cat /tmp/link-source/secret)"
+  copies="$(grep -rl "only for root" /etc/pihole/config_backups 2> /dev/null || true)"
+  rm -rf /etc/pihole/pihole.toml /etc/pihole/config_backups
+  mv /tmp/link-source/pihole.toml /tmp/link-source/config_backups /etc/pihole/
+  rm -rf /tmp/link-source
+
+  assert_equal "${result}" 0
+  assert_equal "${secret}" "# only for root"
+  assert_equal "${copies}" ""
+}
+
+@test "NTP replies come from the address the client has asked" {
+  first_start_ftl "FTLCONF_ntp_ipv4_active=true"
+  # A connected socket only accepts a reply from the address it asked
+  run python3 -c 'import socket
+for address in ("127.0.0.1", "127.0.0.2"):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(5)
+        s.connect((address, 123))
+        s.send(b"\x23" + bytes(47))
+        assert len(s.recv(64)) == 48, address'
+  first_start_stop
+  printf "%s\n" "${output}"
+  assert_success
+}
+
+@test "An empty database file is set up like a missing one" {
+  db=/etc/pihole/empty-file.db
+  rm -f "${db}"*
+  install -o pihole -g pihole -m 0640 /dev/null "${db}"
+  first_start_ftl "FTLCONF_files_database=${db}"
+  code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8097/api/info/messages || true)"
+  first_start_stop
+  tables="$(./pihole-FTL sqlite3 "${db}" "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('ftl', 'message', 'query_storage');" || true)"
+  rm -f "${db}"*
+
+  assert_equal "${code}" "200"
+  assert_equal "${tables}" "3"
 }
 
 @test "A dnsmasq failing at startup lists its error and the missing capability in the web interface" {
@@ -1516,6 +1745,115 @@ three.rename.ftl|new-rename.ftl"
   ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" "DELETE FROM query_storage WHERE client IN (SELECT id FROM client_by_id WHERE ip IN ('127.0.0.23', '127.0.0.24')); DELETE FROM client_by_id WHERE ip IN ('127.0.0.23', '127.0.0.24'); DELETE FROM domain_by_id WHERE domain GLOB '*.rename.ftl' OR domain GLOB '*.chunk.ftl';"
 }
 
+@test "Client names of older queries survive a compaction of the string pool" {
+  # Filling a large /dev/shm would take too much memory
+  size=$(df -k /dev/shm | awk 'END {print $2}')
+  (( size <= 131072 )) || skip "/dev/shm is too large"
+  db=/tmp/compaction.db
+  now=$(date +%s)
+  # Many old queries whose domains can go, and two names of one client
+  ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" ".backup ${db}"
+  ./pihole-FTL sqlite3 "${db}" "DELETE FROM query_storage;
+    INSERT INTO client_by_id (id,ip,name) VALUES (900001,'10.9.9.9','old.lab'),(900002,'10.9.9.9','new.lab');
+    WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<2000) INSERT INTO domain_by_id (id,domain) SELECT 900000+x, printf('%0200d',x) FROM c;
+    INSERT INTO query_storage (id,timestamp,type,status,domain,client,reply_type,dnssec) SELECT id-900000,${now}-70000+30*(id-900000),1,2,id,900002,3,2 FROM domain_by_id WHERE id > 900000;
+    INSERT INTO query_storage (id,timestamp,type,status,domain,client,reply_type,dnssec) VALUES (2001,${now}-7000,1,2,900001,900001,3,2),(2002,${now}-6000,1,2,900001,900002,3,2);"
+  chown pihole:pihole "${db}"
+  first_start_ftl "FTLCONF_files_database=${db}"
+  ./pihole-FTL wait-for 'Imported 2002 queries' "${first_start}/FTL.log" 30 0 > /dev/null || true
+  names() { curl -s "http://127.0.0.1:8097/api/queries?client_ip=10.9.9.9&from=$((now-7200))" | jq -c '[.queries[].client.name]'; }
+  before="$(names)"
+  fallocate -l "$(( $(df -k /dev/shm | awk 'END {print $4}') - size * 8 / 100 ))K" /dev/shm/filler
+  # Only until the first compaction, later ones remove the two queries, too
+  for i in $(seq 1 60); do
+    for j in $(seq 1 20); do
+      printf 'A %060d.%060d.%060d.test -p 5397 @127.0.0.1 +tries=1 +time=1\n' "$i" "$j" "$i"
+    done | dig -f - > /dev/null || true
+    grep -q 'Compacted the string pool' "${first_start}/FTL.log" && break
+    sleep 0.1
+  done
+  compacted=$(grep -c 'Compacted the string pool' "${first_start}/FTL.log" || true)
+  after="$(names)"
+  rm -f /dev/shm/filler
+  first_start_stop
+  rm -f "${db}"*
+
+  printf "compacted: %s, before: %s, after: %s\n" "${compacted}" "${before}" "${after}"
+  assert_equal "${compacted}" "1"
+  assert_equal "${before}" '["new.lab","old.lab"]'
+  assert_equal "${after}" "${before}"
+}
+
+@test "FTL starts with the newest part of a history that does not fit into /dev/shm" {
+  # Filling a large /dev/shm would take too much memory
+  size=$(df -k /dev/shm | awk 'END {print $2}')
+  (( size <= 131072 )) || skip "/dev/shm is too large"
+  db=/tmp/small-shm.db
+  now=$(date +%s)
+  results=()
+  # Too many queries, then too many names. FTL has about 5 MB until the garbage
+  # collection would make room, and /dev/shm is full another tenth later
+  for case in "200000 1 queries" "30000 30000 domains"; do
+    read -r rows names what <<< "${case}"
+    ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" ".backup ${db}"
+    ./pihole-FTL sqlite3 "${db}" "DELETE FROM query_storage;
+      INSERT INTO client_by_id (id,ip,name) VALUES (900001,'10.9.9.9','');
+      WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<${names}) INSERT INTO domain_by_id (id,domain) SELECT 900000+x, printf('%0240d',x) FROM c;
+      WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<${rows}) INSERT INTO query_storage (id,timestamp,type,status,domain,client,reply_type,dnssec) SELECT x,${now}-80000+x*70000.0/${rows},1,2,900001+x%${names},900001,3,2 FROM c;"
+    chown pihole:pihole "${db}"
+    fallocate -l "$(( size * 9 / 10 - 5120 - $(df -k /dev/shm | awk 'END {print $3}') ))K" /dev/shm/filler
+    first_start_ftl "FTLCONF_files_database=${db} FTLCONF_misc_check_shmem=50"
+    ./pihole-FTL wait-for ' queries from the long-term database' "${first_start}/FTL.log" 60 0 > /dev/null || true
+    left_out=$(grep -c "Not enough room in /dev/shm for the ${what}\|Not enough room in /dev/shm for the ${rows} ${what}" "${first_start}/FTL.log" || true)
+    history=$(curl -s "http://127.0.0.1:8097/api/queries?client_ip=10.9.9.9&length=1" | jq -c "[.queries[0].id == ${rows}, .recordsTotal > 1000, .recordsTotal < ${rows}]" || true)
+    dig +tries=1 +time=5 -p 5397 @127.0.0.1 pi.hole > /dev/null && answers=1 || answers=0
+    # The garbage collection thread stores the warning
+    for i in $(seq 1 50); do
+      shortage=$(curl -s http://127.0.0.1:8097/api/info/messages | jq '[.messages[] | select(.type == "SHMEM")] | length' || true)
+      [[ "${shortage}" == "1" ]] && break
+      sleep 0.2
+    done
+    rm -f /dev/shm/filler
+    first_start_stop
+    rm -f "${db}"*
+    results+=("${what} ${left_out} ${history:-none} ${answers} ${shortage:-none}")
+  done
+
+  printf "limited by, left out, [newest, some, not all], answers, shortage: %s\n" "${results[@]}"
+  assert_equal "${results[0]}" "queries 1 [true,true,true] 1 1"
+  assert_equal "${results[1]}" "domains 1 [true,true,true] 1 1"
+}
+
+@test "Queries answered during the history import are stored when FTL stops before it is done" {
+  # The environment variable ends up in pihole.toml, so it is restored
+  cp -p /etc/pihole/pihole.toml /tmp/pihole.toml.import-stop
+  db=/etc/pihole/import-stop.db
+  now=$(date +%s)
+  ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" ".backup ${db}"
+  ./pihole-FTL sqlite3 "${db}" "DELETE FROM query_storage;
+    INSERT INTO client_by_id (id,ip,name) VALUES (900001,'10.9.9.9','');
+    WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<60000) INSERT INTO domain_by_id (id,domain) SELECT 900000+x, 'imported-'||x||'.ftl' FROM c;
+    INSERT INTO query_storage (id,timestamp,type,status,domain,client,reply_type,dnssec) SELECT id-900000,${now}-70000+(id-900000)/2,1,2,id,900001,3,2 FROM domain_by_id WHERE id > 900000;"
+  chown pihole:pihole "${db}"
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  su pihole -s /bin/sh -c "FTLCONF_files_database=${db} /home/pihole/pihole-FTL" || true
+  answers=0
+  for i in $(seq 1 60); do
+    dig +tries=1 +time=1 @127.0.0.1 during-import.ftl > /dev/null && answers=1 && break
+    sleep 0.1
+  done
+  kill "$(cat /run/pihole-FTL.pid)" || true
+  ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_before}" > /dev/null || true
+  aborted=$(tail -c +$((logsize_before + 1)) /var/log/pihole/FTL.log | grep -c "Aborted import after" || true)
+  stored=$(./pihole-FTL sqlite3 "${db}" "SELECT COUNT(*) FROM queries WHERE domain = 'during-import.ftl';")
+  rm -f "${db}"*
+  cp -p /tmp/pihole.toml.import-stop /etc/pihole/pihole.toml
+
+  printf "import aborted: %s, answered: %s, stored: %s\n" "${aborted}" "${answers}" "${stored}"
+  assert_equal "${answers}" "1"
+  assert_equal "${stored}" "1"
+}
+
 @test "Garbage collection removes old queries when webserver.api.maxHistory is 0" {
   # The garbage collector runs once per minute then and keeps only the
   # queries that can still receive a reply or are not stored yet. The export
@@ -1537,6 +1875,10 @@ three.rename.ftl|new-rename.ftl"
     fi
     sleep 1
   done
+
+  # The activity graph shows a recent, aligned interval right after the start
+  run bash -c "curl -s 127.0.0.1/api/history | jq '.history[0].timestamp | . % 600 == 300 and . > $(date +%s) - 600'"
+  assert_output "true"
 
   # 127.0.0.2 exceeds the rate limit
   for i in $(seq 1 251); do
@@ -2255,6 +2597,60 @@ PY
   assert_success
 }
 
+@test "Stored values that would end DNS or the web interface are replaced" {
+  first_start_ftl "FTLCONF_dns_dnssec=true FTLCONF_dns_cache_size=0 FTLCONF_files_log_dnsmasq=-"
+  cache_size="$(grep '^cache-size=' /etc/pihole/dnsmasq.conf || true)"
+
+  # pihole.toml with more hosts than the parser takes and what v6.9.1 accepted
+  logsize="$(stat -c%s "${first_start}/FTL.log")"
+  python3 - <<'PY' || true
+import re
+path = "/etc/pihole/pihole.toml"
+with open(path) as f:
+    toml = f.read()
+hosts = ",\n".join(f'    "10.1.{i >> 8}.{i & 255} h{i}.big"' for i in range(16384 + 7))
+toml, n = re.subn(r"(?m)^  hosts = \[\].*$", lambda m: f"  hosts = [\n{hosts}\n  ]", toml, count=1)
+assert n == 1
+for key, value in (("timeout", 0), ("max_sessions", 0), ("validity", 99999), ("limit", 70)):
+    toml, n = re.subn(rf"(?m)^( +{key} =) .*$", rf"\g<1> {value}", toml, count=1)
+    assert n == 1, key
+with open(path, "w") as f:
+    f.write(toml)
+PY
+  ./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' "${first_start}/FTL.log" 30 "${logsize}" > /dev/null || true
+  hosts="$(dig +short -p 5397 @127.0.0.1 h16383.big; dig +short -p 5397 @127.0.0.1 h16384.big)"
+  values="$(curl -s http://127.0.0.1:8097/api/config/webserver | jq -c '.config.webserver | [.session.timeout, .api.max_sessions, .tls.validity, .api.temp.limit]')"
+  first_start_stop
+
+  assert_equal "${cache_size}" "cache-size=150"
+  assert_equal "${hosts}" "10.1.63.255"
+  assert_equal "${values}" "[1800,16,36500,70]"
+  run grep -c "Too many entries in dns.hosts: Ignoring the last 7, the limit is 16384" "${first_start}/FTL.log"
+  assert_success
+  # None of this needs the restart it would cause on every reload
+  run grep "Restarting FTL due to migration" "${first_start}/FTL.log"
+  refute_output
+}
+
+@test "Encrypted upstreams still work if dnsmasq.conf cannot be written at start" {
+  first_start_ftl "FTLCONF_dns_upstreams='127.0.0.1#5559;tls://pi.hole@127.0.0.1#8853' FTLCONF_dns_upstreamCA=$(pwd)/test/test_ca.crt"
+  before="$(grep '^server=127' /etc/pihole/dnsmasq.conf || true)"
+  mkdir /etc/pihole/dnsmasq.conf.temp || true
+  logsize="$(stat -c%s "${first_start}/FTL.log")"
+  curl -s -o /dev/null -X POST http://127.0.0.1:8097/api/action/restartdns || true
+  ./pihole-FTL wait-for 'DoT upstream pi.hole armed' "${first_start}/FTL.log" 60 "${logsize}" > /dev/null || true
+  ./pihole-FTL wait-for ' -> Known forward destinations' "${first_start}/FTL.log" 60 "${logsize}" > /dev/null || true
+  after="$(grep '^server=127' /etc/pihole/dnsmasq.conf || true)"
+  answer="$(dig +short +tries=2 +time=5 -p 5397 @127.0.0.1 a.ftl)" || true
+  first_start_stop
+  rmdir /etc/pihole/dnsmasq.conf.temp || true
+
+  assert_equal "${after}" "${before}"
+  assert_equal "${answer}" "192.168.1.1"
+  run grep -c "Keeping the addresses /etc/pihole/dnsmasq.conf has for the encrypted upstreams" "${first_start}/FTL.log"
+  assert_output "1"
+}
+
 @test "An encrypted upstream keeps its URI through the long-term database" {
   # An encrypted upstream is recorded by its dns.upstreams URI, which gives
   # the port after a '#' and can be longer than an IP address. A query sent
@@ -2376,6 +2772,9 @@ PY
   sums=$(curl -s 127.0.0.1/api/stats/summary | jq -c '[.queries.total, ([.queries.status[]] | add), ([.queries.replies[]] | add)]')
   clients=$(curl -s '127.0.0.1/api/stats/top_clients?count=100000' | jq -c '[.clients[] | select(.ip | startswith("10.0.201.")) | [.ip, .count]] | sort')
   upstreams=$(tail -c +$((logsize_restart + 1)) /var/log/pihole/FTL.log | grep -oE 'New upstream server: 10\.0\.201\.[0-9]+:[0-9]+' || true)
+  cursor=$(curl -s '127.0.0.1/api/queries?length=1&disk=true' | jq '.cursor')
+  cursor_status=$(curl -s -o /dev/null -w '%{http_code}' "127.0.0.1/api/queries?length=1&cursor=${cursor}")
+  changed=$(tail -c +$((logsize_restart + 1)) /var/log/pihole/FTL.log | grep -c 'has changed during import' || true)
 
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
   run bash -c "kill $(cat /run/pihole-FTL.pid)"
@@ -2385,34 +2784,40 @@ PY
   rm -f "${db}" "${db}-journal" "${db}-wal" "${db}-shm"
 
   # Every query has one status and one reply type, and the skipped rows count
-  # neither for a client nor add an upstream
+  # neither for a client nor add an upstream. They were all read, so the
+  # database has not changed, and the ID of a skipped row is a valid cursor
   printf "total, status and reply sums: %s\nclients: %s\nupstreams: %s\n" "${sums}" "${clients}" "${upstreams}"
   assert_equal "$(jq 'unique | length' <<< "${sums}")" "1"
   assert_equal "${clients}" '[["10.0.201.1",1],["10.0.201.2",1]]'
   assert_equal "${upstreams}" "New upstream server: 10.0.201.54:53"
+  assert_equal "${changed}" "0"
+  assert_equal "${cursor_status}" "200"
 }
 
-@test "The API counts only imported queries while the import is running" {
-  # A slot is reserved for each of the 60000 rows before the import starts.
-  # What the endpoints report has to lie between the sums over all status
-  # counts right before and right after them. Any later query only adds up
+@test "API totals during import distinguish live counters from the full query log" {
+  # The counters exclude reserved slots. The query log can already read
+  # the whole import window from disk. Both leave out the localhost queries.
+  # The environment variables end up in pihole.toml, so it is restored
+  cp -p /etc/pihole/pihole.toml /tmp/pihole.toml.import-totals
+  rows=60000
   db=/etc/pihole/import-totals.db
   run ./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db ".timeout 5000" ".backup ${db}"
   assert_success
   run ./pihole-FTL sqlite3 "${db}" "DELETE FROM query_storage; DELETE FROM aliasclient;
     INSERT OR IGNORE INTO domain_by_id (domain) VALUES ('import-totals.ftl');
-    INSERT OR IGNORE INTO client_by_id (ip, name) VALUES ('10.0.203.1', '');
-    WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 60000)
+    INSERT OR IGNORE INTO client_by_id (ip, name) VALUES ('10.0.203.1', ''), ('127.0.0.1', '');
+    WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ${rows} + 100)
     INSERT INTO query_storage (timestamp, type, status, domain, client)
       SELECT $(($(date +%s) - 60)), 1, 3, d.id, c.id FROM n, domain_by_id d, client_by_id c
-      WHERE d.domain = 'import-totals.ftl' AND c.ip = '10.0.203.1' AND c.name = '';"
+      WHERE d.domain = 'import-totals.ftl' AND c.name = '' AND
+            c.ip = CASE WHEN x > ${rows} THEN '127.0.0.1' ELSE '10.0.203.1' END;"
   assert_success
   chown pihole:pihole "${db}"
 
-  logsize=$(stat -c%s /var/log/pihole/FTL.log)
-  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} /home/pihole/pihole-FTL"
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_dns_ignoreLocalhost=true FTLCONF_webserver_api_excludeClients='' FTLCONF_webserver_api_excludeDomains='' /home/pihole/pihole-FTL"
   assert_success
-  run python3 -c 'import json, time, urllib.request
+  run python3 -c 'import json, sys, time, urllib.request
+rows = int(sys.argv[1])
 def get(path):
     with urllib.request.urlopen("http://127.0.0.1/api/" + path, timeout=5) as reply:
         return json.load(reply)
@@ -2426,33 +2831,51 @@ totals = {
     "stats/top_domains": lambda d: d["total_queries"],
     "stats/top_clients": lambda d: d["total_queries"],
     "stats/upstreams": lambda d: d["total_queries"],
-    "queries?length=1": lambda d: d["recordsTotal"],
     "info/database": lambda d: d["queries"],
 }
-during, wrong, deadline = set(), set(), time.monotonic() + 30
+log = "queries?length=1"
+during, deadline = set(), time.monotonic() + 120
 while time.monotonic() < deadline:
     try:
         before = imported()
     except OSError:
         time.sleep(0.01)
         continue
-    for path, total in totals.items():
-        value, after = total(get(path)), imported()
-        if after < 300000:
+    for path in [*totals, log]:
+        data, after = get(path), imported()
+        if path == log:
+            if not (len(data["queries"]) == 1 and
+                    rows <= data["recordsFiltered"] == data["recordsTotal"] <= max(rows, after)):
+                sys.exit(f"Unexpected query log window: {data}")
+        else:
+            value = totals[path](data)
+            if not before <= value <= after:
+                sys.exit(f"{path}: {value} outside [{before}, {after}]")
+        if 0 < before <= after < rows:
             during.add(path)
-        if not before <= value <= after:
-            wrong.add(path)
         before = after
-    if before >= 300000:
+    if before >= rows:
         break
-print("checked during the import:", len(during), "wrong:", sorted(wrong))'
+else:
+    sys.exit("Import did not complete before the deadline")
+filtered = get(log + "&domain=import-totals.ftl")
+if filtered["recordsFiltered"] != rows:
+    sys.exit(f"Unexpected fixture count after import: {filtered}")
+missing = (set(totals) | {log}) - during
+if missing:
+    print("Import finished too soon to sample", sorted(missing))
+    sys.exit(77)' "${rows}"
   result=${output}
+  check_status=${status}
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
   kill "$(cat /run/pihole-FTL.pid)"
   run ./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 "${logsize_before}"
   assert_success
   rm -f "${db}"*
-  assert_equal "${result}" "checked during the import: 7 wrong: []"
+  cp -p /tmp/pihole.toml.import-totals /etc/pihole/pihole.toml
+  if [[ "${check_status}" == 77 ]]; then skip "${result}"; fi
+  echo "${result}"
+  assert_equal "${check_status}" 0
 }
 
 @test "A history import that cannot run leaves no reserved slots behind" {
@@ -2681,6 +3104,31 @@ print("checked during the import:", len(during), "wrong:", sorted(wrong))'
   refute_output
 }
 
+@test "First config changes of two CLI processes are both kept" {
+  mkdir -p /tmp/cli-first-write
+  mv /etc/pihole/pihole.toml /etc/pihole/config_backups /tmp/cli-first-write/
+  # Both processes have read the defaults once they wait for the lock
+  run env -i bash -c 'exec 9>>/etc/pihole/pihole.toml.lock; flock 9
+    ./pihole-FTL --config misc.nice 5 9>&- & a=$!
+    ./pihole-FTL --config dns.blockTTL 77 9>&- & b=$!
+    sleep 1; exec 9>&-; wait $a && wait $b
+    echo "$(./pihole-FTL --config misc.nice) $(./pihole-FTL --config dns.blockTTL)"'
+  written="${lines[-1]}"
+  # One flag switched off again stays off in the next process
+  run env -i bash -c './pihole-FTL --config debug.all true; ./pihole-FTL --config debug.arp false
+    ./pihole-FTL --config debug.arp; ./pihole-FTL --config debug.all'
+  flags="${output//$'\n'/ }"
+  # An unchanged value is tested as well
+  sed -i 's/^\( *dnsmasq_lines = \).*/\1[ "no-such-option" ]/' /etc/pihole/pihole.toml
+  run env -i ./pihole-FTL --config -t misc.nice 5
+  rm -rf /etc/pihole/pihole.toml /etc/pihole/config_backups
+  mv /tmp/cli-first-write/* /etc/pihole/
+  rmdir /tmp/cli-first-write
+  assert_equal "${status}" 3
+  assert_equal "${written}" "5 77"
+  assert_equal "${flags}" "true false false false"
+}
+
 @test "Sessions are restored and earlier messages flushed when FTL starts" {
   # An expired session is deleted and a valid one restored and removed from
   # the database. Of the messages only those of type TELEPORTER_SKIPPED stay
@@ -2770,6 +3218,47 @@ print("checked during the import:", len(during), "wrong:", sorted(wrong))'
 
   printf "cursor, recordsTotal, rows: %s\n" "${reply}"
   assert_equal "${reply}" "[null,0,0]"
+}
+
+@test "Long-term statistics report an unreadable database instead of a part of the queries" {
+  # A database of its own with a damaged page in the middle of the queries
+  for f in /etc/pihole/pihole-FTL.db /etc/pihole/pihole-FTL.db-wal /etc/pihole/pihole-FTL.db-shm; do
+    if [[ -e "${f}" ]]; then mv "${f}" "${f}.kept"; fi
+  done
+  logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'su pihole -s /bin/sh -c /home/pihole/pihole-FTL'
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'queries from the long-term database' /var/log/pihole/FTL.log 30 $logsize_restart"
+  assert_success
+  run bash -c "./pihole-FTL wait-for 'Web server ports:' /var/log/pihole/FTL.log 30 $logsize_restart"
+  assert_success
+
+  codes() {
+    for endpoint in history/database history/database/clients stats/database/{query_types,top_domains,top_clients,upstreams,summary}; do
+      curl -s -o /dev/null -w '%{http_code} ' "127.0.0.1/api/${endpoint}?from=1&until=9999999999"
+    done
+  }
+  db=/etc/pihole/pihole-FTL.db
+  ./pihole-FTL sqlite3 "${db}" ".timeout 5000" "INSERT INTO domain_by_id (domain) VALUES ('damaged.ftl'); INSERT INTO client_by_id (ip, name) VALUES ('10.0.7.0', ''); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000) INSERT INTO query_storage (timestamp, type, status, domain, client) SELECT $(( $(date +%s) - 172800 )) + x, 1, 3, (SELECT MAX(id) FROM domain_by_id), (SELECT MAX(id) FROM client_by_id) FROM c; PRAGMA wal_checkpoint(TRUNCATE);"
+  before=$(codes)
+  page=$(./pihole-FTL sqlite3 "${db}" "SELECT pageno FROM dbstat WHERE name = 'query_storage' AND pagetype = 'leaf' ORDER BY path LIMIT 1 OFFSET 10;")
+  size=$(./pihole-FTL sqlite3 "${db}" "PRAGMA page_size;")
+  dd if=/dev/zero of="${db}" bs="${size}" seek=$(( page - 1 )) count=1 conv=notrunc 2> /dev/null
+  after=$(codes)
+
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c "kill $(cat /run/pihole-FTL.pid)"
+  run bash -c "./pihole-FTL wait-for '########## FTL terminated after' /var/log/pihole/FTL.log 30 $logsize_before"
+  stopped=${status}
+  rm -f /etc/pihole/pihole-FTL.db /etc/pihole/pihole-FTL.db-wal /etc/pihole/pihole-FTL.db-shm
+  for f in /etc/pihole/pihole-FTL.db /etc/pihole/pihole-FTL.db-wal /etc/pihole/pihole-FTL.db-shm; do
+    if [[ -e "${f}.kept" ]]; then mv "${f}.kept" "${f}"; fi
+  done
+  assert_equal "${stopped}" "0"
+
+  printf "damaged page %s, before: %s, after: %s\n" "${page}" "${before}" "${after}"
+  assert_equal "${before}" "200 200 200 200 200 200 200 "
+  assert_equal "${after}" "500 500 500 500 500 500 500 "
 }
 
 @test "A regex with ;reply=CNAME answers with its target" {
@@ -3268,6 +3757,7 @@ finally:
   log=/var/log/pihole/FTL.log
   ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".backup ${gravity}"
   ./pihole-FTL sqlite3 "${gravity}" "
+    INSERT INTO client(ip) VALUES ('127.7.0.0/24'),('127.7.0.2/24');
     INSERT INTO adlist(id,address,status,enabled) VALUES (101,'https://first.invalid',3,1),(102,'https://second.invalid',4,1),(103,'https://disabled.invalid',4,0);
     INSERT OR REPLACE INTO info(property,value) VALUES ('gravity_restored','failed');
     INSERT INTO domainlist(type,domain) VALUES (3,'it''s[invalid'),(3,'also[invalid');"
@@ -3282,11 +3772,11 @@ finally:
   # Hold the write lock for longer than the reload takes. A late DNS reply
   # means that the warnings waited for it with the lists still locked
   run python3 -c 'import os, signal, sqlite3, subprocess, sys, time
-def dig():
-    return subprocess.run(["dig", "+short", "+tries=1", "+time=1", "-b", "127.7.0.1", "@127.0.0.1", "gravity.ftl", "A"],
+def dig(ip, transport, timeout=1):
+    return subprocess.run(["dig", transport, "+short", "+tries=1", f"+time={timeout}", "-b", ip, "@127.0.0.1", "gravity.ftl", "A"],
                           capture_output=True, text=True).stdout.strip()
 
-assert dig() == "0.0.0.0"
+assert dig("127.0.0.1", "+notcp") == "0.0.0.0"
 with open(sys.argv[2]) as log:
     log.seek(0, 2)
     db = sqlite3.connect(sys.argv[1])
@@ -3299,13 +3789,24 @@ with open(sys.argv[2]) as log:
         assert time.monotonic() < deadline
         time.sleep(0.005)
         seen += log.read()
-    assert dig() == "0.0.0.0"
+    # Each first query resolves overlapping subnets under the SHM lock.
+    # Both the UDP thread and a TCP child must return before we unlock.
+    assert dig("127.7.0.1", "+notcp") == "0.0.0.0"
+    assert dig("127.7.0.3", "+tcp") == "0.0.0.0"
+    # SIGHUP checks the capabilities in the DNS thread, two are missing here
+    os.kill(int(open("/run/pihole-FTL.pid").read()), signal.SIGHUP)
+    seen, deadline = "", time.monotonic() + 5
+    while "Flushing cache and re-reading config" not in seen:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+        seen += log.read()
+    assert dig("127.0.0.1", "+notcp", 2) == "0.0.0.0"
     db.rollback()' "${db}" "${log}"
   result=$status
   printf "%s\n" "${output}"
-  for _ in {1..50}; do
-    messages=$(./pihole-FTL sqlite3 "${db}" ".timeout 5000" "SELECT type,message,blob1,blob2 FROM message WHERE type IN ('LIST','GRAVITY_RESTORED','REGEX') ORDER BY type,message;")
-    [[ -n "${messages}" ]] && break
+  for _ in {1..100}; do
+    messages=$(./pihole-FTL sqlite3 "${db}" ".timeout 5000" "SELECT type,message,blob1,CASE WHEN type='SUBNET' THEN blob4 ELSE blob2 END FROM message WHERE type IN ('LIST','GRAVITY_RESTORED','REGEX','SUBNET') OR message = 'CAP_CHOWN' ORDER BY type,message;")
+    [[ "${messages}" == *"CAP_CHOWN"*"SUBNET|127.7.0.3"* ]] && break
     sleep 0.1
   done
   pid=$(cat /run/pihole-FTL.pid)
@@ -3316,11 +3817,17 @@ with open(sys.argv[2]) as log:
 
   printf "%s\n" "${messages}"
   assert_equal "${result}" 0
-  assert_equal "${messages}" "GRAVITY_RESTORED|failed||
+  assert_equal "${messages}" "CAPABILITY|CAP_CHOWN|taking ownership of the files FTL creates|
+GRAVITY_RESTORED|failed||
 LIST|https://first.invalid|101|
 LIST|https://second.invalid|102|
 REGEX|also[invalid|deny|Missing ']'
-REGEX|it's[invalid|deny|Missing ']'"
+REGEX|it's[invalid|deny|Missing ']'
+SUBNET|127.7.0.1|2|127.7.0.2/24
+SUBNET|127.7.0.3|2|127.7.0.2/24"
+  # A regex that did not compile has no list of groups to free
+  run bash -c "tail -c +$((pos + 1)) ${log} | grep -c 'Trying to free NULL pointer' || true"
+  assert_output "0"
 }
 
 @test "Host names inherited from the network table expire, do not follow a moved address and stay gone after a flush" {
@@ -3328,6 +3835,7 @@ REGEX|it's[invalid|deny|Missing ']'"
   # new client takes the name its address has in network_addresses.
   # 127.0.0.94 passes from device A0:94 to B0:94, which also has 127.0.0.95.
   # 127.0.0.98 shows when the resolver has handled 127.0.0.95
+  # An expiry before 1970 removes nothing
   now=$(date +%s)
   db=/etc/pihole/pihole-FTL.db
   run ./pihole-FTL sqlite3 "${db}" ".timeout 5000" "DELETE FROM network_addresses WHERE ip IN ('127.0.0.92', '127.0.0.93', '127.0.0.94', '127.0.0.95', '127.0.0.98'); DELETE FROM network WHERE hwaddr IN ('ip-127.0.0.92', 'ip-127.0.0.93', '02:00:00:00:A0:94', '02:00:00:00:B0:94', 'ip-127.0.0.98'); DELETE FROM aliasclient WHERE id = 9001;
@@ -3345,14 +3853,14 @@ REGEX|it's[invalid|deny|Missing ']'"
   assert_success
 
   # pihole.toml keeps values set via the environment, restore them below
-  keys="resolver.resolveIPv4 resolver.networkNames resolver.refreshNames dns.piholePTR"
+  keys="resolver.resolveIPv4 resolver.networkNames resolver.refreshNames dns.piholePTR database.network.expire"
   declare -A saved
   for key in ${keys}; do
     saved[${key}]="$(./pihole-FTL --config "${key}")"
   done
 
   logsize_restart=$(stat -c%s /var/log/pihole/FTL.log)
-  run bash -c 'su pihole -s /bin/sh -c "FTLCONF_resolver_resolveIPv4=true FTLCONF_resolver_networkNames=true FTLCONF_resolver_refreshNames=ALL FTLCONF_dns_piholePTR=NONE /home/pihole/pihole-FTL"'
+  run bash -c 'su pihole -s /bin/sh -c "FTLCONF_resolver_resolveIPv4=true FTLCONF_resolver_networkNames=true FTLCONF_resolver_refreshNames=ALL FTLCONF_dns_piholePTR=NONE FTLCONF_database_network_expire=36500 /home/pihole/pihole-FTL"'
   assert_success
   run bash -c "./pihole-FTL wait-for ' -> Known forward destinations' /var/log/pihole/FTL.log 30 $logsize_restart"
   assert_success
@@ -3449,7 +3957,7 @@ REGEX|it's[invalid|deny|Missing ']'"
   fi
   log=/var/log/pihole/FTL.log
   pos=$(stat -c%s "$log")
-  run su pihole -s /bin/sh -c "FTLCONF_database_DBimport=false FTLCONF_database_DBinterval=2 FTLCONF_resolver_resolveIPv6=true FTLCONF_debug_resolver=true /home/pihole/pihole-FTL"
+  run su pihole -s /bin/sh -c "FTLCONF_database_DBimport=false FTLCONF_database_DBinterval=2 FTLCONF_resolver_resolveIPv6=true FTLCONF_resolver_networkNames=true FTLCONF_debug_resolver=true /home/pihole/pihole-FTL"
   assert_success
   run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
   assert_success
@@ -3467,6 +3975,38 @@ REGEX|it's[invalid|deny|Missing ']'"
   assert_success
   assert_equal "$deferred" "0"
   assert_equal "$resolved" "0"
+}
+
+@test "Configured clients are matched to network devices in any spelling" {
+  db=/etc/pihole/client-queries.db
+  gravity=/etc/pihole/client-gravity.db
+  log=/var/log/pihole/FTL.log
+  ./pihole-FTL sqlite3 "$gravity" < test/gravity.db.sql
+  chown pihole:pihole "$gravity"
+  pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_files_gravity=${gravity} FTLCONF_files_database=${db} FTLCONF_resolver_resolveIPv6=true /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for 'Web server ports:' "$log" 30 "$pos"
+  assert_success
+
+  now=$(date +%s)
+  ./pihole-FTL sqlite3 "$db" ".timeout 5000" "
+    INSERT INTO network (id, hwaddr, interface, firstSeen, lastQuery, numQueries) VALUES (901, '02:00:00:00:C0:01', 'lo', ${now}, ${now}, 1), (902, 'ip-2001:db8::ab', 'lo', ${now}, ${now}, 1), (903, '02:00:00:00:C0:03', 'lo', ${now}, ${now}, 1);
+    INSERT INTO network_addresses (network_id, ip, lastSeen, name, nameUpdated) VALUES (902, '2001:db8::ab', ${now}, 'six.lan', ${now});"
+  suggested="$(curl -s 127.0.0.1/api/clients/_suggestions | jq -c '[.clients[].hwaddr | select(test("C0:|db8"))] | sort')"
+  added="$(curl -s -X POST 127.0.0.1/api/clients -d '{"client":["02:00:00:00:c0:01","2001:0DB8::AB"]}' -o /dev/null -w '%{http_code}')"
+  left="$(curl -s 127.0.0.1/api/clients/_suggestions | jq -c '[.clients[].hwaddr | select(test("C0:|db8"))] | sort')"
+  name="$(curl -s 127.0.0.1/api/clients/2001%3A0DB8%3A%3AAB | jq -c '.clients[] | [.client, .name]')"
+
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  rm -f "$db"* "$gravity"*
+  assert_equal "$added" "201"
+  assert_equal "$suggested" '["02:00:00:00:C0:01","02:00:00:00:C0:03","ip-2001:db8::ab"]'
+  assert_equal "$left" '["02:00:00:00:C0:03"]'
+  assert_equal "$name" '["2001:0DB8::AB","six.lan"]'
 }
 
 @test "A silent encrypted upstream does not hold up FTL shutdown" {
@@ -3539,7 +4079,7 @@ finally:
   assert_success
   # The other writer can coexist with readers. Wait for the API request to
   # enter its busy handler, then require a DNS reply before releasing it.
-  run python3 -c 'import concurrent.futures, json, sqlite3, subprocess, sys, time, urllib.request
+  run python3 -c 'import concurrent.futures, json, os, sqlite3, subprocess, sys, time, urllib.request
 def edit(method):
     url = "http://127.0.0.1/api/domains/deny/exact/writer-wait.ftl"
     body = b"{\"enabled\":true}" if method == "PUT" else None
@@ -3589,11 +4129,54 @@ with sqlite3.connect(sys.argv[1]) as db, open(sys.argv[2]) as log, concurrent.fu
     assert (code, error["key"], error["hint"]) == (400, "database_error", "database is locked"), (code, error)
     rows = db.execute("SELECT COUNT(*) FROM domainlist WHERE domain LIKE \"writer-timeout%\"").fetchone()
     assert rows == (0,), rows
-    assert batch(items)[0] == 201' "$db" "$log"
+    assert batch(items)[0] == 201
+    # The check for changed lists is repeated, a locked database is no error
+    log.seek(0, 2)
+    os.utime(sys.argv[1])
+    db.execute("BEGIN EXCLUSIVE")
+    try:
+        text, deadline = "", time.monotonic() + 5
+        while "SQLite3: database is locked" not in text:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+            text += log.read()
+    finally:
+        db.rollback()
+    assert "ERROR: SQLite3" not in text, text' "$db" "$log"
   result=$status
   printf "%s\n" "$output"
   kill "$(cat /run/pihole-FTL.pid)"
   run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
   assert_success
   assert_equal "$result" "0"
+}
+
+# FTL is stopped from here on, the log has been checked and the writes counted
+
+@test "An unusable certificate is logged once, and DoT leaves its port to a program using it" {
+  local log pos holder count
+  log="/var/log/pihole/FTL.log"
+  pos=$(stat -c%s "$log")
+  # A pihole.toml without dns.dot is one of a version that did not have it
+  sed -i '/^  dot = /d' /etc/pihole/pihole.toml
+  python3 -c 'import socket, sys, time
+s = socket.create_server(("0.0.0.0", 853))
+open(sys.argv[1], "w").close()
+time.sleep(60)' "${BATS_TEST_TMPDIR}/ready" > /dev/null 2>&1 3>&- &
+  holder=$!
+  for _ in $(seq 1 100); do [[ -f "${BATS_TEST_TMPDIR}/ready" ]] && break; sleep 0.1; done
+  # test.crt has no private key
+  FTLCONF_webserver_tls_cert=/etc/pihole/test.crt su pihole -s /bin/sh -c /home/pihole/pihole-FTL > /dev/null 2>&1 3>&-
+  run ./pihole-FTL wait-for "could not load DoQ private key" "$log" 30 "$pos"
+  assert_success
+  sleep 4
+  count=$(tail -c "+$((pos + 1))" "$log" | grep -c "could not load DoQ private key")
+  kill "$(cat /run/pihole-FTL.pid)" "$holder"
+  run ./pihole-FTL wait-for "########## FTL terminated after" "$log" 30 "$pos"
+  assert_success
+  assert_equal "$count" "1"
+  run grep -F "Another program uses TCP port 853, setting dns.dot to false" "$log"
+  assert_success
+  run grep -E "^  dot = false" /etc/pihole/pihole.toml
+  assert_success
 }

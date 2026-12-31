@@ -1221,9 +1221,12 @@ static void close_from(const int lowfd)
 	if(syscall(SYS_close_range, (unsigned int)lowfd, ~0U, 0) == 0)
 		return;
 #endif
-	// Kernels before 5.9 have no close_range()
-	const long max = sysconf(_SC_OPEN_MAX);
-	for(long fd = lowfd; fd < (max > 0 ? max : 1024); fd++)
+	// Kernels before 5.9 have no close_range(). FTL's descriptors are nowhere
+	// near this cap, and RLIMIT_NOFILE can be a billion
+	long max = sysconf(_SC_OPEN_MAX);
+	if(max <= 0 || max > 65536)
+		max = 65536;
+	for(long fd = lowfd; fd < max; fd++)
 		close((int)fd);
 }
 
@@ -1601,7 +1604,7 @@ bool cluster_pull_gravity(struct cluster_peer *peer, const char *held, bool *reb
 		return false;
 	}
 
-	const char *error = read_teleporter_zip(data, size, 4, hint, import, files);
+	const char *error = read_teleporter_zip(data, size, 4, hint, import, files, NULL);
 	// What arrived, which is newer than the fingerprint the round elected
 	// when the peer edited a list since
 	if(error == NULL && !tables_hash(gravity_tables, ArraySize(gravity_tables), imported))
@@ -1736,8 +1739,12 @@ void cluster_note_list_write(void)
 	if(!tables_hash(gravity_tables, ArraySize(gravity_tables), hash))
 		hash[0] = '\0';
 
+	// ...later than what was accounted for, also after the clock was set back
+	const double now = double_time();
 	pthread_mutex_lock(&lists_lock);
-	lists_written = fmax(double_time(), lists_written);
+	lists_written = now;
+	if(lists_accounted >= now)
+		lists_accounted = nextafter(now, 0.0);
 	memcpy(lists_written_hash, hash, sizeof(lists_written_hash));
 	pthread_mutex_unlock(&lists_lock);
 
@@ -1887,7 +1894,7 @@ void cluster_state_load(struct cluster_sync_state *state)
 			}
 			else if(sscanf(line, "takeover %lf %u", &when, &failures) == 2)
 			{
-				if(isfinite(when) && when > double_time())
+				if(isfinite(when) && when > 0.0)
 					cluster_dhcp_restore_takeover(when, failures);
 			}
 		}
@@ -1999,8 +2006,22 @@ void cluster_state_load(struct cluster_sync_state *state)
 	// Somebody edited pihole.toml while FTL was not running. That is a change
 	// made on this node like any other, and leaving it unstamped would have
 	// the cluster hand this node its own old values back
-	if(changed_while_down)
+	if(changed_while_down || (config_from_fallback() && stored_any && !same_build))
 	{
+		// A backup is older than the stored versions say, so what differs is
+		// undated and taken from the cluster, or all of it after an upgrade
+		if(config_from_fallback())
+		{
+			log_info("cluster: config was not read from pihole.toml, taking the cluster's settings");
+			bool undated[CONFIG_ELEMENTS] = { false };
+			const double never[CONFIG_ELEMENTS] = { 0.0 };
+			cluster_config_moved(undated);
+			for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+				undated[i] |= !comparable;
+			cluster_stamp_items(undated, never);
+			return;
+		}
+
 		log_info("cluster: config was changed while this node was down");
 		config_stamp_local_change();
 	}
@@ -2074,7 +2095,9 @@ static void write_state_file(const struct cluster_sync_state *state)
 	double takeover_until = 0.0;
 	unsigned int takeover_failures = 0;
 	cluster_dhcp_takeover_state(&takeover_until, &takeover_failures);
-	if(takeover_until > double_time())
+	// Also once the wait is over: the takeover that follows restarts FTL, and
+	// whether it worked is only known after that
+	if(takeover_failures > 0)
 		fprintf(file, "takeover %.6f %u\n", takeover_until, takeover_failures);
 	// The virtual address this node placed, if it holds one. Read back at
 	// start-up so an FTL that was killed can tell the address it left behind

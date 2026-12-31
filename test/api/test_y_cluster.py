@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import http.server
+import io
 import ipaddress
 import json
 import os
@@ -31,6 +32,7 @@ import ssl
 import subprocess
 import threading
 import time
+import zipfile
 
 import pytest
 import requests
@@ -352,7 +354,11 @@ def _disk(cluster):
     else:
         pytest.fail("this node never dated misc.check.disk")
 
-    r = cluster["session"].get(f"{FTL_URL}/api/config/misc/check/disk", timeout=10)
+    return _disk_value(cluster["session"])
+
+
+def _disk_value(session):
+    r = session.get(f"{FTL_URL}/api/config/misc/check/disk", timeout=10)
     return _j(r)["config"]["misc"]["check"]["disk"]
 
 
@@ -458,8 +464,11 @@ def cluster(api_session):
                                          "sync": {"credentials": was_credentials}}},
                expect_restart=True)
         _relogin(api_session)
+        emptied = [body for _, body in _FakePeer.pushes
+                   if json.loads(body)["config"].get("cluster", {}).get("members") == []]
         fake.shutdown()
         fake.server_close()
+        assert not emptied, "a node leaving handed its empty member list to the others"
 
     if no_password:
         _patch(api_session, {"webserver": {"api": {"password": ""}}})
@@ -921,6 +930,57 @@ class TestClusterEnrolment:
 
 
 # ---------------------------------------------------------------------------
+# Teleporter archives
+# ---------------------------------------------------------------------------
+
+class TestClusterTeleporter:
+
+    def test_archive_does_not_dissolve_the_cluster(self, cluster, api_session):
+        """An archive made before the cluster restores everything but the
+        cluster settings, which would reach all the other nodes."""
+        url = f"{FTL_URL}/api/config/cluster"
+        before = _j(api_session.get(url, timeout=10))["config"]["cluster"]
+        with open("/etc/pihole/pihole.toml", encoding="utf-8") as handle:
+            head, table, tail = handle.read().partition("\n[cluster]\n")
+        assert table, "no [cluster] in pihole.toml"
+        tail, enabled = re.subn(r"(?m)^(\s*enabled = )true", r"\1false", tail, count=1)
+        tail, members = re.subn(r"(?m)^(\s*members = )\[[^\]]*\]", r"\1[]", tail, count=1)
+        assert enabled == 1 and members == 1, "cluster settings not found"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("etc/pihole/pihole.toml", head + table + tail)
+
+        starts = _starts()
+        r = api_session.post(f"{FTL_URL}/api/teleporter", timeout=30,
+                             files={"file": ("t.zip", buf.getvalue(), "application/zip")})
+        assert r.status_code == 200, r.text[:200]
+        assert _wait_for_restart(api_session, starts), "FTL did not come back"
+        assert _relogin(api_session), "could not log in after the import"
+        assert _j(api_session.get(url, timeout=10))["config"]["cluster"] == before
+
+    def test_empty_member_list_is_not_taken(self, addressed, api_session):
+        url = f"{FTL_URL}/api/config/cluster/members"
+        before = _j(api_session.get(url, timeout=10))["config"]
+        _signed_patch(addressed, _push({"cluster": {"members": []}},
+                                       {"cluster.members": time.time()}))
+        assert _j(api_session.get(url, timeout=10))["config"] == before
+
+    def test_cli_import_leaves_the_lists_alone(self, cluster, api_session, tmp_path):
+        """The running FTL would take them for a foreign database and replace
+        them by the lists of its peers."""
+        r = api_session.get(f"{FTL_URL}/api/teleporter", timeout=30)
+        assert r.status_code == 200, r.text[:200]
+        path = tmp_path / "lists.zip"
+        with zipfile.ZipFile(io.BytesIO(r.content)) as full, zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("etc/pihole/gravity.db", full.read("etc/pihole/gravity.db"))
+        done = subprocess.run(["./pihole-FTL", "--teleporter", str(path)],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stdout
+        assert "Imported" not in done.stdout, done.stdout
+        assert "This node is part of a cluster" in done.stdout, done.stdout
+
+
+# ---------------------------------------------------------------------------
 # Handing the configuration to a peer
 # ---------------------------------------------------------------------------
 
@@ -1039,9 +1099,8 @@ def _saved_dhcp_active():
         return DHCP_ACTIVE.search(handle.read()).group(2)
 
 
-def _cold_start_with_dhcp(session, value):
-    """Stops FTL, sets dhcp.active in pihole.toml and starts it again, as a
-    reboot would. A restart FTL does by itself does not hold DHCP back."""
+def _cold_start(session, edit):
+    """Stops FTL, changes pihole.toml and starts it again, as a reboot would."""
     with open(PID_FILE, encoding="utf-8") as handle:
         os.kill(int(handle.read().strip()), signal.SIGTERM)
     deadline = time.time() + 60
@@ -1053,13 +1112,18 @@ def _cold_start_with_dhcp(session, value):
     with open(TOML_FILE, encoding="utf-8") as handle:
         toml = handle.read()
     with open(TOML_FILE, "w", encoding="utf-8") as handle:
-        handle.write(DHCP_ACTIVE.sub(lambda m: m.group(1) + value, toml, count=1))
+        handle.write(edit(toml))
 
     starts = _starts()
     subprocess.run(["su", "pihole", "-s", "/bin/sh", "-c", FTL_BINARY],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     assert _wait_for_restart(session, starts), "FTL did not come back"
     assert _relogin(session), "could not log in after the restart"
+
+
+def _cold_start_with_dhcp(session, value):
+    """A restart FTL does by itself does not hold DHCP back."""
+    _cold_start(session, lambda toml: DHCP_ACTIVE.sub(lambda m: m.group(1) + value, toml, count=1))
 
 
 def _lease(address, name):
@@ -1213,6 +1277,42 @@ def _swap_gravity():
     os.rename(new, GRAVITY_DB)
 
 
+PIHOLE_SCRIPT = "/usr/local/bin/pihole"
+
+
+@pytest.fixture()
+def failing_gravity(cluster, api_session):
+    """A `pihole -g` that fails. A restart retries the rebuild at once, and it
+    works again by then."""
+    if os.geteuid() != 0 or os.path.exists(PIHOLE_SCRIPT):
+        pytest.skip("needs to provide the pihole script")
+
+    def script(code):
+        with open(PIHOLE_SCRIPT, "w", encoding="utf-8") as handle:
+            handle.write(f"#!/bin/sh\nexit {code}\n")
+        os.chmod(PIHOLE_SCRIPT, 0o755)
+
+    script(1)
+    try:
+        yield
+    finally:
+        script(0)
+        starts = _starts()
+        r = api_session.post(f"{FTL_URL}/api/action/restartdns", timeout=25)
+        assert r.status_code == 200, r.text[:200]
+        assert _wait_for_restart(api_session, starts), "FTL did not come back"
+        assert _relogin(api_session), "could not log in after the restart"
+        _wait_for_answer(lambda: _gravity_state(api_session)["owed"], False)
+        os.remove(PIHOLE_SCRIPT)
+
+
+def _saved_lists():
+    """The list versions in cluster.state as {"gravity": hash, "pending": hash}."""
+    with open("/etc/pihole/cluster.state", encoding="utf-8") as handle:
+        return {line.split()[0]: line.split()[-1] for line in handle
+                if line.startswith(("gravity ", "pending "))}
+
+
 def _gravity_state(session):
     status = _j(session.get(f"{FTL_URL}/api/cluster/status", timeout=10))
     return status["cluster"]["node"]["sync"]["gravity"]
@@ -1250,6 +1350,31 @@ class TestClusterLists:
         finally:
             r = api_session.delete(f"{FTL_URL}/api/domains/deny/exact/{domain}", timeout=10)
             assert r.status_code == 204, r.text[:200]
+
+    def test_owed_rebuild_follows_a_second_edit(self, failing_gravity, api_session):
+        """While a rebuild fails, the lists it is owed for are the ones on disk.
+        Compared against older ones, newer lists of a peer would look like they
+        arrive over an edit made here and be turned away."""
+        address = "https://owed.cluster.example/list.txt"
+        domain = "owed.cluster.example"
+        r = api_session.post(f"{FTL_URL}/api/lists?type=block", json={"address": address},
+                             timeout=10)
+        assert r.status_code == 201, r.text[:200]
+        try:
+            _wait_for_answer(lambda: _gravity_state(api_session)["owed"], True)
+            _wait_for_answer(lambda: len(_saved_lists()), 2)
+            first = _saved_lists()["gravity"]
+
+            r = api_session.post(f"{FTL_URL}/api/domains/deny/exact", json={"domain": domain},
+                                 timeout=10)
+            assert r.status_code == 201, r.text[:200]
+            _wait_for_answer(lambda: _saved_lists()["gravity"] != first, True)
+            _wait_for_answer(lambda: _saved_lists()["pending"] == _saved_lists()["gravity"], True,
+                             timeout=20)
+        finally:
+            api_session.delete(f"{FTL_URL}/api/domains/deny/exact/{domain}", timeout=10)
+            api_session.delete(f"{FTL_URL}/api/lists/{address.replace('/', '%2F')}?type=block",
+                               timeout=10)
 
 
 # ---------------------------------------------------------------------------
@@ -1318,6 +1443,16 @@ class TestClusterVip:
                                   timeout=10)
             assert r.status_code == 400, f"{address}: {r.text[:200]}"
 
+    def test_address_of_a_member_set_along_is_refused(self, api_session):
+        """The address is checked against the member list of the same request,
+        as the next start would reset it."""
+        r = api_session.patch(f"{FTL_URL}/api/config", timeout=10, json={"config": {"cluster": {
+            "members": ["http://192.0.2.10", "http://192.0.2.11"],
+            "vip": {"address": "192.0.2.11"},
+        }}})
+        assert r.status_code == 400, r.text[:200]
+        assert "address of a cluster member" in r.text, r.text[:200]
+
 
 # ---------------------------------------------------------------------------
 # Who proves a member alive
@@ -1349,6 +1484,19 @@ class TestClusterPollIdentity:
             else:
                 pytest.fail("the peer never reported holding the VIP")
             _FakePeer.vip_held = False
+            before = _FakePeer.polls
+            _poll(secret, FAKE_NODE, "?vip_released=true")
+            deadline = time.monotonic() + status["node"]["interval"] / 2
+            while time.monotonic() < deadline and _FakePeer.polls < before + 2:
+                time.sleep(0.1)
+            assert _FakePeer.polls >= before + 2
+
+            # Also once this node no longer counts it as the holder, as for a
+            # member that has left the cluster
+            deadline = time.monotonic() + 30
+            while any(p["vip"]["held"] for p in _poll(secret, OTHER_NODE)["peers"]):
+                assert time.monotonic() < deadline, "the peer still holds the VIP"
+                time.sleep(0.25)
             before = _FakePeer.polls
             _poll(secret, FAKE_NODE, "?vip_released=true")
             deadline = time.monotonic() + status["node"]["interval"] / 2
@@ -1649,5 +1797,66 @@ class TestClusterPrometheusToken:
         finally:
             _patch(api_session, {"webserver": {"api": {"prometheus": {"token": ""}}}})
             _patch(api_session, {"cluster": {"members": members, "sync": {"credentials": False}}},
+                   expect_restart=True)
+            assert _relogin(api_session), "could not log in after the restart"
+
+
+# ---------------------------------------------------------------------------
+# Starting from a backup, and leaving
+# ---------------------------------------------------------------------------
+
+class TestClusterBackup:
+
+    def test_values_of_a_backup_are_not_dated_as_a_change(self, cluster, api_session):
+        """A node that cannot parse pihole.toml starts from the last backup. The
+        older values in there must not outrank what the cluster holds."""
+        if os.geteuid() != 0 or not os.path.exists(FTL_BINARY):
+            pytest.skip("needs to stop and start the FTL of test/run.sh")
+
+        def stamp():
+            status = _j(api_session.get(f"{FTL_URL}/api/cluster/status", timeout=10))
+            items = status["cluster"]["node"]["sync"]["config"]["items"]
+            return items.get("misc.check.disk", 0)
+
+        disk = _disk(cluster)
+        _patch(api_session, {"misc": {"check": {"disk": disk + 1}}})
+        try:
+            assert stamp() > 1
+            _cold_start(api_session, lambda toml: toml + "\n[broken\n")
+            assert _disk_value(api_session) == disk, "FTL did not start from the backup"
+            assert stamp() <= 1
+        finally:
+            _patch(api_session, {"misc": {"check": {"disk": disk}}})
+
+
+# Last, as the node is in no cluster while it runs
+class TestClusterLeave:
+
+    def test_leaving_node_restarts_before_the_others(self, cluster, api_session):
+        """The members restart one after another from ten seconds on, for the
+        shorter member list. The node that left has to be back by then."""
+        if cluster["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        members = _j(api_session.get(f"{FTL_URL}/api/config/cluster/members", timeout=10))
+        members = members["config"]["cluster"]["members"]
+        starts = _starts()
+        r = api_session.post(f"{FTL_URL}/api/cluster/leave", timeout=10)
+        assert r.status_code == 200, r.text[:200]
+        try:
+            assert _wait_for_restart(api_session, starts), "FTL did not come back"
+            with open(FTL_LOG, encoding="utf-8", errors="replace") as handle:
+                log = handle.read()
+
+            def logged(text):
+                line = log[:log.rindex(text)].rsplit("\n", 1)[-1]
+                return time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S"))
+
+            waited = logged("Restarting FTL: cluster: left the cluster") - \
+                logged("INFO: cluster: left the cluster")
+            assert waited < 10, f"restarted {waited} s after leaving"
+        finally:
+            assert _relogin(api_session), "could not log in after the restart"
+            _patch(api_session, {"cluster": {"enabled": True, "members": members}},
                    expect_restart=True)
             assert _relogin(api_session), "could not log in after the restart"
