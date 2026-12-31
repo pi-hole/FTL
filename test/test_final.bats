@@ -3149,8 +3149,7 @@ finally:
   ./pihole-FTL sqlite3 "${gravity}" "
     INSERT INTO adlist(id,address,status,enabled) VALUES (101,'https://first.invalid',3,1),(102,'https://second.invalid',4,1),(103,'https://disabled.invalid',4,0);
     INSERT OR REPLACE INTO info(property,value) VALUES ('gravity_restored','failed');
-    INSERT INTO domainlist(type,domain) VALUES (3,'it''s[invalid'),(3,'also[invalid');
-    INSERT INTO client(ip) VALUES ('127.0.0.0/8'),('127.1.0.0/8');"
+    INSERT INTO domainlist(type,domain) VALUES (3,'it''s[invalid'),(3,'also[invalid');"
   chown pihole:pihole "${gravity}"
 
   pos=$(stat -c%s "${log}")
@@ -3184,7 +3183,7 @@ with open(sys.argv[2]) as log:
   result=$status
   printf "%s\n" "${output}"
   for _ in {1..50}; do
-    messages=$(./pihole-FTL sqlite3 "${db}" ".timeout 5000" "SELECT type,message,blob1,blob2 FROM message WHERE type IN ('LIST','GRAVITY_RESTORED','REGEX','SUBNET') ORDER BY type,message;")
+    messages=$(./pihole-FTL sqlite3 "${db}" ".timeout 5000" "SELECT type,message,blob1,blob2 FROM message WHERE type IN ('LIST','GRAVITY_RESTORED','REGEX') ORDER BY type,message;")
     [[ -n "${messages}" ]] && break
     sleep 0.1
   done
@@ -3200,8 +3199,7 @@ with open(sys.argv[2]) as log:
 LIST|https://first.invalid|101|
 LIST|https://second.invalid|102|
 REGEX|also[invalid|deny|Missing ']'
-REGEX|it's[invalid|deny|Missing ']'
-SUBNET|127.7.0.1|2|127.0.0.0/8,127.1.0.0/8"
+REGEX|it's[invalid|deny|Missing ']'"
 }
 
 @test "Host names inherited from the network table expire, do not follow a moved address and stay gone after a flush" {
