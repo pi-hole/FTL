@@ -103,9 +103,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 #v6.1.0
         with:
           path: .ccache
-          key: ccache-pihole-FTL-amd64-${{ github.sha }}
+          key: ccache-pihole-FTL-amd64/${{ github.sha }}
           restore-keys: |
-            ccache-pihole-FTL-amd64-
+            ccache-pihole-FTL-amd64/
       -
         name: Build FTL in ftl-build container
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 #v4.0.0

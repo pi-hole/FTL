@@ -26,6 +26,7 @@
 // parse_groupIDs()
 #include "webserver/http-common.h"
 #include <idn2.h>
+#include <math.h>
 
 // cJSON_AddStringToObject() that reports a failure rather than returning 500
 // from the middle of a loop that is holding a database handle open
@@ -41,7 +42,11 @@ static bool add_string_to_object(cJSON *object, const char *key, const char *str
 	if(item == NULL)
 		return false;
 
-	cJSON_AddItemToObject(object, key, item);
+	if(!cJSON_AddItemToObject(object, key, item))
+	{
+		cJSON_Delete(item);
+		return false;
+	}
 	return true;
 }
 
@@ -61,6 +66,39 @@ static bool add_string_to_object(cJSON *object, const char *key, const char *str
 #define ROW_ADD_BOOL(obj, key, val) do { \
 	if(cJSON_AddBoolToObject(obj, key, val) == NULL) goto list_read_fail; \
 } while(0)
+
+static bool matches_filter(const tablerow *row, const enum gravity_list_type listtype,
+                           const char *filter, const char *idn_filter)
+{
+	if(row->comment && strcasestr(row->comment, filter))
+		return true;
+
+	const char *value = listtype == GRAVITY_ADLISTS ? row->address :
+	                    listtype == GRAVITY_GROUPS ? row->name :
+	                    listtype == GRAVITY_CLIENTS ? row->client : row->domain;
+	// Match what is returned, credentials in a URL must not be guessable
+	if(listtype == GRAVITY_ADLISTS && value != NULL)
+	{
+		char *clean = strip_url_userinfo(value);
+		const bool matched = clean != NULL && strcasestr(clean, filter) != NULL;
+		if(clean != NULL)
+			free(clean);
+		return matched;
+	}
+	if(value && strcasestr(value, filter))
+		return true;
+
+	// Match the Unicode spelling of a domain as well as its Punycode form
+	if(listtype != GRAVITY_DOMAINLIST_ALL_ALL || !row->kind || strcmp(row->kind, "exact") != 0 ||
+	   !value || !strstr(value, "xn--"))
+		return false;
+	char *unicode = NULL;
+	const int rc = idn2_to_unicode_lzlz(value, &unicode, IDN2_NONTRANSITIONAL);
+	const bool matched = rc == IDN2_OK && unicode && strcasestr(unicode, idn_filter ? idn_filter : filter);
+	if(unicode != NULL)
+		free(unicode);
+	return matched;
+}
 
 static int api_list_read(struct ftl_conn *api,
                          const int code,
@@ -119,10 +157,44 @@ static int api_list_read(struct ftl_conn *api,
 	sqlite3 *namedb = NULL;
 	bool namedb_tried = false;
 
+	// MCP collection reads page the filtered rows before allocating JSON.
+	const bool paged = api->capture && api->method == HTTP_GET;
+	const cJSON *args = paged ? api->payload.json : NULL;
+	const char *filter = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "filter"));
+	// strcasestr() only folds ASCII, libidn2 lowercases the rest
+	char *idn_filter = NULL;
+	if(filter && listtype == GRAVITY_DOMAINLIST_ALL_ALL)
+	{
+		char *ascii = NULL;
+		if(idn2_to_ascii_lz(filter, &ascii, IDN2_NONTRANSITIONAL) == IDN2_OK && strstr(ascii, "xn--"))
+			idn2_to_unicode_lzlz(ascii, &idn_filter, IDN2_NONTRANSITIONAL);
+		if(ascii != NULL)
+			free(ascii);
+	}
+	const cJSON *start = cJSON_GetObjectItemCaseSensitive(args, "offset");
+	const cJSON *limit = cJSON_GetObjectItemCaseSensitive(args, "limit");
+	const unsigned int offset = start ? start->valueint : 0;
+	const unsigned int size = limit ? limit->valueint : 50;
+	unsigned int matched = 0;
+	bool more = false;
+
 	tablerow table = { 0 };
 	cJSON *rows = JSON_NEW_ARRAY();
 	while(gravityDB_readTableGetRow(listtype, &table, &sql_msg, stmt))
 	{
+		if(paged)
+		{
+			if(filter && !matches_filter(&table, listtype, filter, idn_filter))
+				continue;
+			if(matched++ < offset)
+				continue;
+			if(matched > offset + size)
+			{
+				more = true;
+				break;
+			}
+		}
+
 		row = JSON_NEW_OBJECT();
 		if(row == NULL)
 			goto list_read_fail;
@@ -145,9 +217,14 @@ static int api_list_read(struct ftl_conn *api,
 			char name[MAXDOMAINLEN] = { 0 };
 			if(table.client != NULL && resolve_names)
 			{
-				const bool is_ip = isValidIPv4(table.client) ||
-				                   isValidIPv6(table.client);
-				if(is_ip || isMAC(table.client))
+				// The network table uses canonical IPv6 addresses. Keep
+				// the configured spelling for the list entry and its URI.
+				struct in6_addr addr6;
+				char canonical[INET6_ADDRSTRLEN];
+				const char *ip = isValidIPv4(table.client) ? table.client : NULL;
+				if(ip == NULL && config.resolver.resolveIPv6.v.b && inet_pton(AF_INET6, table.client, &addr6) == 1)
+					ip = inet_ntop(AF_INET6, &addr6, canonical, sizeof(canonical));
+				if(ip != NULL || isMAC(table.client))
 				{
 					// First row that needs a name opens the
 					// connection the remaining ones reuse
@@ -158,8 +235,8 @@ static int api_list_read(struct ftl_conn *api,
 					}
 
 					// Try to obtain hostname
-					if(is_ip)
-						getNameFromIP(namedb, name, table.client);
+					if(ip != NULL)
+						getNameFromIP(namedb, name, ip);
 					else
 						getNameFromMAC(namedb, table.client, name);
 				}
@@ -228,6 +305,8 @@ static int api_list_read(struct ftl_conn *api,
 		JSON_ADD_ITEM_TO_ARRAY(rows, row);
 		row = NULL;
 	}
+	if(idn_filter != NULL)
+		free(idn_filter);
 	gravityDB_readTableFinalize(stmt);
 	gravityDB_close_RO(gravitydb);
 
@@ -250,6 +329,10 @@ static int api_list_read(struct ftl_conn *api,
 		else // domainlists
 			objname = "domains";
 		JSON_ADD_ITEM_TO_OBJECT(json, objname, rows);
+		if(more)
+			JSON_ADD_NUMBER_TO_OBJECT(json, "next_offset", offset + size);
+		else if(paged)
+			JSON_ADD_NULL_TO_OBJECT(json, "next_offset");
 
 		// Add processed count (if applicable)
 		if(processed != NULL)
@@ -261,7 +344,7 @@ static int api_list_read(struct ftl_conn *api,
 	{
 		JSON_DELETE(rows);
 		JSON_DELETE(processed);
-		return send_json_error(api, 400, // 400 Bad Request
+		return send_json_error(api, 500, // 500 Internal Server Error
 		                       "database_error",
 		                       "Could not read from gravity database",
 		                       sql_msg);
@@ -272,6 +355,8 @@ list_read_fail:
 	JSON_DELETE(row);
 	JSON_DELETE(rows);
 	JSON_DELETE(processed);
+	if(idn_filter != NULL)
+		free(idn_filter);
 	gravityDB_readTableFinalize(stmt);
 	gravityDB_close_RO(gravitydb);
 
@@ -280,6 +365,27 @@ list_read_fail:
 
 	// A non-zero ret means a reply has gone out already
 	return ret != 0 ? ret : send_http_internal_error(api);
+}
+
+// Bring an exact domain into the form it is stored in: Punycode, lowercase
+static int normalize_exact_domain(struct ftl_conn *api, cJSON *item)
+{
+	int rc = IDN2_OK;
+	char *domain = gravityDB_exact_domain(item->valuestring, &rc);
+	if(domain == NULL && rc != IDN2_MALLOC)
+		return send_json_error(api, 400, "bad_request", "Invalid request: Invalid domain name", idn2_strerror(rc));
+	if(domain == NULL)
+	{
+		send_http_internal_error(api);
+		return 500;
+	}
+
+	// A reference points into the request buffer and is not ours to free
+	if(!(item->type & cJSON_IsReference))
+		free(item->valuestring);
+	item->valuestring = domain;
+	item->type &= ~cJSON_IsReference;
+	return 0;
 }
 
 // Performs the write and, on success, hands back what the GET-style reply needs
@@ -422,6 +528,7 @@ static int api_list_write(struct ftl_conn *api,
 	}
 
 	cJSON *json_comment = cJSON_GetObjectItemCaseSensitive(api->payload.json, "comment");
+	row.keep_comment = api->capture != NULL && json_comment == NULL;
 	if(cJSON_IsString(json_comment) && strlen(json_comment->valuestring) > 0)
 		row.comment = json_comment->valuestring;
 	else
@@ -520,7 +627,11 @@ static int api_list_write(struct ftl_conn *api,
 		{
 			cJSON_ArrayForEach(gid, json_groups)
 			{
-				if(!cJSON_IsNumber(gid))
+				// cJSON truncates fractional values and clamps numbers
+				// outside the int range when it fills valueint. SQLite
+				// must receive exactly the ID the caller supplied.
+				if(!cJSON_IsNumber(gid) || !(gid->valuedouble >= 0 && gid->valuedouble <= INT32_MAX) ||
+				   gid->valuedouble > floor(gid->valuedouble))
 				{
 					groups_okay = false;
 					break;
@@ -538,7 +649,8 @@ static int api_list_write(struct ftl_conn *api,
 		}
 	}
 
-	if(listtype == GRAVITY_DOMAINLIST_ALLOW_REGEX || listtype == GRAVITY_DOMAINLIST_DENY_REGEX)
+	const bool regex_target = listtype == GRAVITY_DOMAINLIST_ALLOW_REGEX || listtype == GRAVITY_DOMAINLIST_DENY_REGEX;
+	if(regex_target)
 	{
 		// Test validity of this regex
 		cJSON *it = NULL;
@@ -557,12 +669,13 @@ static int api_list_write(struct ftl_conn *api,
 			// so this must be checked here as well as in the branch below.
 			if(strpbrk(it->valuestring, "\r\n") != NULL)
 			{
-				if(allocated_json)
-					cJSON_Delete(row.items);
-				return send_json_error(api, 400, // 400 Bad Request
+				const int ret = send_json_error(api, 400, // 400 Bad Request
 				                       "bad_request",
 				                       "Newlines and carriage returns are not allowed in any input",
 				                       it->valuestring);
+				if(allocated_json)
+					cJSON_Delete(row.items);
+				return ret;
 			}
 
 			// Check every array element for its validity, each one
@@ -601,92 +714,43 @@ static int api_list_write(struct ftl_conn *api,
 				if(strchr(it->valuestring, ' ') != NULL ||
 					strchr(it->valuestring, '\t') != NULL)
 				{
-					if(allocated_json)
-						cJSON_Delete(row.items);
-					return send_json_error(api, 400, // 400 Bad Request
+					const int ret = send_json_error(api, 400, // 400 Bad Request
 					                       "bad_request",
 					                       "Spaces and tabs are not allowed in domains and URLs",
 					                       it->valuestring);
+					if(allocated_json)
+						cJSON_Delete(row.items);
+					return ret;
 				}
 			}
 
 			// Check validity: newlines and carriage returns are never allowed (prevents HTTP header injection)
 			if(strpbrk(it->valuestring, "\r\n") != NULL)
 			{
-				if(allocated_json)
-					cJSON_Delete(row.items);
-				return send_json_error(api, 400, // 400 Bad Request
+				const int ret = send_json_error(api, 400, // 400 Bad Request
 				                       "bad_request",
 				                       "Newlines and carriage returns are not allowed in any input",
 				                       it->valuestring);
+				if(allocated_json)
+					cJSON_Delete(row.items);
+				return ret;
 			}
 
 			if(listtype == GRAVITY_DOMAINLIST_ALLOW_EXACT ||
 			   listtype == GRAVITY_DOMAINLIST_DENY_EXACT)
 			{
-				// Check if domain contains non-ASCII characters
-				// that need IDN/punycode conversion
-				bool needs_idn = false;
-				for(const char *p = it->valuestring; *p != '\0'; p++)
+				const int status = normalize_exact_domain(api, it);
+				if(status != 0)
 				{
-					// 0x7F is the last ASCII character, so
-					// anything above that is non-ASCII and
-					// needs IDN conversion
-					if((unsigned char)*p > 0x7F)
-					{
-						needs_idn = true;
-						break;
-					}
+					if(allocated_json)
+						cJSON_Delete(row.items);
+					return status;
 				}
 
-				if(needs_idn)
-				{
-					char *punycode = NULL;
-					const int rc = idn2_to_ascii_lz(it->valuestring, &punycode, IDN2_NFC_INPUT | IDN2_NONTRANSITIONAL);
-					if (rc != IDN2_OK)
-					{
-						// Invalid domain name
-						if(allocated_json)
-							cJSON_Delete(row.items);
-						return send_json_error(api, 400,
-						                       "bad_request",
-						                       "Invalid request: Invalid domain name",
-						                       idn2_strerror(rc));
-					}
-
-					// Replace domain with punycode version
-					if(!(it->type & cJSON_IsReference))
-						free(it->valuestring);
-					it->valuestring = punycode;
-					// Remove reference flag
-					it->type &= ~cJSON_IsReference;
-				}
-				else if(it->type & cJSON_IsReference)
-				{
-					// Domain is a cJSON reference pointing into
-					// the request buffer - make a writable copy
-					// before modifying it in-place below
-					// Stripping the reference flag is
-					// necessary to signal cJSON to free the
-					// allocated string later
-					char *domain = strdup(it->valuestring);
-					if(domain == NULL)
-					{
-						if(allocated_json)
-							cJSON_Delete(row.items);
-						return send_json_error(api, 500, // 500 Internal Server Error
-						                       "internal_error",
-						                       "Memory allocation failed",
-						                       NULL);
-					}
-					it->valuestring = domain;
-					// Remove reference flag
-					it->type &= ~cJSON_IsReference;
-				}
-
-				// Convert domain to lowercase
-				for(unsigned int i = 0u; i < strlen(it->valuestring); i++)
-					it->valuestring[i] = tolower((unsigned char)it->valuestring[i]);
+				// Queries are matched without the dot of the DNS root
+				const size_t len = strlen(it->valuestring);
+				if(len > 1 && it->valuestring[len - 1] == '.' && it->valuestring[len - 2] != '.')
+					it->valuestring[len - 1] = '\0';
 
 				// Validate domain
 				// An internationalized name has to be added in its
@@ -694,12 +758,13 @@ static int api_list_write(struct ftl_conn *api,
 				// and always arrives as an A-label
 				if(!valid_domain(it->valuestring, strlen(it->valuestring), false))
 				{
-					if(allocated_json)
-						cJSON_Delete(row.items);
-					return send_json_error(api, 400, // 400 Bad Request
+					const int ret = send_json_error(api, 400, // 400 Bad Request
 							"bad_request",
 							"Invalid domain",
 							it->valuestring);
+					if(allocated_json)
+						cJSON_Delete(row.items);
+					return ret;
 				}
 			}
 		}
@@ -717,14 +782,39 @@ static int api_list_write(struct ftl_conn *api,
 		                            regex_msg, true, true);
 	}
 
+	// The URI names the source of a move. Queries never contain the Unicode
+	// spelling of a name, a regex made from an exact domain needs Punycode
+	if(api->method == HTTP_PUT && row.kind != NULL)
+	{
+		row.domain = item;
+		if(regex_target && strcasecmp(row.kind, "exact") == 0)
+		{
+			char *domain = gravityDB_exact_domain(item, NULL);
+			if(domain != NULL && strcasecmp(domain, item) != 0 && valid_domain(domain, strlen(domain), false))
+			{
+				cJSON_Delete(row.items);
+				row.items = cJSON_CreateArray();
+				cJSON_AddItemToArray(row.items, cJSON_CreateString(domain));
+			}
+			if(domain != NULL)
+				free(domain);
+		}
+	}
+
 	// Try to add item(s) to table
 	const char *sql_msg = NULL;
 	cJSON *elem = NULL;
 	cJSON *processed = JSON_NEW_OBJECT();
-	cJSON *errors = JSON_NEW_ARRAY();
-	cJSON *success = JSON_NEW_ARRAY();
-	cJSON_AddItemToObject(processed, "errors", errors);
-	cJSON_AddItemToObject(processed, "success", success);
+	cJSON *errors = cJSON_AddArrayToObject(processed, "errors");
+	cJSON *success = cJSON_AddArrayToObject(processed, "success");
+	if(errors == NULL || success == NULL)
+	{
+		cJSON_Delete(processed);
+		if(allocated_json)
+			cJSON_Delete(row.items);
+		send_http_internal_error(api);
+		return 500;
+	}
 
 	// The caller holds the cluster's sync lock, see api_list(): these are the
 	// seven tables that travel between nodes, and an import that lands
@@ -771,6 +861,11 @@ static int api_list_write(struct ftl_conn *api,
 		return ret;
 	}
 
+	// The last item may fail (for example, a duplicate). Build the
+	// Location and response from the last successful write in the batch.
+	const char *reply_name = NULL;
+	char *saved_name = NULL;
+	const char *batch_error = NULL;
 	cJSON_ArrayForEach(elem, row.items)
 	{
 		row.item = elem->valuestring;
@@ -778,8 +873,11 @@ static int api_list_write(struct ftl_conn *api,
 		// Each item gets its own savepoint inside the batch transaction so
 		// that an item reported as failed leaves nothing behind, not even
 		// the row written before its group links failed
-		const bool item_savepoint = sqlite3_get_autocommit(db) == 0 &&
-		                            sqlite3_exec(db, "SAVEPOINT item;", NULL, NULL, NULL) == SQLITE_OK;
+		if(sqlite3_exec(db, "SAVEPOINT item;", NULL, NULL, NULL) != SQLITE_OK)
+		{
+			batch_error = "Could not add to gravity database";
+			goto batch_abort;
+		}
 
 		if((okay = gravityDB_addToTable(db, listtype, &row, &sql_msg, api->method)))
 		{
@@ -799,19 +897,21 @@ static int api_list_write(struct ftl_conn *api,
 			}
 		}
 
-		// The savepoint is gone if SQLite has ended the transaction by
-		// itself, the commit below reports that case
-		if(item_savepoint && sqlite3_get_autocommit(db) == 0)
+		// Some errors roll the entire transaction back. Never let a later
+		// row run in autocommit mode, or continue with an uncertain savepoint.
+		if(sqlite3_get_autocommit(db) != 0 ||
+		   (!okay && sqlite3_exec(db, "ROLLBACK TO item;", NULL, NULL, NULL) != SQLITE_OK) ||
+		   sqlite3_exec(db, "RELEASE item;", NULL, NULL, NULL) != SQLITE_OK)
 		{
-			if(!okay)
-				sqlite3_exec(db, "ROLLBACK TO item;", NULL, NULL, NULL);
-			sqlite3_exec(db, "RELEASE item;", NULL, NULL, NULL);
+			batch_error = "Could not add to gravity database";
+			goto batch_abort;
 		}
 
 		cJSON *details = JSON_NEW_OBJECT();
 		if(details == NULL ||
 		   !add_string_to_object(details, "item", row.item, false) ||
-		   (!okay && !add_string_to_object(details, "error", sql_msg, false)))
+		   (!okay && !add_string_to_object(details, "error", sql_msg, false)) ||
+		   !cJSON_AddItemToArray(okay ? success : errors, details))
 		{
 			// Leaving through the JSON macros here would return
 			// from inside the transaction and strand the write
@@ -819,82 +919,37 @@ static int api_list_write(struct ftl_conn *api,
 			cJSON_Delete(details);
 			goto batch_abort;
 		}
-		cJSON_AddItemToArray(okay ? success : errors, details);
+		if(okay)
+			reply_name = row.item;
 	}
 
-	// Commit the batch. Nothing above reached the disk before this, so a
-	// failure here has to be reported rather than logged - every item this
-	// response is about to call a success would be lost
-	//
-	// SQLite rolls a transaction back by itself on some errors, a
-	// full disk among them, and returns the connection to
-	// autocommit. Items after that point were then written on their
-	// own while the ones before it were undone, so neither the
-	// per-item results above nor a plain commit failure describe
-	// what is in the database
-	// SQLite has ended the transaction itself if the connection is
-	// back in autocommit, which means part of the batch is on disk
-	const bool partially_applied = sqlite3_get_autocommit(db) != 0;
-	const char *commit_msg = partially_applied
-	                       ? "Gravity database batch was only partially applied"
-	                       : NULL;
-
-	char commit_err[256] = { 0 };
-	if(commit_msg == NULL &&
-	   sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
+	// Commit the items that succeeded, there is nothing to commit if none did
+	if(reply_name == NULL)
 	{
-		// The message belongs to the connection, take a copy
-		// of it before the handle goes away
-		strncpy(commit_err, sqlite3_errmsg(db), sizeof(commit_err) - 1);
-		commit_msg = "Could not commit to gravity database";
-	}
-
-	if(commit_msg != NULL)
-	{
+		sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
 		gravityDB_write_close(db);
-
-		// A partially applied batch left rows behind that the
-		// resolver has to pick up, a failed commit left none
-		if(partially_applied)
-			set_event(RELOAD_GRAVITY);
-
-		const int ret = send_json_error(api, 500, // 500 Internal Server Error
-		                                "database_error",
-		                                commit_msg,
-		                                commit_err[0] != '\0' ? commit_err : NULL);
 		cJSON_Delete(processed);
 		if(allocated_json)
 			cJSON_Delete(row.items);
-		return ret;
-	}
-	gravityDB_write_close(db);
-
-	// If all items failed, return a database error instead of
-	// a success response with an empty result set
-	if(cJSON_GetArraySize(success) == 0 && cJSON_GetArraySize(errors) > 0)
-	{
-		const int ret = send_json_error(api, 400, // 400 Bad Request
-		                       "database_error",
-		                       "Could not add to gravity database",
-		                       sql_msg);
-		cJSON_Delete(processed);
-		if(allocated_json)
-			cJSON_Delete(row.items);
-		return ret;
+		return send_json_error(api, 400, "database_error",
+		                       "Could not add to gravity database", sql_msg);
 	}
 
-	// Inform the resolver that it needs to reload gravity
-	set_event(RELOAD_GRAVITY);
-
-	int response_code = 201; // 201 - Created
-	if(api->method == HTTP_PUT)
-		response_code = 200; // 200 - OK
-
-	// A group PUT carrying a name has renamed the group to it, so the
-	// Location header and the reply have to use that name
-	const char *reply_name = row.item;
+	// Copy the name for the caller while we can still roll back, it points
+	// into row.items or the payload. A renamed group is found by its new name
 	if(api->method == HTTP_PUT && listtype == GRAVITY_GROUPS && row.name != NULL)
 		reply_name = row.name;
+	saved_name = strdup(reply_name);
+	if(saved_name == NULL)
+		goto batch_abort;
+
+	if(sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
+	{
+		batch_error = "Could not commit to gravity database";
+		goto batch_abort;
+	}
+	gravityDB_write_close(db);
+	set_event(RELOAD_GRAVITY);
 
 	// Add "Location" header to response. Point at ?item= when the item came
 	// from there or is no plain path segment: clients drop a "." or ".."
@@ -903,75 +958,57 @@ static int api_list_write(struct ftl_conn *api,
 	const bool complete = mg_url_encode(reply_name, encoded, sizeof(encoded)) >= 0;
 	const bool use_query = item_in_query || strcmp(encoded, reply_name) != 0 ||
 	                       strcmp(reply_name, ".") == 0 || strcmp(reply_name, "..") == 0;
-	int loclen;
-	if(use_query)
+	// The same address can be both an allowlist and a blocklist.
+	const char *type = listtype == GRAVITY_ADLISTS_ALLOW ? "allow" :
+	                   listtype == GRAVITY_ADLISTS_BLOCK ? "block" : NULL;
+	const int loclen = snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers),
+	                            "Location: %s%s%s%s%s", api->action_path,
+	                            use_query ? "?item=" : "/", encoded,
+	                            type == NULL ? "" : (use_query ? "&type=" : "?type="),
+	                            type == NULL ? "" : type);
+	if(!complete || loclen < 0 || loclen >= (int)sizeof(pi_hole_extra_headers))
 	{
-		loclen = snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers), "Location: %s?item=%s", api->action_path, encoded);
-		if(!complete)
-			loclen = sizeof(pi_hole_extra_headers);
-	}
-	else
-		loclen = snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers), "Location: %s/%s", api->action_path, reply_name);
-	if(loclen >= (int)sizeof(pi_hole_extra_headers))
-	{
-		// This may happen for *extremely* long URLs but is not issue in
-		// itself. Merely add a warning to the log file
+		// A partial URL could identify a different resource.
+		pi_hole_extra_headers[0] = '\0';
 		log_web(LOG_WARNING, "Could not add Location header to response: URL too long");
-
-		// Truncate location by replacing the last characters with "...\0"
-		pi_hole_extra_headers[sizeof(pi_hole_extra_headers)-4] = '.';
-		pi_hole_extra_headers[sizeof(pi_hole_extra_headers)-3] = '.';
-		pi_hole_extra_headers[sizeof(pi_hole_extra_headers)-2] = '.';
-		pi_hole_extra_headers[sizeof(pi_hole_extra_headers)-1] = '\0';
 	}
 
-	// Hand the reply over to the caller, which renders it outside the lock.
-	// reply_name points into row.items (released just below) or the payload
-	*code = response_code;
-	*reply_item = strdup(reply_name);
+	// Hand the reply over to the caller, which renders it outside the lock
+	*code = api->method == HTTP_PUT ? 200 : 201;
+	*reply_item = saved_name;
 	*processed_out = processed;
 
 	// Free allocated memory
 	if(allocated_json)
 		cJSON_Delete(row.items);
 
-	if(*reply_item == NULL)
-	{
-		cJSON_Delete(processed);
-		*processed_out = NULL;
-		return send_json_error(api, 500, // 500 Internal Server Error
-		                       "internal_error",
-		                       "Memory allocation failed",
-		                       NULL);
-	}
-
 	return 0;
 
 batch_abort:
-	// The response cannot be assembled any more. Undo what this transaction
-	// holds if it is still ours to undo - if SQLite has already ended it,
-	// part of the batch is on disk and the resolver has to hear about it
 	{
-		const bool committed = sqlite3_get_autocommit(db) != 0;
-		if(!committed)
+		char detail[256] = { 0 };
+		if(batch_error != NULL && sqlite3_errcode(db) != SQLITE_OK)
+			strncpy(detail, sqlite3_errmsg(db), sizeof(detail) - 1);
+		if(!sqlite3_get_autocommit(db))
 			sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-
 		gravityDB_write_close(db);
+		if(saved_name != NULL)
+			free(saved_name);
+		cJSON_Delete(processed);
+		if(allocated_json)
+			cJSON_Delete(row.items);
+		if(batch_error != NULL)
+			return send_json_error(api, 500, "database_error", batch_error,
+			                       detail[0] != '\0' ? detail : NULL);
 
-		if(committed)
-			set_event(RELOAD_GRAVITY);
+		send_http_internal_error(api);
+		return 500;
 	}
-
-	cJSON_Delete(processed);
-	if(allocated_json)
-		cJSON_Delete(row.items);
-
-	return send_http_internal_error(api);
 }
 
 static int api_list_remove(struct ftl_conn *api,
                            const enum gravity_list_type listtype,
-                           const char *item)
+                           const char *item, bool *changed)
 {
 	const char *sql_msg = NULL;
 	cJSON *array = api->payload.json;
@@ -1029,9 +1066,12 @@ static int api_list_remove(struct ftl_conn *api,
 
 		// Create new JSON array with the item and type:
 		// array = [{"item": "example.com", "type": 0}]
+		cJSON *key = cJSON_CreateStringReference(item);
+		if(key == NULL)
+			return send_http_internal_error(api);
 		array = cJSON_CreateArray();
 		cJSON *obj = cJSON_CreateObject();
-		cJSON_AddItemToObject(obj, "item", cJSON_CreateStringReference(item));
+		cJSON_AddItemToObject(obj, "item", key);
 		cJSON_AddItemToObject(obj, "type", cJSON_CreateNumber(type));
 		cJSON_AddItemToArray(array, obj);
 		allocated_json = true;
@@ -1152,8 +1192,9 @@ static int api_list_remove(struct ftl_conn *api,
 	const bool removed = gravityDB_delFromTable(listtype, array, &deleted, &sql_msg);
 	if(removed)
 	{
-		// Inform the resolver that it needs to reload gravity
-		set_event(RELOAD_GRAVITY);
+		*changed = deleted > 0u;
+		if(*changed)
+			set_event(RELOAD_GRAVITY);
 
 		// Free memory allocated above
 		if(allocated_json)
@@ -1382,13 +1423,17 @@ int api_list(struct ftl_conn *api)
 			char *reply_item = NULL;
 			cJSON *processed = NULL;
 
-			// Sync lock first, then shm, as every other writer does
+			// Sync lock first, then shm, as every other writer does.
+			// Errors are sent once both are released
+			hold_reply(api);
 			cluster_sync_lock();
 			lock_shm();
 			ret = api_list_write(api, listtype, item, item_from_query != NULL && item == item_from_query, &code, &reply_item, &processed);
 			unlock_shm();
-			cluster_note_list_write();
+			if(ret == 0)
+				cluster_note_list_write();
 			cluster_sync_unlock();
+			send_held_reply(api);
 
 			if(ret == 0)
 			{
@@ -1417,13 +1462,17 @@ int api_list(struct ftl_conn *api)
 			char *reply_item = NULL;
 			cJSON *processed = NULL;
 
-			// Sync lock first, then shm, as every other writer does
+			// Sync lock first, then shm, as every other writer does.
+			// Errors are sent once both are released
+			hold_reply(api);
 			cluster_sync_lock();
 			lock_shm();
 			ret = api_list_write(api, listtype, item, false, &code, &reply_item, &processed);
 			unlock_shm();
-			cluster_note_list_write();
+			if(ret == 0)
+				cluster_note_list_write();
 			cluster_sync_unlock();
+			send_held_reply(api);
 
 			if(ret == 0)
 			{
@@ -1442,13 +1491,18 @@ int api_list(struct ftl_conn *api)
 	}
 	else if(can_modify && (api->method == HTTP_DELETE || (api->method == HTTP_POST && batchDelete)))
 	{
-		// Delete item from list, under the lock: it writes
+		// Delete item from list, under the lock: it writes. The reply is
+		// sent once the lock is released
+		hold_reply(api);
 		cluster_sync_lock();
 		lock_shm();
-		ret = api_list_remove(api, listtype, item);
+		bool changed = false;
+		ret = api_list_remove(api, listtype, item, &changed);
 		unlock_shm();
-		cluster_note_list_write();
+		if(changed)
+			cluster_note_list_write();
 		cluster_sync_unlock();
+		send_held_reply(api);
 	}
 	else if(!can_modify)
 	{

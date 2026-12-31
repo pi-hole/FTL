@@ -44,6 +44,9 @@
 // Must not exceed ARRAY_MAX in the vendored tomlc17 parser
 #define CONF_ARRAY_MAX (1 << 14)
 
+// Days, meaningful as a certificate lifetime (100 years)
+#define MAX_CERT_VALIDITY 36500u
+
 // Location of the legacy (pre-v6.0) config file
 #define GLOBALCONFFILE_LEGACY PIHOLE_INSTALL_DIR "/pihole-FTL.conf"
 
@@ -73,6 +76,7 @@ union conf_value {
 	enum temp_unit temp_unit;                   // enum temp_unit value
 	enum tls_version tls_version;               // enum tls_version value
 	enum edns_mode edns_mode;                   // enum edns_mode value
+	enum designated_resolver_mode designated_resolver_mode; // enum designated_resolver_mode value
 	struct in_addr in_addr;                     // struct in_addr value
 	struct in6_addr in6_addr;                   // struct in6_addr value
 	cJSON *json;                                // cJSON * value
@@ -98,6 +102,7 @@ enum conf_type {
 	CONF_ENUM_BLOCKING_EDNS_MODE,
 	CONF_ENUM_TEMP_UNIT,
 	CONF_ENUM_TLS_VERSION,
+	CONF_ENUM_DESIGNATED_RESOLVER,
 	CONF_STRUCT_IN_ADDR,
 	CONF_STRUCT_IN6_ADDR,
 	CONF_JSON_STRING_ARRAY,
@@ -354,6 +359,13 @@ struct config {
 				struct conf_item limit;
 				struct conf_item unit;
 			} temp;
+			struct {
+				struct conf_item tokenHash;
+				struct conf_item blocking;
+				struct conf_item management;
+				struct conf_item config;
+				struct conf_item maintenance;
+			} mcp;
 		} api;
 	} webserver;
 
@@ -439,10 +451,13 @@ extern struct config config;
 
 // Defined in config.c
 void initConfig(struct config *conf);
+void yield_used_port(struct config *conf, struct conf_item *item);
 void set_debug_flags(struct config *conf);
+bool all_debug_enabled(struct config *conf) __attribute__ ((pure));
 void set_all_debug(struct config *conf, const bool status);
 bool migrate_config_v6(struct config *conf);
 bool readFTLconf(struct config *conf, const bool rewrite);
+bool config_from_fallback(void) __attribute__ ((pure));
 bool getLogFilePath(bool try_read);
 struct conf_item *get_conf_item(struct config *conf, const unsigned int n);
 bool is_secret_conf_item(const struct conf_item *conf_item) __attribute__((pure));
@@ -490,6 +505,7 @@ struct config_apply {
 	bool dnsmasq_changed;      // an item requiring a restart changed
 	bool rewrite_hosts;        // the custom HOSTS file has to be written again
 	bool privacy_decreased;    // hidden queries have to be read back in
+	bool dhcp_decided;         // dhcp.active was named while the cluster held it back
 	const char *failed_key;    // the item that made this fail, NULL if none
 	enum config_apply_error failure;
 	char error[VALIDATOR_ERRBUF_LEN];
@@ -511,12 +527,12 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
                        struct config_apply *result);
 
 // Install a configuration prepared by config_apply_json(): write the dnsmasq
-// configuration, replace the running one, persist it and rewrite what is
+// configuration, persist it, replace the running one and rewrite what is
 // generated from it. from_cluster marks a configuration a peer handed us, which
 // is not a change made on this node: changed carries, per item, the time it was
 // changed at on whichever node that was, and zero for an item not taken.
-// Returns false if the dnsmasq configuration is not usable. *written (unless
-// NULL) says whether pihole.toml holds the result
+// Returns false if the configuration is not usable or could not be written, and
+// the running one stays. *written (unless NULL) is false for the latter
 bool config_install(struct config *newconf, const struct config_apply *result,
                     const bool from_cluster, const double *changed, char *errbuf,
                     bool *written);
@@ -541,18 +557,29 @@ void config_stamp_baseline(const bool which[CONFIG_ELEMENTS]);
 void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS]);
 void reread_config(void);
 void remember_config(struct config *conf);
-bool merge_config_file(void);
+bool merge_config_file(struct config *candidate);
 bool reread_config_deferred(void);
 bool validate_config(struct config *conf, const bool reset, char err[VALIDATOR_ERRBUF_LEN]);
+enum number_result {
+	NUMBER_INVALID,      // not a number, the item is unchanged
+	NUMBER_OUT_OF_RANGE, // the item holds the closest possible value
+	NUMBER_PARTIAL,      // the item holds the number the text starts with
+	NUMBER_OKAY
+};
+enum number_result parse_conf_number(struct conf_item *item, const char *text);
+bool keep_invalid_value(const struct conf_item *conf_item) __attribute__ ((pure));
+char *copy_config_string(const struct conf_item *item) __attribute__ ((malloc));
 // Restore a single config item to its compiled-in default
 void reset_config_default(struct conf_item *conf_item);
+void revoke_mcp_token(struct config *conf);
+void revoke_mcp_token_on_new_password(struct config *conf);
 bool create_migration_target_v6(void);
 bool create_default_config(const char *filename);
 
 void init_config_mutex(void);
-enum blocking_status get_blockingstatus(void);
-void apply_blockingstatus(const enum blocking_status before);
-void set_blockingstatus(bool enabled);
+enum blocking_status get_blockingstatus(void) __attribute__ ((pure));
+void set_blockingstatus(bool enabled, double delay);
+void share_blocking_settings(void);
 
 // Add enum items with descriptions
 #define CONFIG_ADD_ENUM_OPTIONS(json, opts)({ \

@@ -60,7 +60,18 @@ struct ftl_conn {
 	struct session session;
 
 	struct api_options opts;
+	// Optional output buffer for an in-process JSON request
+	char *capture;
+	// Reply kept by hold_reply() until send_held_reply()
+	struct {
+		bool active;
+		int code;
+		const char *mime_type;
+		char *msg;
+	} held;
 };
+
+int capture_json(struct ftl_conn *api, cJSON *object, int code);
 
 
 char *json_formatter(const cJSON *object);
@@ -69,6 +80,8 @@ int send_http(struct ftl_conn *api, const char *mime_type, const char *msg);
 void send_http_ok_signed(struct ftl_conn *api, const char *mime_type, const char *body, const size_t len);
 int send_http_code(struct ftl_conn *api, const char *mime_type, int code, const char *msg);
 int send_http_internal_error(struct ftl_conn *api);
+void hold_reply(struct ftl_conn *api);
+void send_held_reply(struct ftl_conn *api);
 int send_json_unauthorized(struct ftl_conn *api);
 int send_json_error(struct ftl_conn *api, const int code,
                     const char *key, const char* message,

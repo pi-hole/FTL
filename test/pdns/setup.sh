@@ -145,6 +145,7 @@ pdnsutil rrset add ftl. noerror.ftl. NS ns1.ftl.
 # Blocked Cisco Umbrella IP (https://support.opendns.com/hc/en-us/articles/227986927-What-are-the-Cisco-Umbrella-Block-Page-IP-Addresses)
 pdnsutil rrset add ftl. umbrella.ftl. A 146.112.61.104
 pdnsutil rrset add ftl. umbrella.ftl. AAAA ::ffff:9270:3d68 #::ffff:146.112.61.104
+pdnsutil rrset add ftl. umbrella-cd.ftl. A 146.112.61.104
 
 # Special record which consists of both blocked and non-blocked IP
 pdnsutil rrset add ftl. umbrella-multi.ftl. A 1.2.3.4

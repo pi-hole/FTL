@@ -32,6 +32,15 @@ check() {
   fi
 }
 
+# Wait up to a minute for FTL to shut down
+wait_for_exit() {
+  for _ in {1..300}; do
+    pidof -s pihole-FTL > /dev/null || return 0
+    sleep 0.2
+  done
+  check "pihole-FTL shuts down" "stopped" "still running"
+}
+
 # ---------------------------------------------------------------------------
 # Minimal environment setup (mirrors the essential parts of test/run.sh)
 # ---------------------------------------------------------------------------
@@ -74,7 +83,7 @@ export FTLCONF_webserver_api_password="terminator-secret"
 if ! su pihole -s /bin/sh -c /home/pihole/pihole-FTL; then
   echo "pihole-FTL failed to start"; exit 1
 fi
-sleep 2
+./pihole-FTL wait-for "HTTP/3 (QUIC) listening" /var/log/pihole/FTL.log 60 0 > /dev/null
 
 echo "=================== TLS terminator ==================="
 grep -a "TLS terminator listening" /var/log/pihole/FTL.log || true
@@ -149,6 +158,78 @@ check "HTTP/1.0 client served over TLS (status)" "200" "${h10_code}"
 if jq -e . "${BODY}" > /dev/null 2>&1; then j10="ok"; else j10="broken"; fi
 check "HTTP/1.0 response body is valid JSON" "ok" "${j10}"
 
+# (8) Requests up to CivetWeb's limit of 16 KiB are served over both protocols:
+# a long request target (e.g., an encoded regex) and a large Cookie header, which
+# must still reach the backend with the session ID behind it. Beyond the limit,
+# HTTP/2 answers 414 and 431.
+long_url="https://pi.hole/api/info/client?x=$(head -c 12000 /dev/zero | tr '\0' a)"
+big_cookie="Cookie: a=$(head -c 12000 /dev/zero | tr '\0' a); sid=behind"
+for proto in --http1.1 --http2; do
+  check "12000-byte request target (${proto#--})" "200" \
+    "$(curl -s "${proto}" "${COMMON[@]}" -o /dev/null -w '%{http_code}' "${long_url}")"
+  check "12000-byte cookie reaches the backend (${proto#--})" "1" \
+    "$(curl -s "${proto}" "${COMMON[@]}" -H "${big_cookie}" https://pi.hole/api/info/client | grep -c 'sid=behind')"
+done
+check "Request target beyond 16 KiB over HTTP/2" "414" \
+  "$("${H2[@]}" -o /dev/null -w '%{http_code}' "${long_url}${long_url}")"
+check "Headers beyond 16 KiB over HTTP/2" "431" \
+  "$("${H2[@]}" -o /dev/null -w '%{http_code}' -H "${big_cookie}" -H "X-A: ${big_cookie}" https://pi.hole/api/info/client)"
+
+# (9) Clients that do not read their responses only get a share of the forwarded
+# requests: the others are refused, while another source is still served.
+flood="$(PYTHONPATH=test python3 - <<'PY'
+import socket, ssl, struct
+from dotdoh_shim import (H2_PREFACE, H2_SETTINGS, H2_HEADERS, H2_DATA, H2_END_HEADERS,
+                         H2_END_STREAM, h2_frame, h2_literal_header, recvall)
+ctx = ssl.create_default_context(cafile="/etc/pihole/test.crt")
+ctx.set_alpn_protocols(["h2"])
+headers = b"\x82\x87" + h2_literal_header(":authority", "pi.hole") + h2_literal_header(":path", "/api/info/client")
+
+def connect(source, streams):
+    raw = socket.create_connection(("127.0.0.1", 443), timeout=20, source_address=(source, 0))
+    conn = ctx.wrap_socket(raw, server_hostname="pi.hole")
+    # A zero window keeps every response in the terminator
+    conn.sendall(H2_PREFACE + h2_frame(H2_SETTINGS, 0, 0, struct.pack("!HI", 4, 0)) +
+                 b"".join(h2_frame(H2_HEADERS, H2_END_HEADERS | H2_END_STREAM, 2 * i + 1, headers)
+                          for i in range(streams)))
+    return conn
+
+def answers(conn, count):
+    """Number of streams answered and refused"""
+    served = refused = 0
+    while served + refused < count:
+        header = recvall(conn, 9)
+        assert header, "connection closed"
+        data = recvall(conn, int.from_bytes(header[:3], "big"))
+        served += header[3] == H2_HEADERS
+        refused += header[3] == 3 and int.from_bytes(data, "big") == 7  # RST_STREAM, REFUSED_STREAM
+    return served, refused
+
+conns = [connect("127.0.0.1", 100) for _ in range(2)]
+total = [sum(n) for n in zip(*(answers(c, 100) for c in conns))]
+other = connect("127.0.0.2", 10)
+print(*total, *answers(other, 10))
+
+# Unfinished DoH bodies keep the connection window: only its initial update is sent
+doh = connect("127.0.0.3", 0)
+post = b"\x83\x87" + h2_literal_header(":authority", "pi.hole") + h2_literal_header(":path", "/dns-query")
+for stream in (1, 3, 5):
+    doh.sendall(h2_frame(H2_HEADERS, H2_END_HEADERS, stream, post) + 4 * h2_frame(H2_DATA, 0, stream, bytes(16000)))
+doh.sendall(h2_frame(6, 0, 0, bytes(8)))  # PING
+updates = 0
+while True:
+    header = recvall(doh, 9)
+    assert header, "connection closed"
+    recvall(doh, int.from_bytes(header[:3], "big"))
+    updates += header[3] == 8 and header[5:] == bytes(4)  # WINDOW_UPDATE
+    if header[3] == 6:
+        break
+print(updates)
+PY
+)"
+check "Stalled HTTP/2 requests are capped per source" "128 72 10 0" "$(sed -n 1p <<< "${flood}")"
+check "Unfinished DoH bodies are bounded per connection" "1" "$(sed -n 2p <<< "${flood}")"
+
 # (7) HTTP/3 (QUIC) over the terminator's UDP :443. Needs a curl built with
 # HTTP/3; where the image lacks it (the stock CI image does), skip these checks
 # rather than fail - the h3 server is still exercised by the DoH3 bats test and
@@ -171,6 +252,25 @@ echo
 # Teardown
 # ---------------------------------------------------------------------------
 kill "$(cat /run/pihole-FTL.pid 2> /dev/null)" 2> /dev/null
+wait_for_exit
+
+# (10) A kernel without IPv6: every entry but the IPv6 literal is served, over TCP
+# and QUIC. Runs as root, as the filter disables file capabilities.
+if python3 test/no_ipv6.py true; then
+  offset=$(stat -c%s /var/log/pihole/FTL.log)
+  FTLCONF_webserver_port="443s,[::]:443os,+4443s" python3 test/no_ipv6.py /home/pihole/pihole-FTL
+  ./pihole-FTL wait-for "HTTP/3 (QUIC) listening on *#4443" /var/log/pihole/FTL.log 60 "${offset}" > /dev/null
+  for port in 443 4443; do
+    check "HTTPS without IPv6 on port ${port}" "2 200" \
+      "$(curl -s --http2 --cacert /etc/pihole/test.crt --resolve "pi.hole:${port}:127.0.0.1" -D "${BODY}" -o /dev/null \
+              -w '%{http_version} %{http_code}' "https://pi.hole:${port}/api/info/login")"
+  done
+  check "Alt-Svc without IPv6" "1" "$(grep -ci '^alt-svc: h3=":443"; ma=[0-9]*, h3=":4443"' "${BODY}")"
+  kill "$(cat /run/pihole-FTL.pid 2> /dev/null)" 2> /dev/null
+  wait_for_exit
+else
+  echo "SKIP  IPv4-only checks - no seccomp filter possible here"
+fi
 rm -f /home/pihole/pihole-FTL
 
 echo "========================================================="

@@ -22,6 +22,8 @@
 #include "regex_r.h"
 // parse_upstream_uri()
 #include "dotdoh/upstream_uri.h"
+// webserver_acl_valid()
+#include "webserver/webserver.h"
 // PATH_MAX
 #include <limits.h>
 
@@ -558,6 +560,15 @@ bool validate_filepath_empty(union conf_value *val, const char *key, char err[VA
 	return validate_filepath(val, key, err);
 }
 
+// Never accept a raw bearer token in the hash setting.
+bool validate_mcp_hash(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->s && (!*val->s || (strlen(val->s) == 64 && strspn(val->s, "0123456789abcdef") == 64)))
+		return true;
+	snprintf(err, VALIDATOR_ERRBUF_LEN, "%s requires an empty string or 64 lowercase hexadecimal digits", key);
+	return false;
+}
+
 // Validate the TOTP secret: empty (2FA off) or a base32 string of at most 32
 // characters (the 20 byte secret), which is what verifyTOTP() can decode
 bool validate_totp_secret(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
@@ -852,9 +863,17 @@ bool validate_webroot(union conf_value *val, const char *key, char err[VALIDATOR
 // Validate a single regular expression
 static bool validate_regex(const char *regex, char err[VALIDATOR_ERRBUF_LEN])
 {
-	// Compile regex
+	const char *too_complex = regex_too_complex(regex);
+	if(too_complex != NULL)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", too_complex);
+		return false;
+	}
+
+	// Compile regex with the flags the filters are used with, tracking
+	// submatches would only take more memory
 	regex_t preg = { 0 };
-	const int ret = regcomp(&preg, regex, REG_EXTENDED);
+	const int ret = regcomp(&preg, regex, REG_EXTENDED | REG_ICASE | REG_NOSUB);
 	if(ret != 0)
 	{
 		regerror(ret, &preg, err, VALIDATOR_ERRBUF_LEN);
@@ -1111,6 +1130,127 @@ bool validate_ui_min_1(union conf_value *val, const char *key, char err[VALIDATO
 	return true;
 }
 
+bool validate_max_sessions(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->u16 < 1)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be lower than 1", key);
+		return false;
+	}
+
+	return true;
+}
+
+bool validate_tcp_limit(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	// dnsmasq allocates its tables for this number at start
+	if(val->ui < 1 || val->ui > 65535)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: must be between 1 and 65535", key);
+		return false;
+	}
+
+	return true;
+}
+
+bool validate_webserver_acl(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(webserver_acl_valid(val->s))
+		return true;
+
+	set_error(err, key, -1, "not a comma-separated list of [+|-]<ip-address>[/<prefix-len>]", val->s, NULL);
+	return false;
+}
+
+// Check one entry of webserver.port the way the web server reads it: an
+// optional address, the port and each of the flags o, r and s at most once
+static bool valid_port_entry(const char *entry)
+{
+	const char *port = entry;
+	int base = 10, ipv4_len = 0;
+	unsigned int a, b, c, d;
+	if(sscanf(entry, "%u.%u.%u.%u:%n", &a, &b, &c, &d, &ipv4_len) == 4 && ipv4_len > 0)
+	{
+		if(a > 255 || b > 255 || c > 255 || d > 255)
+			return false;
+		port += ipv4_len;
+	}
+	else if(entry[0] == '[')
+	{
+		// A link-local address may have a zone index
+		char addr[INET6_ADDRSTRLEN] = { 0 };
+		struct in6_addr addr6;
+		const size_t len = strcspn(entry + 1, "%]");
+		const char *end = strstr(entry, "]:");
+		if(end == NULL || len >= sizeof(addr))
+			return false;
+		memcpy(addr, entry + 1, len);
+		if(inet_pton(AF_INET6, addr, &addr6) != 1)
+			return false;
+		port = end + 2;
+	}
+	else if(entry[0] == '+')
+		port++;
+	else if(strchr(entry, ':') != NULL)
+	{
+		// A host name
+		port = strchr(entry, ':') + 1;
+		if(port == entry + 1)
+			return false;
+	}
+	else
+		base = 0;
+
+	char *flags = NULL;
+	if(strtoul(port, &flags, base) > UINT16_MAX || flags == port)
+		return false;
+
+	const size_t len = strlen(flags);
+	const char *r = strchr(flags, 'r'), *s = strchr(flags, 's');
+	return strspn(flags, "ors") == len && !(r != NULL && s != NULL) &&
+	       len == (size_t)((strchr(flags, 'o') != NULL) + (r != NULL) + (s != NULL));
+}
+
+bool validate_webserver_port(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	// The web server is off with an empty list
+	if(strlen(val->s) == 0)
+		return true;
+
+	char *copy = strdup(val->s);
+	if(copy == NULL)
+		return true;
+
+	bool usable = false, okay = true;
+	char *saveptr = NULL;
+	for(char *tok = strtok_r(copy, ",", &saveptr); tok != NULL && okay; tok = strtok_r(NULL, ",", &saveptr))
+	{
+		const char *entry = tok + strspn(tok, " \t");
+		for(char *end = tok + strlen(tok); end > entry && (end[-1] == ' ' || end[-1] == '\t'); )
+			*--end = '\0';
+		if(*entry == '\0')
+			continue;
+
+		// The web server ignores malformed TLS entries, but does not start
+		// with any other malformed one
+		if(valid_port_entry(entry))
+			usable = true;
+		else if(strchr(entry, 's') == NULL)
+		{
+			set_error(err, key, -1, "not a valid port", entry, "expected [<ip-address>:]<port>, optionally followed by o, r or s");
+			okay = false;
+		}
+	}
+	free(copy);
+
+	if(okay && !usable)
+	{
+		set_error(err, key, -1, "no valid port", val->s, NULL);
+		okay = false;
+	}
+	return okay;
+}
+
 bool validate_dns_fastRetry(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
 	// dnsmasq rejects intervals below 50 ms outright, and an interval
@@ -1132,11 +1272,10 @@ bool validate_ui_min_7_or_0(union conf_value *val, const char *key, char err[VAL
 		return false;
 	}
 
-	// The value is a day count handed to OpenSSL as an int, keep it within
-	// a range that stays meaningful as a certificate lifetime (100 years)
-	if(val->ui > 36500)
+	// The value is a day count handed to OpenSSL as an int
+	if(val->ui > MAX_CERT_VALIDITY)
 	{
-		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than 36500", key);
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s: cannot be larger than %u", key, MAX_CERT_VALIDITY);
 		return false;
 	}
 
@@ -1556,9 +1695,8 @@ bool validate_cluster_members(union conf_value *val, const char *key, char err[V
 
 // Is the address the host part of a member URL? Only literal addresses can be
 // compared here, names are checked again before the address is claimed
-static bool member_literal(const int family, const void *addr)
+static bool member_literal(const cJSON *members, const int family, const void *addr)
 {
-	const cJSON *members = config.cluster.members.v.json;
 	for(const cJSON *item = cJSON_IsArray(members) ? members->child : NULL; item != NULL; item = item->next)
 	{
 		char buf[INET6_ADDRSTRLEN] = "";
@@ -1723,7 +1861,7 @@ bool validate_cluster_vip(union conf_value *val, const char *key, char err[VALID
 
 	// A member's own address would be taken away from that member as soon as
 	// another one is elected
-	if(own_subnet_address(family, addr) || member_literal(family, addr))
+	if(own_subnet_address(family, addr) || member_literal(config.cluster.members.v.json, family, addr))
 	{
 		snprintf(err, VALIDATOR_ERRBUF_LEN,
 		         "%s: \"%s\" is the address of a cluster member, the virtual IP has to be an unused one",
@@ -1732,4 +1870,21 @@ bool validate_cluster_vip(union conf_value *val, const char *key, char err[VALID
 	}
 
 	return true;
+}
+
+// The virtual IP against the member list set along with it. The validator above
+// only knows the list in effect
+bool validate_cluster_config(const struct config *conf, char err[VALIDATOR_ERRBUF_LEN])
+{
+	const char *vip = conf->cluster.vip.address.v.s;
+	unsigned char addr[sizeof(struct in6_addr)] = { 0 };
+	const int family = vip != NULL && strchr(vip, ':') != NULL ? AF_INET6 : AF_INET;
+	if(vip == NULL || inet_pton(family, vip, addr) != 1 ||
+	   !member_literal(conf->cluster.members.v.json, family, addr))
+		return true;
+
+	snprintf(err, VALIDATOR_ERRBUF_LEN,
+	         "%s: \"%s\" is the address of a cluster member, the virtual IP has to be an unused one",
+	         conf->cluster.vip.address.k, vip);
+	return false;
 }

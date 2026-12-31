@@ -14,6 +14,8 @@
 #include "api/api.h"
 #include "shmem.h"
 #include "datastructure.h"
+// FORWARD_UPSTREAM_MAX
+#include "database/common.h"
 // logging routines
 #include "log.h"
 // config struct
@@ -134,7 +136,8 @@ unsigned int get_active_clients(void)
 	{
 		// Get client pointer
 		const clientsData *client = getClient(clientID, true);
-		if(client == NULL)
+		// Alias-clients repeat the queries of their members
+		if(client == NULL || client->flags.aliasclient)
 			continue;
 
 		if(client->count > 0)
@@ -241,13 +244,14 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 	// Lock shared memory
 	lock_shm();
 
-	const unsigned int domains = counters->domains;
+	// As on the long-term endpoint, count=0 requests only the totals.
+	const unsigned int k = count > 0 ? (unsigned int)count : 0u;
+	const unsigned int domains = k > 0 ? counters->domains : 0u;
 	const unsigned int total_queries = get_query_count();
 	const unsigned int blocked_count = get_blocked_count();
 
 	// Heap-based top-K selection: allocate only for the top entries
 	// rather than for all domains, reducing memory from O(N) to O(K).
-	const unsigned int k = count > 0 ? (unsigned int)count : 1u;
 	const unsigned int heap_cap = (k <= domains / 4) ? k * 4 : domains;
 	struct top_entries *top_domains = heap_cap > 0 ? calloc(heap_cap, sizeof(struct top_entries)) : NULL;
 	if(heap_cap > 0 && top_domains == NULL)
@@ -390,7 +394,6 @@ int api_stats_top_domains(struct ftl_conn *api)
 		get_bool_var(api->request->query_string, "blocked", &blocked);
 
 		// Does the user request a non-default number of replies?
-		// Note: We do not accept zero query requests here
 		get_int_var(api->request->query_string, "count", &count);
 	}
 
@@ -430,13 +433,15 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 	// Lock shared memory
 	lock_shm();
 
-	const unsigned int clients = counters->clients;
+	const bool require_name = clients_only && names_only && !ip_if_no_name;
+	// As on the long-term endpoint, count=0 requests only the totals.
+	const unsigned int k = count > 0 ? (unsigned int)count : 0u;
+	const unsigned int clients = k > 0 ? counters->clients : 0u;
 	const int total_queries = get_query_count();
 	const int blocked_count = get_blocked_count();
 
 	// Heap-based top-K selection: allocate only for the top entries
 	// rather than for all clients, reducing memory from O(N) to O(K).
-	const unsigned int k = count > 0 ? (unsigned int)count : 1u;
 	const unsigned int heap_cap = (k <= clients / 4) ? k * 4 : clients;
 	struct top_entries *top_clients = heap_cap > 0 ? calloc(heap_cap, sizeof(struct top_entries)) : NULL;
 	if(heap_cap > 0 && top_clients == NULL)
@@ -488,10 +493,15 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 		if(heap_ready && entry_count <= top_clients[0].count)
 			continue;
 
+		// Unnamed clients cannot supply name suggestions. They still
+		// qualify for IP suggestions, PADD and the dashboard.
+		const char *client_name = getstr(client->namepos);
+		if(require_name && client_name[0] == '\0')
+			continue;
+
 		// Skip clients the user does not want to see. We filter here,
 		// before the heap, so excluded clients cannot occupy heap capacity
 		// and evict genuine top entries (see issue #2946)
-		const char *client_name = getstr(client->namepos);
 		if(matches_filter(regex_clients, N_regex_clients, client_ip) ||
 		   matches_filter(regex_clients, N_regex_clients, client_name))
 		{
@@ -558,10 +568,7 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 					cJSON_AddStringToArray(jtop_clients, client_ip);
 			}
 			else if(names_only)
-			{
-				if(strlen(client_name) > 0)
-					cJSON_AddStringToArray(jtop_clients, client_name);
-			}
+				cJSON_AddStringToArray(jtop_clients, client_name);
 			else
 				cJSON_AddStringToArray(jtop_clients, client_ip);
 		}
@@ -613,7 +620,6 @@ int api_stats_top_clients(struct ftl_conn *api)
 		get_bool_var(api->request->query_string, "blocked", &blocked);
 
 		// Does the user request a non-default number of replies?
-		// Note: We do not accept zero query requests here
 		get_int_var(api->request->query_string, "count", &count);
 	}
 
@@ -623,18 +629,20 @@ int api_stats_top_clients(struct ftl_conn *api)
 
 cJSON *get_top_upstreams(struct ftl_conn *api, const bool upstreams_only)
 {
+	// Totals, the upstream set and their counts must describe the
+	// same snapshot, including queries added while waiting for the lock.
+	lock_shm();
+
 	const int upstreams = counters->upstreams;
 	const int forwarded_count = get_forwarded_count();
 	const int total_queries = get_query_count();
 	struct top_entries *top_upstreams = calloc(upstreams, sizeof(struct top_entries));
 	if(top_upstreams == NULL)
 	{
+		unlock_shm();
 		log_err("Memory allocation failed in api_stats_upstreams()");
-		return 0;
+		return NULL;
 	}
-
-	// Lock shared memory
-	lock_shm();
 
 	unsigned int added_upstreams = 0;
 	for(int upstreamID = 0; upstreamID < upstreams; upstreamID++)
@@ -723,8 +731,9 @@ cJSON *get_top_upstreams(struct ftl_conn *api, const bool upstreams_only)
 			}
 			else if(name == NULL || strlen(name) == 0)
 			{
-				// No name available, just use IP and port
-				char ip_port[INET6_ADDRSTRLEN + 6]; // Enough space for IPv6 address and port
+				// Encrypted upstreams use the configured URI instead of
+				// a bare IP. Keep the whole URI and the final #port.
+				char ip_port[FORWARD_UPSTREAM_MAX + 6];
 				snprintf(ip_port, sizeof(ip_port), "%s#%d", ip, port);
 				cJSON_AddStringToArray(jtop_upstreams, ip_port);
 			}
@@ -818,7 +827,6 @@ int api_stats_recentblocked(struct ftl_conn *api)
 	if(api->request->query_string != NULL)
 	{
 		// Does the user request a non-default number of replies?
-		// Note: We do not accept zero query requests here
 		get_uint_var(api->request->query_string, "count", &count);
 	}
 
@@ -828,7 +836,7 @@ int api_stats_recentblocked(struct ftl_conn *api)
 	// Find most recently blocked query
 	unsigned int found = 0;
 	cJSON *blocked = JSON_NEW_ARRAY();
-	for(int queryID = counters->queries - 1; queryID >= 0 ; queryID--)
+	for(int queryID = counters->queries - 1; queryID >= 0 && found < count; queryID--)
 	{
 		const queriesData *query = getQuery(queryID, true);
 		if(query == NULL)
@@ -864,9 +872,6 @@ int api_stats_recentblocked(struct ftl_conn *api)
 			// Only count when added successfully
 			found++;
 		}
-
-		if(found >= count)
-			break;
 	}
 
 	// Unlock shared memory

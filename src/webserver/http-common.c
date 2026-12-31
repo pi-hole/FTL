@@ -23,7 +23,7 @@
 #include "cluster/sync.h"
 // UINT_MAX
 #include <limits.h>
-// HUGE_VAL
+// isfinite()
 #include <math.h>
 
 // Thread-local to prevent races between concurrent civetweb worker threads.
@@ -95,6 +95,15 @@ void send_http_ok_signed(struct ftl_conn *api, const char *mime_type,
 int send_http_code(struct ftl_conn *api, const char *mime_type,
                    int code, const char *msg)
 {
+	if(api->held.active)
+	{
+		// Without memory for the copy, an internal error is sent
+		api->held.msg = strdup(msg);
+		api->held.code = api->held.msg != NULL ? code : 500;
+		api->held.mime_type = mime_type;
+		return 0;
+	}
+
 	// Payload will be sent with text/plain encoding due to
 	// the first line being "Error <code>" by definition
 	//return mg_send_http_error(conn, code, "%s", msg);
@@ -196,7 +205,35 @@ int send_json_success(struct ftl_conn *api)
 
 int send_http_internal_error(struct ftl_conn *api)
 {
+	if(api->capture != NULL)
+		return 500;
+	if(api->held.active)
+	{
+		api->held.code = 500;
+		return 500;
+	}
 	return mg_send_http_error(api->conn, 500, "Internal server error");
+}
+
+// A client that does not read blocks the thread sending to it. Code that has to
+// hold a lock across functions sending replies keeps the reply until the lock
+// is released. Not for functions using JSON_SEND_OBJECT() or send_http()
+void hold_reply(struct ftl_conn *api)
+{
+	api->held.active = true;
+}
+
+void send_held_reply(struct ftl_conn *api)
+{
+	api->held.active = false;
+	if(api->held.msg != NULL)
+	{
+		send_http_code(api, api->held.mime_type, api->held.code, api->held.msg);
+		free(api->held.msg);
+		api->held.msg = NULL;
+	}
+	else if(api->held.code == 500)
+		send_http_internal_error(api);
 }
 
 bool get_bool_var(const char *source, const char *var, bool *boolean)
@@ -420,13 +457,14 @@ bool get_double_var_msg(const char *source, const char *var, double *num, const 
 		return false;
 	}
 
-	if (endptr == buffer)
+	// A timestamp must be one finite decimal number. In particular,
+	// strtod() accepts the year at the start of an ISO date on its own.
+	if(endptr != buffer + ret || !isfinite(val) || strspn(buffer, "+-0123456789.eE") != (size_t)ret)
 	{
-		*msg = "No digits were found";
+		*msg = "Expected a decimal number";
 		return false;
 	}
 
-	// Otherwise: success
 	*num = val;
 	return true;
 }

@@ -22,6 +22,13 @@
 bool api_requests_active(void);
 int api_handler(struct mg_connection *conn, void *ignored);
 
+// Model Context Protocol
+int api_mcp(struct ftl_conn *api);
+int api_mcp_token(struct ftl_conn *api);
+int mcp_authorize(struct ftl_conn *api);
+bool mcp_setting_allowed(const struct conf_item *item) __attribute__((const));
+int api_tool_call(struct ftl_conn *api, const char *route);
+
 // Statistic methods
 int __attribute__((pure)) cmpdesc(const void *a, const void *b);
 unsigned int get_active_clients(void);
@@ -122,6 +129,7 @@ enum totp_status {
 	TOTP_RATE_LIMIT,
 	TOTP_LOCKED
 } __attribute__ ((packed));
+bool totp_is_set(void);
 enum totp_status verifyTOTP(const uint32_t code, const char *remote_addr);
 // The last accepted TOTP time step, shared across a cluster so a code accepted
 // on one node cannot be replayed on another within its validity window

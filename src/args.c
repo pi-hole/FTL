@@ -377,6 +377,11 @@ void parse_args(int argc, char *argv[])
 	if(strEndsWith(argv[0], "sqlite3_rsync"))
 		exit(sqlite3_rsync_main(argc, argv));
 
+	// The embedded sqlite3_rsync tool starts its other side with one of these
+	// options as the first argument
+	if(argc > 1 && (strcmp(argv[1], "--replica") == 0 || strcmp(argv[1], "--origin") == 0))
+		exit(sqlite3_rsync_main(argc, argv));
+
 	if(argc > 1 && strcmp(argv[1], "--complete") == 0)
 		suggest_complete(argc, argv);
 
@@ -814,6 +819,12 @@ void parse_args(int argc, char *argv[])
 		// Enable stdout printing
 		cli_mode = true;
 
+		if(!isValidIPv4(argv[2]) && !isValidIPv6(argv[2]))
+		{
+			fprintf(stderr, "Error: Invalid IP address \"%s\"\n", argv[2]);
+			exit(EXIT_FAILURE);
+		}
+
 		// Need to get dns.port and the resolver settings
 		readFTLconf(&config, false);
 
@@ -977,6 +988,11 @@ void parse_args(int argc, char *argv[])
 		if(strcmp(argv[i], "sqlite3_rsync") == 0 ||
 		   strcmp(argv[i], "--sqlite3_rsync") == 0)
 		{
+			// The tool runs argv[0] to start its other side, so this
+			// has to be the path of this binary
+			static char self[PATH_MAX] = { 0 };
+			if(readlink("/proc/self/exe", self, sizeof(self) - 1) > 0)
+				argv[i] = self;
 			exit(sqlite3_rsync_main(argc - i, &argv[i]));
 		}
 
@@ -1582,23 +1598,8 @@ void parse_args(int argc, char *argv[])
 	}
 }
 
-// defined in src/dnsmasq/option.c
-extern void reset_usage_indicator(void);
 // defined in src/log.h
 bool only_testing = false;
-void test_dnsmasq_options(int argc, const char *argv[])
-{
-	// Reset getopt before calling read_opts
-	optind = 0;
-
-	// Signal we don't want to jump back to FTL's main()
-	// but die after configuration parsing
-	only_testing = true;
-
-	// Call dnsmasq's option parser
-	reset_usage_indicator();
-	read_opts(argc, (char**)argv, NULL);
-}
 
 static void list_matches(const char *last_word, const char *const *list, size_t list_size, const bool case_sensitive)
 {
@@ -1873,6 +1874,16 @@ void suggest_complete(const int argc, char *argv[])
 							for(size_t j = 0; j < MODE_MAX; j++)
 							{
 								const char *mode = get_blocking_mode_str(j);
+								if(strStartsWithIgnoreCase(mode, last_word) || strlen(last_word) == 0)
+									puts(mode);
+							}
+							break;
+
+						case CONF_ENUM_DESIGNATED_RESOLVER:
+							// Provide matching suggestions
+							for(size_t j = 0; j < DESIGNATED_RESOLVER_MAX; j++)
+							{
+								const char *mode = get_designated_resolver_mode_str(j);
 								if(strStartsWithIgnoreCase(mode, last_word) || strlen(last_word) == 0)
 									puts(mode);
 							}

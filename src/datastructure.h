@@ -59,6 +59,11 @@ typedef struct {
 		// query stops being a forwarded one, or by the GC when it expires
 		bool upstream_counted :1;
 		bool has_ede :1;
+		// The lists could not be checked (database busy), so being
+		// answered says nothing about the domain
+		bool unchecked :1;
+		bool exempt :1; // Never cache a verdict for an unfiltered query
+		bool inspected_cname :1; // The reply may depend on the original client
 	} flags;
 } queriesData;
 
@@ -89,12 +94,9 @@ typedef struct {
 typedef struct {
 	// Hot fields ordered first for cache locality; cold overTime[] array at
 	// end. Contains size_t fields -> size differs by architecture (64-bit:
-	// 688 bytes for OVERTIME_SLOTS=145; 32-bit: ~668 bytes).
-	// On 64-bit, 4 bytes between hash (offset 48) and groupspos (offset
-	// 56) are intentional alignment padding: they ensure ippos lands at
-	// offset 64, the start of cache line 1. Without them, ippos would be
-	// at offset 60 and straddle the cache line boundary (bytes 60–67),
-	// causing a split load on every client IP comparison.
+	// 688 bytes for OVERTIME_SLOTS=145; 32-bit: 672 bytes).
+	// On 64-bit gravity_id fills the padding between hash and groupspos,
+	// keeping ippos at the start of the next cache line (offset 64).
 	unsigned char magic;
 	// -1 before the first MAC lookup, 0 if it found none. Explicitly signed,
 	// plain char is unsigned on ARM and RISC-V
@@ -106,9 +108,18 @@ typedef struct {
 		bool aliasclient:1;
 		bool rate_limited:1;
 		bool in_database:1;
+		bool exempt:1; // Effective blocking exemption, updated under the SHM lock
 		bool groups_looked_up:1; // get_client_groupids() ran at least once
+		// Name was inherited from network_addresses or from the previous
+		// owner of the address, not resolved via PTR. Such a name must
+		// not be written back to the table, it would keep refreshing its
+		// own expiry timestamp. It is dropped once nothing provides it.
+		bool nameFromDB:1;
 		bool local_name_changed:1; // re-resolve after a dns.hosts edit
 		bool unnamed_ipv6:1; // no name yet, look once more when refreshing
+		bool local_name_removed:1; // current name matched an edited hosts line
+		bool retry_name:1; // looked up already, look once more when due
+		bool name_invalidated:1; // discard an in-flight lookup after a network change
 	} flags;
 	int count;
 	int blockedcount;
@@ -118,6 +129,7 @@ typedef struct {
 	unsigned int rate_limit;
 	unsigned int numQueriesARP;
 	uint32_t hash;
+	int32_t gravity_id; // Matching gravity client, or -1 for the default group fallback
 	size_t groupspos; // SHM intarray: client's assigned group IDs
 	size_t ippos;
 	size_t namepos;
@@ -134,8 +146,8 @@ typedef struct {
 typedef struct {
 	// Contains size_t and double fields -> size differs by architecture
 	// (64-bit: 48 bytes; 32-bit: ~40 bytes). The whole struct fits in a
-	// single 64-byte cache line, so internal padding (6 bytes on 64-bit: 2
-	// before count and 4 before domainpos) has no cache impact.
+	// single 64-byte cache line, so internal padding (4 bytes before
+	// domainpos on 64-bit) has no cache impact.
 	// Reordering to put 4-byte fields first would eliminate internal
 	// padding but cannot reduce total size below 48 bytes (struct alignment
 	// requires a multiple of 8).
@@ -143,6 +155,7 @@ typedef struct {
 	struct domain_flags {
 		bool in_database:1;
 	} flags;
+	uint16_t allowances; // Clients this domain is temporarily allowed for
 	int count;
 	int blockedcount;
 	int cname_refcount;
@@ -221,6 +234,7 @@ unsigned int get_cached_count(void) __attribute__ ((pure));
 void _query_set_status(queriesData *query, const enum query_status new_status, const bool init, const char *func, const int line, const char *file);
 
 void FTL_reload_all_domainlists(void);
+void reset_dns_cache_entry(DNSCacheData *dns_cache);
 void FTL_reset_per_client_domain_data(void);
 void FTL_reset_client_domain_data(const unsigned int clientID);
 
@@ -240,6 +254,8 @@ const char *get_refresh_hostnames_str(const enum refresh_hostnames refresh) __at
 int get_refresh_hostnames_val(const char *refresh_hostnames) __attribute__ ((pure));
 const char *get_blocking_mode_str(const enum blocking_mode mode) __attribute__ ((const));
 int get_blocking_mode_val(const char *blocking_mode) __attribute__ ((pure));
+const char *get_designated_resolver_mode_str(const enum designated_resolver_mode mode) __attribute__ ((const));
+int get_designated_resolver_mode_val(const char *mode) __attribute__ ((pure));
 const char * __attribute__ ((const)) get_blocking_status_str(const enum blocking_status blocking);
 const char *get_ptr_type_str(const enum ptr_type piholePTR) __attribute__ ((const));
 int get_ptr_type_val(const char *piholePTR) __attribute__ ((pure));

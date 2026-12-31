@@ -37,22 +37,28 @@
 #include "api/api.h"
 // exit_code
 #include "signals.h"
-// get_temp_blockingstatus()
+// refresh_blocking()
 #include "timers.h"
 // validation functions
 #include "config/validator.h"
 // getEnvVars()
 #include "config/env.h"
+// set_event()
+#include "events.h"
 // sha256sum()
 #include "files.h"
 // restart_ftl()
 #include "signals.h"
 // cli_mode
 #include "args.h"
+// DOT_PORT
+#include "dotdoh/server.h"
 // _Atomic
 #include <stdatomic.h>
-// nextafter()
+// nextafter(), isfinite()
 #include <math.h>
+// isspace()
+#include <ctype.h>
 
 // Global variables
 struct config config = { 0 };
@@ -60,7 +66,7 @@ static bool config_initialized = false;
 uint8_t last_checksum[SHA256_DIGEST_SIZE] = { 0 };
 
 // Private prototypes
-static bool port_in_use(const in_port_t port);
+static bool port_in_use(const in_port_t port, const int type);
 
 // Set debug flags from config struct to global debug_flags array
 // This is called whenever the config is reloaded and debug flags may have
@@ -89,24 +95,21 @@ void set_debug_flags(struct config *conf)
 	conf->debug.all.v.b = elements_set == DEBUG_ELEMENTS-1;
 }
 
-void set_all_debug(struct config *conf, const bool status)
+bool __attribute__ ((pure)) all_debug_enabled(struct config *conf)
 {
-	// Loop over all debug options and check if all are enabled
-	unsigned int elements_set = 0u;
+	// The last element is the aggregate itself.
 	for(unsigned int i = 0; i < DEBUG_ELEMENTS-1; i++)
-	{
-		struct conf_item *debug_item = get_debug_item(conf, i);
-		if(debug_item->v.b)
-			elements_set++;
-	}
+		if(!get_debug_item(conf, i)->v.b)
+			return false;
 
-	const bool all_set = elements_set == DEBUG_ELEMENTS-1;
+	return true;
+}
 
-	// If ALL is false and not all debug flags are set, we do not manipulate
-	// the debug flags at all. This is necessary to avoid overwriting individual
-	// debug flag settings when the user has set some of them to true and
-	// "ALL" to false.
-	if(status == false && !all_set)
+static void apply_all_debug(struct config *conf, const bool status, const bool explicit_clear)
+{
+	// Preserve individual flags in a snapshot with ALL=false unless the
+	// user explicitly switched off debugging or all flags were enabled.
+	if(!status && !explicit_clear && !all_debug_enabled(conf))
 		return;
 
 	// Loop over all debug options and set them to the desired status
@@ -116,9 +119,15 @@ void set_all_debug(struct config *conf, const bool status)
 		// Get pointer to memory location of this conf_item
 		struct conf_item *debug_item = get_debug_item(conf, i);
 
-		// Set status
-		debug_item->v.b = status;
+		// A flag set through the environment is not affected by ALL
+		if(!has_env_value(debug_item))
+			debug_item->v.b = status;
 	}
+}
+
+void set_all_debug(struct config *conf, const bool status)
+{
+	apply_all_debug(conf, status, false);
 }
 
 // Extract and store key from full path
@@ -181,6 +190,7 @@ void free_config_path(char **paths)
 			free(paths[i]);
 			paths[i] = NULL;
 		}
+	free(paths);
 }
 
 bool __attribute__ ((pure)) check_paths_equal(char **paths1, char **paths2, unsigned int max_level)
@@ -345,6 +355,7 @@ void duplicate_config(struct config *dst, struct config *src)
 			case CONF_ENUM_TEMP_UNIT:
 			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
+			case CONF_ENUM_DESIGNATED_RESOLVER:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
 			case CONF_ALL_DEBUG_BOOL:
@@ -560,6 +571,7 @@ bool compare_config_item(const enum conf_type t, const union conf_value *val1, c
 		case CONF_ENUM_TEMP_UNIT:
 		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
+		case CONF_ENUM_DESIGNATED_RESOLVER:
 		case CONF_STRUCT_IN_ADDR:
 		case CONF_STRUCT_IN6_ADDR:
 		case CONF_ALL_DEBUG_BOOL:
@@ -580,6 +592,16 @@ bool compare_config_item(const enum conf_type t, const union conf_value *val1, c
 	return false;
 }
 
+
+// Private copy of a string of the running config, to be freed by the caller.
+// replace_config() frees the strings under the SHM lock, which this takes
+char *copy_config_string(const struct conf_item *item)
+{
+	lock_shm();
+	char *copy = strdup(item->v.s != NULL ? item->v.s : "");
+	unlock_shm();
+	return copy;
+}
 
 void free_config(struct config *conf, const bool terminating)
 {
@@ -617,6 +639,7 @@ void free_config(struct config *conf, const bool terminating)
 			case CONF_ENUM_TEMP_UNIT:
 			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
+			case CONF_ENUM_DESIGNATED_RESOLVER:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
 			case CONF_ALL_DEBUG_BOOL:
@@ -689,7 +712,7 @@ void initConfig(struct config *conf)
 	conf->dns.showDNSSEC.c = validate_stub; // Only type-based checking
 
 	conf->dns.analyzeOnlyAandAAAA.k = "dns.analyzeOnlyAandAAAA";
-	conf->dns.analyzeOnlyAandAAAA.h = "Should FTL analyze *only* A and AAAA queries?";
+	conf->dns.analyzeOnlyAandAAAA.h = "Should FTL analyze *only* A and AAAA queries?\n\n Queries of any other type are neither shown nor filtered then. They are answered for blocked domains, too.";
 	conf->dns.analyzeOnlyAandAAAA.t = CONF_BOOL;
 	conf->dns.analyzeOnlyAandAAAA.d.b = false;
 	conf->dns.analyzeOnlyAandAAAA.c = validate_stub; // Only type-based checking
@@ -879,11 +902,11 @@ void initConfig(struct config *conf)
 
 	conf->dns.tcpLimit.k = "dns.tcpLimit";
 	conf->dns.tcpLimit.h = "How many TCP connections can be served at the same time? This also limits concurrent DNS-over-TLS and DNS-over-HTTPS queries.";
-	conf->dns.tcpLimit.a = cJSON_CreateStringReference("A positive integer value");
+	conf->dns.tcpLimit.a = cJSON_CreateStringReference("A positive integer value up to 65535");
 	conf->dns.tcpLimit.t = CONF_UINT;
 	conf->dns.tcpLimit.f = FLAG_RESTART_FTL;
 	conf->dns.tcpLimit.d.ui = 60;
-	conf->dns.tcpLimit.c = validate_ui_min_1;
+	conf->dns.tcpLimit.c = validate_tcp_limit;
 
 	// sub-struct dns.cache
 	conf->dns.domain.name.k = "dns.domain.name";
@@ -903,7 +926,7 @@ void initConfig(struct config *conf)
 
 	// sub-struct dns.cache
 	conf->dns.cache.size.k = "dns.cache.size";
-	conf->dns.cache.size.h = "Cache size of the DNS server. Note that expiring cache entries naturally make room for new insertions over time.\n\nSetting this number too high will have an adverse effect as not only more space is needed, but also lookup speed gets degraded in the 10,000+ range. dnsmasq may issue a warning when you go beyond 10,000+ cache entries.";
+	conf->dns.cache.size.h = "Cache size of the DNS server. Note that expiring cache entries naturally make room for new insertions over time.\n\nSetting this number too high will have an adverse effect as not only more space is needed, but also lookup speed gets degraded in the 10,000+ range. dnsmasq may issue a warning when you go beyond 10,000+ cache entries. With dns.dnssec enabled, the cache has at least 150 entries.";
 	conf->dns.cache.size.a = cJSON_CreateStringReference("A positive integer value");
 	conf->dns.cache.size.t = CONF_UINT;
 	conf->dns.cache.size.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
@@ -935,7 +958,7 @@ void initConfig(struct config *conf)
 
 	// sub-struct dns.blocking
 	conf->dns.blocking.active.k = "dns.blocking.active";
-	conf->dns.blocking.active.h = "Should FTL block queries?\n\n A temporary status set with a timer is kept in memory only and ends when FTL restarts. If the requested mode is the one this setting already holds, the setting is changed to the opposite mode, which applies once the timer has elapsed.";
+	conf->dns.blocking.active.h = "Should FTL block queries?\n\n A temporary status set with a timer is kept in memory only and ends when FTL restarts. If the requested mode is the one this setting already holds, the setting is changed to the opposite mode, which applies once the timer has elapsed.\n\n The status of individual clients and groups is kept in memory as well. It has no effect while blocking is disabled without a timer.";
 	conf->dns.blocking.active.t = CONF_BOOL;
 	// Each node's own, as a timed status lives in this node's memory only:
 	// "Disable blocking" has to reach the same nodes with a timer and without
@@ -989,9 +1012,18 @@ void initConfig(struct config *conf)
 	conf->dns.specialDomains.iCloudPrivateRelay.c = validate_stub; // Only type-based checking
 
 	conf->dns.specialDomains.designatedResolver.k = "dns.specialDomains.designatedResolver";
-	conf->dns.specialDomains.designatedResolver.h = "Should Pi-hole always reply with NODATA to all queries to zone resolver.arpa to prevent devices from bypassing Pi-hole using Discovery of Designated Resolvers?\n\n This is based on recommendations at the end of RFC 9462, section 4.";
-	conf->dns.specialDomains.designatedResolver.t = CONF_BOOL;
-	conf->dns.specialDomains.designatedResolver.d.b = true;
+	conf->dns.specialDomains.designatedResolver.h = "How to answer the resolver.arpa zone, which devices use to find encrypted DNS servers (RFC 9462).";
+	{
+		struct enum_options designatedResolver[] =
+		{
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_FORWARD), "Forward to upstream servers (devices may bypass Pi-hole)" },
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_BLOCK), "Reply with an empty answer" },
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_SYNTHESIZE), "Advertise Pi-hole's own encrypted DNS. Most devices ignore it, as Pi-hole's certificate has no IP address" }
+		};
+		CONFIG_ADD_ENUM_OPTIONS(conf->dns.specialDomains.designatedResolver.a, designatedResolver);
+	}
+	conf->dns.specialDomains.designatedResolver.t = CONF_ENUM_DESIGNATED_RESOLVER;
+	conf->dns.specialDomains.designatedResolver.d.designated_resolver_mode = DESIGNATED_RESOLVER_BLOCK;
 	conf->dns.specialDomains.designatedResolver.c = validate_stub; // Only type-based checking
 
 	// sub-struct dns.reply_addr
@@ -1481,7 +1513,7 @@ void initConfig(struct config *conf)
 	conf->webserver.acl.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
 	conf->webserver.acl.t = CONF_STRING;
 	conf->webserver.acl.d.s = (char*)"";
-	conf->webserver.acl.c = validate_stub; // Type-based checking + civetweb syntax checking
+	conf->webserver.acl.c = validate_webserver_acl;
 
 	conf->webserver.port.k = "webserver.port";
 	conf->webserver.port.h = "Ports to be used by the webserver.\n\n Comma-separated list of ports to listen on. It is possible to specify an IP address to bind to. In this case, an IP address and a colon must be prepended to the port number. For example, to bind to the loopback interface on port 80 (IPv4) and to all interfaces port 8080 (IPv4), use \"127.0.0.1:80,8080\". \"[::]:80\" can be used to listen to IPv6 connections to port 80. IPv6 addresses of network interfaces can be specified as well, e.g. \"[::1]:80\" for the IPv6 loopback interface. \"[::]:80\" will bind to port 80 IPv6 only.\n\n In order to use port 80 for all interfaces, both IPv4 and IPv6, use either the configuration \"80,[::]:80\" (create one socket for IPv4 and one for IPv6 only), or \"+80\" (create one socket for both, IPv4 and IPv6). The '+' notation to use IPv4 and IPv6 will only work if no network interface is specified. Depending on your operating system version and IPv6 network environment, some configurations might not work as expected, so you have to test to find the configuration most suitable for your needs. In case \"+80\" does not work for your environment, you need to use \"80,[::]:80\".\n\n If the port is TLS/SSL, a letter 's' (secure) must be appended, for example, \"80,443s\" will open port 80 and port 443, and connections on port 443 will be encrypted. For non-encrypted ports, it is allowed to append letter 'r' (as in redirect). Redirected ports will redirect all their traffic to the first SSL port that could be bound. For example, if webserver.port is \"80r,443s\", then all HTTP traffic coming at port 80 will be redirected to HTTPS port 443.\n\n When specifying 'o' (optional) behind a port, inability to use this port is not considered an error. For instance, specifying \"80o,8080o\" will allow the webserver to listen on either 80, 8080, both or even none of the two ports. This flag may be combined with 'r' and 's' like \"80or,443os,8080,4443s\" (80 redirecting to SSL if available, 443 encrypted if available, 8080 mandatory and unencrypted, 4443 mandatory and encrypted).\n\n If this value is not set (empty string), the web server will not be started and, hence, the API will not be available.";
@@ -1489,7 +1521,7 @@ void initConfig(struct config *conf)
 	conf->webserver.port.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
 	conf->webserver.port.t = CONF_STRING;
 	conf->webserver.port.d.s = (char*)"80o,443os,[::]:80o,[::]:443os";
-	conf->webserver.port.c = validate_stub; // Type-based checking + civetweb syntax checking
+	conf->webserver.port.c = validate_webserver_port;
 
 	conf->webserver.threads.k = "webserver.threads";
 	conf->webserver.threads.h = "Maximum number of worker threads allowed.\n\n The Pi-hole web server handles each incoming connection in a separate thread. Therefore, the value of this option is effectively the number of concurrent HTTP connections that can be handled. Any other connections are queued until they can be processed by a unoccupied thread.\n\n The total number of threads you see may be lower than the configured value as threads are only created when needed due to incoming connections.\n\n The value 0 means the number of threads is 50 (as per default settings of CivetWeb) for backwards-compatible behavior.";
@@ -1541,7 +1573,7 @@ void initConfig(struct config *conf)
 	conf->webserver.session.timeout.a = cJSON_CreateStringReference("A positive integer value in seconds");
 	conf->webserver.session.timeout.t = CONF_UINT;
 	conf->webserver.session.timeout.d.ui = 1800u;
-	conf->webserver.session.timeout.c = validate_stub; // Only type-based checking
+	conf->webserver.session.timeout.c = validate_ui_min_1;
 
 	conf->webserver.session.restore.k = "webserver.session.restore";
 	conf->webserver.session.restore.h = "Should Pi-hole backup and restore sessions from the database?\n\n This is useful if you want to keep your sessions after a restart of the web interface.";
@@ -1634,7 +1666,7 @@ void initConfig(struct config *conf)
 	conf->webserver.api.max_sessions.t = CONF_UINT16;
 	conf->webserver.api.max_sessions.d.u16 = 16;
 	conf->webserver.api.max_sessions.f = FLAG_RESTART_FTL;
-	conf->webserver.api.max_sessions.c = validate_stub; // Only type-based checking
+	conf->webserver.api.max_sessions.c = validate_max_sessions;
 
 	conf->webserver.api.prettyJSON.k = "webserver.api.prettyJSON";
 	conf->webserver.api.prettyJSON.h = "Should FTL prettify the API output (add extra spaces, newlines and indentation)?";
@@ -1751,8 +1783,47 @@ void initConfig(struct config *conf)
 		CONFIG_ADD_ENUM_OPTIONS(conf->webserver.api.temp.unit.a, temp_unit);
 	}
 	conf->webserver.api.temp.unit.t = CONF_ENUM_TEMP_UNIT;
+	conf->webserver.api.temp.unit.f = FLAG_NO_CLUSTER; // temp.limit is given in this unit
 	conf->webserver.api.temp.unit.d.temp_unit = TEMP_UNIT_C;
 	conf->webserver.api.temp.unit.c = validate_stub; // Only type-based checking
+
+	// sub-struct webserver.api.mcp
+	conf->webserver.api.mcp.tokenHash.k = "webserver.api.mcp.tokenHash";
+	conf->webserver.api.mcp.tokenHash.h = "SHA-256 hash of the MCP bearer token. Empty disables MCP.";
+	conf->webserver.api.mcp.tokenHash.a = cJSON_CreateStringReference("An empty string or a SHA-256 digest in hexadecimal");
+	conf->webserver.api.mcp.tokenHash.t = CONF_STRING;
+	conf->webserver.api.mcp.tokenHash.f = FLAG_WRITE_ONLY | FLAG_API_READ_ONLY;
+	conf->webserver.api.mcp.tokenHash.d.s = (char*)"";
+	conf->webserver.api.mcp.tokenHash.c = validate_mcp_hash;
+
+	// The token stays on this node, so its permissions do as well
+	conf->webserver.api.mcp.blocking.k = "webserver.api.mcp.blocking";
+	conf->webserver.api.mcp.blocking.h = "Allow MCP to change blocking permanently or for a specified time.";
+	conf->webserver.api.mcp.blocking.t = CONF_BOOL;
+	conf->webserver.api.mcp.blocking.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.blocking.d.b = false;
+	conf->webserver.api.mcp.blocking.c = validate_stub;
+
+	conf->webserver.api.mcp.management.k = "webserver.api.mcp.management";
+	conf->webserver.api.mcp.management.h = "Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass blocking, e.g., via allow rules or disabled groups.";
+	conf->webserver.api.mcp.management.t = CONF_BOOL;
+	conf->webserver.api.mcp.management.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.management.d.b = false;
+	conf->webserver.api.mcp.management.c = validate_stub;
+
+	conf->webserver.api.mcp.config.k = "webserver.api.mcp.config";
+	conf->webserver.api.mcp.config.h = "Allow MCP to change selected DNS, DHCP and resolver settings.";
+	conf->webserver.api.mcp.config.t = CONF_BOOL;
+	conf->webserver.api.mcp.config.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.config.d.b = false;
+	conf->webserver.api.mcp.config.c = validate_stub;
+
+	conf->webserver.api.mcp.maintenance.k = "webserver.api.mcp.maintenance";
+	conf->webserver.api.mcp.maintenance.h = "Allow MCP to update gravity and request maintenance actions.";
+	conf->webserver.api.mcp.maintenance.t = CONF_BOOL;
+	conf->webserver.api.mcp.maintenance.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.maintenance.d.b = false;
+	conf->webserver.api.mcp.maintenance.c = validate_stub;
 
 	// struct files
 	// Note: files.pid is hardcoded as FTL_PID_FILE — see GHSA-6w8x-p785-6pm4
@@ -2278,6 +2349,23 @@ void reset_config_default(struct conf_item *conf_item)
 	}
 }
 
+// A new web password revokes the MCP token, unless the environment pins it
+void revoke_mcp_token(struct config *conf)
+{
+	struct conf_item *item = &conf->webserver.api.mcp.tokenHash;
+	if(!(item->f & FLAG_ENV_VAR))
+		reset_config_default(item);
+}
+
+// For a config about to replace the running one. A token changed together with
+// the password belongs to the new one and stays
+void revoke_mcp_token_on_new_password(struct config *conf)
+{
+	if(strcmp(conf->webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0 &&
+	   strcmp(conf->webserver.api.mcp.tokenHash.v.s, config.webserver.api.mcp.tokenHash.v.s) == 0)
+		revoke_mcp_token(conf);
+}
+
 
 // Remove the entries of a list that its validator rejects on their own and
 // return whether what remains passes, leaving the rejection in valerr otherwise
@@ -2315,6 +2403,71 @@ static bool drop_invalid_entries(struct conf_item *conf_item, char valerr[VALIDA
 	// Rules spanning several entries only show on the list as a whole
 	valerr[0] = '\0';
 	return conf_item->c(&conf_item->v, conf_item->k, valerr);
+}
+
+// Set an item of one of the number types from text, which may be surrounded by
+// white space. Used for the command line and the environment
+enum number_result parse_conf_number(struct conf_item *item, const char *text)
+{
+	while(isspace((unsigned char)*text))
+		text++;
+
+	char *end = NULL;
+	bool in_range = true;
+	errno = 0;
+	if(item->t == CONF_DOUBLE)
+	{
+		const double num = strtod(text, &end);
+		if(end == text || !isfinite(num))
+			return NUMBER_INVALID;
+		item->v.d = num;
+	}
+	else if(item->t == CONF_INT || item->t == CONF_LONG)
+	{
+		long min = LONG_MIN, max = LONG_MAX;
+		if(item->t == CONF_INT)
+		{
+			min = INT_MIN;
+			max = INT_MAX;
+		}
+		const long num = strtol(text, &end, 0);
+		if(end == text)
+			return NUMBER_INVALID;
+		in_range = errno == 0 && num >= min && num <= max;
+		const long val = num < min ? min : num > max ? max : num;
+		if(item->t == CONF_INT)
+			item->v.i = (int)val;
+		else
+			item->v.l = val;
+	}
+	else
+	{
+		const unsigned long max = item->t == CONF_UINT16 ? UINT16_MAX : UINT_MAX;
+		unsigned long num = strtoul(text, &end, 10);
+		if(end == text)
+			return NUMBER_INVALID;
+		const bool negative = *text == '-';
+		// A negative number keeps the queries forever, see readTOMLvalue()
+		in_range = negative ? strcmp(item->k, "database.maxDBdays") == 0 : errno == 0 && num <= max;
+		if(errno != 0 || num > max || (negative && num != 0))
+			num = max;
+		if(item->t == CONF_UINT16)
+			item->v.u16 = (uint16_t)num;
+		else
+			item->v.ui = (unsigned int)num;
+	}
+
+	while(isspace((unsigned char)*end))
+		end++;
+
+	return !in_range ? NUMBER_OUT_OF_RANGE : *end != '\0' ? NUMBER_PARTIAL : NUMBER_OKAY;
+}
+
+// The web server stays off with an invalid list. The defaults of these items
+// would make it reachable for clients they are meant to keep out
+bool keep_invalid_value(const struct conf_item *conf_item)
+{
+	return conf_item->c == validate_webserver_acl || conf_item->c == validate_webserver_port;
 }
 
 /**
@@ -2382,6 +2535,14 @@ bool validate_config(struct config *conf, const bool reset, char err[VALIDATOR_E
 			return false;
 		}
 
+		// Not reset to the default, which is open to everyone
+		if(keep_invalid_value(conf_item))
+		{
+			log_err("Invalid value: %s", valerr);
+			log_err("----> The web server cannot start before %s is corrected", conf_item->k);
+			continue;
+		}
+
 		// A list loses only the entries that fail, not every entry it holds
 		if(conf_item->t == CONF_JSON_STRING_ARRAY && drop_invalid_entries(conf_item, valerr))
 			continue;
@@ -2431,8 +2592,8 @@ static void get_web_port(struct config *conf)
 
 	// else:
 	// Check if ports 80/TCP and 443/TCP are already in use
-	const in_port_t http_port = port_in_use(80) ? 8080 : 80;
-	const in_port_t https_port = port_in_use(443) ? 8443 : 443;
+	const in_port_t http_port = port_in_use(80, SOCK_STREAM) ? 8080 : 80;
+	const in_port_t https_port = port_in_use(443, SOCK_STREAM) ? 8443 : 443;
 
 	// Create a string with the default ports
 	// Allocate memory for the string
@@ -2460,6 +2621,21 @@ static void get_web_port(struct config *conf)
 
 	log_info("Config initialized with webserver ports %d (HTTP) and %d (HTTPS), IPv6 support is %s",
 	         http_port, https_port, have_ipv6 ? "enabled" : "disabled");
+}
+
+// Disable the inbound DoT or DoQ server if it is not configured yet and another
+// program, e.g., a DoT frontend, uses port 853 (TCP or UDP). FTL would take the
+// port from it when it starts first at the next boot.
+void yield_used_port(struct config *conf, struct conf_item *item)
+{
+	const bool doq = item == &conf->dns.doq;
+	if((!doq && item != &conf->dns.dot) || item->f & FLAG_ENV_VAR ||
+	   !port_in_use(DOT_PORT, doq ? SOCK_DGRAM : SOCK_STREAM))
+		return;
+
+	item->v.b = false;
+	log_warn("Another program uses %s port %d, setting %s to false",
+	         doq ? "UDP" : "TCP", DOT_PORT, item->k);
 }
 
 bool migrate_config_v6(struct config *conf)
@@ -2516,7 +2692,10 @@ bool migrate_config_v6(struct config *conf)
 	// keep reading the running config. The finished copy replaces it here the
 	// same way every other config change does
 	if(conf != &config)
+	{
+		revoke_mcp_token_on_new_password(conf);
 		replace_config(conf);
+	}
 
 	// Initialize the TOML config file
 	writeFTLtoml(true, NULL);
@@ -2525,6 +2704,14 @@ bool migrate_config_v6(struct config *conf)
 	write_custom_list();
 
 	return true;
+}
+
+// Set when FTL did not start from pihole.toml but from a backup or the defaults
+static bool fallback_config = false;
+
+bool config_from_fallback(void)
+{
+	return fallback_config;
 }
 
 bool readFTLconf(struct config *conf, const bool rewrite)
@@ -2557,6 +2744,7 @@ bool readFTLconf(struct config *conf, const bool rewrite)
 			// What a later write compares pihole.toml against
 			memcpy(last_checksum, checksum, SHA256_DIGEST_SIZE);
 			remember_config(conf);
+			fallback_config = i > 0;
 
 			// If successful, we write the config file back to disk
 			// to ensure that all options are present and comments
@@ -2572,7 +2760,8 @@ bool readFTLconf(struct config *conf, const bool rewrite)
 				cluster_dhcp_startup(conf);
 				writeFTLtoml(true, NULL);
 				char errbuf[ERRBUF_SIZE] = { 0 };
-				write_dnsmasq_config(conf, DNSMASQ_INSTALL, errbuf);
+				if(!write_dnsmasq_config(conf, DNSMASQ_INSTALL, errbuf))
+					adopt_installed_upstreams(conf);
 				write_custom_list();
 			}
 			return true;
@@ -2580,13 +2769,21 @@ bool readFTLconf(struct config *conf, const bool rewrite)
 	}
 
 	log_info("No config file nor backup available, using defaults");
+	fallback_config = true;
 
 	// If we reach this point, we could not read the TOML config file When
 	// this functions is invoked to run without rewriting, we are likely
 	// running interactively and do not want to migrate settings (yet):
 	// using defaults is fine in this case
 	if(!rewrite)
+	{
+		// Another --config may create the first file before we take the
+		// install lock. Keep the defaults as our comparison point so
+		// merge_config_file() can take in that first edit too.
+		memcpy(last_checksum, checksum, SHA256_DIGEST_SIZE);
+		remember_config(conf);
 		return false;
+	}
 
 	// When we reach this point but the FTL TOML config file exists, it may
 	// contain errors such as syntax errors, etc. We move it into a
@@ -2606,6 +2803,8 @@ bool readFTLconf(struct config *conf, const bool rewrite)
 	// Determine and set default webserver ports if neither imported from
 	// setupVars.conf nor set by an environment variable
 	get_web_port(&config);
+	yield_used_port(conf, &conf->dns.dot);
+	yield_used_port(conf, &conf->dns.doq);
 
 	// Hold the result to the rules of a config file
 	validate_config(conf, true, NULL);
@@ -2615,7 +2814,8 @@ bool readFTLconf(struct config *conf, const bool rewrite)
 	// Initialize the TOML config file
 	writeFTLtoml(true, NULL);
 	char errbuf[ERRBUF_SIZE] = { 0 };
-	write_dnsmasq_config(conf, DNSMASQ_INSTALL, errbuf);
+	if(!write_dnsmasq_config(conf, DNSMASQ_INSTALL, errbuf))
+		adopt_installed_upstreams(conf);
 	write_custom_list();
 
 	return false;
@@ -2671,40 +2871,37 @@ enum blocking_status get_blockingstatus(void)
 	if(dnsmasq_failed)
 		return DNS_FAILED;
 
-	// A temporary status (set with a timer) overrides the configured one
-	const int temp = get_temp_blockingstatus();
-	if(temp >= 0)
-		return temp ? BLOCKING_ENABLED : BLOCKING_DISABLED;
-
-	return config.dns.blocking.active.v.b ? BLOCKING_ENABLED : BLOCKING_DISABLED;
+	return blocking_exempts(NULL) ? BLOCKING_DISABLED : BLOCKING_ENABLED;
 }
 
-// Act only when the effective status changed, a temporary one masks the setting.
-// Enabling drops answers cached and verdicts recorded while blocking was off,
-// they may cover names that are blocked now. Blocked answers are never cached
-void apply_blockingstatus(const enum blocking_status before)
+// Copy the settings of the special domains into shared memory, where forked TCP
+// workers see a change, too. The caller holds the SHM lock
+void share_blocking_settings(void)
 {
-	const enum blocking_status now = get_blockingstatus();
-	if(now == before)
+	if(counters == NULL)
 		return;
 
-	if(now == BLOCKING_ENABLED)
-		raise(SIGHUP);
-	else if(now == BLOCKING_DISABLED)
-		log_info("Blocking status is disabled");
+	counters->blocking.mozillaCanary = config.dns.specialDomains.mozillaCanary.v.b;
+	counters->blocking.iCloudPrivateRelay = config.dns.specialDomains.iCloudPrivateRelay.v.b;
+	counters->blocking.designatedResolver = config.dns.specialDomains.designatedResolver.v.designated_resolver_mode;
 }
 
-// The caller holds lock_config()
-void set_blockingstatus(bool enabled)
+// Change the global status, permanently if delay is zero.
+// The caller holds lock_config(), writing may reacquire the SHM lock
+void set_blockingstatus(const bool enabled, const double delay)
 {
-	// If dnsmasq failed to start, we do not allow to change the blocking status
-	if(dnsmasq_failed)
-		return;
+	// Once a timer expires, the configured status applies again, so that has
+	// to be the opposite of the requested one
+	const bool active = delay > 0 ? !enabled : enabled;
+	const enum blocking_status timed = enabled ? BLOCKING_ENABLED : BLOCKING_DISABLED;
 
-	const enum blocking_status before = get_blockingstatus();
-	config.dns.blocking.active.v.b = enabled;
-	writeFTLtoml(true, NULL);
-	apply_blockingstatus(before);
+	lock_shm();
+	const bool changed = config.dns.blocking.active.v.b != active;
+	config.dns.blocking.active.v.b = active;
+	set_blocking_override(BLOCKING_GLOBAL, 0, -1, 0, delay > 0 ? timed : BLOCKING_UNKNOWN, delay);
+	unlock_shm();
+	if(changed)
+		writeFTLtoml(true, NULL);
 }
 
 const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type)
@@ -2736,6 +2933,7 @@ const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type
 		case CONF_ENUM_TEMP_UNIT:
 		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
+		case CONF_ENUM_DESIGNATED_RESOLVER:
 			return "enum (string)";
 		case CONF_ENUM_PRIVACY_LEVEL:
 			return "enum (unsigned integer)";
@@ -2861,7 +3059,7 @@ void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS])
 	cluster_stamp_items(taken, changed);
 }
 
-static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct config *newconf)
+static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem)
 {
 	if(conf_item == NULL || elem == NULL)
 	{
@@ -2888,7 +3086,6 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 				return "not of type bool";
 			// Set item
 			conf_item->v.b = elem->valueint;
-			set_all_debug(newconf, elem->valueint);
 			log_debug(DEBUG_CONFIG, "%s = %s (this affects all debug items)", conf_item->k, conf_item->v.b ? "true" : "false");
 			break;
 		}
@@ -3020,6 +3217,19 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 			// Set item
 			conf_item->v.blocking_mode = blocking_mode;
 			log_debug(DEBUG_CONFIG, "%s = %d", conf_item->k, conf_item->v.blocking_mode);
+			break;
+		}
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+		{
+			// Check type
+			if(!cJSON_IsString(elem))
+				return "not of type string";
+			const int mode = get_designated_resolver_mode_val(elem->valuestring);
+			if(mode == -1)
+				return "invalid option";
+			// Set item
+			conf_item->v.designated_resolver_mode = mode;
+			log_debug(DEBUG_CONFIG, "%s = %d", conf_item->k, conf_item->v.designated_resolver_mode);
 			break;
 		}
 		case CONF_ENUM_REFRESH_HOSTNAMES:
@@ -3179,7 +3389,7 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 
 // Called under the SHM lock. Only flag known clients, the resolver asks
 // dnsmasq for the new name so other hosts sources keep their precedence
-static void mark_host_client(const cJSON *entry)
+static void mark_host_client(const cJSON *entry, const bool old_record)
 {
 	const char *line = cJSON_GetStringValue(entry);
 	char ip[INET6_ADDRSTRLEN];
@@ -3193,8 +3403,19 @@ static void mark_host_client(const cJSON *entry)
 
 	const int id = findClientID(ip, false, false, 0);
 	clientsData *client = id < 0 ? NULL : getClient(id, true);
-	if(client != NULL)
-		client->flags.local_name_changed = true;
+	if(client == NULL)
+		return;
+
+	client->flags.local_name_changed = true;
+	// A deleted record may leave no PTR answer. Only retire a name that
+	// came from that line, dns.expandHosts may have added the domain
+	char name[MAXDOMAINLEN];
+	if(!old_record || sscanf(line, "%*s %255s", name) != 1)
+		return;
+	const char *known = getstr(client->namepos);
+	const size_t len = strlen(name);
+	if(strncasecmp(name, known, len) == 0 && (known[len] == '\0' || known[len] == '.'))
+		client->flags.local_name_removed = true;
 }
 
 void replace_config(struct config *newconf)
@@ -3204,7 +3425,7 @@ void replace_config(struct config *newconf)
 
 	config_generation++;
 
-	const enum blocking_status before = get_blockingstatus();
+	const bool was_active = config.dns.blocking.active.v.b;
 
 	// Flag the addresses of changed and removed records, the resolver
 	// is notified once the new hosts file is written
@@ -3216,8 +3437,8 @@ void replace_config(struct config *newconf)
 		{
 			if(!cJSON_Compare(old, new, true))
 			{
-				mark_host_client(old);
-				mark_host_client(new);
+				mark_host_client(old, true);
+				mark_host_client(new, false);
 			}
 			old = old == NULL ? NULL : old->next;
 			new = new == NULL ? NULL : new->next;
@@ -3235,6 +3456,13 @@ void replace_config(struct config *newconf)
 			invalidate_sessions = true;
 	}
 
+	// Verdicts of special domains are cached like all others
+	const bool special_domains_changed =
+		config.dns.specialDomains.mozillaCanary.v.b != newconf->dns.specialDomains.mozillaCanary.v.b ||
+		config.dns.specialDomains.iCloudPrivateRelay.v.b != newconf->dns.specialDomains.iCloudPrivateRelay.v.b ||
+		config.dns.specialDomains.designatedResolver.v.designated_resolver_mode !=
+		newconf->dns.specialDomains.designatedResolver.v.designated_resolver_mode;
+
 	// Backup old config struct (so we can free it)
 	struct config old_conf;
 	memcpy(&old_conf, &config, sizeof(struct config));
@@ -3245,6 +3473,12 @@ void replace_config(struct config *newconf)
 	// Anything derived from the new configuration is derived here, while the
 	// lock is held and the tree it is read from is the live one
 	config_update_derived(&config);
+	share_blocking_settings();
+
+	// A CLI config write has no shared memory. The daemon picks it up
+	// here on reload and updates the TCP workers along with its own clients.
+	if(blocking_rules != NULL && was_active != config.dns.blocking.active.v.b)
+		refresh_blocking();
 
 	// Free old backup struct
 	free_config(&old_conf, false);
@@ -3256,9 +3490,9 @@ void replace_config(struct config *newconf)
 	if(invalidate_sessions && !cli_mode)
 		delete_all_sessions();
 
-	// The CLI only writes pihole.toml, FTL rereads it and applies the change
-	if(!cli_mode)
-		apply_blockingstatus(before);
+	// Reloading the lists drops the cached verdicts
+	if(special_domains_changed && !cli_mode && counters != NULL)
+		set_event(RELOAD_GRAVITY);
 }
 
 // The configuration pihole.toml held when FTL last read or wrote it
@@ -3273,13 +3507,39 @@ void remember_config(struct config *conf)
 	have_last_seen = true;
 }
 
+// custom.list could not be written, protected by lock_config(). The housekeeper
+// polls retry_at and tries again
+static bool hosts_pending = false;
+// Only a short delay is needed. Keep the atomic 32 bits wide on 32-bit hosts.
+#define CONFIG_RETRY_SECONDS 30u
+static _Atomic uint32_t retry_at = 0;
+
+static void retry_config_update(void)
+{
+	// Try again on the next tick, then space out persistent I/O errors.
+	const uint32_t due = (uint32_t)time(NULL) + (retry_at == 0 ? 0u : CONFIG_RETRY_SECONDS);
+	retry_at = due == 0 ? 1u : due;
+}
+
+static void install_local_hosts(void)
+{
+	hosts_pending = !write_custom_list();
+	if(hosts_pending)
+		retry_config_update();
+	else
+		// A Teleporter import on the command line has installed the same
+		// file already, but only we can wake our resolver
+		set_event(RESOLVE_LOCAL_HOSTNAMES);
+}
+
 // Take in whatever changed in pihole.toml since it was last read or written,
 // keeping the running config's values for the items the file left alone.
 // Outside read-only mode the caller holds the install lock, so no other writer
 // can get in between. An item changed on both sides keeps the value the CLI
 // set: the file's in the daemon, our own in the CLI. Returns true if FTL needs
-// to restart
-bool merge_config_file(void)
+// to restart. A candidate about to replace the running config takes in the same
+// changes
+bool merge_config_file(struct config *candidate)
 {
 	// Without a snapshot (pihole-FTL migrate v6) the config written is the
 	// one meant to replace the file
@@ -3288,9 +3548,14 @@ bool merge_config_file(void)
 
 	uint8_t checksum[SHA256_DIGEST_SIZE];
 	if(!file_exists(GLOBALTOMLPATH) ||
-	   !sha256sum(GLOBALTOMLPATH, checksum, false) ||
-	   memcmp(checksum, last_checksum, SHA256_DIGEST_SIZE) == 0)
+	   !sha256sum(GLOBALTOMLPATH, checksum, false))
 		return false;
+	if(memcmp(checksum, last_checksum, SHA256_DIGEST_SIZE) == 0)
+	{
+		if(!cli_mode && hosts_pending)
+			install_local_hosts();
+		return false;
+	}
 	memcpy(last_checksum, checksum, SHA256_DIGEST_SIZE);
 
 	if(cli_mode)
@@ -3336,7 +3601,7 @@ bool merge_config_file(void)
 				continue;
 
 			log_debug(DEBUG_CONFIG, "%s CHANGED", new_item->k);
-			if(new_item->f & FLAG_RESTART_FTL)
+			if(!cli_mode && (new_item->f & FLAG_RESTART_FTL))
 			{
 				log_info("Restarting FTL due to change of %s", new_item->k);
 				restart = true;
@@ -3346,7 +3611,30 @@ bool merge_config_file(void)
 		}
 		free_config(&ours, false);
 
-		if(merged.misc.privacylevel.v.privacy_level < config.misc.privacylevel.v.privacy_level)
+		if(candidate != NULL)
+		{
+			struct config taken;
+			duplicate_config(&taken, &fileconf);
+			for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+			{
+				struct conf_item *file_item = get_conf_item(&taken, i);
+				struct conf_item *base_item = get_conf_item(base, i);
+				if(file_item->f & FLAG_PSEUDO_ITEM ||
+				   compare_config_item(file_item->t, &file_item->v, &base_item->v))
+					continue;
+
+				// The candidate's value is freed with taken below
+				struct conf_item *new_item = get_conf_item(candidate, i);
+				const struct conf_item tmp = *new_item;
+				*new_item = *file_item;
+				*file_item = tmp;
+			}
+			free_config(&taken, false);
+			revoke_mcp_token_on_new_password(candidate);
+		}
+		revoke_mcp_token_on_new_password(&merged);
+
+		if(!cli_mode && merged.misc.privacylevel.v.privacy_level < config.misc.privacylevel.v.privacy_level)
 		{
 			log_info("Privacy level was reduced, restarting FTL");
 			restart = true;
@@ -3359,8 +3647,8 @@ bool merge_config_file(void)
 		have_last_seen = true;
 
 		replace_config(&merged);
-		if(!cli_mode && rewrite_hosts)
-			write_custom_list();
+		if(!cli_mode && (rewrite_hosts || hosts_pending))
+			install_local_hosts();
 	}
 	else
 	{
@@ -3384,7 +3672,16 @@ static _Atomic bool reread_deferred = false;
 
 bool reread_config_deferred(void)
 {
-	return reread_deferred;
+	if(reread_deferred)
+		return true;
+	const uint32_t due = retry_at;
+	if(due == 0)
+		return false;
+
+	// A passed deadline wraps the unsigned difference. Treat a backward
+	// clock correction larger than the retry interval as due as well.
+	const uint32_t wait = due - (uint32_t)time(NULL);
+	return wait == 0 || wait > CONFIG_RETRY_SECONDS;
 }
 
 void reread_config(void)
@@ -3403,13 +3700,16 @@ void reread_config(void)
 	if(!sha256sum(GLOBALTOMLPATH, checksum, false))
 	{
 		log_err("Unable to create checksum of %s, not re-reading config file", GLOBALTOMLPATH);
+		if(hosts_pending)
+			retry_config_update();
 		unlock_config();
 		return;
 	}
 
-	// Compare checksums
-	if(memcmp(checksum, last_checksum, SHA256_DIGEST_SIZE) == 0)
+	const bool changed = memcmp(checksum, last_checksum, SHA256_DIGEST_SIZE) != 0;
+	if(!changed && !hosts_pending)
 	{
+		retry_at = 0;
 		log_debug(DEBUG_CONFIG, "Checksum of %s has not changed, not re-reading config file", GLOBALTOMLPATH);
 		unlock_config();
 		return;
@@ -3423,32 +3723,40 @@ void reread_config(void)
 
 	// writeFTLtoml() takes the change in before writing the file back to
 	// ensure that all options and comments about options deviating from the
-	// default are present
-	writeFTLtoml(true, NULL);
-	config_stamp_local_change();
+	// default are present. The merge also installs changed local hosts
+	if(changed)
+	{
+		writeFTLtoml(true, NULL);
+		config_stamp_local_change();
+	}
+	else
+		install_local_hosts();
+	if(!hosts_pending)
+		retry_at = 0;
 
 	// We do not write the dnsmasq config file here as this is done on every
 	// restart and changes would have no effect here
-
-	// However, we do need to write the custom.list file as this file can change
-	// at any time and is automatically reloaded by dnsmasq
-	write_custom_list();
 
 	cluster_sync_unlock();
 	unlock_config();
 }
 
-// Very simple test of a port's availability by trying to bind a TCP socket to
-// it at 0.0.0.0 (this tests only IPv4 availability)
-static bool port_in_use(const in_port_t port)
+// Very simple test of a port's availability by trying to bind a TCP or UDP
+// socket to it at 0.0.0.0 (this tests only IPv4 availability)
+static bool port_in_use(const in_port_t port, const int type)
 {
 	// Create a socket
-	const int sock = socket(AF_INET, SOCK_STREAM, 0);
+	const int sock = socket(AF_INET, type, 0);
 	if(sock < 0)
 	{
 		log_err("Unable to create port testing socket: %s", strerror(errno));
 		return false;
 	}
+
+	// Closed TCP connections in TIME_WAIT do not count, only a listener does
+	const int one = 1;
+	if(type == SOCK_STREAM)
+		setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
 	// Bind the socket to the desired port
 	struct sockaddr_in addr = { 0 };
@@ -3558,6 +3866,7 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 	duplicate_config(&trial, &config);
 
 	bool usable[CONFIG_ELEMENTS] = { false };
+	bool clear_debug = false;
 	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 	{
 		struct conf_item *item = get_conf_item(&config, i);
@@ -3572,8 +3881,8 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 
 		// Whoever names dhcp.active decides it, also where the cluster held
 		// it back, and pihole.toml is written with what they named
-		if(item == &config.dhcp.active && cluster_dhcp_release())
-			result->changed = true;
+		if(item == &config.dhcp.active && cluster_dhcp_held_back())
+			result->changed = result->dhcp_decided = true;
 
 		// An item that can only be set in pihole.toml, and one that is
 		// never handed out, are not taken from a document
@@ -3637,7 +3946,7 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 			continue;
 		}
 
-		const char *response = getJSONvalue(trial_item, elem, &trial);
+		const char *response = getJSONvalue(trial_item, elem);
 		if(response != NULL)
 		{
 			result->failed_key = item->k;
@@ -3658,7 +3967,25 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 		if((item->t != CONF_PASSWORD && compare_config_item(item->t, &trial_item->v, &item->v)) ||
 		   (item->t == CONF_PASSWORD && cJSON_IsString(elem) &&
 		    strcmp(elem->valuestring, PASSWORD_VALUE) == 0))
-			continue;
+		{
+			// A lone debug.all=false is an explicit switch, like --config.
+			// In a snapshot with individual flags, false only describes them.
+			if(item->t != CONF_ALL_DEBUG_BOOL || item->v.b ||
+			   cJSON_GetArraySize(cJSON_GetObjectItem(conf, "debug")) != 1)
+				continue;
+
+			for(unsigned int j = 0; j < DEBUG_ELEMENTS-1; j++)
+			{
+				const struct conf_item *flag = get_debug_item(&config, j);
+				if(flag->v.b && !has_env_value(flag))
+				{
+					clear_debug = true;
+					break;
+				}
+			}
+			if(!clear_debug)
+				continue;
+		}
 
 		// An item that can only be set on the host is not taken from a
 		// document either, see FLAG_API_READ_ONLY. Only an actual change
@@ -3715,6 +4042,16 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 		usable[i] = true;
 	}
 
+	// Individual flags must not contradict a pinned debug.all. Only strict
+	// documents can change debug flags, they are not synced in a cluster
+	if(strict && (config.debug.all.f & FLAG_ENV_VAR) &&
+	   config.debug.all.v.b != all_debug_enabled(&trial))
+	{
+		result->failed_key = config.debug.all.k;
+		result->failure = CONFIG_APPLY_ENV_VAR;
+		free_config(&trial, false);
+		return false;
+	}
 	free_config(&trial, false);
 
 	// Second pass, on the configuration the caller will install: only the
@@ -3727,8 +4064,11 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 		struct conf_item *item = get_conf_item(&config, i);
 		struct conf_item *new_item = get_conf_item(newconf, i);
 		cJSON *elem = json_item(conf, new_item);
-		if(elem == NULL || getJSONvalue(new_item, elem, newconf) != NULL)
+		if(elem == NULL || getJSONvalue(new_item, elem) != NULL)
 			continue;
+
+		if(item->t == CONF_ALL_DEBUG_BOOL)
+			apply_all_debug(newconf, new_item->v.b, clear_debug);
 
 		log_debug(DEBUG_CONFIG, "Config item %s: Changed", item->k);
 
@@ -3748,6 +4088,10 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 		   new_item->v.privacy_level < item->v.privacy_level)
 			result->privacy_decreased = true;
 	}
+
+	// Set through the password or the hash itself
+	if(strcmp(newconf->webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+		revoke_mcp_token(newconf);
 
 	return true;
 }
@@ -3769,40 +4113,78 @@ bool config_install(struct config *newconf, const struct config_apply *result,
 		return true;
 	}
 
+	// Validate the merged proposal, not the snapshot taken before another
+	// writer updated the file. The CLI uses the same temporary DNS files.
+	bool restart = false, installed = false;
+	int fd;
+	if(!lock_config_install(&fd, newconf, &restart))
+	{
+		snprintf(errbuf, ERRBUF_SIZE, "%s cannot be updated, see FTL.log for details", GLOBALTOMLPATH);
+		if(written != NULL)
+			*written = false;
+		goto discard;
+	}
+
 	// The path rules span several items and are checked on the assembled
 	// configuration, before the dnsmasq test installs the file it tests
 	char patherr[VALIDATOR_ERRBUF_LEN] = { 0 };
 	if(!validate_config_paths(newconf, patherr, NULL))
 	{
 		snprintf(errbuf, ERRBUF_SIZE, "%s", patherr);
-		free_config(newconf, false);
-		return false;
+		goto discard;
+	}
+
+	// Not for what the cluster hands over: two changes made on different nodes
+	// may collide here, and refusing the document would refuse all later ones
+	if(!from_cluster && !validate_cluster_config(newconf, patherr))
+	{
+		snprintf(errbuf, ERRBUF_SIZE, "%s", patherr);
+		goto discard;
 	}
 
 	if(result->dnsmasq_changed && !write_dnsmasq_config(newconf, DNSMASQ_TEST_INSTALL, errbuf))
-	{
-		free_config(newconf, false);
-		return false;
-	}
+		goto discard;
 
-	replace_config(newconf);
+	// Written before it takes effect, so a failed write leaves this node on
+	// the configuration the file still holds
+	const bool released = result->dhcp_decided && cluster_dhcp_release();
+	if(!save_locked_config(newconf, true))
+	{
+		if(released)
+			cluster_dhcp_hold_back();
+
+		// Restore the running configuration without probing the proxy's
+		// own active listeners and selecting new addresses for them.
+		if(result->dnsmasq_changed && !write_dnsmasq_config(&config, DNSMASQ_VALIDATED, errbuf))
+			log_err("Could not restore dnsmasq.conf: %s", errbuf);
+		snprintf(errbuf, ERRBUF_SIZE, "%s could not be written, see FTL.log for details", GLOBALTOMLPATH);
+		if(written != NULL)
+			*written = false;
+		goto done;
+	}
 	set_debug_flags(&config);
 
 	// Stamped only once the file holds it. A stamp on disk for values that
 	// are not has the next start read the old file as a change made while
 	// down and hand it to every peer
-	if(config_write())
-	{
-		if(from_cluster && changed != NULL)
-			config_stamp_cluster_change(changed);
-		else if(!from_cluster)
-			config_stamp_local_change();
-	}
-	else if(written != NULL)
-		*written = false;
+	if(from_cluster && changed != NULL)
+		config_stamp_cluster_change(changed);
+	else if(!from_cluster)
+		config_stamp_local_change();
 
+	// A persisted API or cluster edit needs the same retry as a file
+	// reload if custom.list cannot be installed on the first attempt.
 	if(result->rewrite_hosts)
-		write_custom_list();
+		install_local_hosts();
 
-	return true;
+	installed = true;
+	goto done;
+
+discard:
+	free_config(newconf, false);
+done:
+	release_install_lock(&fd);
+	if(restart)
+		request_restart("pihole.toml change");
+	return installed;
 }

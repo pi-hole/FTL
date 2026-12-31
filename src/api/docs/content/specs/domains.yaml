@@ -25,6 +25,8 @@
     - `/api/domains/regex` (allowed and denied regex domains)
     - `/api/domains/regex/abc.com` (allowed and denied regex domains identical to `abc.com`)
 
+    Exact names use lowercase Punycode for storage and lookup. You can use the original Unicode spelling or a different case when reading, moving or deleting a name. An entry another tool stored with exactly the requested spelling is moved or deleted first. Regular expressions are identified by their literal spelling, including case.
+
     The domain may also be given in the `item` query parameter instead of the path, e.g., `/api/domains/allow/exact?item=abc.com`.
   parameters:
     - $ref: 'common.yaml#/components/parameters/item_filter'
@@ -40,6 +42,8 @@
           examples:
             domains:
               $ref: 'domains.yaml#/components/examples/domains'
+    '500':
+      $ref: 'search.yaml#/components/responses/database_error'
     '401':
       description: Unauthorized
       content:
@@ -76,6 +80,10 @@ components:
           You can move existing domains to another list type/kind by `PUT`ting the domain to the new destination by specifying the optional fields `type` and `kind`.
           Example:
           Use `PUT allow/exact/abc.com` with `type="deny", kind="exact"` to change `abc.com` from exact denied to exact allowed. Make sure to always specify *both* values.
+
+          When changing the kind, a regular expression is identified by its literal spelling. An internationalized exact domain becomes a regular expression in its Punycode spelling, as queries never contain another one.
+          A move retains the row ID and any group assignments you omit. If the destination already exists alongside the source, the move fails and both rows stay unchanged.
+          If no source exists, the request creates or updates the destination.
 
           When adding/replacing a regular expression, ensure that `{domain}` is properly URI-escaped.
         requestBody:
@@ -120,6 +128,8 @@ components:
                     $ref: 'domains.yaml#/components/examples/errors/database_error/duplicate'
                   invalid_regex:
                     $ref: 'domains.yaml#/components/examples/errors/regex_error/invalid_regex'
+          '500':
+            $ref: 'common.yaml#/components/responses/list_write_error'
           '401':
             description: Unauthorized
             content:
@@ -225,6 +235,8 @@ components:
                     $ref: 'domains.yaml#/components/examples/errors/database_error/duplicate'
                   invalid_regex:
                     $ref: 'domains.yaml#/components/examples/errors/regex_error/invalid_regex'
+          '500':
+            $ref: 'common.yaml#/components/responses/list_write_error'
           '401':
             description: Unauthorized
             content:
@@ -282,7 +294,7 @@ components:
                   properties:
                     item:
                       type: string
-                      description: Domain to delete
+                      description: Exact domain in Unicode or ASCII form, or the literal regular expression to delete
                       example: "example.com"
                     type:
                       type: string
@@ -427,6 +439,8 @@ components:
           type: array
           items:
             type: integer
+            minimum: 0
+            maximum: 2147483647
     enabled:
       type: object
       properties:

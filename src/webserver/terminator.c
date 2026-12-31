@@ -86,7 +86,7 @@
 // Same cap for concurrent HTTP/3 connections. The QUIC gateway runs on one thread
 // and holds per-connection OpenSSL/nghttp3 state (plus a backend fd per request
 // stream), so an uncapped handshake flood would exhaust memory/fds; connections
-// beyond this are accepted and immediately closed, mirroring the TCP handler cap.
+// beyond this are closed once accepted, mirroring the TCP handler cap.
 #define TERMINATOR_MAX_H3_CONNS 256
 // Absolute wall-clock budget for the whole TLS handshake, independent of the
 // per-recv SO_RCVTIMEO (which a byte-at-a-time peer resets on every recv).
@@ -101,7 +101,8 @@ static atomic_int active_handlers = 0;
 // a quarter of the global caps; a browser or DoH client stays well under it.
 #define TERMINATOR_MAX_CONNS_PER_IP 64
 // served: when a DoH3 worker last took one of the source's jobs, under h3_jobs_mtx
-struct ip_slot { uint8_t key[16]; unsigned count; unsigned jobs; uint64_t served; };
+// streams: HTTP/2 requests forwarded to CivetWeb and not finished yet
+struct ip_slot { uint8_t key[16]; unsigned count; unsigned jobs; uint64_t served; unsigned streams; };
 // One slot per distinct source. Sized for the combined worst case of both
 // subsystems (TCP handlers and HTTP/3 connections, each with its own global cap
 // and both keyed into this one table), so a free slot always exists while either
@@ -142,7 +143,7 @@ static bool ip_reserve(const uint8_t key[16])
 	if(slot != NULL)
 		ok = slot->count < TERMINATOR_MAX_CONNS_PER_IP ? (slot->count++, true) : false;
 	else if(freeslot != NULL)
-	{ memcpy(freeslot->key, key, 16); freeslot->count = 1; freeslot->jobs = 0; freeslot->served = 0; ok = true; }
+	{ memcpy(freeslot->key, key, 16); freeslot->count = 1; freeslot->jobs = 0; freeslot->served = 0; freeslot->streams = 0; ok = true; }
 	else
 		ok = false;
 	pthread_mutex_unlock(&ip_table_mtx);
@@ -157,6 +158,48 @@ static void ip_release(const uint8_t key[16])
 		{ ip_table[i].count--; break; }
 	pthread_mutex_unlock(&ip_table_mtx);
 }
+
+#ifdef HAVE_HTTP2
+// Caps on forwarded HTTP/2 requests, as each one can hold up to 256 KiB of a
+// response its client does not read. A single source gets a quarter of them
+#define H2_MAX_STREAMS 512u
+#define H2_MAX_STREAMS_PER_IP (H2_MAX_STREAMS / 4)
+static unsigned h2_streams_n = 0; // under ip_table_mtx
+
+// Count a forwarded request against its source (which holds an ip_table slot
+// through its connection). Pair every true with one ip_stream_done(key)
+static bool ip_stream_start(const uint8_t key[16])
+{
+	bool ok = false;
+	pthread_mutex_lock(&ip_table_mtx);
+	for(size_t i = 0; h2_streams_n < H2_MAX_STREAMS && i < sizeof(ip_table) / sizeof(ip_table[0]); i++)
+		if(ip_table[i].count > 0 && memcmp(ip_table[i].key, key, 16) == 0)
+		{
+			if(ip_table[i].streams < H2_MAX_STREAMS_PER_IP)
+			{
+				ip_table[i].streams++;
+				h2_streams_n++;
+				ok = true;
+			}
+			break;
+		}
+	pthread_mutex_unlock(&ip_table_mtx);
+	return ok;
+}
+
+static void ip_stream_done(const uint8_t key[16])
+{
+	pthread_mutex_lock(&ip_table_mtx);
+	for(size_t i = 0; i < sizeof(ip_table) / sizeof(ip_table[0]); i++)
+		if(ip_table[i].count > 0 && memcmp(ip_table[i].key, key, 16) == 0)
+		{
+			ip_table[i].streams--;
+			h2_streams_n--;
+			break;
+		}
+	pthread_mutex_unlock(&ip_table_mtx);
+}
+#endif
 
 // A per-boot secret carried in a custom PROXY v2 TLV so the loopback CivetWeb
 // backend can tell a genuine terminator->backend header apart from one forged by
@@ -206,6 +249,26 @@ bool terminator_proxy_token_hex(char *out, size_t outsz)
 	return true;
 }
 
+#ifndef HAVE_HTTP3
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return false;
+}
+
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	(void)port;
+	return false;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 // Passed to each detached handler: the client fd plus our own reference to the
 // SSL_CTX, taken while it is live, so terminator_stop() can free the context
 // without racing a handler that has not yet reached SSL_new().
@@ -239,6 +302,19 @@ static unsigned n_quic_fds = 0;
 static pthread_t quic_tid;
 static bool quic_tid_valid = false;
 static volatile bool quic_running = false;
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=pure"
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return quic_running;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 // Where each QUIC socket is bound, so Alt-Svc on an h2 connection only names
 // the HTTP/3 ports reachable on the address that connection arrived on.
 static struct sockaddr_in6 quic_addrs[TERMINATOR_MAX_LISTENERS];
@@ -247,6 +323,16 @@ static bool quic_v6only[TERMINATOR_MAX_LISTENERS];
 // starts and freed by it
 static SSL *quic_listeners[TERMINATOR_MAX_LISTENERS];
 
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	if(!quic_running)
+		return false;
+	for(unsigned i = 0; i < n_quic_fds; i++)
+		if(ntohs(quic_addrs[i].sin6_port) == port)
+			return true;
+	return false;
+}
+
 #ifdef HAVE_HTTP2
 // Build the Alt-Svc value for the TCP connection on fd: every HTTP/3 port whose
 // QUIC socket covers the local address the connection arrived on, once each, in
@@ -254,11 +340,14 @@ static SSL *quic_listeners[TERMINATOR_MAX_LISTENERS];
 static void quic_altsvc(int fd, char *out, size_t outsz)
 {
 	out[0] = '\0';
-	struct sockaddr_in6 local;
-	socklen_t len = sizeof(local);
-	if(getsockname(fd, (struct sockaddr *)&local, &len) != 0 || local.sin6_family != AF_INET6)
+	struct sockaddr_storage ss;
+	socklen_t len = sizeof(ss);
+	if(getsockname(fd, (struct sockaddr *)&ss, &len) != 0)
 		return;
-	const bool local_v4 = IN6_IS_ADDR_V4MAPPED(&local.sin6_addr);
+	// quic_addrs holds IPv4 addresses v4-mapped, as ip_key() writes them
+	struct in6_addr local;
+	ip_key(&ss, local.s6_addr);
+	const bool local_v4 = IN6_IS_ADDR_V4MAPPED(&local);
 	static const uint8_t v4any[4] = { 0 };
 
 	size_t used = 0;
@@ -272,7 +361,7 @@ static void quic_altsvc(int fd, char *out, size_t outsz)
 		else if(IN6_IS_ADDR_V4MAPPED(a) && memcmp(&a->s6_addr[12], v4any, 4) == 0)
 			covers = local_v4;
 		else
-			covers = memcmp(a, &local.sin6_addr, sizeof(*a)) == 0;
+			covers = memcmp(a, &local, sizeof(*a)) == 0;
 		if(!covers)
 			continue;
 
@@ -421,34 +510,60 @@ static int set_nonblocking(int fd)
 	return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
+// Create a socket of the given type and bind it to sa (from fill_bind_addr()).
+// Returns the fd, or -1 with errno set.
+static int bind_socket(const int type, const char *addr, const struct sockaddr_in6 *sa)
+{
+	// SOCK_CLOEXEC so the fd is not inherited across FTL's execvp() self-restart,
+	// where it would keep the port busy and make the new process fail to re-bind.
+	int fd = socket(AF_INET6, type | SOCK_CLOEXEC, 0);
+	// A kernel without IPv6 (ipv6.disable=1) still serves all but IPv6 literals
+	const bool v4 = fd < 0 && errno == EAFNOSUPPORT && !addr_is_v6_literal(addr);
+	if(v4)
+		fd = socket(AF_INET, type | SOCK_CLOEXEC, 0);
+	if(fd < 0)
+		return -1;
+
+	const int on = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+	int rc;
+	if(v4)
+	{
+		struct sockaddr_in sa4 = { .sin_family = AF_INET, .sin_port = sa->sin6_port };
+		memcpy(&sa4.sin_addr, sa->sin6_addr.s6_addr + 12, sizeof(sa4.sin_addr));
+		rc = bind(fd, (const struct sockaddr *)&sa4, sizeof(sa4));
+	}
+	else
+	{
+		// A "+port" entry accepts both IPv4 (as v4-mapped) and IPv6 on this one
+		// socket; an explicit IPv6 literal is bound IPv6-only.
+		const int v6only = addr_is_v6_literal(addr) ? 1 : 0;
+		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+		rc = bind(fd, (const struct sockaddr *)sa, sizeof(*sa));
+	}
+	if(rc != 0)
+	{
+		const int err = errno;
+		close(fd);
+		errno = err;
+		return -1;
+	}
+	return fd;
+}
+
 // Bind a TCP listener for the given address and port: dual-stack for a "+port"
 // entry (empty addr), IPv6-only for an explicit IPv6 literal. Returns the fd or -1.
 static int bind_listener(const char *addr, int port, bool optional)
 {
-	// SOCK_CLOEXEC so the fd is not inherited across FTL's execvp() self-restart,
-	// where it would keep the port busy and make the new process fail to re-bind.
-	const int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if(fd < 0)
-	{
-		log_err("Terminator: socket() failed: %s", strerror(errno));
-		return -1;
-	}
-
-	const int on = 1;
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-	// A "+port" entry accepts both IPv4 (as v4-mapped) and IPv6 on this one
-	// socket; an explicit IPv6 literal is bound IPv6-only.
-	const int v6only = addr_is_v6_literal(addr) ? 1 : 0;
-	setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-
 	struct sockaddr_in6 sa;
 	if(!fill_bind_addr(&sa, addr, port))
 	{
 		log_err("Terminator: invalid bind address '%s'", addr);
-		close(fd);
 		return -1;
 	}
-	if(bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0)
+	const int fd = bind_socket(SOCK_STREAM, addr, &sa);
+	if(fd < 0)
 	{
 		if(optional)
 			log_info("Terminator: optional TLS port %s#%d not available: %s",
@@ -456,7 +571,6 @@ static int bind_listener(const char *addr, int port, bool optional)
 		else
 			log_err("Terminator: bind() to %s#%d failed: %s",
 			        (addr && addr[0]) ? addr : "*", port, strerror(errno));
-		close(fd);
 		return -1;
 	}
 	if(listen(fd, SOMAXCONN) != 0)
@@ -666,7 +780,8 @@ static int send_proxy_v2(int be_fd, int client_fd)
 
 // Relay bytes both ways between the TLS'd client and the plaintext backend until
 // either side closes. CivetWeb sees a normal HTTP/1.1 stream, so keep-alive,
-// chunked bodies, ranges, etc. all work unchanged.
+// chunked bodies, ranges, etc. all work unchanged. It also owns the idle limits:
+// it closes the backend socket when a request does not come in time.
 static void relay(SSL *ssl, int client_fd, int be_fd)
 {
 	char buf[RELAY_BUF];
@@ -682,16 +797,12 @@ static void relay(SSL *ssl, int client_fd, int be_fd)
 
 		// If OpenSSL has buffered, already-decrypted data, drain it without
 		// waiting in poll() (the socket may not be readable in that case).
-		const int timeout = SSL_pending(ssl) > 0 ? 0 : (IO_TIMEOUT_SEC * 1000);
-		const int pr = poll(fds, 2, timeout);
-		if(pr < 0)
+		if(poll(fds, 2, SSL_pending(ssl) > 0 ? 0 : -1) < 0)
 		{
 			if(errno == EINTR)
 				continue;
 			break;
 		}
-		if(pr == 0)
-			break; // idle timeout
 
 		// client -> backend
 		if(SSL_pending(ssl) > 0 || (fds[0].revents & (POLLIN | POLLHUP | POLLERR)))
@@ -731,7 +842,7 @@ static void relay(SSL *ssl, int client_fd, int be_fd)
 // without a query string). DoH is served on this fixed path (webserver.c).
 static bool path_is_doh(const char *path)
 {
-	return strncmp(path, "/dns-query", 10) == 0 &&
+	return path != NULL && strncmp(path, "/dns-query", 10) == 0 &&
 	       (path[10] == '\0' || path[10] == '?');
 }
 
@@ -1255,6 +1366,12 @@ enum { CH_SIZE, CH_EXT, CH_SIZE_LF, CH_DATA, CH_DATA_CR, CH_DATA_LF, CH_TRAILER,
 // request buffer, response-header accumulator, body de-framing state machine
 // (Content-Length / chunked / close), and a decoded-body buffer.
 struct be_bridge {
+	// Request target and "name: value\r\n" lines, until the head is queued
+	char *path;
+	char *reqhdr;
+	size_t reqhdr_len, reqhdr_cap;
+	bool hdr_oversize;       // a header did not fit -> answer 431, do not forward
+
 	// Outbound request buffer (PROXY header + HTTP/1.1 head + body), drained to
 	// the backend from [req_out_off, req_out_len)
 	char *req_out;
@@ -1411,10 +1528,21 @@ static bool be_body_truncated(const struct be_bridge *b)
 	return false;
 }
 
+// Release the request head
+static void be_free_head(struct be_bridge *b)
+{
+	if(b->path != NULL)
+		free(b->path);
+	if(b->reqhdr != NULL)
+		free(b->reqhdr);
+	b->reqhdr_len = b->reqhdr_cap = 0;
+}
+
 // Release the bridge's heap buffers. FTL's free() warns on NULL, so only free
 // what was actually allocated (an unused stream leaves some fields NULL).
 static void be_free(struct be_bridge *b)
 {
+	be_free_head(b);
 	// Idempotent by construction: FTL's free() macro NULLs each pointer, and we
 	// skip already-NULL ones, so calling this twice on the same bridge is safe
 	// (the h3 reap path frees once in the nghttp3 stream_close callback and again
@@ -1442,6 +1570,43 @@ static void copy_pseudo_header(char *dst, size_t cap, const char *v, size_t vlen
 	dst[vlen] = '\0';
 }
 
+// Largest request target plus header block forwarded: CivetWeb's max_request_size
+// of 16 KiB less room for what be_push_request_head() adds
+#define REQ_HEAD_EXTRA 512u
+#define REQ_HEAD_MAX (16384u - REQ_HEAD_EXTRA)
+
+// Like copy_pseudo_header(), for the request target
+static void be_set_path(struct be_bridge *b, const char *v, size_t vlen, bool *oversize)
+{
+	if(b->path != NULL)
+		free(b->path);
+	b->path = vlen < REQ_HEAD_MAX ? malloc(vlen + 1) : NULL;
+	if(b->path == NULL)
+	{
+		*oversize = true;
+		return;
+	}
+	memcpy(b->path, v, vlen);
+	b->path[vlen] = '\0';
+}
+
+// Add a header to the block forwarded to the backend. Returns false and sets
+// hdr_oversize if it does not fit
+static bool be_add_header(struct be_bridge *b, const char *n, size_t nlen, const char *v, size_t vlen)
+{
+	const size_t used = b->reqhdr_len + (b->path != NULL ? strlen(b->path) : 0);
+	if(used + nlen + 2 + vlen + 2 > REQ_HEAD_MAX ||
+	   buf_append(&b->reqhdr, &b->reqhdr_len, &b->reqhdr_cap, n, nlen) != 0 ||
+	   buf_append(&b->reqhdr, &b->reqhdr_len, &b->reqhdr_cap, ": ", 2) != 0 ||
+	   buf_append(&b->reqhdr, &b->reqhdr_len, &b->reqhdr_cap, v, vlen) != 0 ||
+	   buf_append(&b->reqhdr, &b->reqhdr_len, &b->reqhdr_cap, "\r\n", 2) != 0)
+	{
+		b->hdr_oversize = true;
+		return false;
+	}
+	return true;
+}
+
 // Append n bytes to out (capacity cap, length *len). Returns false if they do not fit.
 static bool head_append(char *out, size_t cap, size_t *len, const char *data, size_t n)
 {
@@ -1465,7 +1630,7 @@ static int be_format_request_head(char *out, size_t outcap,
 {
 	const int n = snprintf(out, outcap, "%s %s HTTP/1.1\r\nHost: %s\r\n",
 	                       method[0] ? method : "GET",
-	                       path[0] ? path : "/",
+	                       path != NULL && path[0] ? path : "/",
 	                       authority[0] ? authority : "pi.hole");
 	if(n < 0 || (size_t)n >= outcap)
 		return -1;
@@ -1502,6 +1667,23 @@ static int be_format_request_head(char *out, size_t outcap,
 		return -1;
 	return (int)(len + (size_t)m);
 }
+
+// Queue the request head for the backend and release its parts. Returns 0 or -1
+static int be_push_request_head(struct be_bridge *b, const char *method, const char *authority)
+{
+	const size_t cap = b->reqhdr_len + (b->path != NULL ? strlen(b->path) : 0) + REQ_HEAD_EXTRA;
+	char *head = malloc(cap);
+	if(head == NULL)
+		return -1;
+	const int hl = be_format_request_head(head, cap, method, b->path, authority,
+	                                      b->reqhdr, b->reqhdr_len,
+	                                      b->req_mode == REQ_CHUNKED ?
+	                                          "Transfer-Encoding: chunked\r\n" : "");
+	const int rc = hl < 0 ? -1 : be_req_push(b, head, (size_t)hl);
+	free(head);
+	be_free_head(b);
+	return rc;
+}
 #endif /* HAVE_HTTP2 || HAVE_HTTP3 */
 
 #ifdef HAVE_HTTP2
@@ -1520,7 +1702,6 @@ static int be_format_request_head(char *out, size_t outcap,
 // socket, so streams progress concurrently and none blocks the session.
 // ---------------------------------------------------------------------------
 
-#define H2_REQHDR_MAX 8192u
 #define H2_MAX_HDRS 64u
 // Response header block size cap before we give up parsing.
 #define H2_RESP_HDR_MAX 65536u
@@ -1550,9 +1731,6 @@ struct h2_stream {
 	// Request pseudo-headers and the reconstructed HTTP/1.1 header block
 	char method[16];
 	char authority[256];
-	char path[2048];
-	char reqhdr[H2_REQHDR_MAX];
-	size_t reqhdr_len;
 	bool content_length_seen;
 	bool oversize;           // a pseudo-header did not fit -> answer 414, do not forward
 	char ctype[64];          // request Content-Type (for the native DoH POST check)
@@ -1564,6 +1742,8 @@ struct h2_stream {
 	bool doh_padded;
 	uint8_t doh_id[2];
 	int64_t doh_resend, doh_deadline; // monotonic ms, resend cleared after one retry
+
+	bool counted;            // holds an ip_stream_start() slot
 
 	// Backend connection or a pending DoH loopback UDP query
 	int be_fd;
@@ -1586,6 +1766,7 @@ struct h2_stream {
 struct h2_conn {
 	SSL *ssl;
 	int client_fd;
+	const uint8_t *ipkey;      // the source in ip_table
 	nghttp2_session *session;
 	struct h2_stream *streams; // singly linked list of active streams
 
@@ -1652,8 +1833,22 @@ static void h2_stream_free(struct h2_stream *s)
 	if(s == NULL)
 		return;
 	h2_close_fd(s);
+	if(s->counted)
+		ip_stream_done(s->conn->ipkey);
 	be_free(&s->be);
 	free(s);
+}
+
+// Whether the connection waits for a backend to answer rather than for the client:
+// everything sent so far is out and a stream has no response data it could send
+static bool __attribute__((pure)) h2_backend_pending(const struct h2_conn *c)
+{
+	if(c->wlen != c->woff)
+		return false;
+	for(const struct h2_stream *s = c->streams; s != NULL; s = s->next)
+		if(s->be_fd >= 0 && !s->is_doh && !s->be.resp_complete && s->be.body_len == s->be.body_off)
+			return true;
+	return false;
 }
 
 // Close the backend socket and return any request-body bytes that were charged
@@ -1709,10 +1904,27 @@ static void h2_start_backend(struct h2_stream *s, bool has_body)
 	// Serve DoH natively when enabled: the terminator already knows the real client
 	// and the address it connected to, so it resolves /dns-query in-process rather
 	// than proxying to CivetWeb, and never opens a backend for this stream.
-	if(dotdoh_doh_enabled() && path_is_doh(s->path))
+	if(dotdoh_doh_enabled() && path_is_doh(s->be.path))
 	{
 		s->is_doh = true;
 		return; // Both GET and POST start resolving at END_STREAM
+	}
+
+	if(s->be.hdr_oversize)
+	{
+		h2_gateway_error(s, "431");
+		return;
+	}
+
+	// The client may retry a refused stream at any time (RFC 9113 8.7)
+	s->counted = ip_stream_start(s->conn->ipkey);
+	if(!s->counted)
+	{
+		log_debug(DEBUG_WEBSERVER, "Terminator: too many open HTTP/2 requests, refusing one");
+		s->error = true;
+		nghttp2_submit_rst_stream(s->conn->session, NGHTTP2_FLAG_NONE,
+		                          s->stream_id, NGHTTP2_REFUSED_STREAM);
+		return;
 	}
 
 	if(!has_body)
@@ -1740,12 +1952,7 @@ static void h2_start_backend(struct h2_stream *s, bool has_body)
 		return;
 	}
 
-	char head[H2_REQHDR_MAX + 4096];
-	const int hl = be_format_request_head(head, sizeof(head), s->method, s->path,
-	                                      s->authority, s->reqhdr, s->reqhdr_len,
-	                                      s->be.req_mode == REQ_CHUNKED ?
-	                                          "Transfer-Encoding: chunked\r\n" : "");
-	if(hl < 0 || (size_t)hl >= sizeof(head) || be_req_push(&s->be, head, (size_t)hl) != 0)
+	if(be_push_request_head(&s->be, s->method, s->authority) != 0)
 	{
 		h2_gateway_error(s, "500");
 		return;
@@ -1816,7 +2023,7 @@ static void h2_doh_serve(struct h2_stream *s)
 	{
 		// RFC 8484: query base64url-encoded in the "dns" parameter.
 		char b64[DOH_GET_B64_MAX];
-		const char *qs = strchr(s->path, '?');
+		const char *qs = strchr(s->be.path, '?');
 		const int vlen = qs != NULL ? query_param(qs + 1, "dns", b64, sizeof(b64)) : -1;
 		if(vlen <= 0)
 		{ h2_gateway_error(s, "400"); return; }
@@ -2277,7 +2484,7 @@ static int h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
 		if(namelen == 7 && memcmp(n, ":method", 7) == 0)
 			copy_pseudo_header(s->method, sizeof(s->method), v, valuelen, &s->oversize);
 		else if(namelen == 5 && memcmp(n, ":path", 5) == 0)
-			copy_pseudo_header(s->path, sizeof(s->path), v, valuelen, &s->oversize);
+			be_set_path(&s->be, v, valuelen, &s->oversize);
 		else if(namelen == 10 && memcmp(n, ":authority", 10) == 0)
 			copy_pseudo_header(s->authority, sizeof(s->authority), v, valuelen, &s->oversize);
 		// :scheme is always https at the terminator and is not forwarded
@@ -2287,21 +2494,9 @@ static int h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
 	if(hbh_skip_header(n, namelen))
 		return 0;
 
-	const size_t need = namelen + 2 + valuelen + 2;
-	if(s->reqhdr_len + need < sizeof(s->reqhdr))
-	{
-		char *p = s->reqhdr + s->reqhdr_len;
-		memcpy(p, n, namelen); p += namelen;
-		*p++ = ':'; *p++ = ' ';
-		memcpy(p, v, valuelen); p += valuelen;
-		*p++ = '\r'; *p++ = '\n';
-		s->reqhdr_len += need;
-		// Only trust a Content-Length we actually forwarded: if the header did
-		// not fit and was dropped, the request must instead be framed as chunked
-		// (see h2_start_backend()), so leave content_length_seen false.
-		if(namelen == 14 && strncasecmp(n, "content-length", 14) == 0)
-			s->content_length_seen = true;
-	}
+	if(be_add_header(&s->be, n, namelen, v, valuelen) &&
+	   namelen == 14 && strncasecmp(n, "content-length", 14) == 0)
+		s->content_length_seen = true;
 	// Capture Content-Type for the native DoH POST check (independent of whether
 	// the header block above had room, since DoH does not forward it).
 	if(namelen == 12 && strncasecmp(n, "content-type", 12) == 0)
@@ -2323,7 +2518,8 @@ static int h2_on_data_chunk(nghttp2_session *session, uint8_t flags, int32_t str
 		return 0;
 	// Native DoH: accumulate the POST body (bounded to a DNS message) for the
 	// in-process resolve, and return the flow-control window ourselves since no
-	// backend will credit it.
+	// backend will credit it. The connection window is returned once the body is
+	// complete, it bounds what the unfinished bodies of a connection can hold.
 	if(s->is_doh)
 	{
 		if(!s->error && len > 0)
@@ -2333,7 +2529,11 @@ static int h2_on_data_chunk(nghttp2_session *session, uint8_t flags, int32_t str
 			else if(be_req_push(&s->be, (const char *)data, len) != 0)
 				return NGHTTP2_ERR_CALLBACK_FAILURE;
 		}
-		nghttp2_session_consume(session, stream_id, len);
+		nghttp2_session_consume_stream(session, stream_id, len);
+		if(s->error)
+			nghttp2_session_consume_connection(session, len);
+		else
+			s->body_uncredited += len;
 		return 0;
 	}
 	// If the backend is gone (error, or it already responded and we closed the
@@ -2383,7 +2583,10 @@ static int h2_on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame
 		if(s != NULL && !s->error)
 		{
 			if(s->is_doh)
+			{
+				h2_be_close(s); // returns the connection window, there is no socket yet
 				h2_doh_serve(s);
+			}
 			else if(s->be.req_mode == REQ_CHUNKED && s->be_fd >= 0)
 				be_req_push(&s->be, "0\r\n\r\n", 5);
 		}
@@ -2490,7 +2693,7 @@ static int h2_read_tls(struct h2_conn *c)
 // and every active backend socket, streaming requests to the backend and
 // responses back to the client with per-stream concurrency. Uses the
 // module-global backend_port.
-static void terminator_h2_serve(SSL *ssl, int client_fd)
+static void terminator_h2_serve(SSL *ssl, int client_fd, const uint8_t ipkey[16])
 {
 	if(set_nonblocking(client_fd) != 0)
 		return;
@@ -2511,6 +2714,7 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 	memset(&conn, 0, sizeof(conn));
 	conn.ssl = ssl;
 	conn.client_fd = client_fd;
+	conn.ipkey = ipkey;
 #ifdef HAVE_HTTP3
 	quic_altsvc(client_fd, conn.altsvc, sizeof(conn.altsvc));
 #endif
@@ -2537,6 +2741,8 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 		{ NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 100 }
 	};
 	nghttp2_submit_settings(conn.session, NGHTTP2_FLAG_NONE, iv, 1);
+	// Room for a few of the largest DoH bodies, see h2_on_data_chunk()
+	nghttp2_session_set_local_window_size(conn.session, NGHTTP2_FLAG_NONE, 0, 4 * DNS_MSG_MAX);
 
 	for(;;)
 	{
@@ -2626,7 +2832,8 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 				continue;
 			break;
 		}
-		if(pr == 0 && timeout == IO_TIMEOUT_SEC * 1000 && !more_to_pump)
+		if(pr == 0 && timeout == IO_TIMEOUT_SEC * 1000 && !more_to_pump &&
+		   !h2_backend_pending(&conn))
 			break; // idle timeout
 
 		// Service backend fds first. These never free stream state, so the pmap
@@ -2699,7 +2906,6 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 // identical to the TCP and HTTP/2 paths.
 // ---------------------------------------------------------------------------
 
-#define H3_REQHDR_MAX 8192u
 #define H3_MAX_HDRS 64u
 // Response header block size cap before we give up parsing.
 #define H3_RESP_HDR_MAX 65536u
@@ -2717,6 +2923,15 @@ static void terminator_h2_serve(SSL *ssl, int client_fd)
 #define H3_REQ_HIGH_WATER (256u * 1024u)
 // Maximum PROXY protocol v2 header size (16 fixed + 36 for IPv6).
 #define H3_PROXY_MAX PROXY_V2_MAX
+// Open requests per connection, the same limit HTTP/2 clients get. More wait in
+// OpenSSL, which lets the client open one more for each one taken from it.
+#define H3_MAX_STREAMS 100u
+// Unidirectional streams taken from a client over the whole connection. It needs
+// three, and may open some more of reserved types (RFC 9114 Sec. 6.2.3).
+#define H3_MAX_UNI_STREAMS 100u
+// Refused connections kept until their handshake is complete, and for how long.
+#define H3_MAX_REFUSED 16
+#define H3_REFUSE_TIMEOUT_MS 1000u
 
 struct h3_conn;
 
@@ -2731,21 +2946,23 @@ struct h3_stream {
 	// Request reconstruction (bidi request streams only)
 	char method[16];
 	char authority[256];
-	char path[2048];
-	char reqhdr[H3_REQHDR_MAX];
 	bool oversize;           // a pseudo-header did not fit -> answer 414, do not forward
-	size_t reqhdr_len;
 	bool content_length_seen;
 	char ctype[64];          // request Content-Type (for the native DoH POST check)
 	unsigned ctype_count;    // Content-Type field lines seen
 
-	// Native DoH served in the terminator (resolve off-loaded to a worker).
+	// Native DoH served in the terminator. The attributed query is kept framed in
+	// be.req_out while it is in flight.
 	bool is_doh;
+	bool doh_padded;
+	uint8_t doh_id[2];
+	int64_t doh_resend, doh_deadline; // monotonic ms, resend cleared after one retry
+	struct ip_slot *doh_slot; // the query counts against this source until answered
 	bool resolving;          // a DoH resolve job is in flight for this stream
 	struct h3_job *job;      // that job until it is drained or cancelled
 	bool close_pending;      // nghttp3 closed the stream while resolving; free be after
 
-	// Backend connection (non-blocking)
+	// Backend connection (non-blocking) or a pending DoH loopback UDP query
 	int be_fd;
 	bool be_connecting;
 	bool be_started;         // backend opened and request head queued
@@ -2760,20 +2977,30 @@ struct h3_stream {
 	bool error;              // gateway error: backend torn down, stream ending
 	bool reset;              // QUIC RESET_STREAM sent, stop writing this stream
 	bool send_concluded;     // response FIN queued (SSL_stream_conclude called)
+	bool write_blocked;      // QUIC takes no more response data for now
 };
 
 struct h3_conn {
 	struct h3_conn *next;
 	SSL *ssl;              // OpenSSL QUIC connection object
 	nghttp3_conn *h3;
+	int h3_err;            // nghttp3 error that made the connection dead
 	struct h3_stream *streams;
 	uint64_t requests;     // request streams accepted so far
+	uint64_t max_requests; // how many nghttp3 knows the client may open
+	unsigned nrequests;    // open request streams, at most H3_MAX_STREAMS
+	unsigned nuni;         // client's unidirectional streams, at most H3_MAX_UNI_STREAMS
+	size_t waiting;        // streams left in OpenSSL's accept queue
+	uint64_t last_request; // monotonic ms a request was last open
+	uint64_t close_code;   // sent when the connection is freed
 	bool dead;             // scheduled for teardown
+	bool ready;            // control and QPACK streams are open
 	// Real QUIC client (source) and local UDP (destination) addresses, captured
 	// at accept time so each backend request can carry a PROXY v2 header.
 	struct sockaddr_storage client_addr;
 	struct sockaddr_storage server_addr;
 	bool have_client_addr;
+	char dest[INET6_ADDRSTRLEN]; // local address the client reaches, for pi.hole
 	unsigned listener;     // index into quic_fds of the socket it arrived on
 	uint8_t ipkey[16];     // per-source key held in ip_table while this conn lives
 	bool ip_reserved;      // this conn holds an ip_table reservation to release
@@ -2781,8 +3008,9 @@ struct h3_conn {
 	unsigned inflight;     // in-flight DoH resolves; conn is not freed while > 0
 };
 
-// Off-loop DoH resolve. The single QUIC event loop must never block on a resolve,
-// so a small worker pool runs dotdoh_server_resolve() and hands the answer back
+// Off-loop DoH resolve, for a query or answer too long for the UDP handoff. The
+// single QUIC event loop must never block on a resolve, so a small worker pool
+// runs the blocking dotdoh_tcp_exchange() and hands the answer back
 // via h3_wake_fd (an eventfd in the loop's poll set). A job carries only copied
 // bytes and the (conn gen, stream id) of its target - a worker never touches an
 // h3_conn/h3_stream, and the loop looks the target up by generation, so a client
@@ -2791,18 +3019,18 @@ struct h3_job {
 	struct h3_job *next;
 	uint64_t conn_gen;
 	int64_t  stream_id;
-	char client[INET6_ADDRSTRLEN];
-	char dest[INET6_ADDRSTRLEN];
 	uint8_t ipkey[16];              // source counted in ip_table while the job lives
 	struct ip_slot *slot;           // its ip_table slot, held by the job's connection
 	bool cancelled;                 // client gone, do not resolve; under h3_jobs_mtx
 	uint8_t *answer; ssize_t alen;  // allocated by the worker at the answer's size
-	size_t   qlen;
-	uint8_t  query[];
+	bool padded;                    // the client asked for a padded answer
+	uint8_t id[2];                  // the client's ID, put back into the answer
+	size_t   flen;
+	uint8_t  framed[];              // length-prefixed, attributed query
 };
 #define H3_DOH_WORKERS 4
-// Jobs dispatched and not yet drained. Beyond this, a request is answered 503
-// instead of waiting behind a queue its client has likely given up on
+// DoH queries in flight, over UDP or as a job. Beyond this, a request is answered
+// 503, so neither the sockets nor the job queue grow without bound
 #define H3_DOH_MAX_JOBS 256
 // A single source gets a quarter of them, like TERMINATOR_MAX_CONNS_PER_IP
 #define H3_DOH_MAX_JOBS_PER_IP (H3_DOH_MAX_JOBS / 4)
@@ -2890,16 +3118,31 @@ static struct h3_stream *h3_stream_new(struct h3_conn *c, SSL *ssl, bool uni_loc
 	return s;
 }
 
+// The stream's DoH query is no longer in flight.
+static void h3_doh_release(struct h3_stream *s)
+{
+	if(s->doh_slot == NULL)
+		return;
+	s->doh_slot = NULL;
+	h3_jobs_n--;
+	ip_job_done(s->conn->ipkey);
+}
+
 // Close the backend socket. QUIC flow control is handled by OpenSSL as we
 // SSL_read the request stream, so there is no window credit to reclaim here.
+// An abandoned UDP socket can still receive a late answer, so it is not pooled.
 static void h3_be_close(struct h3_stream *s)
 {
 	if(s->be_fd >= 0)
 	{
-		close(s->be_fd);
+		if(s->is_doh)
+			dotdoh_fd_close(s->be_fd);
+		else
+			close(s->be_fd);
 		s->be_fd = -1;
 	}
 	s->be_connecting = false;
+	h3_doh_release(s);
 }
 
 // Reset the QUIC stream (send RESET_STREAM) and tell nghttp3 to stop writing it.
@@ -3024,13 +3267,51 @@ static void h3_doh_respond(struct h3_stream *s, const uint8_t *answer, ssize_t a
 	s->resp_headers_sent = true;
 }
 
-// Validate a native DoH request (loop thread), extract the query, and hand it to
-// a worker thread to resolve off the event loop. GET is dispatched at header
-// time, POST once the body is complete. Errors answer synchronously.
+// Hand the stream's framed query to a worker for the blocking TCP exchange. The
+// job takes over the stream's place in the count of queries in flight.
+static void h3_doh_queue(struct h3_stream *s)
+{
+	const size_t flen = s->be.req_out_len;
+	struct h3_job *job = calloc(1, sizeof(*job) + flen);
+	if(job == NULL)
+	{ h3_gateway_error(s, "500"); return; }
+	job->conn_gen = s->conn->gen;
+	memcpy(job->ipkey, s->conn->ipkey, sizeof(job->ipkey));
+	job->slot = s->doh_slot;
+	s->doh_slot = NULL;
+	job->stream_id = s->id;
+	job->padded = s->doh_padded;
+	memcpy(job->id, s->doh_id, sizeof(job->id));
+	memcpy(job->framed, s->be.req_out, flen);
+	job->flen = flen;
+
+	s->resolving = true;
+	s->job = job;
+	s->conn->inflight++;
+	pthread_mutex_lock(&h3_jobs_mtx);
+	if(h3_jobs_pending_tail != NULL)
+		h3_jobs_pending_tail->next = job;
+	else
+		h3_jobs_pending = job;
+	h3_jobs_pending_tail = job;
+	pthread_cond_signal(&h3_jobs_cv);
+	pthread_mutex_unlock(&h3_jobs_mtx);
+}
+
+// One scratch buffer for the loop thread, a stream keeps its own query
+static uint8_t *h3_doh_buf(void)
+{
+	static _Thread_local uint8_t *bufs = NULL;
+	return dotdoh_thread_buf(&bufs, 2 * DNS_MSG_MAX + 2);
+}
+
+// Validate a native DoH request (loop thread), extract the query, and send it to
+// dnsmasq over UDP. The loop polls for the answer, see h3_doh_step(). GET is
+// dispatched at header time, POST once the body is complete. Errors answer
+// synchronously.
 static void h3_doh_dispatch(struct h3_stream *s)
 {
-	static _Thread_local uint8_t *query_buf = NULL; // loop thread only
-	uint8_t *query = dotdoh_thread_buf(&query_buf, DNS_MSG_MAX);
+	uint8_t *query = h3_doh_buf();
 	if(query == NULL)
 	{ h3_gateway_error(s, "500"); return; }
 	size_t qlen = 0;
@@ -3048,7 +3329,7 @@ static void h3_doh_dispatch(struct h3_stream *s)
 	else if(strcmp(s->method, "GET") == 0)
 	{
 		char b64[DOH_GET_B64_MAX];
-		const char *qs = strchr(s->path, '?');
+		const char *qs = strchr(s->be.path, '?');
 		const int vlen = qs != NULL ? query_param(qs + 1, "dns", b64, sizeof(b64)) : -1;
 		if(vlen <= 0)
 		{ h3_gateway_error(s, "400"); return; }
@@ -3060,49 +3341,97 @@ static void h3_doh_dispatch(struct h3_stream *s)
 	else
 	{ h3_method_not_allowed(s); return; }
 
-	char client[INET6_ADDRSTRLEN] = "", dest[INET6_ADDRSTRLEN] = "";
+	char client[INET6_ADDRSTRLEN] = "";
 	if(s->conn->have_client_addr)
-	{
 		sockaddr_numeric(&s->conn->client_addr, client, sizeof(client));
-		sockaddr_numeric(&s->conn->server_addr, dest, sizeof(dest));
-	}
 	// Without a real client address we cannot attribute or authorize the query;
 	// refuse rather than resolve it unattributed (or as loopback).
 	if(client[0] == '\0' || !dotdoh_source_allowed(client))
 	{ h3_gateway_error(s, "403"); return; }
 
-	struct ip_slot *slot = h3_jobs_n < H3_DOH_MAX_JOBS ? ip_job_start(s->conn->ipkey) : NULL;
-	if(slot == NULL)
-	{ h3_gateway_error(s, "503"); return; }
+	uint8_t *framed = query + DNS_MSG_MAX;
+	const char *dest = s->conn->dest[0] != '\0' ? s->conn->dest : NULL;
+	const ssize_t flen = dotdoh_prepare_query(query, qlen, client, dest, framed, DNS_MSG_MAX + 2);
+	if(flen < 0)
+	{ h3_gateway_error(s, flen == DOTDOH_MALFORMED ? "400" : "500"); return; }
+	const size_t mlen = (size_t)flen - 2;
+	if(mlen > FTL_dnsmasq_query_max())
+	{ h3_gateway_error(s, "500"); return; }
 
-	struct h3_job *job = calloc(1, sizeof(*job) + qlen);
-	if(job == NULL)
+	s->doh_slot = h3_jobs_n < H3_DOH_MAX_JOBS ? ip_job_start(s->conn->ipkey) : NULL;
+	if(s->doh_slot == NULL)
+	{ h3_gateway_error(s, "503"); return; }
+	h3_jobs_n++;
+
+	s->be.req_out_len = s->be.req_out_off = 0;
+	if(be_req_push(&s->be, (const char *)framed, (size_t)flen) != 0)
+	{ h3_gateway_error(s, "500"); return; }
+	uint8_t *msg = (uint8_t *)s->be.req_out + 2;
+	memcpy(s->doh_id, msg, sizeof(s->doh_id));
+	s->doh_padded = edns_has_padding_option(query, qlen);
+
+	// A cache miss must not hold up any other query, so only send it here
+	if(mlen <= FTL_dnsmasq_udp_query_max() && (s->be_fd = dotdoh_udp_take()) >= 0)
 	{
-		ip_job_done(s->conn->ipkey);
-		h3_gateway_error(s, "500");
+		if(dotdoh_udp_send(s->be_fd, msg, mlen, s->doh_id))
+		{
+			const int64_t now = dotdoh_msec();
+			s->doh_resend = now + LOOPBACK_UDP_RESEND_MS;
+			s->doh_deadline = now + LOOPBACK_IO_TIMEOUT_S * 1000;
+			return;
+		}
+		dotdoh_fd_close(s->be_fd);
+		s->be_fd = -1;
+	}
+	h3_doh_queue(s);
+}
+
+// Go on with a DoH query sent over UDP: take its answer if there are events, else
+// send it once more or give up when it is time.
+static void h3_doh_step(struct h3_stream *s, short events)
+{
+	// The client reset the stream or stopped reading it
+	if(SSL_get_stream_write_state(s->ssl) != SSL_STREAM_STATE_OK)
+	{
+		h3_be_close(s);
+		h3_reset_stream(s);
 		return;
 	}
-	job->conn_gen = s->conn->gen;
-	memcpy(job->ipkey, s->conn->ipkey, sizeof(job->ipkey));
-	job->slot = slot;
-	job->stream_id = s->id;
-	snprintf(job->client, sizeof(job->client), "%s", client);
-	snprintf(job->dest, sizeof(job->dest), "%s", dest);
-	memcpy(job->query, query, qlen);
-	job->qlen = qlen;
+	uint8_t *msg = (uint8_t *)s->be.req_out + 2;
+	const size_t mlen = s->be.req_out_len - 2;
+	uint8_t *answer = h3_doh_buf();
+	if(answer == NULL)
+	{ h3_gateway_error(s, "500"); return; }
+	ssize_t alen = DOTDOH_UDP_PENDING;
+	if(events)
+		alen = dotdoh_udp_recv(s->be_fd, msg, mlen, s->doh_id, answer, DNS_MSG_MAX);
+	if(alen == DOTDOH_UDP_PENDING)
+	{
+		const int64_t now = dotdoh_msec();
+		if(now >= s->doh_deadline)
+		{ h3_gateway_error(s, "500"); return; }
+		if(s->doh_resend && now >= s->doh_resend)
+		{
+			dotdoh_udp_send(s->be_fd, msg, mlen, NULL);
+			s->doh_resend = 0;
+		}
+		return;
+	}
 
-	s->resolving = true;
-	s->job = job;
-	s->conn->inflight++;
-	h3_jobs_n++;
-	pthread_mutex_lock(&h3_jobs_mtx);
-	if(h3_jobs_pending_tail != NULL)
-		h3_jobs_pending_tail->next = job;
+	if(alen >= 0)
+		dotdoh_udp_give(s->be_fd);
 	else
-		h3_jobs_pending = job;
-	h3_jobs_pending_tail = job;
-	pthread_cond_signal(&h3_jobs_cv);
-	pthread_mutex_unlock(&h3_jobs_mtx);
+		dotdoh_fd_close(s->be_fd);
+	s->be_fd = -1;
+
+	// A truncated answer or a UDP read error needs the TCP handoff
+	if(alen <= 0)
+	{ h3_doh_queue(s); return; }
+
+	h3_doh_release(s);
+	if(s->doh_padded)
+		alen = (ssize_t)edns_pad_response(answer, (size_t)alen, DNS_MSG_MAX);
+	h3_doh_respond(s, answer, alen);
 }
 
 // Once the request headers are complete, decide the request body framing, open
@@ -3120,11 +3449,11 @@ static void h3_start_backend(struct h3_stream *s, bool has_body)
 		return;
 	}
 
-	// Serve DoH natively (resolve off-loaded to a worker); never open a backend.
-	// The off-load needs the wakeup fd and worker pool; if they failed to start,
+	// Serve DoH natively; never open a backend.
+	// Long messages need the wakeup fd and worker pool; if they failed to start,
 	// answer 503 rather than proxying /dns-query to CivetWeb, which no longer owns
 	// that path and would return a misleading 426.
-	if(dotdoh_doh_enabled() && path_is_doh(s->path))
+	if(dotdoh_doh_enabled() && path_is_doh(s->be.path))
 	{
 		if(h3_wake_fd < 0 || h3_workers_n == 0)
 		{ h3_gateway_error(s, "503"); return; }
@@ -3132,6 +3461,12 @@ static void h3_start_backend(struct h3_stream *s, bool has_body)
 		if(!has_body)          // GET: request already complete
 			h3_doh_dispatch(s);
 		return;                // POST: body accrues in h3_cb_recv_data, dispatched at end_stream
+	}
+
+	if(s->be.hdr_oversize)
+	{
+		h3_gateway_error(s, "431");
+		return;
 	}
 
 	if(!has_body)
@@ -3165,12 +3500,7 @@ static void h3_start_backend(struct h3_stream *s, bool has_body)
 		}
 	}
 
-	char head[H3_REQHDR_MAX + 4096];
-	const int hl = be_format_request_head(head, sizeof(head), s->method, s->path,
-	                                      s->authority, s->reqhdr, s->reqhdr_len,
-	                                      s->be.req_mode == REQ_CHUNKED ?
-	                                          "Transfer-Encoding: chunked\r\n" : "");
-	if(hl < 0 || (size_t)hl >= sizeof(head) || be_req_push(&s->be, head, (size_t)hl) != 0)
+	if(be_push_request_head(&s->be, s->method, s->authority) != 0)
 	{
 		h3_gateway_error(s, "500");
 		return;
@@ -3347,18 +3677,34 @@ static void h3_be_writable(struct h3_stream *s)
 		s->be.req_out_off = s->be.req_out_len = 0;
 }
 
-// Backend socket became readable: pull response bytes, feed the parser/decoder,
-// and resume the stream's data reader if it was parked. Stops early at the body
-// high-water mark to apply backpressure toward the client.
-// Total decoded response body buffered across all of a connection's streams.
-static size_t __attribute__((pure)) h3_conn_buffered(const struct h3_conn *c)
+// Response bytes OpenSSL keeps for the stream as the client has not acknowledged
+// them yet. It may keep megabytes of them.
+static size_t h3_stream_unacked(const struct h3_stream *s)
+{
+	uint64_t used = 0;
+	if(!s->resp_headers_sent || SSL_get_stream_write_buf_used(s->ssl, &used) != 1)
+		return 0;
+	return (size_t)used;
+}
+
+// Decoded response body of the stream the client does not have yet.
+static size_t h3_stream_buffered(const struct h3_stream *s)
+{
+	return s->be.body_len - s->be.body_off + h3_stream_unacked(s);
+}
+
+// The same for all of a connection's streams.
+static size_t h3_conn_buffered(const struct h3_conn *c)
 {
 	size_t total = 0;
 	for(const struct h3_stream *s = c->streams; s != NULL; s = s->next)
-		total += s->be.body_len - s->be.body_off;
+		total += h3_stream_buffered(s);
 	return total;
 }
 
+// Backend socket became readable: pull response bytes, feed the parser/decoder,
+// and resume the stream's data reader if it was parked. Stops early at the body
+// high-water mark to apply backpressure toward the client.
 static void h3_be_readable(struct h3_stream *s)
 {
 	if(s->be_fd < 0)
@@ -3376,7 +3722,7 @@ static void h3_be_readable(struct h3_stream *s)
 			}
 			if(s->be.resp_complete)
 				break;
-			if((s->be.body_len - s->be.body_off) >= H3_BODY_HIGH_WATER ||
+			if(h3_stream_buffered(s) >= H3_BODY_HIGH_WATER ||
 			   h3_conn_buffered(s->conn) >= H3_CONN_BODY_CAP)
 				break; // backpressure: let the client drain first
 			continue;
@@ -3445,7 +3791,7 @@ static int h3_cb_recv_header(nghttp3_conn *h3, int64_t stream_id, int32_t token,
 		if(nl == 7 && memcmp(n, ":method", 7) == 0)
 			copy_pseudo_header(s->method, sizeof(s->method), v, vl, &s->oversize);
 		else if(nl == 5 && memcmp(n, ":path", 5) == 0)
-			copy_pseudo_header(s->path, sizeof(s->path), v, vl, &s->oversize);
+			be_set_path(&s->be, v, vl, &s->oversize);
 		else if(nl == 10 && memcmp(n, ":authority", 10) == 0)
 			copy_pseudo_header(s->authority, sizeof(s->authority), v, vl, &s->oversize);
 		// :scheme is always https at the terminator and is not forwarded
@@ -3455,21 +3801,9 @@ static int h3_cb_recv_header(nghttp3_conn *h3, int64_t stream_id, int32_t token,
 	if(hbh_skip_header(n, nl))
 		return 0;
 
-	const size_t need = nl + 2 + vl + 2;
-	if(s->reqhdr_len + need < sizeof(s->reqhdr))
-	{
-		char *p = s->reqhdr + s->reqhdr_len;
-		memcpy(p, n, nl); p += nl;
-		*p++ = ':'; *p++ = ' ';
-		memcpy(p, v, vl); p += vl;
-		*p++ = '\r'; *p++ = '\n';
-		s->reqhdr_len += need;
-		// Only trust a Content-Length we actually forwarded: if the header did not
-		// fit and was dropped, the request must instead be framed as chunked (see
-		// h3_start_backend()), so leave content_length_seen false in that case.
-		if(nl == 14 && strncasecmp(n, "content-length", 14) == 0)
-			s->content_length_seen = true;
-	}
+	if(be_add_header(&s->be, n, nl, v, vl) &&
+	   nl == 14 && strncasecmp(n, "content-length", 14) == 0)
+		s->content_length_seen = true;
 	// Capture Content-Type for the native DoH POST check (DoH does not forward it).
 	if(nl == 12 && strncasecmp(n, "content-type", 12) == 0)
 	{
@@ -3552,7 +3886,7 @@ static int h3_cb_end_stream(nghttp3_conn *h3, int64_t stream_id,
 		return 0;
 	if(!s->error && s->is_doh)
 	{
-		if(!s->resp_headers_sent && !s->resolving)  // POST body complete
+		if(!s->resp_headers_sent && !s->resolving && s->be_fd < 0)  // POST body complete
 			h3_doh_dispatch(s);
 	}
 	// End of the request body: finish a chunked request with the terminator.
@@ -3590,8 +3924,17 @@ static int h3_cb_stream_close(nghttp3_conn *h3, int64_t stream_id,
 	return 0;
 }
 
+// The client gave up on a request before it was complete. No response would ever
+// end the stream, so end it here. One that is already under way still ends it
+static void h3_request_aborted(struct h3_stream *s)
+{
+	if(SSL_get_stream_type(s->ssl) == SSL_STREAM_TYPE_BIDI &&
+	   !s->resp_headers_sent && !s->resolving)
+		h3_reset_stream(s);
+}
+
 // Read all currently available bytes from a stream and feed them to nghttp3.
-// Returns 0 normally, -1 on a fatal nghttp3 error (connection must be torn down).
+// Returns 0 normally, an nghttp3 error if the connection must be torn down.
 static int h3_stream_pump_read(struct h3_stream *s)
 {
 	uint8_t buf[16384];
@@ -3601,9 +3944,10 @@ static int h3_stream_pump_read(struct h3_stream *s)
 		const int r = SSL_read_ex(s->ssl, buf, sizeof(buf), &nread);
 		if(r == 1 && nread > 0)
 		{
-			if(nghttp3_conn_read_stream2(s->conn->h3, s->id, buf, nread, 0,
-			                             h3_now()) < 0)
-				return -1;
+			const nghttp3_ssize rc = nghttp3_conn_read_stream2(s->conn->h3, s->id, buf,
+			                                                   nread, 0, h3_now());
+			if(rc < 0)
+				return (int)rc;
 			continue;
 		}
 		const int err = SSL_get_error(s->ssl, r);
@@ -3612,23 +3956,36 @@ static int h3_stream_pump_read(struct h3_stream *s)
 		if(err == SSL_ERROR_ZERO_RETURN)
 		{
 			// Clean end of the receiving side. Feed FIN to nghttp3 only for a
-			// graceful finish; a reset just stops reads.
+			// graceful finish.
 			s->read_done = true;
-			if(SSL_get_stream_read_state(s->ssl) == SSL_STREAM_STATE_FINISHED &&
-			   nghttp3_conn_read_stream2(s->conn->h3, s->id, NULL, 0, 1,
-			                             h3_now()) < 0)
-				return -1;
-			return 0;
+			if(SSL_get_stream_read_state(s->ssl) != SSL_STREAM_STATE_FINISHED)
+			{
+				h3_request_aborted(s);
+				return 0;
+			}
+			const nghttp3_ssize rc = nghttp3_conn_read_stream2(s->conn->h3, s->id, NULL,
+			                                                   0, 1, h3_now());
+			return rc < 0 ? (int)rc : 0;
 		}
 		// Reset or connection-level error: stop reading this stream.
 		s->read_done = true;
+		h3_request_aborted(s);
 		return 0;
 	}
 }
 
-// Drain nghttp3's pending stream writes to the QUIC streams. Returns 0 or -1.
+// Drain nghttp3's pending stream writes to the QUIC streams. Returns 0 or an
+// nghttp3 error.
 static int h3_conn_pump_write(struct h3_conn *c)
 {
+	for(struct h3_stream *s = c->streams; s != NULL; s = s->next)
+	{
+		if(!s->write_blocked)
+			continue;
+		s->write_blocked = false;
+		nghttp3_conn_unblock_stream(c->h3, s->id);
+	}
+
 	for(;;)
 	{
 		nghttp3_vec vec[16];
@@ -3637,7 +3994,7 @@ static int h3_conn_pump_write(struct h3_conn *c)
 		const nghttp3_ssize n = nghttp3_conn_writev_stream(c->h3, &sid, &fin,
 		                                                   vec, 16);
 		if(n < 0)
-			return -1;
+			return (int)n;
 		if(n == 0 && sid == -1)
 			break; // nothing more to write right now
 
@@ -3650,13 +4007,14 @@ static int h3_conn_pump_write(struct h3_conn *c)
 		}
 
 		size_t total = 0;
-		bool blocked = false;
-		for(nghttp3_ssize i = 0; i < n && !blocked; i++)
+		bool blocked = false, stopped = false;
+		for(nghttp3_ssize i = 0; i < n && !blocked && !stopped; i++)
 		{
 			size_t off = 0;
 			while(off < vec[i].len)
 			{
 				size_t written = 0;
+				ERR_clear_error();
 				const int r = SSL_write_ex(s->ssl, vec[i].base + off,
 				                           vec[i].len - off, &written);
 				if(r == 1)
@@ -3666,53 +4024,87 @@ static int h3_conn_pump_write(struct h3_conn *c)
 				}
 				else
 				{
-					// Stream send buffer full or not yet writable: retry later.
-					blocked = true;
+					// Send buffer full or handshake not finished: retry later.
+					// Any other error is final, e.g., the client does not
+					// want the rest
+					const int err = SSL_get_error(s->ssl, r);
+					blocked = err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ;
+					stopped = !blocked;
 					break;
 				}
 			}
 		}
 
-		if(nghttp3_conn_add_write_offset(c->h3, sid, total) != 0)
-			return -1;
+		if(stopped)
+		{
+			// The connection cannot go on without its control streams
+			if(s->uni_local)
+				return NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM;
+			h3_reset_stream(s);
+			continue;
+		}
+
+		int rc = nghttp3_conn_add_write_offset(c->h3, sid, total);
 		// OpenSSL owns retransmission once bytes are accepted, so nghttp3 may
 		// release its copy immediately.
-		if(total > 0 && nghttp3_conn_add_ack_offset(c->h3, sid, total) != 0)
-			return -1;
+		if(rc == 0 && total > 0)
+			rc = nghttp3_conn_add_ack_offset(c->h3, sid, total);
+		if(rc != 0)
+			return rc;
 
 		if(fin && !blocked)
 		{
 			SSL_stream_conclude(s->ssl, 0); // send FIN once all data is flushed
 			s->send_concluded = true;
 		}
+		// Go on with the other streams
 		if(blocked)
-			break;
+		{
+			nghttp3_conn_block_stream(c->h3, sid);
+			s->write_blocked = true;
+		}
 	}
 	return 0;
 }
 
-// Accept any newly arrived streams on a connection into the stream list.
+// Accept any newly arrived streams on a connection into the stream list, but no
+// more requests than H3_MAX_STREAMS at a time.
 static void h3_accept_streams(struct h3_conn *c)
 {
 	for(;;)
 	{
-		SSL *st = SSL_accept_stream(c->ssl, SSL_ACCEPT_STREAM_NO_BLOCK);
+		const uint64_t type = c->nrequests < H3_MAX_STREAMS ? 0 : SSL_ACCEPT_STREAM_UNI;
+		SSL *st = SSL_accept_stream(c->ssl, SSL_ACCEPT_STREAM_NO_BLOCK | type);
 		if(st == NULL)
 			break;
-		if(SSL_get_stream_type(st) == SSL_STREAM_TYPE_BIDI)
+		const bool bidi = SSL_get_stream_type(st) == SSL_STREAM_TYPE_BIDI;
+		if(bidi)
 			c->requests++;
-		if(h3_stream_new(c, st, false) == NULL)
+		else if(c->nuni++ >= H3_MAX_UNI_STREAMS)
+		{
+			c->close_code = NGHTTP3_H3_EXCESSIVE_LOAD;
+			c->dead = true;
+		}
+		if(c->dead || h3_stream_new(c, st, false) == NULL)
 		{
 			SSL_free(st);
 			return;
 		}
+		if(bidi)
+			c->nrequests++;
 	}
+	c->waiting = SSL_get_accept_stream_queue_len(c->ssl);
 
 	// A PRIORITY_UPDATE may arrive before its request (RFC 9218, section 7.2),
-	// nghttp3 accepts it only for streams the client is allowed to open
+	// nghttp3 accepts it only for streams the client is allowed to open. It does
+	// not allow this number to decrease
 	uint64_t avail = 0;
-	if(SSL_get_quic_stream_bidi_remote_avail(c->ssl, &avail) == 1)
-		nghttp3_conn_set_max_client_streams_bidi(c->h3, c->requests + avail);
+	if(SSL_get_quic_stream_bidi_remote_avail(c->ssl, &avail) == 1 &&
+	   c->requests + c->waiting + avail > c->max_requests)
+	{
+		c->max_requests = c->requests + c->waiting + avail;
+		nghttp3_conn_set_max_client_streams_bidi(c->h3, c->max_requests);
+	}
 }
 
 static const nghttp3_callbacks h3_callbacks = {
@@ -3723,8 +4115,9 @@ static const nghttp3_callbacks h3_callbacks = {
 	.end_stream   = h3_cb_end_stream,
 };
 
-// Set up nghttp3 and the mandatory outgoing control / QPACK streams for a freshly
-// accepted QUIC connection. Returns the connection state or NULL on failure.
+// Set up nghttp3 for a freshly accepted QUIC connection; h3_conn_open_streams()
+// adds the control and QPACK streams. Returns the connection state or NULL on
+// failure.
 static struct h3_conn *h3_conn_new(SSL *cssl, unsigned listener)
 {
 	struct h3_conn *c = calloc(1, sizeof(*c));
@@ -3733,6 +4126,8 @@ static struct h3_conn *h3_conn_new(SSL *cssl, unsigned listener)
 	c->ssl = cssl;
 	c->listener = listener;
 	c->gen = ++h3_gen_ctr; // loop thread only; stable id for off-loop job lookup
+	c->close_code = NGHTTP3_H3_NO_ERROR;
+	c->last_request = mono_ms();
 
 	// Capture the real client address so each backend request can announce it
 	// via PROXY v2, mirroring the TCP and HTTP/2 paths. OpenSSL hands us the
@@ -3771,6 +4166,14 @@ static struct h3_conn *h3_conn_new(SSL *cssl, unsigned listener)
 		socklen_t dl = sizeof(c->server_addr);
 		if(getsockname(quic_fds[listener], (struct sockaddr *)&c->server_addr, &dl) != 0)
 			c->server_addr.ss_family = AF_UNSPEC;
+		// A wildcard socket does not tell which address the client uses
+		sockaddr_numeric(&c->server_addr, c->dest, sizeof(c->dest));
+		if(c->dest[0] == '\0')
+		{
+			char client[INET6_ADDRSTRLEN];
+			sockaddr_numeric(&c->client_addr, client, sizeof(client));
+			dotdoh_local_ip(client, c->dest, sizeof(c->dest));
+		}
 	}
 
 	SSL_set_blocking_mode(cssl, 0);
@@ -3788,10 +4191,32 @@ static struct h3_conn *h3_conn_new(SSL *cssl, unsigned listener)
 		free(c);
 		return NULL;
 	}
+	return c;
+}
 
-	SSL *ctrl = SSL_new_stream(cssl, SSL_STREAM_FLAG_UNI);
-	SSL *qenc = SSL_new_stream(cssl, SSL_STREAM_FLAG_UNI);
-	SSL *qdec = SSL_new_stream(cssl, SSL_STREAM_FLAG_UNI);
+// Whether the client's transport parameters allow the control and QPACK streams
+// (RFC 9114 Sec. 6.2 requires three): 1 if so, -1 if the handshake completed
+// without them, 0 while they may still be missing. They come at the end of the
+// ClientHello, while OpenSSL hands out the connection after its first packet.
+static int h3_streams_allowed(SSL *ssl)
+{
+	uint64_t avail = 0;
+	if(SSL_get_quic_stream_uni_local_avail(ssl, &avail) == 1 && avail >= 3)
+		return 1;
+	return SSL_is_init_finished(ssl) ? -1 : 0;
+}
+
+// Open and bind the control and QPACK streams. Returns 1 when done, 0 to retry
+// later and -1 on failure.
+static int h3_conn_open_streams(struct h3_conn *c)
+{
+	const int allowed = h3_streams_allowed(c->ssl);
+	if(allowed <= 0)
+		return allowed;
+
+	SSL *ctrl = SSL_new_stream(c->ssl, SSL_STREAM_FLAG_UNI);
+	SSL *qenc = SSL_new_stream(c->ssl, SSL_STREAM_FLAG_UNI);
+	SSL *qdec = SSL_new_stream(c->ssl, SSL_STREAM_FLAG_UNI);
 	struct h3_stream *sc = ctrl ? h3_stream_new(c, ctrl, true) : NULL;
 	struct h3_stream *se = qenc ? h3_stream_new(c, qenc, true) : NULL;
 	struct h3_stream *sd = qdec ? h3_stream_new(c, qdec, true) : NULL;
@@ -3804,26 +4229,66 @@ static struct h3_conn *h3_conn_new(SSL *cssl, unsigned listener)
 		if(ctrl && sc == NULL) SSL_free(ctrl);
 		if(qenc && se == NULL) SSL_free(qenc);
 		if(qdec && sd == NULL) SSL_free(qdec);
-		nghttp3_conn_del(c->h3);
-		for(struct h3_stream *s = c->streams; s != NULL; )
-		{
-			struct h3_stream *nx = s->next;
-			SSL_free(s->ssl);
-			free(s);
-			s = nx;
-		}
-		free(c);
-		return NULL;
+		return -1;
 	}
-	return c;
+	c->ready = true;
+	return 1;
+}
+
+// Send the client a CONNECTION_CLOSE right away. SSL_free() alone sends nothing,
+// and the client would wait on the connection until its idle timeout.
+static void h3_send_close(SSL *ssl, uint64_t code)
+{
+	const SSL_SHUTDOWN_EX_ARGS args = { .quic_error_code = code };
+	SSL_shutdown_ex(ssl, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_BLOCK |
+	                     SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH, &args, sizeof(args));
+	SSL_handle_events(ssl);
+	ERR_clear_error();
+}
+
+// Connections refused by the event loop, until their close has been sent.
+struct h3_refused { SSL *ssl; uint64_t code; uint64_t deadline; };
+static struct h3_refused h3_refused[H3_MAX_REFUSED]; // loop-thread only
+
+// Refuse a connection with an application error code. The client can read that
+// only once the handshake is complete, so the connection is kept until then.
+static void h3_refuse(SSL *ssl, uint64_t code)
+{
+	SSL_set_blocking_mode(ssl, 0);
+	for(unsigned i = 0; i < H3_MAX_REFUSED; i++)
+		if(h3_refused[i].ssl == NULL)
+		{
+			h3_refused[i].ssl = ssl;
+			h3_refused[i].code = code;
+			h3_refused[i].deadline = mono_ms() + H3_REFUSE_TIMEOUT_MS;
+			return;
+		}
+	h3_send_close(ssl, code);
+	SSL_free(ssl);
+}
+
+// Close the refused connections that completed their handshake or did not do so in
+// time, or all of them.
+static void h3_close_refused(bool all)
+{
+	for(unsigned i = 0; i < H3_MAX_REFUSED; i++)
+	{
+		struct h3_refused *r = &h3_refused[i];
+		if(r->ssl == NULL ||
+		   (!all && !SSL_is_init_finished(r->ssl) && mono_ms() < r->deadline))
+			continue;
+		h3_send_close(r->ssl, r->code);
+		SSL_free(r->ssl);
+		r->ssl = NULL;
+	}
 }
 
 static void h3_conn_free(struct h3_conn *c)
 {
 	if(c == NULL)
 		return;
-	if(c->ip_reserved)
-		ip_release(c->ipkey);
+	if(c->ssl != NULL)
+		h3_send_close(c->ssl, c->close_code);
 	if(c->h3 != NULL)
 		nghttp3_conn_del(c->h3);
 	for(struct h3_stream *s = c->streams; s != NULL; )
@@ -3831,22 +4296,23 @@ static void h3_conn_free(struct h3_conn *c)
 		struct h3_stream *nx = s->next;
 		if(s->ssl != NULL)
 			SSL_free(s->ssl);
-		if(s->be_fd >= 0)
-			close(s->be_fd);
+		h3_be_close(s);
 		be_free(&s->be);
 		free(s);
 		s = nx;
 	}
+	if(c->ip_reserved)
+		ip_release(c->ipkey);
 	if(c->ssl != NULL)
 		SSL_free(c->ssl);
 	free(c);
 }
 
 // A finished request stream may be reclaimed once its QUIC send part is
-// concluded or reset: a concluded send part keeps being flushed by the parent
-// connection after the stream object is freed, so reaping loses no response
-// data. For a normal finish we also wait for the receive part to end so we do
-// not STOP_SENDING a request body still in flight; a reset stream is reaped
+// concluded or reset. For a normal finish we also wait until the client has the
+// whole response, so one it does not read counts against H3_MAX_STREAMS and keeps
+// the connection from being idle, and for the receive part to end so we do not
+// STOP_SENDING a request body still in flight; a reset stream is reaped
 // regardless. Control/QPACK streams live for the whole connection.
 static bool h3_stream_reapable(const struct h3_stream *s)
 {
@@ -3859,12 +4325,12 @@ static bool h3_stream_reapable(const struct h3_stream *s)
 	// Decide from our own state, never SSL_get_stream_write_state(): once we
 	// conclude the send part OpenSSL may release its send-stream, and querying the
 	// write state then dereferences NULL. A reset stream is done and can go;
-	// otherwise wait until we have queued the response FIN (OpenSSL keeps flushing
-	// it after the node is freed) and the receive side has ended. Receive-only
+	// otherwise wait until we have queued the response FIN, the client has
+	// acknowledged the response and the receive side has ended. Receive-only
 	// remote streams (control/QPACK) never conclude a send, so are never reaped.
 	if(s->reset)
 		return true;
-	return s->send_concluded && s->read_done;
+	return s->send_concluded && s->read_done && h3_stream_unacked(s) == 0;
 }
 
 // Reclaim completed request streams so per-connection memory and the event-loop
@@ -3890,6 +4356,7 @@ static void h3_conn_reap_streams(struct h3_conn *c)
 		if(s->ssl != NULL)
 			SSL_free(s->ssl);
 		free(s);
+		c->nrequests--; // only request streams are reapable
 	}
 }
 
@@ -3926,7 +4393,16 @@ static bool h3_input_pending(SSL *const *listeners, unsigned n, struct h3_conn *
 	{
 		if(c->dead)
 			continue;
-		if(SSL_get_accept_stream_queue_len(c->ssl) > 0)
+		// Serviced only once h3_conn_open_streams() can settle it
+		if(!c->ready)
+		{
+			if(h3_streams_allowed(c->ssl) != 0)
+				return true;
+			continue;
+		}
+		// Those left waiting are accepted once a request has ended
+		const size_t queued = SSL_get_accept_stream_queue_len(c->ssl);
+		if(queued > c->waiting || (queued > 0 && c->nrequests < H3_MAX_STREAMS))
 			return true;
 		for(struct h3_stream *s = c->streams; s != NULL; s = s->next)
 			if(h3_stream_wants_read(s) && h3_stream_input_pending(s->ssl))
@@ -4033,8 +4509,15 @@ static void *h3_doh_worker(void *arg)
 			continue;
 
 		job->alen = answer == NULL || cancelled ? -1 :
-		            dotdoh_server_resolve(job->client, job->dest[0] != '\0' ? job->dest : NULL,
-		                                  job->query, job->qlen, answer, DNS_MSG_MAX);
+		            dotdoh_tcp_exchange(job->framed, job->flen, answer, DNS_MSG_MAX);
+		if(job->alen >= 2)
+		{
+			memcpy(answer, job->id, sizeof(job->id));
+			if(job->padded)
+				job->alen = (ssize_t)edns_pad_response(answer, (size_t)job->alen, DNS_MSG_MAX);
+		}
+		else
+			job->alen = -1;
 		if(job->alen > 0 && (job->answer = malloc((size_t)job->alen)) != NULL)
 			memcpy(job->answer, answer, (size_t)job->alen);
 		else if(job->alen > 0)
@@ -4094,8 +4577,6 @@ static void h3_drain_resolved(struct h3_conn *conns)
 				}
 				else if(job->cancelled)
 					h3_reset_stream(s);
-				else if(job->alen == DOTDOH_MALFORMED)
-					h3_gateway_error(s, "400");
 				else if(job->alen <= 0)
 					h3_gateway_error(s, "500");
 				else if(s->ssl != NULL && SSL_get_stream_write_state(s->ssl) != SSL_STREAM_STATE_OK)
@@ -4227,21 +4708,30 @@ static void *quic_accept_loop(void *arg)
 		pmap[nl] = NULL;
 
 		nfds_t nfds = nl + 1;
+		int timeout = 1000; // until a DoH query is due, capped like h3_event_timeout_ms()
 		for(struct h3_conn *c = conns; c != NULL; c = c->next)
 		{
+			const size_t buffered = h3_conn_buffered(c);
 			for(struct h3_stream *s = c->streams; s != NULL; s = s->next)
 			{
 				if(s->be_fd < 0)
 					continue;
 				short ev = 0;
-				if(s->be_connecting || s->be.req_out_off < s->be.req_out_len)
+				if(s->is_doh)
+				{
+					ev = POLLIN;
+					const int64_t left = (s->doh_resend ? s->doh_resend : s->doh_deadline) -
+					                     dotdoh_msec();
+					if(left < timeout)
+						timeout = left > 0 ? (int)left : 0;
+				}
+				else if(s->be_connecting || s->be.req_out_off < s->be.req_out_len)
 					ev |= POLLOUT; // finish connect() or flush request bytes
 				// Read more response only when there is buffer room and nghttp3 has
 				// flushed everything produced so far, so the decoded-body buffer is
 				// not reallocated while nghttp3 still references it.
-				if(!s->be.resp_complete &&
-				   (s->be.body_len - s->be.body_off) < H3_BODY_HIGH_WATER &&
-				   h3_conn_buffered(c) < H3_CONN_BODY_CAP &&
+				if(!s->is_doh && !s->be.resp_complete && buffered < H3_CONN_BODY_CAP &&
+				   h3_stream_buffered(s) < H3_BODY_HIGH_WATER &&
 				   (!s->be.resp_headers_parsed ||
 				    nghttp3_conn_is_stream_flushed(c->h3, s->id)))
 					ev |= POLLIN;
@@ -4259,8 +4749,9 @@ static void *quic_accept_loop(void *arg)
 				break;
 		}
 
-		const int pr = poll(pfds, nfds, h3_input_pending(listeners, nl, conns) ? 0 :
-		                                h3_event_timeout_ms(listeners, nl, conns));
+		const int quic_ms = h3_input_pending(listeners, nl, conns) ? 0 :
+		                    h3_event_timeout_ms(listeners, nl, conns);
+		const int pr = poll(pfds, nfds, quic_ms < timeout ? quic_ms : timeout);
 		if(pr < 0)
 		{
 			if(errno == EINTR)
@@ -4290,7 +4781,7 @@ static void *quic_accept_loop(void *arg)
 			// queue so a flood cannot pile up inside OpenSSL either.
 			if(h3_live >= TERMINATOR_MAX_H3_CONNS)
 			{
-				SSL_free(cs);
+				h3_refuse(cs, NGHTTP3_H3_EXCESSIVE_LOAD);
 				continue;
 			}
 			struct h3_conn *c = h3_conn_new(cs, l);
@@ -4306,7 +4797,9 @@ static void *quic_accept_loop(void *arg)
 			if(c->have_client_addr ? !client_acl_allows(&c->client_addr, "QUIC") :
 			                         !webserver_acl_allows(&unknown))
 			{
+				c->ssl = NULL;
 				h3_conn_free(c);
+				h3_refuse(cs, NGHTTP3_H3_REQUEST_REJECTED);
 				continue;
 			}
 			// Per-source cap, shared with the TCP handlers via ip_table so one host
@@ -4315,7 +4808,9 @@ static void *quic_accept_loop(void *arg)
 			if(!ip_reserve(c->ipkey))
 			{
 				log_debug(DEBUG_WEBSERVER, "Terminator: per-source h3 cap reached, dropping connection");
+				c->ssl = NULL;
 				h3_conn_free(c);
+				h3_refuse(cs, NGHTTP3_H3_EXCESSIVE_LOAD);
 				continue;
 			}
 			c->ip_reserved = true;
@@ -4339,6 +4834,11 @@ static void *quic_accept_loop(void *arg)
 			struct h3_stream *s = pmap[i];
 			if(s == NULL || s->be_fd < 0)
 				continue;
+			if(s->is_doh)
+			{
+				h3_doh_step(s, pfds[i].revents);
+				continue;
+			}
 			if(pfds[i].revents & POLLOUT)
 				h3_be_writable(s);
 			if(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))
@@ -4351,28 +4851,48 @@ static void *quic_accept_loop(void *arg)
 		{
 			if(c->dead)
 				continue;
+			if(!c->ready)
+			{
+				const int r = h3_conn_open_streams(c);
+				if(r < 0)
+					c->dead = true;
+				if(r <= 0)
+					continue;
+			}
 			h3_accept_streams(c);
+			if(c->dead)
+				continue;
 			for(struct h3_stream *s = c->streams; s != NULL; s = s->next)
 			{
 				if(!h3_stream_wants_read(s))
 					continue;
-				if(h3_stream_pump_read(s) < 0)
-				{
-					c->dead = true;
+				c->h3_err = h3_stream_pump_read(s);
+				if(c->h3_err != 0)
 					break;
-				}
 			}
-			if(c->dead)
-				continue;
-			if(h3_conn_pump_write(c) < 0)
-				c->dead = true;
-			else
+			if(c->h3_err == 0)
+				c->h3_err = h3_conn_pump_write(c);
+			if(c->h3_err == 0)
+			{
 				h3_conn_reap_streams(c); // reclaim finished request streams
+				// Close it when idle for as long as HTTP/1.1 and HTTP/2 connections
+				if(c->nrequests > 0)
+					c->last_request = mono_ms();
+				else if(mono_ms() - c->last_request >= IO_TIMEOUT_SEC * 1000u)
+					c->dead = true;
+				continue;
+			}
+			// Tell the client now, a DoH job may keep the connection for a while
+			c->dead = true;
+			c->close_code = nghttp3_err_infer_quic_app_error_code(c->h3_err);
+			h3_send_close(c->ssl, c->close_code);
 		}
 
 		// Send what the streams queued above
 		for(unsigned l = 0; l < nl; l++)
 			SSL_handle_events(listeners[l]);
+
+		h3_close_refused(false);
 
 		// Reap dead or closed connections.
 		struct h3_conn **pp = &conns;
@@ -4402,8 +4922,13 @@ static void *quic_accept_loop(void *arg)
 		conns = c->next;
 		h3_conn_free(c);
 	}
-	free(pfds);
-	free(pmap);
+	h3_close_refused(true);
+	dotdoh_udp_release();
+	// Not allocated if FTL terminates before the first iteration
+	if(pfds != NULL)
+		free(pfds);
+	if(pmap != NULL)
+		free(pmap);
 	for(unsigned l = 0; l < nl; l++)
 	{
 		SSL_free(listeners[l]);
@@ -4464,26 +4989,14 @@ static SSL_CTX *create_quic_server_ctx(const char *cert_path)
 // Bind the UDP socket for the QUIC listener, scoped like bind_listener().
 static int bind_udp(const char *addr, int port, bool optional)
 {
-	const int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-	if(fd < 0)
-	{
-		log_err("Terminator: QUIC socket() failed: %s", strerror(errno));
-		return -1;
-	}
-	const int on = 1;
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-	// Same IPv4/IPv6 scoping rule as the TCP listener above.
-	const int v6only = addr_is_v6_literal(addr) ? 1 : 0;
-	setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-
 	struct sockaddr_in6 sa;
 	if(!fill_bind_addr(&sa, addr, port))
 	{
 		log_err("Terminator: invalid QUIC bind address '%s'", addr);
-		close(fd);
 		return -1;
 	}
-	if(bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0)
+	const int fd = bind_socket(SOCK_DGRAM, addr, &sa);
+	if(fd < 0)
 	{
 		if(optional)
 			log_info("Terminator: optional HTTP/3 port %s#%d not available: %s",
@@ -4491,7 +5004,6 @@ static int bind_udp(const char *addr, int port, bool optional)
 		else
 			log_err("Terminator: QUIC bind() to %s#%d failed: %s",
 			        (addr && addr[0]) ? addr : "*", port, strerror(errno));
-		close(fd);
 		return -1;
 	}
 	if(set_nonblocking(fd) != 0)
@@ -4545,9 +5057,9 @@ static void terminator_quic_start(const struct terminator_listener *listeners, u
 	n_quic_fds = nq;
 	quic_running = true;
 
-	// DoH resolve off-load: a wakeup eventfd plus a small worker pool, both driven
-	// by the event loop below. If either fails to come up, h3_start_backend answers
-	// /dns-query with 503 rather than serving DoH natively.
+	// Off-load of long DoH messages: a wakeup eventfd plus a small worker pool,
+	// both driven by the event loop below. If either fails to come up,
+	// h3_start_backend answers /dns-query with 503.
 	h3_workers_stop = false;
 	h3_workers_n = 0;
 	h3_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -4757,7 +5269,7 @@ static void *handle_conn(void *arg)
 		SSL_get0_alpn_selected(ssl, &alpn, &alpn_len);
 		if(alpn_len == 2 && memcmp(alpn, "h2", 2) == 0)
 		{
-			terminator_h2_serve(ssl, client_fd);
+			terminator_h2_serve(ssl, client_fd, ipkey);
 			goto cleanup;
 		}
 	}
@@ -5045,5 +5557,23 @@ bool terminator_proxy_token_hex(char *out, size_t outsz)
 		out[0] = '\0';
 	return false;
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return false;
+}
+
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	(void)port;
+	return false;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #endif // HAVE_TLS

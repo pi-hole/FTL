@@ -11,11 +11,16 @@
 #include "FTL.h"
 #include "datastructure.h"
 #include "shmem.h"
+#include "timers.h"
 #include "log.h"
 // enum REGEX
 #include "regex_r.h"
 // gravityDB_reopen()
 #include "database/gravity-db.h"
+// hold_messages()
+#include "database/message-table.h"
+// bool startup
+#include "main.h"
 // reset_aliasclient()
 #include "database/aliasclients.h"
 // config struct
@@ -158,7 +163,7 @@ void queryIDMap_clear(void)
 int findQueryID(const int id)
 {
 	// Queries imported from the database carry no dnsmasq ID (-1)
-	if(id < 0)
+	if(id < 0 || counters->queries == 0)
 		return -1;
 
 	// Try O(1) direct-mapped cache lookup
@@ -456,6 +461,8 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	// Configured groups are yet unknown
 	client->flags.found_group = false;
 	client->flags.groups_looked_up = false;
+	client->gravity_id = -1;
+	client->flags.exempt = blocking_exempts(NULL);
 	client->groupspos = 0u;
 	client->firstSeen = now;
 	// Interface is not yet known
@@ -744,7 +751,7 @@ void query_set_ede(queriesData *query, const int ede)
 }
 
 // Forget the blocking decision cached in one per-client DNS cache entry
-static void reset_dns_cache_entry(DNSCacheData *dns_cache)
+void reset_dns_cache_entry(DNSCacheData *dns_cache)
 {
 	// Reset blocking status
 	dns_cache->blocking_status = QUERY_UNKNOWN;
@@ -791,9 +798,12 @@ void FTL_reset_client_domain_data(const unsigned int clientID)
 
 // Reloads all domainlists and performs a few extra tasks such as cleaning the
 // message table
-// May only be called from the database thread
+// May only be called from the database thread, or before that is started
 void FTL_reload_all_domainlists(void)
 {
+	// Warnings about the lists are stored after releasing the lock, DNS
+	// lookups can already use the new lists while this waits
+	hold_messages();
 	lock_shm();
 
 	// (Re-)open gravity database connection. A warning rather than an error:
@@ -801,6 +811,10 @@ void FTL_reload_all_domainlists(void)
 	// pihole -g the file is simply not there yet
 	if(!gravityDB_reopen())
 		log_warn("Reloading the domainlists failed: gravity database could not be reopened");
+
+	// Group resolution below applies live overrides to the new membership.
+	if(blocking_rules->count > 0)
+		expire_blocking_overrides(blocking_now(), true);
 
 	// Get size of gravity, number of domains, groups, clients, and lists
 	counters->database.gravity = gravityDB_count(GRAVITY_TABLE, false);
@@ -827,6 +841,9 @@ void FTL_reload_all_domainlists(void)
 	counters->regex_change++;
 	read_regex_from_database();
 
+	// Look up the CNAME targets of the new regex (if any)
+	set_event(RESOLVE_NEW_HOSTNAMES);
+
 	// Check for inaccessible adlist URLs
 	check_inaccessible_adlists();
 
@@ -838,6 +855,7 @@ void FTL_reload_all_domainlists(void)
 	FTL_reset_per_client_domain_data();
 
 	unlock_shm();
+	write_held_messages();
 }
 
 const char *get_query_type_str(const enum query_type type, const queriesData *query, char buffer[20])
@@ -1067,6 +1085,40 @@ int __attribute__ ((pure)) get_blocking_mode_val(const char *blocking_mode)
 		return MODE_IP_NODATA_AAAA;
 	else if(strcasecmp(blocking_mode, "NODATA") == 0)
 		return MODE_NODATA;
+
+	// Invalid value
+	return -1;
+}
+
+const char * __attribute__ ((const)) get_designated_resolver_mode_str(const enum designated_resolver_mode mode)
+{
+	switch (mode)
+	{
+		case DESIGNATED_RESOLVER_FORWARD:
+			return "FORWARD";
+		case DESIGNATED_RESOLVER_BLOCK:
+			return "BLOCK";
+		case DESIGNATED_RESOLVER_SYNTHESIZE:
+			return "SYNTHESIZE";
+		case DESIGNATED_RESOLVER_MAX:
+		default:
+			return "N/A";
+	}
+}
+
+int __attribute__ ((pure)) get_designated_resolver_mode_val(const char *mode)
+{
+	if(strcasecmp(mode, "FORWARD") == 0)
+		return DESIGNATED_RESOLVER_FORWARD;
+	else if(strcasecmp(mode, "BLOCK") == 0)
+		return DESIGNATED_RESOLVER_BLOCK;
+	else if(strcasecmp(mode, "SYNTHESIZE") == 0)
+		return DESIGNATED_RESOLVER_SYNTHESIZE;
+	// Accept legacy boolean values with the same mapping as the TOML migration
+	else if(strcasecmp(mode, "true") == 0)
+		return DESIGNATED_RESOLVER_BLOCK;
+	else if(strcasecmp(mode, "false") == 0)
+		return DESIGNATED_RESOLVER_FORWARD;
 
 	// Invalid value
 	return -1;
@@ -1380,7 +1432,13 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 
 	// Memorize this in the DNS cache if blocked due to the response
 	// We do not cache intermittent statuses as they are subject to change
-	if(!init &&
+	const bool unchecked = query->flags.unchecked &&
+	                       (new_status == QUERY_FORWARDED ||
+	                        new_status == QUERY_CACHE ||
+	                        new_status == QUERY_CACHE_STALE);
+	// A reply to a query made during a pause may arrive after it ended.
+	// Keep the last filtered verdict intact, even for these late replies.
+	if(!init && !unchecked && !query->flags.exempt &&
 	   new_status != QUERY_UNKNOWN &&
 	   new_status != QUERY_DBBUSY &&
 	   new_status != QUERY_IN_PROGRESS &&
@@ -1470,13 +1528,13 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 		          timeidx, overTime[timeidx].cached, get_query_status_str(new_status), query->id);
 	}
 
-	if(in_window && old_status == QUERY_FORWARDED && !init)
+	if(in_window && is_forwarded(old_status) && !init)
 	{
 		overTime[timeidx].forwarded--;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].forwarded-- = %d (old_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].forwarded, get_query_status_str(old_status), query->id);
 	}
-	if(in_window && new_status == QUERY_FORWARDED)
+	if(in_window && is_forwarded(new_status))
 	{
 		overTime[timeidx].forwarded++;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].forwarded++ = %d (new_status = %s), ID = %d",

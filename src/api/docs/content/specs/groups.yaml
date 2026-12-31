@@ -29,6 +29,8 @@ components:
                 examples:
                   groups:
                     $ref: 'groups.yaml#/components/examples/groups'
+          '500':
+            $ref: 'search.yaml#/components/responses/database_error'
           '401':
             description: Unauthorized
             content:
@@ -84,6 +86,8 @@ components:
                     $ref: 'groups.yaml#/components/examples/errors/bad_request/no_payload'
                   duplicate:
                     $ref: 'groups.yaml#/components/examples/errors/database_error/duplicate'
+          '500':
+            $ref: 'common.yaml#/components/responses/list_write_error'
           '401':
             description: Unauthorized
             content:
@@ -155,6 +159,8 @@ components:
                 examples:
                   groups:
                     $ref: 'groups.yaml#/components/examples/groups'
+          '500':
+            $ref: 'search.yaml#/components/responses/database_error'
           '401':
             description: Unauthorized
             content:
@@ -206,6 +212,8 @@ components:
                     $ref: 'groups.yaml#/components/examples/errors/bad_request/no_payload'
                   duplicate:
                     $ref: 'groups.yaml#/components/examples/errors/database_error/duplicate'
+          '500':
+            $ref: 'common.yaml#/components/responses/list_write_error'
           '401':
             description: Unauthorized
             content:

@@ -222,7 +222,15 @@ PY
 }
 
 @test "webserver.port: every secure entry is served, not only the first" {
+  # An HTTP/3 connection open during the restart is closed with H3_NO_ERROR (0x100)
+  local ready="${BATS_TEST_TMPDIR}/h3closed.ready" i
+  python3 test/dotdoh_query.py h3closed 127.0.0.1 443 "$ready" 25 > "${BATS_TEST_TMPDIR}/h3closed" 2>&1 3>&- &
+  local client=$!
+  for i in $(seq 1 300); do [[ -f "$ready" ]] && break; sleep 0.1; done
   set_ports "$PORTS,4443s,127.0.0.2:9443s"
+  wait "$client" || true
+  run cat "${BATS_TEST_TMPDIR}/h3closed"
+  assert_output "closed 256"
   for proto in --http1.1 --http2; do
     run status_at 127.0.0.1 443 "$proto"
     assert_output "200"
@@ -290,12 +298,17 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
 }
 
 @test "webserver.port: IPv4 and IPv6 entries on one port, and an IPv4 entry before a wildcard" {
-  set_ports "80o,[::]:80o,8081r,0.0.0.0:4443s,[::]:4443s,127.0.0.1:9443s,9443s"
+  set_ports "80o,[::]:80o,8081r,0.0.0.0:4443s,[::]:4443s,127.0.0.1:9443s,9443s,localhost:9445s"
   run status_at 127.0.0.1 4443 --http2
   assert_output "200"
   # The rows mirroring the optional plaintext ports keep 4443 mandatory
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -E ':4443 \(HTTPS[^)]*optional'"
   refute_output
+  # A host name is resolved
+  run status_at 127.0.0.1 9445 --http2
+  assert_output "200"
+  run status_at 127.0.0.2 9445 --http2
+  assert_output "000"
   # The bare 9443 covers 127.0.0.1:9443 and every other IPv4 address
   run status_at 127.0.0.2 9443 --http2
   assert_output "200"
@@ -438,13 +451,16 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
 
 @test "webserver.port: TLS entries that are all malformed leave the plaintext ports up" {
   # No TLS entry is usable, so the terminator does not start
-  set_ports "80o,[::]:80o,8081r,192.168.1.256:443s,44s3" "Web server ports:"
+  set_ports "80o,[::]:80o,8081r,192.168.1.256:443s,44s3,localhost:8082" "Web server ports:"
   run curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1/api/auth
   assert_output "200"
   if ipv6_loopback_available; then
     run curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://[::1]/api/auth"
     assert_output "200"
   fi
+  # The 's' in a host name is not the TLS flag
+  run curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8082/api/auth
+  assert_output "200"
   # The redirect entry has no TLS port to send clients to
   run curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8081/admin/
   assert_output "503"

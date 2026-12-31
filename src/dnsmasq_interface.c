@@ -64,6 +64,9 @@
 // init_api_sessions()
 #include "api/api.h"
 
+// RRTYPEs not defined in dnsmasq/dns-protocol.h
+#define T_SVCB 64
+
 // Public prototypes (defined in this file, called from other translation units)
 void FTL_dump_cache_stats(void);
 
@@ -74,6 +77,7 @@ static void _query_set_reply(const unsigned int flags, const enum reply_type rep
                              const double now, const char *file, const int line);
 static bool FTL_check_blocking(const char *domainstr, queriesData *query, clientsData *client, domainsData *domain, DNSCacheData *dns_cache);
 static void query_blocked(queriesData *query, domainsData *domain, clientsData *client, const enum query_status new_status);
+static void query_unblocked(queriesData *query);
 static enum query_status detect_blocked_IP(const unsigned short flags, const union all_addr *addr);
 static void FTL_forwarded(const unsigned int flags, const char *name, const union all_addr *addr, unsigned short port, const int id, const char *file, const int line);
 static void FTL_reply(const unsigned int flags, const char *name, const union all_addr *addr, const char *arg, const int id, const char *file, const int line);
@@ -104,6 +108,13 @@ static struct in6_addr pihole_dest_v6;
 // upstream reply (a later event-loop iteration), so the CNAME cache path only
 // trusts the hint when it is for the query currently being answered.
 static int pihole_dest_id = -1;
+// Source address family of the current query, used as a fallback when the local
+// destination address is not known (plain Do53)
+static sa_family_t pihole_query_family = AF_UNSPEC;
+// Local destination address of the current query (captured from FTL_iface for Do53)
+static bool query_dest_v4_set = false, query_dest_v6_set = false;
+static struct in_addr query_dest_v4;
+static struct in6_addr query_dest_v6;
 
 // Whether a query source address is loopback (127.0.0.0/8 or ::1). The private
 // client/dest attribution options are trusted only from a loopback source, as
@@ -134,6 +145,59 @@ static void capture_pihole_dest(const ednsData *edns, const union mysockaddr *ad
 	if(pihole_dest_v4_set || pihole_dest_v6_set)
 		pihole_dest_id = id;
 }
+
+static void select_iface(const struct irec *recviface, const union all_addr *addr, const sa_family_t addrfamily);
+
+// Select the interface owning the address an encrypted client connected to, in
+// place of the loopback handoff. Without such an address, no interface is known
+static void select_dest_iface(void)
+{
+	union all_addr dest = {};
+	if(pihole_dest_v4_set)
+	{
+		dest.addr4 = pihole_dest_v4;
+		select_iface(NULL, &dest, AF_INET);
+		return;
+	}
+
+	if(pihole_dest_v6_set)
+	{
+		dest.addr6 = pihole_dest_v6;
+		// The scope of a link-local address is not conveyed, so it only
+		// identifies the interface if no other one has the same address
+		unsigned int matches = 0;
+		if(IN6_IS_ADDR_LINKLOCAL(&dest.addr6))
+			for(const struct irec *iface = daemon->interfaces; iface != NULL; iface = iface->next)
+				if(iface->addr.sa.sa_family == AF_INET6 &&
+				   IN6_ARE_ADDR_EQUAL(&iface->addr.in6.sin6_addr, &dest.addr6))
+					matches++;
+		if(matches < 2)
+		{
+			select_iface(NULL, &dest, AF_INET6);
+			return;
+		}
+	}
+
+	select_iface(NULL, NULL, 0);
+}
+
+// Select the interface a link-local client is connected to. The address it sent
+// the query to may exist on several interfaces
+static void select_linklocal_iface(const union mysockaddr *addr)
+{
+	if(addr == NULL || addr->sa.sa_family != AF_INET6 ||
+	   !IN6_IS_ADDR_LINKLOCAL(&addr->in6.sin6_addr))
+		return;
+
+	for(const struct irec *iface = daemon->interfaces; iface != NULL; iface = iface->next)
+		if(iface->addr.sa.sa_family == AF_INET6 &&
+		   iface->index == (int)addr->in6.sin6_scope_id)
+		{
+			select_iface(iface, NULL, 0);
+			return;
+		}
+}
+
 static int last_regex_idx = -1;
 static char *pihole_suffix = NULL;
 static char *hostname_suffix = NULL;
@@ -395,6 +459,17 @@ static void set_cname_target(const DNSCacheData *dns_cache)
 	}
 	else
 		cname_target[0] = '\0';
+}
+
+static inline bool is_resolver_arpa_zone(const char *domain)
+{
+	const size_t len = strlen(domain);
+	const size_t zonelen = sizeof("resolver.arpa") - 1;
+	// >= rather than >, so the zone apex resolver.arpa itself is matched,
+	// and a label boundary, so notresolver.arpa is not mistaken for part of the zone
+	return len >= zonelen &&
+	       strcasecmp(&domain[len - zonelen], "resolver.arpa") == 0 &&
+	       (len == zonelen || domain[len - zonelen - 1] == '.');
 }
 
 // This is inspired by make_local_answer()
@@ -735,7 +810,7 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 				log_debug(DEBUG_QUERIES, "Using dns.reply.blocking.force4");
 				memcpy(&addr, &config.dns.reply.blocking.v4.v.in_addr, sizeof(addr.addr4));
 			}
-			else if(hostn && pihole_dest_v4_set &&
+			else if((hostn || !next_iface.haveIPv4) && pihole_dest_v4_set &&
 			        pihole_dest_id == (int)daemon->log_display_id)
 			{
 				// pi.hole/<hostname> over encrypted DNS: use the address the client
@@ -744,7 +819,8 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 				// being answered (as update_pihole_cache_record does), so a stale
 				// hint from an earlier query is never used. An explicit forced-host
 				// reply (dns.reply.host.force4, handled above) still takes precedence.
-				log_debug(DEBUG_QUERIES, "Using DoT/DoH connected-address for pi.hole A");
+				// Blocked domains use it if no interface has the address.
+				log_debug(DEBUG_QUERIES, "Using DoT/DoH connected-address for %s A", name);
 				memcpy(&addr.addr4, &pihole_dest_v4, sizeof(addr.addr4));
 			}
 			else
@@ -796,11 +872,11 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 				log_debug(DEBUG_QUERIES, "Using dns.reply.blocking.force6");
 				memcpy(&addr, &config.dns.reply.blocking.v6.v.in6_addr, sizeof(addr.addr6));
 			}
-			else if(hostn && pihole_dest_v6_set &&
+			else if((hostn || !next_iface.haveIPv6) && pihole_dest_v6_set &&
 			        pihole_dest_id == (int)daemon->log_display_id)
 			{
-				// pi.hole/<hostname> over encrypted DNS: connected address (see IPv4).
-				log_debug(DEBUG_QUERIES, "Using DoT/DoH connected-address for pi.hole AAAA");
+				// Encrypted DNS: connected address (see IPv4).
+				log_debug(DEBUG_QUERIES, "Using DoT/DoH connected-address for %s AAAA", name);
 				memcpy(&addr.addr6, &pihole_dest_v6, sizeof(addr.addr6));
 			}
 			else
@@ -828,8 +904,236 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 		}
 	}
 
+	// Synthesize SVCB records for _dns.resolver.arpa (RFC 9462 DDR) when
+	// Pi-hole's own encrypted DNS services are enabled. This turns the
+	// otherwise NODATA "no designated resolver" answer into a real
+	// discovery response advertising DoH/DoT/DoQ.
+	// Determine local destination address for SVCB advertisement filtering
+	union all_addr local_dest_v4 = {{ 0 }};
+	bool have_local_v4 = false;
+	if(pihole_dest_v4_set && pihole_dest_id == (int)daemon->log_display_id)
+	{
+		have_local_v4 = true;
+		memcpy(&local_dest_v4.addr4, &pihole_dest_v4, sizeof(local_dest_v4.addr4));
+	}
+	const struct in6_addr *local_dest_v6 =
+		(pihole_dest_v6_set && pihole_dest_id == (int)daemon->log_display_id) ?
+		&pihole_dest_v6 : NULL;
+
+	// For plain Do53, use the destination address captured by FTL_iface
+	if(!have_local_v4 && local_dest_v6 == NULL)
+	{
+		if(query_dest_v4_set)
+		{
+			have_local_v4 = true;
+			memcpy(&local_dest_v4.addr4, &query_dest_v4, sizeof(local_dest_v4.addr4));
+		}
+		else if(query_dest_v6_set)
+		{
+			local_dest_v6 = &query_dest_v6;
+		}
+	}
+
+	in_port_t https_ports[8];
+	const unsigned int n_https_ports = dotdoh_doh_enabled() ?
+		get_https_ports(https_ports, 8,
+		                have_local_v4 ? &local_dest_v4.addr4 : NULL,
+		                local_dest_v6,
+		                pihole_query_family) : 0;
+	const enum designated_resolver_mode dr_mode = counters->blocking.designatedResolver;
+	const bool is_resolver_arpa = dr_mode == DESIGNATED_RESOLVER_SYNTHESIZE &&
+	                              is_resolver_arpa_zone(name);
+	const bool is_ddr_name = strcasecmp(name, "_dns.resolver.arpa") == 0;
+	if(is_resolver_arpa && is_ddr_name && qtype == T_SVCB &&
+	   (n_https_ports > 0 || dotdoh_dot_running() || dotdoh_doq_running()))
+	{
+		// Encode the configured webserver domain in DNS wire format
+		unsigned char target_enc[256];
+		size_t tlen = 0;
+		bool target_valid = true;
+		const char *label = config.webserver.domain.v.s;
+		while(*label != '\0')
+		{
+			const char *dot = strchr(label, '.');
+			const size_t llen = dot ? (size_t)(dot - label) : strlen(label);
+			// DNS wire names are at most 255 octets including the root label
+			if(tlen + 1 + llen + 1 > 255)
+			{
+				target_valid = false;
+				break;
+			}
+			target_enc[tlen++] = (unsigned char)llen;
+			memcpy(target_enc + tlen, label, llen);
+			tlen += llen;
+			if(dot == NULL)
+				break;
+			label = dot + 1;
+		}
+		if(target_valid)
+		{
+			if(tlen + 1 > 255)
+				target_valid = false;
+			else
+				target_enc[tlen++] = 0;
+		}
+
+		if(!target_valid)
+		{
+			log_debug(DEBUG_QUERIES, "Skipping _dns.resolver.arpa SVCB synthesis: webserver.domain is too long to encode");
+		}
+		else
+		{
+			// Reserve room for an OPT RR so an EDNS client can get OPT/EDE
+			char *rr_limit = limit - 160;
+			if(rr_limit < (char*)p)
+				rr_limit = (char*)p;
+
+			// DoH
+			for(unsigned int i = 0; i < n_https_ports; i++)
+			{
+				const in_port_t doh_port = https_ports[i];
+				unsigned char rdata[512];
+				size_t pos = 0;
+				// priority = 3
+				rdata[pos++] = 0;
+				rdata[pos++] = 3;
+				memcpy(rdata + pos, target_enc, tlen);
+				pos += tlen;
+				// alpn (key 1): advertise HTTP versions actually being served
+				const bool have_h2 = webserver_http2_active();
+				const bool have_h3 = webserver_http3_active_on_port(doh_port);
+				unsigned char alpn[16];
+				size_t alpn_len = 0;
+				if(have_h2)
+				{
+					alpn[alpn_len++] = 2;
+					alpn[alpn_len++] = 'h';
+					alpn[alpn_len++] = '2';
+				}
+				if(have_h3)
+				{
+					alpn[alpn_len++] = 2;
+					alpn[alpn_len++] = 'h';
+					alpn[alpn_len++] = '3';
+				}
+				if(alpn_len == 0)
+				{
+					// HTTPS port is bound but no h2/h3 listener is active; DoH is
+					// still reachable over HTTP/1.1.
+					static const unsigned char h1[] = { 8, 'h','t','t','p','/','1','.','1' };
+					memcpy(alpn, h1, sizeof(h1));
+					alpn_len = sizeof(h1);
+				}
+				rdata[pos++] = 0;
+				rdata[pos++] = 1;
+				rdata[pos++] = (alpn_len >> 8) & 0xff;
+				rdata[pos++] = alpn_len & 0xff;
+				memcpy(rdata + pos, alpn, alpn_len);
+				pos += alpn_len;
+				// port (key 3)
+				rdata[pos++] = 0;
+				rdata[pos++] = 3;
+				rdata[pos++] = 0;
+				rdata[pos++] = 2;
+				rdata[pos++] = (doh_port >> 8) & 0xff;
+				rdata[pos++] = doh_port & 0xff;
+				// dohpath (key 7)
+				const char *path = "/dns-query{?dns}";
+				size_t plen = strlen(path);
+				rdata[pos++] = 0;
+				rdata[pos++] = 7;
+				rdata[pos++] = (plen >> 8) & 0xff;
+				rdata[pos++] = plen & 0xff;
+				memcpy(rdata + pos, path, plen);
+				pos += plen;
+
+				if(add_resource_record(header, rr_limit, &trunc, sizeof(struct dns_header),
+				                       &p, daemon->local_ttl, NULL, T_SVCB, C_IN, (char*)"t",
+				                       (int)pos, (char*)rdata))
+					header->ancount = htons(ntohs(header->ancount) + 1);
+			}
+
+			// DoT
+			if(dotdoh_dot_running())
+			{
+				unsigned char rdata[512];
+				size_t pos = 0;
+				// priority = 2
+				rdata[pos++] = 0;
+				rdata[pos++] = 2;
+				memcpy(rdata + pos, target_enc, tlen);
+				pos += tlen;
+				// alpn (key 1): dot
+				rdata[pos++] = 0;
+				rdata[pos++] = 1;
+				rdata[pos++] = 0;
+				rdata[pos++] = 4;
+				rdata[pos++] = 3;
+				rdata[pos++] = 'd';
+				rdata[pos++] = 'o';
+				rdata[pos++] = 't';
+				// port (key 3)
+				rdata[pos++] = 0;
+				rdata[pos++] = 3;
+				rdata[pos++] = 0;
+				rdata[pos++] = 2;
+				rdata[pos++] = (DOT_PORT >> 8) & 0xff;
+				rdata[pos++] = DOT_PORT & 0xff;
+
+				if(add_resource_record(header, rr_limit, &trunc, sizeof(struct dns_header),
+				                       &p, daemon->local_ttl, NULL, T_SVCB, C_IN, (char*)"t",
+				                       (int)pos, (char*)rdata))
+					header->ancount = htons(ntohs(header->ancount) + 1);
+			}
+
+			// DoQ
+			if(dotdoh_doq_running())
+			{
+				unsigned char rdata[512];
+				size_t pos = 0;
+				// priority = 1
+				rdata[pos++] = 0;
+				rdata[pos++] = 1;
+				memcpy(rdata + pos, target_enc, tlen);
+				pos += tlen;
+				// alpn (key 1): doq
+				rdata[pos++] = 0;
+				rdata[pos++] = 1;
+				rdata[pos++] = 0;
+				rdata[pos++] = 4;
+				rdata[pos++] = 3;
+				rdata[pos++] = 'd';
+				rdata[pos++] = 'o';
+				rdata[pos++] = 'q';
+				// port (key 3)
+				rdata[pos++] = 0;
+				rdata[pos++] = 3;
+				rdata[pos++] = 0;
+				rdata[pos++] = 2;
+				rdata[pos++] = (DOQ_PORT >> 8) & 0xff;
+				rdata[pos++] = DOQ_PORT & 0xff;
+
+				if(add_resource_record(header, rr_limit, &trunc, sizeof(struct dns_header),
+				                       &p, daemon->local_ttl, NULL, T_SVCB, C_IN, (char*)"t",
+				                       (int)pos, (char*)rdata))
+					header->ancount = htons(ntohs(header->ancount) + 1);
+			}
+
+			// Log synthesized SVCB answer as an answer
+			if(ntohs(header->ancount) > 0)
+			{
+				force_next_DNS_reply = REPLY_BLOB;
+				blockingreason = "<not set>";
+				ednsData *edns = getEDNS(ntohs(header->id));
+				if(edns != NULL)
+					edns->ede = EDE_SYNTHESIZED;
+				log_query(flags & ~(F_NEG | F_NXDOMAIN | F_RCODE), name, NULL, (char*)"SVCB", 0);
+			}
+		}
+	}
+
 	// Log empty replies, a CNAME was logged above
-	if(!(flags & (F_IPV4 | F_IPV6 | F_CNAME)))
+	if(!(flags & (F_IPV4 | F_IPV6 | F_CNAME)) && ntohs(header->ancount) == 0)
 	{
 		if(flags == 0)
 		{
@@ -985,6 +1289,9 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	// client actually connected to rather than the loopback forward's.
 	pihole_dest_v4_set = pihole_dest_v6_set = false;
 	pihole_dest_id = -1;
+	pihole_query_family = (addr != NULL) ? (sa_family_t)addr->sa.sa_family : AF_UNSPEC;
+
+	select_linklocal_iface(addr);
 
 	// If domain is "pi.hole" or the local hostname we skip analyzing this query
 	// and, instead, immediately reply with the IP address - these queries are not further analyzed
@@ -1072,6 +1379,7 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 		strncpy(clientIP, edns->private_client, ADDRSTRLEN);
 		clientIP[ADDRSTRLEN] = '\0';
 		edns_client = true;
+		select_dest_iface();
 	}
 	else if(config.dns.EDNS0ECS.v.b && edns && edns->client_set)
 	{
@@ -1134,8 +1442,11 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	// automatically generated DNSSEC queries
 	const char *interface = internal_query ? "-" : next_iface.name;
 
-	// Check rate-limit for this client
-	if(!internal_query && config.dns.rateLimit.count.v.ui > 0 &&
+	// Check rate-limit for this client, FTL's own lookups are exempt
+	const bool own_lookup = proto == UDP && !edns_client && mysockaddr_is_loopback(addr) &&
+	                        clientPort == resolver_port;
+	if(!internal_query && !own_lookup && config.dns.rateLimit.count.v.ui > 0 &&
+	   config.dns.rateLimit.interval.v.ui > 0 &&
 	   (++client->rate_limit > config.dns.rateLimit.count.v.ui  || client->flags.rate_limited))
 	{
 		// Log the first rate-limited query for this client in this
@@ -1266,7 +1577,10 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	query->CNAME_domainID = -1;
 	// This query is not yet known ad forwarded or blocked
 	query->flags.blocked = false;
+	query->flags.exempt = false;
+	query->flags.inspected_cname = false;
 	query->flags.allowed = false;
+	query->flags.unchecked = false;
 
 	// Indicator that this query was not forwarded so far
 	query->upstreamID = -1;
@@ -1443,7 +1757,7 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 
 		// The query keeps the list ID of its verdict, the cache entry can
 		// be reset or decided anew later on
-		if(dns_cache_entry != NULL)
+		if(dns_cache_entry != NULL && !query->flags.exempt)
 			query->list_id = dns_cache_entry->list_id;
 	}
 
@@ -1524,6 +1838,32 @@ void _FTL_iface(struct irec *recviface, const union all_addr *addr, const sa_fam
 	// Debug logging
 	log_debug(DEBUG_NETWORKING, "Interfaces: Called from %s:%d", short_path(file), line);
 
+	// Remember local destination address for DDR/SVCB port advertisement.
+	// A NULL addr means the caller has no destination address (e.g. the TCP
+	// worker path, which captures it from confd in FTL_TCP_worker_created()).
+	// Do not clear a destination already captured for this connection.
+	if(addr != NULL)
+	{
+		query_dest_v4_set = query_dest_v6_set = false;
+		if(addrfamily == AF_INET && addr->addr4.s_addr != INADDR_ANY)
+		{
+			query_dest_v4 = addr->addr4;
+			query_dest_v4_set = true;
+		}
+		else if(addrfamily == AF_INET6 && !IN6_IS_ADDR_UNSPECIFIED(&addr->addr6))
+		{
+			query_dest_v6 = addr->addr6;
+			query_dest_v6_set = true;
+		}
+	}
+
+	select_iface(recviface, addr, addrfamily);
+}
+
+// Store name and addresses of the interface the current query arrived on, given
+// either by its record or by the address the query was sent to
+static void select_iface(const struct irec *recviface, const union all_addr *addr, const sa_family_t addrfamily)
+{
 	// Check if we need to identify the receiving interface by its address
 	// before testing the cache (we need the resolved recviface pointer)
 	if(!recviface && addr &&
@@ -1946,9 +2286,11 @@ static bool check_domain_blocked(const char *domain,
 		return false;
 	}
 
-	// Check domains against gravity domains
+	// A downstream resolver may need a blocked parent's DS or DNSKEY to
+	// validate an allowed child. Skip only gravity so explicit denies still apply.
 	PERF_START(_pcdb_grav);
-	const enum db_result gravity = in_gravity(domain, &abp, client, false, &list_id);
+	const enum db_result gravity = (query->type == TYPE_DS || query->type == TYPE_DNSKEY)
+	                               ? NOT_FOUND : in_gravity(domain, &abp, client, false, &list_id);
 	PERF_END(_pcdb_grav, PERF_STAT_CDB_GRAVITY);
 	if(gravity == FOUND)
 	{
@@ -1979,8 +2321,9 @@ static bool check_domain_blocked(const char *domain,
 			log_debug(DEBUG_QUERIES, "Allowing query as gravity database is not available");
 
 			// Permit this query
-			// As we set db_okay to false, this allowing here does not enter the
-			// DNS cache so this domain will be rechecked on the next query
+			// As we set db_okay to false, the query is flagged as unchecked.
+			// This allowing here does not enter the DNS cache then, so this
+			// domain will be rechecked on the next query
 			return false;
 		}
 		else if(config.dns.replyWhenBusy.v.busy_reply == BUSY_REFUSE)
@@ -2049,7 +2392,7 @@ static bool special_domain(const queriesData *query, const char *domain)
 	// than NOERROR, such as NXDOMAIN (non-existent domain) or SERVFAIL; or
 	// respond with NOERROR, but return no A or AAAA records.
 	// https://support.mozilla.org/en-US/kb/configuring-networks-disable-dns-over-https
-	if(config.dns.specialDomains.mozillaCanary.v.b &&
+	if(counters->blocking.mozillaCanary &&
 	   strcmp(domain, "use-application-dns.net") == 0 &&
 	   (query->type == TYPE_A || query->type == TYPE_AAAA))
 	{
@@ -2073,7 +2416,7 @@ static bool special_domain(const queriesData *query, const char *domain)
 	// > mask.icloud.com
 	// > mask-h2.icloud.com
 	// https://developer.apple.com/support/prepare-your-network-for-icloud-private-relay
-	if(config.dns.specialDomains.iCloudPrivateRelay.v.b &&
+	if(counters->blocking.iCloudPrivateRelay &&
 	   (strcmp(domain, "mask.icloud.com") == 0 ||
 	    strcmp(domain, "mask-h2.icloud.com") == 0))
 	{
@@ -2101,21 +2444,12 @@ static bool special_domain(const queriesData *query, const char *domain)
 	// Resolvers, it SHOULD return NODATA for queries to the "resolver.arpa"
 	// zone, to provide a consistent and accurate signal to clients that it
 	// does not have a Designated Resolver.
-	if(config.dns.specialDomains.designatedResolver.v.b)
+	if(counters->blocking.designatedResolver != DESIGNATED_RESOLVER_FORWARD &&
+	   is_resolver_arpa_zone(domain))
 	{
-		const size_t len = strlen(domain);
-		const size_t zonelen = sizeof("resolver.arpa") - 1;
-		// >= rather than >, so the zone apex resolver.arpa itself is
-		// answered instead of being forwarded, and a label boundary,
-		// so notresolver.arpa is not mistaken for part of the zone
-		if(len >= zonelen &&
-		   strcmp(&domain[len - zonelen], "resolver.arpa") == 0 &&
-		   (len == zonelen || domain[len - zonelen - 1] == '.'))
-		{
-			blockingreason = "Designated Resolver domain";
-			force_next_DNS_reply = REPLY_NODATA;
-			return true;
-		}
+		blockingreason = "Designated Resolver domain";
+		force_next_DNS_reply = REPLY_NODATA;
+		return true;
 	}
 
 	return false;
@@ -2168,12 +2502,6 @@ static void cname_memo_add(const char *name, const clientsData *client, const en
 
 static bool FTL_check_blocking(const char *domainstr, queriesData *query, clientsData *client, domainsData *domain, DNSCacheData *dns_cache)
 {
-	// Only check blocking conditions when global blocking is enabled
-	if(get_blockingstatus() == BLOCKING_DISABLED)
-	{
-		return false;
-	}
-
 	// Callers supply pre-fetched pointers to avoid redundant SHM lookups.
 	if(query == NULL || domain == NULL || client == NULL || dns_cache == NULL)
 	{
@@ -2185,6 +2513,16 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 	// decisions read below, and the allow-regex check relies on them even
 	// when the exact allowlist is skipped
 	gravityDB_ensure_client_groups(client);
+
+	// A paused lookup must not populate the per-client verdict cache. An
+	// allowed domain covers its CNAME chain, but no other name in there.
+	if(!query->flags.inspected_cname &&
+	   (blocking_exempts(client) ||
+	    (domain->allowances > 0 && domain_allowed(client->id, domain->id))))
+	{
+		query->flags.exempt = true;
+		return false;
+	}
 
 	// If this cache record can expire, check if it is still valid and/or if
 	// caching is generally disabled
@@ -2312,6 +2650,32 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 			break;
 
 		case QUERY_SPECIAL_DOMAIN:
+		{
+			const enum designated_resolver_mode dr_mode = counters->blocking.designatedResolver;
+			const bool is_resolver_arpa_name = is_resolver_arpa_zone(domainstr);
+			if(is_resolver_arpa_name)
+			{
+				if(dr_mode == DESIGNATED_RESOLVER_FORWARD)
+				{
+					// Config changed to FORWARD; clear stale special-domain cache
+					// and run the usual checks
+					dns_cache->blocking_status = QUERY_UNKNOWN;
+					dns_cache->force_reply = REPLY_UNKNOWN;
+					cacheStatus = QUERY_UNKNOWN;
+					log_debug(DEBUG_QUERIES, "Designated resolver domain (forward, cache): %s", domainstr);
+					break;
+				}
+				if(dr_mode == DESIGNATED_RESOLVER_SYNTHESIZE)
+				{
+					blockingreason = "Designated Resolver domain";
+					force_next_DNS_reply = REPLY_NODATA;
+					dns_cache->force_reply = REPLY_NODATA;
+					dns_cache->blocking_status = QUERY_CACHE;
+					cacheStatus = QUERY_CACHE;
+					log_debug(DEBUG_QUERIES, "Designated resolver domain (synthesize, cache): %s", domainstr);
+					return true;
+				}
+			}
 			// Known as a special domain, we return this result early, skipping
 			// all the lengthy tests below
 			blockingreason = "special domain";
@@ -2320,6 +2684,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 			force_next_DNS_reply = dns_cache->force_reply;
 			query_blocked(query, domain, client, QUERY_SPECIAL_DOMAIN);
 			return true;
+		}
 
 		case QUERY_EXTERNAL_BLOCKED_IP:
 		case QUERY_EXTERNAL_BLOCKED_NULL:
@@ -2381,13 +2746,41 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 		}
 
 		case QUERY_CACHE:
-		case QUERY_FORWARDED:
-		case QUERY_RETRIED:
-		case QUERY_RETRIED_DNSSEC:
-		case QUERY_IN_PROGRESS:
-		case QUERY_DBBUSY:
-		case QUERY_CACHE_STALE:
-		case QUERY_STATUS_MAX:
+		{
+			const enum designated_resolver_mode dr_mode = counters->blocking.designatedResolver;
+			const bool is_resolver_arpa = is_resolver_arpa_zone(domainstr) && !dns_cache->flags.allowed;
+			if(is_resolver_arpa && dr_mode != DESIGNATED_RESOLVER_FORWARD)
+			{
+				if(dr_mode == DESIGNATED_RESOLVER_SYNTHESIZE)
+				{
+					blockingreason = "Designated Resolver domain";
+					force_next_DNS_reply = REPLY_NODATA;
+					dns_cache->force_reply = REPLY_NODATA;
+					cacheStatus = QUERY_CACHE;
+					log_debug(DEBUG_QUERIES, "Designated resolver domain (synthesize, cache): %s", domainstr);
+					return true;
+				}
+
+				// BLOCK mode: own the zone with NODATA/EDE 15
+				dns_cache->blocking_status = QUERY_SPECIAL_DOMAIN;
+				cacheStatus = QUERY_SPECIAL_DOMAIN;
+				blockingreason = "Designated Resolver domain";
+				force_next_DNS_reply = REPLY_NODATA;
+				dns_cache->force_reply = REPLY_NODATA;
+				query_blocked(query, domain, client, QUERY_SPECIAL_DOMAIN);
+				log_debug(DEBUG_QUERIES, "Designated resolver domain (block, cache): %s", domainstr);
+				return true;
+			}
+			if(is_resolver_arpa && dr_mode == DESIGNATED_RESOLVER_FORWARD)
+			{
+				// Config changed to FORWARD; clear stale cache and run the usual checks
+				dns_cache->blocking_status = QUERY_UNKNOWN;
+				dns_cache->force_reply = REPLY_UNKNOWN;
+				cacheStatus = QUERY_UNKNOWN;
+				log_debug(DEBUG_QUERIES, "Designated resolver domain (forward, cache): %s", domainstr);
+				break;
+			}
+
 			// Known as not to be blocked, possibly even explicitly
 			// allowed - we return this result early, skipping all
 			// the lengthy tests below
@@ -2398,6 +2791,61 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 				query->flags.allowed = true;
 
 			return false;
+		}
+		case QUERY_FORWARDED:
+		case QUERY_RETRIED:
+		case QUERY_RETRIED_DNSSEC:
+		case QUERY_IN_PROGRESS:
+		case QUERY_DBBUSY:
+		case QUERY_CACHE_STALE:
+		case QUERY_STATUS_MAX:
+		{
+			// Apply the current designated-resolver mode to cached
+			// resolver.arpa names so a mode change takes effect without
+			// restarting FTL.
+			const enum designated_resolver_mode dr_mode = counters->blocking.designatedResolver;
+			if(is_resolver_arpa_zone(domainstr) && !dns_cache->flags.allowed)
+			{
+				if(dr_mode != DESIGNATED_RESOLVER_FORWARD)
+				{
+					blockingreason = "Designated Resolver domain";
+					force_next_DNS_reply = REPLY_NODATA;
+					dns_cache->force_reply = REPLY_NODATA;
+					if(dr_mode == DESIGNATED_RESOLVER_SYNTHESIZE)
+					{
+						dns_cache->blocking_status = QUERY_CACHE;
+						cacheStatus = QUERY_CACHE;
+						log_debug(DEBUG_QUERIES, "Designated resolver domain (synthesize, cache): %s", domainstr);
+						return true;
+					}
+
+					// BLOCK mode: own the zone with NODATA/EDE 15
+					dns_cache->blocking_status = QUERY_SPECIAL_DOMAIN;
+					cacheStatus = QUERY_SPECIAL_DOMAIN;
+					query_blocked(query, domain, client, QUERY_SPECIAL_DOMAIN);
+					log_debug(DEBUG_QUERIES, "Designated resolver domain (block, cache): %s", domainstr);
+					return true;
+				}
+
+				// Config changed to FORWARD; clear stale cache and run the usual checks
+				dns_cache->blocking_status = QUERY_UNKNOWN;
+				dns_cache->force_reply = REPLY_UNKNOWN;
+				cacheStatus = QUERY_UNKNOWN;
+				log_debug(DEBUG_QUERIES, "Designated resolver domain (forward, cache): %s", domainstr);
+				break;
+			}
+
+			// Known as not to be blocked, possibly even explicitly
+			// allowed - we return this result early, skipping all
+			// the lengthy tests below
+			log_debug(DEBUG_QUERIES, "%s is known as not to be blocked%s", domainstr,
+			          dns_cache->flags.allowed ? " (allowed)" : "");
+
+			if(dns_cache->flags.allowed)
+				query->flags.allowed = true;
+
+			return false;
+		}
 	}
 
 	// Skip all checks and continue if we hit already at least one allowlist in the chain
@@ -2431,6 +2879,22 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 	// Check if this is a special domain
 	if(!query->flags.allowed && special_domain(query, domainstr))
 	{
+		const enum designated_resolver_mode dr_mode = counters->blocking.designatedResolver;
+		const bool is_resolver_arpa = dr_mode != DESIGNATED_RESOLVER_FORWARD &&
+		                              is_resolver_arpa_zone(domainstr);
+
+		if(is_resolver_arpa && dr_mode == DESIGNATED_RESOLVER_SYNTHESIZE)
+		{
+			// Own the resolver.arpa zone: NODATA with EDE 29, and synthesize
+			// SVCB records when encrypted DNS services are running.
+			dns_cache->blocking_status = QUERY_CACHE;
+			cacheStatus = dns_cache->blocking_status;
+			dns_cache->force_reply = REPLY_NODATA;
+			force_next_DNS_reply = REPLY_NODATA;
+			log_debug(DEBUG_QUERIES, "Designated resolver domain (synthesize): %s", domainstr);
+			return true;
+		}
+
 		// Set DNS cache properties
 		dns_cache->blocking_status = QUERY_SPECIAL_DOMAIN;
 		cacheStatus = dns_cache->blocking_status;
@@ -2475,8 +2939,10 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 	{
 		// Explicitly mark as not blocked to skip the entire gravity/blacklist
 		// chain when the same client asks for the same domain in the future.
-		// Store domain as allowed if this is the case
-		dns_cache->flags.allowed = query->flags.allowed;
+		// Store domain as allowed if this is the case, but not because of
+		// a CNAME target: the queried domain may have another one next time
+		if(!cname_check)
+			dns_cache->flags.allowed = query->flags.allowed;
 
 		// Remember a CNAME target neither blocked nor allowed if every list could be read
 		if(cname_check && !query->flags.allowed && allowlist != LIST_NOT_AVAILABLE)
@@ -2488,6 +2954,8 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 		          get_query_type_str(query->type, NULL, NULL), getstr(client->ippos),
 		          domainstr, query->flags.allowed ? "allowed" : "not blocked", dns_cache->list_id);
 	}
+	else if(!cname_check)
+		query->flags.unchecked = true;
 
 	return blockDomain;
 }
@@ -2589,6 +3057,15 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 		// Nothing to be done here
 		unlock_shm();
 		log_debug(DEBUG_QUERIES, "Skipping analysis as parent query is not valid");
+		return false;
+	}
+
+	// Keep the policy of the original request throughout the chain, even
+	// if a timer started or expired while we waited for the reply.
+	query->flags.inspected_cname = true;
+	if(query->flags.exempt)
+	{
+		unlock_shm();
 		return false;
 	}
 
@@ -2728,7 +3205,8 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 
 	// The checks of the CNAME target ran on this query's cache entry, the
 	// list that blocked or allowed the chain stays with the query
-	query->list_id = dns_cache->list_id;
+	if(!query->flags.exempt)
+		query->list_id = dns_cache->list_id;
 
 	// Debug logging for deep CNAME inspection (if enabled)
 	log_debug(DEBUG_QUERIES, "Query %d: CNAME %s ---> %s", id, src, dst);
@@ -2885,6 +3363,7 @@ static void FTL_forwarded(const unsigned int flags, const char *name, const unio
 	// if(query->status == QUERY_CACHE) { ... }
 	// from above as otherwise this check will always
 	// be negative
+	query_unblocked(query);
 	query_set_status(query, QUERY_FORWARDED);
 
 	// Unlock shared memory
@@ -2912,7 +3391,9 @@ void FTL_dnsmasq_reload(void)
 	// - check adlist table for inaccessible adlists
 	// - Read and compile regex filters (incl. per-client)
 	// - Flush FTL's DNS cache
-	set_event(RELOAD_GRAVITY);
+	// The first reload follows right after the lists were read at startup
+	if(reload > 1)
+		set_event(RELOAD_GRAVITY);
 
 	// Re-read pihole.toml (incl. rewriting) on every but the first reload
 	// (which is happening right after the start of dnsmasq)
@@ -2924,7 +3405,10 @@ void FTL_dnsmasq_reload(void)
 	check_capabilities(true);
 
 	// Report blocking mode
-	log_info("Blocking status is %s", get_blocking_status_str(get_blockingstatus()));
+	lock_shm();
+	const enum blocking_status status = get_blockingstatus();
+	unlock_shm();
+	log_info("Blocking status is %s", get_blocking_status_str(status));
 
 	// Set resolver as ready
 	resolver_ready = true;
@@ -3555,6 +4039,23 @@ static void query_blocked(queriesData *query, domainsData *domain, clientsData *
 	query_set_status(query, new_status);
 }
 
+// Hand back the counts of a query known as blocked upstream that needs a new
+// answer. The reply decides whether it is blocked again
+static void query_unblocked(queriesData *query)
+{
+	if(!is_blocked(query->status))
+		return;
+
+	domainsData *domain = getDomain(query->domainID, true);
+	if(domain != NULL)
+		domain->blockedcount--;
+	clientsData *client = getClient(query->clientID, true);
+	if(client != NULL)
+		change_clientcount(client, 0, -1, -1, 0);
+
+	query->flags.blocked = false;
+}
+
 static void FTL_dnssec(const char *arg, const union all_addr *addr, const int id, const char *file, const int line)
 {
 	// Process DNSSEC result for a domain
@@ -4112,6 +4613,9 @@ bool FTL_has_dnsmasq_children(void)
 	return active;
 }
 
+// Smallest stack of the threads FTL starts below
+#define FTL_STACK_SIZE (1024u*1024u)
+
 void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 {
 	// With DNSSEC, dnsmasq adds slots reserved for its own validation queries.
@@ -4125,6 +4629,11 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 	// the PID of the current process in the PID file
 	if(daemonmode)
 		go_daemon();
+
+	// dnsmasq opens this file, but its lines are written by FTL
+	if(daemon != NULL && daemon->log_file != NULL)
+		log_warn("log-facility=%s in the dnsmasq configuration has no effect, set files.log.dnsmasq instead",
+		         daemon->log_file);
 
 	// Make sure a crash cannot leave this process hanging in its shutdown.
 	// No earlier: this thread would not survive the fork in go_daemon()
@@ -4161,6 +4670,12 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 
+	// musl gives a thread 128 KiB by default, merging a changed pihole.toml
+	// needs more. Pages are only backed once they are touched
+	size_t stacksize = 0;
+	if(pthread_attr_getstacksize(&attr, &stacksize) == 0 && stacksize < FTL_STACK_SIZE)
+		pthread_attr_setstacksize(&attr, FTL_STACK_SIZE);
+
 	// Take CAP_CHOWN out of use before the worker threads below are created.
 	// Capability sets are per-thread and a new thread inherits a copy of its
 	// creator's, so every thread starts without it in its effective,
@@ -4178,6 +4693,13 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 	// import in the database thread
 	init_api_sessions();
 
+	// TCP workers inherit the channel to the database thread
+	init_queued_warnings();
+
+	// Read the lists before the first query is answered. The database thread
+	// does this later on, but starts with the import of the history
+	FTL_reload_all_domainlists();
+
 	// Start database thread if database is used
 	if(pthread_create( &threads[DB], &attr, DB_thread, NULL ) != 0)
 	{
@@ -4193,11 +4715,9 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 		exit(EXIT_FAILURE);
 	}
 
-	// Start thread that will stay in the background until host names needs to
-	// be resolved. If configuration does not ask for never resolving hostnames
-	// (e.g. on CI builds), the thread is never started)
+	// Start thread that will stay in the background until host names or the
+	// CNAME targets of regex need to be resolved
 	if(dnsmasq_start &&
-	   resolve_names() &&
 	   pthread_create( &threads[DNSclient], &attr, DNSclient_thread, NULL ) != 0)
 	{
 		log_crit("Unable to create DNS client thread. Exiting...");
@@ -4453,10 +4973,11 @@ void FTL_forwarding_retried(struct frec *forward, const int newID, const bool dn
 				// instead
 				query_set_status(query, QUERY_RETRIED_DNSSEC);
 			}
-			else
+			else if(!is_cached(query->status))
 			{
 				// Normal query retry due to answer not arriving
-				// soon enough at the requestor
+				// soon enough at the requestor. A client answered from
+				// stale cache is not waiting for the refresh
 				query_set_status(query, QUERY_RETRIED);
 			}
 		}
@@ -4532,6 +5053,34 @@ void FTL_TCP_worker_terminating(bool finished)
 // to ending up with a corrupted database.
 void FTL_TCP_worker_created(const int confd)
 {
+	// Remember local destination address for DDR/SVCB port advertisement.
+	// TCP workers handle one connection on confd; the later FTL_iface() call
+	// has no destination address, so capture it here.
+	query_dest_v4_set = query_dest_v6_set = false;
+	{
+		union mysockaddr local_sockaddr = {};
+		socklen_t local_len = sizeof(union mysockaddr);
+		if(getsockname(confd, (struct sockaddr *)&local_sockaddr, &local_len) == 0)
+		{
+			if(local_sockaddr.sa.sa_family == AF_INET)
+			{
+				if(local_sockaddr.in.sin_addr.s_addr != INADDR_ANY)
+				{
+					query_dest_v4 = local_sockaddr.in.sin_addr;
+					query_dest_v4_set = true;
+				}
+			}
+			else if(local_sockaddr.sa.sa_family == AF_INET6)
+			{
+				if(!IN6_IS_ADDR_UNSPECIFIED(&local_sockaddr.in6.sin6_addr))
+				{
+					query_dest_v6 = local_sockaddr.in6.sin6_addr;
+					query_dest_v6_set = true;
+				}
+			}
+		}
+	}
+
 	if(get_dnsmasq_debug())
 	{
 		// Nothing to be done here, TCP worker forking does not happen
@@ -4594,9 +5143,6 @@ void FTL_TCP_worker_created(const int confd)
 		// actually re-open gravity or close sockets here
 		return;
 	}
-
-	// Do not keep the webserver ports bound in this worker (#3368)
-	http_close_inherited_listeners();
 
 	// Reopen gravity database handle in this fork as the main process's
 	// handle isn't valid here
@@ -4766,10 +5312,34 @@ void FTL_query_in_progress(const int id)
 	}
 
 	// Store status
+	query_unblocked(query);
 	query_set_status(query, QUERY_IN_PROGRESS);
 
 	// Unlock shared memory
 	unlock_shm();
+}
+
+// dnsmasq combines identical UDP questions and inspects a CNAME only once.
+// At the first reply the other requestors have not been answered yet. Use
+// dnsmasq's per-requestor truncation path for those with a different policy:
+// their TCP retry gets an independent decision. Ordinary answers and clients
+// with the same exemption continue to share the original response.
+static void separate_cname_replies(const queriesData *original)
+{
+	for(struct frec *f = daemon->frec_list; f != NULL; f = f->next)
+	{
+		if(f->sentto == NULL || (int)f->frec_src.log_id != original->id)
+			continue;
+
+		for(struct frec_src *src = f->frec_src.next; src != NULL; src = src->next)
+		{
+			const int idx = findQueryID((int)src->log_id);
+			const queriesData *other = idx < 0 ? NULL : getQuery(idx, true);
+			if(other != NULL && other->flags.exempt != original->flags.exempt)
+				src->udp_pkt_size = 0;
+		}
+		break;
+	}
 }
 
 void FTL_multiple_replies(const int id, int *firstID)
@@ -4801,6 +5371,10 @@ void FTL_multiple_replies(const int id, int *firstID)
 
 	if(*firstID == -1)
 	{
+		const queriesData *original = getQuery(queryID, true);
+		if(original != NULL && original->flags.inspected_cname)
+			separate_cname_replies(original);
+
 		// This is not yet a duplicate, we just store the dnsmasq ID of the
 		// successful reply here. It is looked up again for every duplicate
 		// as the GC may move the queries while the lock is released
@@ -4832,6 +5406,17 @@ void FTL_multiple_replies(const int id, int *firstID)
 		return;
 	}
 
+	// A truncated reply carries no CNAME verdict. Do not copy the other
+	// client's list ID, blocked count or cached result to the retrying client.
+	if(source_query->flags.inspected_cname &&
+	   source_query->flags.exempt != duplicated_query->flags.exempt)
+	{
+		duplicated_query->flags.complete = true;
+		query_set_reply(0, REPLY_OTHER, NULL, duplicated_query, double_time());
+		unlock_shm();
+		return;
+	}
+
 	// Debug logging
 	log_debug(DEBUG_QUERIES, "**** sending reply %d also to %d", sourceID, queryID);
 
@@ -4859,7 +5444,9 @@ void FTL_multiple_replies(const int id, int *firstID)
 	if(is_blocked(source_query->status))
 		query_blocked(duplicated_query, getDomain(duplicated_query->domainID, true),
 		              getClient(duplicated_query->clientID, true), source_query->status);
-	else if(source_query->status != QUERY_FORWARDED)
+	// How the original query was forwarded, retried or answered from cache
+	// says nothing about the duplicate, which has its own status
+	else if(!is_forwarded(source_query->status) && !is_cached(source_query->status))
 		query_set_status(duplicated_query, source_query->status);
 	if(source_query->status == QUERY_GRAVITY_CNAME ||
 	   source_query->status == QUERY_REGEX_CNAME ||
@@ -4916,8 +5503,9 @@ void FTL_dnsmasq_log(const char *payload, const int priority, const char *func, 
 		dnsmasq_diagnosis_warning(payload);
 
 	// files.log.dnsmasq is empty: the line goes to syslog, there is no
-	// pihole.log to write
-	if(FTL_syslog_dnsmasq(priority, func, payload))
+	// pihole.log to write. A log-facility=<name> line sets the facility
+	const int facility = daemon != NULL && daemon->log_fac != -1 ? daemon->log_fac : LOG_DAEMON;
+	if(FTL_syslog_dnsmasq(facility, priority, func, payload))
 		return;
 
 	// Write to pihole.log via shared writer (FTL owns this file now).

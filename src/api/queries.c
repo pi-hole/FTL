@@ -19,6 +19,8 @@
 #include "database/query-table.h"
 // dbopen(false, ), dbclose()
 #include "database/common.h"
+// ALIASCLIENT_PREFIX
+#include "database/aliasclients.h"
 #include "api/queries.h"
 // db_import_done
 #include "gc.h"
@@ -132,6 +134,18 @@ int api_queries_suggestions(struct ftl_conn *api)
 #define JOIN_FORWARD " LEFT JOIN forward_by_id f ON q.forward = f.id"
 #define JOIN_INFO " LEFT JOIN addinfo_by_id a ON a.id = q.additional_info"
 #define QUERYSTRBUFFERLEN 4096
+// The newest ID with both required names and the time of the earliest row
+#define QLOG_DISK_BOUNDS "(SELECT q.id" QUERY_FROM " ORDER BY q.id DESC LIMIT 1)," \
+                         "(SELECT MIN(timestamp) FROM query_storage)"
+#define QLOG_IMPORT_WINDOW "timestamp BETWEEN :tswfrom AND :tswuntil" \
+                           " AND (:ignore_localhost = 0 OR c.ip NOT IN ('127.0.0.1','::1'))"
+
+// Older rows can predate the reply, DNSSEC and EDE columns. Sort and
+// filter their NULLs as the importer reads them. An unnamed client may
+// have either a NULL or an empty name in client_by_id.
+#define QLOG_CLIENT_NAME_SQL "COALESCE(c.name,'')"
+#define QLOG_REPLY_SQL "COALESCE(q.reply_type,0)"
+#define QLOG_DNSSEC_SQL "COALESCE(q.dnssec,0)"
 
 static void add_querystr_string(char *querystr, const char *sql, const char *val, bool *where)
 {
@@ -196,7 +210,7 @@ static const char *sort_column_sql(const enum qlog_sort sort)
 		case QLOG_SORT_CLIENT_IP:
 			return "c.ip";
 		case QLOG_SORT_CLIENT_NAME:
-			return "c.name";
+			return QLOG_CLIENT_NAME_SQL;
 		case QLOG_SORT_UPSTREAM:
 			return "f.forward";
 		case QLOG_SORT_TYPE:
@@ -204,15 +218,15 @@ static const char *sort_column_sql(const enum qlog_sort sort)
 		case QLOG_SORT_STATUS:
 			return "q.status";
 		case QLOG_SORT_REPLY:
-			return "q.reply_type";
+			return QLOG_REPLY_SQL;
 		case QLOG_SORT_REPLY_TIME:
 			return "q.reply_time";
 		case QLOG_SORT_DNSSEC:
-			return "q.dnssec";
+			return QLOG_DNSSEC_SQL;
 		case QLOG_SORT_LIST_ID:
 			return "list_id";
 		case QLOG_SORT_EDE:
-			return "ede";
+			return "COALESCE(q.ede,-1)";
 		case QLOG_SORT_ID:
 		default:
 			// Most recent query first, sorting by ID (which is the same
@@ -221,23 +235,36 @@ static const char *sort_column_sql(const enum qlog_sort sort)
 	}
 }
 
-// This function modifies the passed string inline
+// Is the character special in a LIKE pattern with '\' as escape character?
+static bool __attribute__((const)) like_special(const char c)
+{
+	return c == '_' || c == '%' || c == '\\';
+}
+
+// Turn a filter with a '*' in it into a LIKE pattern, modifying it inline: '*'
+// becomes '%', everything else is matched literally. The buffer has to hold
+// twice the length of the filter
 static bool is_wildcard(char *string)
 {
 	// Check if wildcards are requested
-	bool wildcard = false;
+	if(strchr(string, '*') == NULL)
+		return false;
+
 	const size_t stringlen = strlen(string);
-	for(unsigned int i = 0u; i < stringlen; i++)
+	size_t escapes = 0;
+	for(size_t i = 0; i < stringlen; i++)
+		if(like_special(string[i]))
+			escapes++;
+
+	// From the end (with the terminator), so nothing is overwritten unread
+	for(size_t i = stringlen + 1; i-- > 0;)
 	{
-		if(string[i] == '*')
-		{
-			// Replace "*" by SQLite3 wildcard character "%" and
-			// memorize we actually want to do wildcard matching
-			string[i] = '%';
-			wildcard = true;
-		}
+		const char c = string[i];
+		string[i + escapes] = c == '*' ? '%' : c;
+		if(like_special(c))
+			string[i + --escapes] = '\\';
 	}
-	return wildcard;
+	return true;
 }
 
 // Turn a column search into a LIKE pattern, modifying it inline: '*' becomes
@@ -294,17 +321,11 @@ static int get_filter_var(struct ftl_conn *api, const char *qs, const char *var,
 	return len;
 }
 
-// Read the request into req. Returns 0, or the status of the error reply it
-// sent. largest_id is the highest query ID a cursor may name
-static int parse_queries_request(struct ftl_conn *api, struct qlog_request *req,
-                                 const sqlite3_int64 largest_id)
+// Parse filters before opening a database. The selected query log supplies
+// the upper bound for the cursor once we know the request is valid.
+static int parse_queries_request(struct ftl_conn *api, struct qlog_request *req)
 {
 	int ret = 0;
-
-	// We start with the most recent query at the beginning (until the
-	// cursor is changed). We send 100 queries (unless the API is asked for
-	// a different limit)
-	req->cursor = (uint64_t)largest_id;
 	req->length = 100;
 
 	char typename[32] = { 0 };
@@ -318,22 +339,33 @@ static int parse_queries_request(struct ftl_conn *api, struct qlog_request *req,
 	if(qs != NULL)
 	{
 		// Time filtering FROM (inclusive) and UNTIL (exclusive)
-		req->has_from = get_double_var(qs, "from", &req->from);
-		req->has_until = get_double_var(qs, "until", &req->until);
+		const char *msg = NULL;
+		req->has_from = get_double_var_msg(qs, "from", &req->from, &msg);
+		if(msg != NULL)
+			return send_json_error(api, 400, "bad_request", "Invalid from timestamp", msg);
+		req->has_until = get_double_var_msg(qs, "until", &req->until, &msg);
+		if(msg != NULL)
+			return send_json_error(api, 400, "bad_request", "Invalid until timestamp", msg);
 
 		// Domain filtering?
-		if(get_filter_var(api, qs, "domain", "domain", req->domain,
-		                  sizeof(req->domain), &ret) > 0)
+		const int len = get_filter_var(api, qs, "domain", "domain", req->domain,
+		                               sizeof(req->domain) / 2, &ret);
+		if(len > 0)
 		{
+			// Match the DNS logger's spelling once, keeping indexed lookups.
+			if(len > 1 && req->domain[len - 1] == '.')
+				req->domain[len - 1] = '\0';
 			req->has_domain = true;
 			req->domain_like = is_wildcard(req->domain);
+			if(!req->domain_like)
+				strcpy_tolower(req->domain, req->domain, sizeof(req->domain));
 		}
 		if(ret != 0)
 			return ret;
 
 		// Upstream filtering?
 		if(get_filter_var(api, qs, "upstream", "upstream", req->upstreamname,
-		                  sizeof(req->upstreamname), &ret) > 0)
+		                  sizeof(req->upstreamname) / 2, &ret) > 0)
 		{
 			// If there is a space in the upstream name, truncate
 			// the string to the first space. This is necessary as
@@ -361,17 +393,26 @@ static int parse_queries_request(struct ftl_conn *api, struct qlog_request *req,
 
 		// Client IP filtering?
 		if(get_filter_var(api, qs, "client_ip", "client_ip", req->client_ip,
-		                  sizeof(req->client_ip), &ret) > 0)
+		                  sizeof(req->client_ip) / 2, &ret) > 0)
 		{
 			req->has_client_ip = true;
 			req->client_ip_like = is_wildcard(req->client_ip);
+			req->client_ip_alias = !req->client_ip_like &&
+			                       strncmp(req->client_ip, ALIASCLIENT_PREFIX, strlen(ALIASCLIENT_PREFIX)) == 0;
+			// Equivalent IPv6 spellings identify the same DNS client.
+			if(!req->client_ip_like && strchr(req->client_ip, ':') != NULL)
+			{
+				struct in6_addr addr;
+				if(inet_pton(AF_INET6, req->client_ip, &addr) == 1)
+					inet_ntop(AF_INET6, &addr, req->client_ip, sizeof(req->client_ip));
+			}
 		}
 		if(ret != 0)
 			return ret;
 
 		// Client filtering?
 		if(get_filter_var(api, qs, "client_name", "client_name", req->client_name,
-		                  sizeof(req->client_name), &ret) > 0)
+		                  sizeof(req->client_name) / 2, &ret) > 0)
 		{
 			req->has_client_name = true;
 			req->client_name_like = is_wildcard(req->client_name);
@@ -403,30 +444,9 @@ static int parse_queries_request(struct ftl_conn *api, struct qlog_request *req,
 		// Does the user request an offset from the cursor?
 		get_uint_var(qs, "start", &req->start);
 
-		uint64_t unum = 0u;
-		const char *msg = NULL;
-		if(get_uint64_var_msg(qs, "cursor", &unum, &msg) || msg != NULL)
-		{
-			// Do not start at the most recent, but at an older
-			// query (so new queries do not show up suddenly in the
-			// log and shift pages)
-			if(unum <= (uint64_t)largest_id && msg == NULL)
-			{
-				req->cursor = unum;
-				req->cursor_set = true;
-			}
-			else
-			{
-				if(msg == NULL)
-					msg = "Cursor larger than largest database index";
-				// Cursors larger than the current known number
-				// of queries are invalid
-				return send_json_error(api, 400,
-				                       "bad_request",
-				                       "Requested cursor is invalid",
-				                       msg);
-			}
-		}
+		req->cursor_set = get_uint64_var_msg(qs, "cursor", &req->cursor, &msg);
+		if(msg != NULL)
+			return send_json_error(api, 400, "bad_request", "Requested cursor is invalid", msg);
 
 		// Query type, status, reply type and DNSSEC status filtering?
 		// Checked below, after the exclusion regexes
@@ -512,7 +532,7 @@ static int parse_queries_request(struct ftl_conn *api, struct qlog_request *req,
 
 	// We use this boolean to memorize if we are filtering at all. It is used
 	// later to decide if we can short-circuit the query counting for
-	// performance reasons. The cursor is no filter
+	// performance reasons. The cursor is accounted for separately
 	req->filtering = req->has_from || req->has_until || req->has_domain ||
 	                 req->upstream != QLOG_UPSTREAM_NONE || req->has_client_ip ||
 	                 req->has_client_name || req->has_domain_search || req->has_client_search;
@@ -643,13 +663,22 @@ bool qlog_client_excluded(const struct qlog_request *req, const char *client_ip,
 	return false;
 }
 
+// Attach value to object, or free it if that fails, as nothing else owns it
+static bool add_or_free(cJSON *object, const char *key, cJSON *value)
+{
+	if(cJSON_AddItemToObject(object, key, value))
+		return true;
+	cJSON_Delete(value);
+	return false;
+}
+
 // Add the JSON object of one query to the queries array. Returns 0, or the
 // status of the error reply sent when memory runs out
 int add_query_item(struct ftl_conn *api, cJSON *queries, const struct qlog_row *row)
 {
 	cJSON *item = JSON_NEW_OBJECT();
 	if(item == NULL)
-		return send_http_internal_error(api);
+		goto oom;
 
 	// Unmapped query types are stored as 100 + the DNS type
 	queriesData query = { 0 };
@@ -676,7 +705,7 @@ int add_query_item(struct ftl_conn *api, cJSON *queries, const struct qlog_row *
 	// cannot fill them, as they would delete only the nested object
 	cJSON *reply = cJSON_AddObjectToObject(item, "reply");
 	if(reply == NULL ||
-	   !cJSON_AddItemToObject(reply, "type", cJSON_CreateStringReference(get_query_reply_str(row->reply))) ||
+	   !add_or_free(reply, "type", cJSON_CreateStringReference(get_query_reply_str(row->reply))) ||
 	   cJSON_AddNumberToObject(reply, "time", row->reply_time) == NULL)
 		goto oom;
 
@@ -697,8 +726,8 @@ int add_query_item(struct ftl_conn *api, cJSON *queries, const struct qlog_row *
 	cJSON *ede = cJSON_AddObjectToObject(item, "ede");
 	if(ede == NULL ||
 	   cJSON_AddNumberToObject(ede, "code", row->ede) == NULL ||
-	   !cJSON_AddItemToObject(ede, "text", row->ede > 0 ? cJSON_CreateStringReference(edestr(row->ede)) :
-	                                                      cJSON_CreateNull()))
+	   !add_or_free(ede, "text", row->ede > 0 ? cJSON_CreateStringReference(edestr(row->ede)) :
+	                                            cJSON_CreateNull()))
 		goto oom;
 
 	// Add CNAME information if it exists
@@ -710,13 +739,15 @@ int add_query_item(struct ftl_conn *api, cJSON *queries, const struct qlog_row *
 oom:
 	log_err("add_query_item(): Failed to allocate JSON object");
 	cJSON_Delete(item);
-	return send_http_internal_error(api);
+	// The reply writer returns 0 once the error is sent, which the row
+	// loops would take as success
+	send_http_internal_error(api);
+	return 500;
 }
 
 // Use identical filters and bindings for the page and its count.
 static int prepare_query_log(struct ftl_conn *api, const struct qlog_request *req, sqlite3 *db,
-                             const char *querystr, const double window_from, const double window_until,
-                             sqlite3_stmt **stmt)
+                             const char *querystr, sqlite3_stmt **stmt)
 {
 	// Prepare SQLite3 statement
 	sqlite3_stmt *read_stmt = NULL;
@@ -739,8 +770,9 @@ static int prepare_query_log(struct ftl_conn *api, const struct qlog_request *re
 	} binds[] = {
 		{ ":tsfrom", false, NULL, req->from, "timestamp:from" },
 		{ ":tsuntil", false, NULL, req->until, "timestamp:until" },
-		{ ":tswfrom", false, NULL, window_from, "window:from" },
-		{ ":tswuntil", false, NULL, window_until, "window:until" },
+		{ ":tswfrom", false, NULL, req->window_from, "window:from" },
+		{ ":tswuntil", false, NULL, req->window_until, "window:until" },
+		{ ":ignore_localhost", false, NULL, req->ignore_localhost, "window:ignore_localhost" },
 		{ ":domain", true, req->domain, 0.0, "domain" },
 		{ ":cip", true, req->client_ip, 0.0, "cip" },
 		{ ":cname", true, req->client_name, 0.0, "client" },
@@ -912,12 +944,6 @@ static void qlog_known(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 
 static bool prepare_qlog_ids(sqlite3 *db)
 {
-	// One snapshot for the bitmaps, the count and the page. The transaction
-	// of this read-only connection ends when it is closed. Resolving the
-	// name filters may have started it already
-	if(sqlite3_get_autocommit(db) && sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
-		return false;
-
 	struct qlog_ids *ids = sqlite3_malloc(sizeof(*ids));
 	if(ids == NULL)
 		return false;
@@ -996,21 +1022,27 @@ static bool prepare_domain_order(sqlite3 *db)
 	                                  order, qlog_domain_rank, NULL, NULL, sqlite3_free) == SQLITE_OK;
 }
 
+#define QLOG_ESCAPE " ESCAPE '\\'"
+// The addresses of the devices managed by an alias-client
+#define QLOG_ALIAS_SQL "c.ip IN (SELECT ip FROM network_addresses WHERE network_id IN " \
+                       "(SELECT id FROM network WHERE '" ALIASCLIENT_PREFIX "' || aliasclient_id = :cip))"
+
 static void add_client_filters(const struct qlog_request *req, char *filters, bool *where)
 {
 	if(req->has_client_ip)
-		add_querystr_string(filters, req->client_ip_like ? "c.ip LIKE" : "c.ip=", ":cip", where);
+		add_querystr_string(filters, req->client_ip_like ? "c.ip LIKE :cip" QLOG_ESCAPE :
+		                             req->client_ip_alias ? QLOG_ALIAS_SQL : "c.ip=:cip", "", where);
 	if(req->has_client_name)
-		add_querystr_string(filters, req->client_name_like ? "c.name LIKE" : "c.name=", ":cname", where);
+		add_querystr_string(filters, req->client_name_like ? QLOG_CLIENT_NAME_SQL " LIKE :cname" QLOG_ESCAPE : "c.name=:cname", "", where);
 	// We search both client IP and name
 	if(req->has_client_search)
-		add_querystr_string(filters, "c.ip LIKE :client_search ESCAPE '\\' OR c.name LIKE", ":client_search ESCAPE '\\'", where);
+		add_querystr_string(filters, "c.ip LIKE :client_search ESCAPE '\\' OR " QLOG_CLIENT_NAME_SQL " LIKE", ":client_search ESCAPE '\\'", where);
 }
 
 static void add_domain_filters(const struct qlog_request *req, char *filters, bool *where)
 {
 	if(req->has_domain)
-		add_querystr_string(filters, req->domain_like ? "d.domain LIKE" : "d.domain=", ":domain", where);
+		add_querystr_string(filters, req->domain_like ? "d.domain LIKE :domain" QLOG_ESCAPE : "d.domain=:domain", "", where);
 	if(req->has_domain_search)
 		add_querystr_string(filters, "d.domain LIKE", ":domain_search ESCAPE '\\'", where);
 }
@@ -1018,7 +1050,7 @@ static void add_domain_filters(const struct qlog_request *req, char *filters, bo
 static void add_upstream_filter(const struct qlog_request *req, char *filters, bool *where)
 {
 	if(req->upstream == QLOG_UPSTREAM_NAME)
-		add_querystr_string(filters, req->upstream_like ? "f.forward LIKE" : "f.forward=", ":upstream", where);
+		add_querystr_string(filters, req->upstream_like ? "f.forward LIKE :upstream" QLOG_ESCAPE : "f.forward=:upstream", "", where);
 }
 
 enum qlog_dict { QLOG_DICT_CLIENT, QLOG_DICT_DOMAIN, QLOG_DICT_UPSTREAM };
@@ -1041,7 +1073,7 @@ static int filter_query_ids(struct ftl_conn *api, const struct qlog_request *req
 	dicts[dict].add(req, sql, &predicate);
 
 	sqlite3_stmt *stmt = NULL;
-	const int ret = prepare_query_log(api, req, db, sql, 0.0, 0.0, &stmt);
+	const int ret = prepare_query_log(api, req, db, sql, &stmt);
 	if(ret != 0)
 		return ret;
 
@@ -1077,24 +1109,80 @@ static int filter_query_ids(struct ftl_conn *api, const struct qlog_request *req
 	return 0;
 }
 
-// Read the query log from the on-disk database, with disk=true and while the
-// queries of the history window are still being imported into shared memory,
-// and count the matching queries. Returns 0, or the status of the error reply
-// it sent
-static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req, cJSON *queries,
-                            unsigned int *records)
+// Read the unfiltered total and newest available ID from the same snapshot
+// as the page. A new live query may already have an ID without being on disk.
+// During import the log shows the whole window, including rows the background
+// thread has yet to load. Keep the joins of the page for that count.
+static int sql_query_log_counts(struct ftl_conn *api, const struct qlog_request *req, sqlite3 *db,
+                                sqlite3_int64 *newest_id, sqlite3_int64 *total, double *earliest_disk,
+                                sqlite3_int64 *newer)
+{
+	// The transaction ends when this request's read-only connection closes.
+	const int begin = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+	if(begin != SQLITE_OK)
+		return send_json_error(api, 500, "internal_error", "Failed to start query log read",
+		                       sqlite3_errstr(begin));
+
+	// The database thread keeps the number of rows on disk up to date.
+	// Counting them reads the whole timestamp index, so do that only as
+	// long as the number is not known.
+	uint64_t disk_rows = 0;
+	if(req->disk)
+		get_db_info(true, &disk_rows, NULL);
+	const char *sql = req->disk ?
+		disk_rows > 0 ?
+		"SELECT NULL, " QLOG_DISK_BOUNDS :
+		"SELECT (SELECT COUNT(*) FROM query_storage), " QLOG_DISK_BOUNDS :
+		"SELECT COUNT(*), MAX(q.id), (SELECT MIN(timestamp) FROM query_storage)"
+		QUERY_FROM " WHERE " QLOG_IMPORT_WINDOW;
+
+	sqlite3_stmt *stmt = NULL;
+	const int ret = prepare_query_log(api, req, db, sql, &stmt);
+	if(ret != 0)
+		return ret;
+	const int rc = sqlite3_step(stmt);
+	if(rc == SQLITE_ROW)
+	{
+		*total = disk_rows > 0 ? (sqlite3_int64)disk_rows : sqlite3_column_int64(stmt, 0);
+		*newest_id = sqlite3_column_type(stmt, 1) == SQLITE_NULL ? -1 : sqlite3_column_int64(stmt, 1);
+		*earliest_disk = sqlite3_column_double(stmt, 2);
+	}
+	sqlite3_finalize(stmt);
+	if(rc != SQLITE_ROW)
+		return send_json_error(api, 500, "internal_error", "Failed to read query log totals", sqlite3_errstr(rc));
+
+	// Without other filters the page stops as soon as it is full. Count
+	// only the tail added since the cursor, on this same snapshot. During
+	// import seek by ID rather than scanning the entire timestamp range.
+	if(!req->filtering && req->cursor_set && *newest_id >= 0 && req->cursor < (uint64_t)*newest_id)
+	{
+		sql = req->disk ? "SELECT COUNT(*) FROM query_storage WHERE id > :cursor" :
+		      "SELECT COUNT(*) FROM query_storage q NOT INDEXED" JOIN_CLIENTS JOIN_DOMAINS
+		      " WHERE q.id > :cursor AND " QLOG_IMPORT_WINDOW;
+		const int prepared = prepare_query_log(api, req, db, sql, &stmt);
+		if(prepared != 0)
+			return prepared;
+		const int step = sqlite3_step(stmt);
+		if(step == SQLITE_ROW)
+			*newer = sqlite3_column_int64(stmt, 0);
+		sqlite3_finalize(stmt);
+		if(step != SQLITE_ROW)
+			return send_json_error(api, 500, "internal_error", "Failed to count newer queries", sqlite3_errstr(step));
+	}
+	return 0;
+}
+
+// Read the matching rows on the connection opened for sql_query_log_counts().
+static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req, sqlite3 *db,
+                            cJSON *queries, unsigned int *records)
 {
 	// Start building database query string
 	char filters[QUERYSTRBUFFERLEN] = { 0 };
 
 	bool where = false;
 	// Until the import is done, the query log in memory is its window
-	double window_from = 0.0, window_until = 0.0;
 	if(!req->disk)
-	{
-		get_import_window(&window_from, &window_until);
-		add_querystr_string(filters, "timestamp BETWEEN :tswfrom AND ", ":tswuntil", &where);
-	}
+		add_querystr_string(filters, QLOG_IMPORT_WINDOW, "", &where);
 	if(req->has_from)
 		add_querystr_string(filters, "timestamp>=", ":tsfrom", &where);
 	if(req->has_until)
@@ -1114,19 +1202,9 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 	if(req->has_status)
 		add_querystr_string(filters, "q.status=", ":status", &where);
 	if(req->has_reply)
-		add_querystr_string(filters, "q.reply_type=", ":reply_type", &where);
+		add_querystr_string(filters, req->reply == REPLY_UNKNOWN ? QLOG_REPLY_SQL "=" : "q.reply_type=", ":reply_type", &where);
 	if(req->has_dnssec)
-		add_querystr_string(filters, "q.dnssec=", ":dnssec", &where);
-
-	// Each request reads on a connection of its own
-	sqlite3 *db = dbopen(true, false);
-	if(db == NULL)
-	{
-		return send_json_error(api, 500, // 500 Internal error
-		                       "database_error",
-		                       "Could not read from the long-term database",
-		                       NULL);
-	}
+		add_querystr_string(filters, req->dnssec == DNSSEC_UNKNOWN ? QLOG_DNSSEC_SQL "=" : "q.dnssec=", ":dnssec", &where);
 
 	// Count in SQL unless exclusions left for C need every row or an exact
 	// domain (few matches) would scan twice; other sorts page with a LIMIT
@@ -1153,13 +1231,6 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 	bool client_done = false, domain_done = false, upstream_done = false;
 	if(client_ids || domain_ids || upstream_ids)
 	{
-		const int begin = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
-		if(begin != SQLITE_OK)
-		{
-			dbclose(&db);
-			return send_json_error(api, 500, "internal_error", "Failed to start query log read",
-			                       sqlite3_errstr(begin));
-		}
 		bool empty = false;
 		int ret = 0;
 		if(upstream_ids)
@@ -1170,7 +1241,6 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 			ret = filter_query_ids(api, req, db, QLOG_DICT_DOMAIN, filters, &where, &empty, &domain_done);
 		if(ret != 0 || empty)
 		{
-			dbclose(&db);
 			*records = 0;
 			return ret;
 		}
@@ -1200,26 +1270,19 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		         req->sort == QLOG_SORT_ID ? ",MIN(q.id),MAX(q.id)" : "",
 		         use_ids ? " FROM query_storage q" : client_done ? " FROM query_storage q" JOIN_DOMAINS : QUERY_FROM,
 		         join_forward ? JOIN_FORWARD : "", filters, known);
-		const int ret = prepare_query_log(api, req, db, querystr, window_from, window_until, &count_stmt);
+		const int ret = prepare_query_log(api, req, db, querystr, &count_stmt);
 		if(ret != 0)
-		{
-			dbclose(&db);
 			return ret;
-		}
 
-		// Leave the count statement on its row so the page reads the
-		// same snapshot even if a database write arrives in between.
 		if((rc = sqlite3_step(count_stmt)) != SQLITE_ROW)
 		{
 			sqlite3_finalize(count_stmt);
-			dbclose(&db);
 			return send_json_error(api, 500, "internal_error", "Failed to count queries", sqlite3_errstr(rc));
 		}
 		counted = sqlite3_column_int(count_stmt, 0);
 		if(counted <= req->start)
 		{
 			sqlite3_finalize(count_stmt);
-			dbclose(&db);
 			*records = counted;
 			return 0;
 		}
@@ -1231,14 +1294,15 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 			         sqlite3_column_int64(count_stmt, 1), sqlite3_column_int64(count_stmt, 2));
 	}
 
-	// LIMIT can change the order of equal timestamps, so time order keeps
-	// paging in C
 	const bool paginate = (count_in_sql && req->sort == QLOG_SORT_ID) || limited_sort;
 	char limit[64] = { 0 };
 	if(paginate)
 		snprintf(limit, sizeof(limit), " LIMIT %d OFFSET %u", req->length, req->start);
 	const char *column = sort_column_sql(req->sort);
 	const char *direction = req->sort_desc ? "DESC" : "ASC";
+	// Break ties as in shared memory, both when selecting a limited page
+	// and when ordering the full rows of that page.
+	const char *tie = req->sort == QLOG_SORT_ID ? "" : req->sort_desc ? ",q.id DESC" : ",q.id ASC";
 	if(use_ids && limited_sort)
 	{
 		// Sort the IDs with only the name the order needs, then look up
@@ -1258,18 +1322,17 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 			lookup = JOIN_FORWARD;
 		snprintf(querystr, sizeof(querystr),
 		         QUERYSTR " FROM (SELECT q.id FROM query_storage q%s%s%s"
-		         " ORDER BY %s %s%s) page CROSS JOIN query_storage q ON q.id = page.id"
-		         JOIN_CLIENTS JOIN_DOMAINS JOIN_FORWARD JOIN_INFO " ORDER BY %s %s",
-		         lookup, filters, known, key, direction, limit, column, direction);
+		         " ORDER BY %s %s%s%s) page CROSS JOIN query_storage q ON q.id = page.id"
+		         JOIN_CLIENTS JOIN_DOMAINS JOIN_FORWARD JOIN_INFO " ORDER BY %s %s%s",
+		         lookup, filters, known, key, direction, tie, limit, column, direction, tie);
 	}
 	else
-		snprintf(querystr, sizeof(querystr), QUERYSTR QUERY_FROM JOIN_FORWARD JOIN_INFO "%s%s ORDER BY %s %s%s",
-		         filters, bounds, column, direction, limit);
-	const int prepared = prepare_query_log(api, req, db, querystr, window_from, window_until, &read_stmt);
+		snprintf(querystr, sizeof(querystr), QUERYSTR QUERY_FROM JOIN_FORWARD JOIN_INFO "%s%s ORDER BY %s %s%s%s",
+		         filters, bounds, column, direction, tie, limit);
+	const int prepared = prepare_query_log(api, req, db, querystr, &read_stmt);
 	if(prepared != 0)
 	{
 		sqlite3_finalize(count_stmt);
-		dbclose(&db);
 		return prepared;
 	}
 
@@ -1345,7 +1408,6 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 		{
 			sqlite3_finalize(read_stmt);
 			sqlite3_finalize(count_stmt);
-			dbclose(&db);
 			return ret;
 		}
 		added++;
@@ -1358,7 +1420,6 @@ static int queries_from_sql(struct ftl_conn *api, const struct qlog_request *req
 	// Finalize statements
 	sqlite3_finalize(read_stmt);
 	sqlite3_finalize(count_stmt);
-	dbclose(&db);
 	if(rc != SQLITE_DONE && rc != SQLITE_ROW)
 		return send_json_error(api, 500, "internal_error", "Failed to read queries", sqlite3_errstr(rc));
 
@@ -1394,25 +1455,53 @@ int api_queries(struct ftl_conn *api)
 	if(api->request->query_string != NULL)
 		get_bool_var(api->request->query_string, "disk", &req.disk);
 
-	// The newest query ID and the numbers of queries when the request
-	// arrived. Once the import is done, the in-memory query log is read from
-	// shared memory, which also has the queries that are not stored yet
-	sqlite3_int64 largest_db_index = 0, mem_dbnum = 0;
-	shm_query_log_counts(&largest_db_index, &mem_dbnum);
-	uint64_t disk_dbnum = 0;
-	get_db_info(true, &disk_dbnum, NULL);
+	// Choose the source once. The import may finish during this request.
 	const bool from_shm = !req.disk && db_import_done;
-
-	// Read the request, then the queries it selects
+	if(!req.disk && !from_shm)
+		get_import_window(&req.window_from, &req.window_until, &req.ignore_localhost);
+	// Read before the snapshot below is opened, so no database lock is held
+	// while waiting for the SHM lock
+	const sqlite3_int64 last_id = shm_last_query_id();
+	sqlite3_int64 largest_db_index = -1, recordsTotal = 0, newer = 0;
+	double earliest_timestamp_disk = 0.0;
+	sqlite3 *db = NULL;
 	unsigned int records = 0;
 	cJSON *queries = NULL;
-	int ret = parse_queries_request(api, &req, largest_db_index);
+	int ret = parse_queries_request(api, &req);
+	if(ret == 0 && from_shm)
+	{
+		shm_query_log_counts(&largest_db_index, &recordsTotal);
+		get_db_info(true, NULL, &earliest_timestamp_disk);
+	}
+	else if(ret == 0)
+	{
+		db = dbopen(true, false);
+		if(db == NULL)
+			ret = send_json_error(api, 500, "database_error", "Could not read from the long-term database", NULL);
+		else
+			ret = sql_query_log_counts(api, &req, db, &largest_db_index, &recordsTotal, &earliest_timestamp_disk, &newer);
+	}
+
+	// Any ID assigned so far is a valid cursor. The selected log can end
+	// below it, e.g., after a flush or when the query is not on disk yet
+	if(ret == 0 && req.cursor_set && (req.cursor > INT64_MAX ||
+	   ((int64_t)req.cursor > largest_db_index && (int64_t)req.cursor > last_id)))
+		ret = send_json_error(api, 400, "bad_request", "Requested cursor is invalid",
+		                      "Cursor larger than largest database index");
+	if(!req.cursor_set)
+		req.cursor = (uint64_t)largest_db_index;
+
 	if(ret == 0 && (queries = JSON_NEW_ARRAY()) == NULL)
-		ret = send_http_internal_error(api);
+	{
+		send_http_internal_error(api);
+		ret = 500;
+	}
 	if(ret == 0 && from_shm)
 		ret = queries_from_shm(api, &req, queries, &records);
 	else if(ret == 0)
-		ret = queries_from_sql(api, &req, queries, &records);
+		ret = queries_from_sql(api, &req, db, queries, &records);
+	if(db != NULL)
+		dbclose(&db);
 
 	// Release the compiled regexes
 	free_filter_regex(req.regex_domains, req.N_regex_domains);
@@ -1428,42 +1517,33 @@ int api_queries(struct ftl_conn *api)
 	cJSON *json = JSON_NEW_OBJECT();
 	JSON_ADD_ITEM_TO_OBJECT(json, "queries", queries);
 
-	if(from_shm && !req.cursor_set && largest_db_index < 0)
+	if(largest_db_index < 0 && !req.cursor_set)
 	{
-		// No query yet, so there is nothing a cursor could point to
 		JSON_ADD_NULL_TO_OBJECT(json, "cursor");
-	}
-	else if(req.cursor_set || from_shm)
-	{
-		// Repeat cursor received in the request, or the newest query
-		// when it arrived. This ensures we get a static result by
-		// skipping any newer queries.
-		log_web_debug(DEBUG_API, "Sending cursor %"PRIu64, req.cursor);
-		JSON_ADD_NUMBER_TO_OBJECT(json, "cursor", req.cursor);
 	}
 	else
 	{
-		// Send cursor pointing to the newest query when the request
-		// arrived. This ensures we get a static result by skipping any
-		// newer queries.
-		log_web_debug(DEBUG_API, "Sending cursor %lld (newest)", largest_db_index);
-		JSON_ADD_NUMBER_TO_OBJECT(json, "cursor", largest_db_index);
+		// Repeat the requested cursor or send the newest ID of this source.
+		log_web_debug(DEBUG_API, "Sending cursor %"PRIu64, req.cursor);
+		JSON_ADD_NUMBER_TO_OBJECT(json, "cursor", req.cursor);
 	}
 
 	// DataTables specific properties
-	const unsigned long recordsTotal = req.disk ? disk_dbnum : (uint64_t)mem_dbnum;
 	JSON_ADD_NUMBER_TO_OBJECT(json, "recordsTotal", recordsTotal);
-	JSON_ADD_NUMBER_TO_OBJECT(json, "recordsFiltered", req.filtering ? records : recordsTotal);
+	// The total on disk can lag behind the rows just written
+	const sqlite3_int64 available = req.filtering || (from_shm && req.cursor_set) ? records :
+	                                recordsTotal > newer ? recordsTotal - newer : 0;
+	JSON_ADD_NUMBER_TO_OBJECT(json, "recordsFiltered", available);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "draw", req.draw);
 
 	// Add earliest timestamp in memory
-	double earliest_timestamp_mem = 0.0;
-	get_db_info(false, NULL, &earliest_timestamp_mem);
+	// A page served from the import window keeps its lower bound even
+	// if the import completed between the count and the page.
+	double earliest_timestamp_mem = req.window_from;
+	if(req.disk || from_shm)
+		get_db_info(false, NULL, &earliest_timestamp_mem);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "earliest_timestamp", earliest_timestamp_mem);
 
-	// Add number of queries and earliest timestamp in on-disk database
-	double earliest_timestamp_disk = 0.0;
-	get_db_info(true, NULL, &earliest_timestamp_disk);
 	JSON_ADD_NUMBER_TO_OBJECT(json, "earliest_timestamp_disk", earliest_timestamp_disk);
 
 	JSON_SEND_OBJECT(json);
@@ -1529,12 +1609,18 @@ static bool compile_filter_regex_json(struct ftl_conn *api, const char *path, cJ
 		}
 
 		// Compile regex
-		int rc = regcomp(&(*regex)[i], filter->valuestring, REG_EXTENDED | REG_ICASE | REG_NOSUB);
+		const char *too_complex = regex_too_complex(filter->valuestring);
+		int rc = too_complex == NULL ?
+		         regcomp(&(*regex)[i], filter->valuestring, REG_EXTENDED | REG_ICASE | REG_NOSUB) :
+		         REG_ESPACE;
 		if(rc != 0)
 		{
 			// Failed to compile regex
 			char errbuf[1024] = { 0 };
-			regerror(rc, &(*regex)[i], errbuf, sizeof(errbuf));
+			if(too_complex != NULL)
+				snprintf(errbuf, sizeof(errbuf), "%s", too_complex);
+			else
+				regerror(rc, &(*regex)[i], errbuf, sizeof(errbuf));
 			log_web(LOG_ERR, "Failed to compile regex \"%s\": %s",
 			        filter->valuestring, errbuf);
 

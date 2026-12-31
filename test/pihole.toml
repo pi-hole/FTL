@@ -66,6 +66,9 @@
 
   # Should FTL analyze *only* A and AAAA queries?
   #
+  # Queries of any other type are neither shown nor filtered then. They are answered for
+  # blocked domains, too.
+  #
   # Allowed values are:
   #     true or false
   analyzeOnlyAandAAAA = false
@@ -338,7 +341,7 @@
   # DNS-over-TLS and DNS-over-HTTPS queries.
   #
   # Allowed values are:
-  #     A positive integer value
+  #     A positive integer value up to 65535
   tcpLimit = 60
 
   [dns.domain]
@@ -387,7 +390,8 @@
     #
     #Setting this number too high will have an adverse effect as not only more space is
     # needed, but also lookup speed gets degraded in the 10,000+ range. dnsmasq may issue
-    # a warning when you go beyond 10,000+ cache entries.
+    # a warning when you go beyond 10,000+ cache entries. With dns.dnssec enabled, the
+    # cache has at least 150 entries.
     #
     # Allowed values are:
     #     A positive integer value
@@ -436,6 +440,9 @@
     # A temporary status set with a timer is kept in memory only and ends when FTL
     # restarts. If the requested mode is the one this setting already holds, the setting
     # is changed to the opposite mode, which applies once the timer has elapsed.
+    #
+    # The status of individual clients and groups is kept in memory as well. It has no
+    # effect while blocking is disabled without a timer.
     #
     # Allowed values are:
     #     true or false
@@ -502,14 +509,18 @@
     #     true or false
     iCloudPrivateRelay = true
 
-    # Should Pi-hole always reply with NODATA to all queries to zone resolver.arpa to
-    # prevent devices from bypassing Pi-hole using Discovery of Designated Resolvers?
-    #
-    # This is based on recommendations at the end of RFC 9462, section 4.
+    # How to answer the resolver.arpa zone, which devices use to find encrypted DNS servers
+    # (RFC 9462).
     #
     # Allowed values are:
-    #     true or false
-    designatedResolver = true
+    #   - "FORWARD"
+    #       Forward to upstream servers (devices may bypass Pi-hole)
+    #   - "BLOCK"
+    #       Reply with an empty answer
+    #   - "SYNTHESIZE"
+    #       Advertise Pi-hole's own encrypted DNS. Most devices ignore it, as Pi-hole's
+    #       certificate has no IP address
+    designatedResolver = "BLOCK"
 
     [dns.reply.host]
       # Use a specific IPv4 address for the Pi-hole host? By default, FTL determines the
@@ -1592,6 +1603,38 @@
       #       Kelvin
       unit = "C"
 
+    [webserver.api.mcp]
+      # SHA-256 hash of the MCP bearer token. Empty disables MCP.
+      #
+      # Allowed values are:
+      #     An empty string or a SHA-256 digest in hexadecimal
+      tokenHash = ""
+
+      # Allow MCP to change blocking permanently or for a specified time.
+      #
+      # Allowed values are:
+      #     true or false
+      blocking = false
+
+      # Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass
+      # blocking, e.g., via allow rules or disabled groups.
+      #
+      # Allowed values are:
+      #     true or false
+      management = false
+
+      # Allow MCP to change selected DNS, DHCP and resolver settings.
+      #
+      # Allowed values are:
+      #     true or false
+      config = false
+
+      # Allow MCP to update gravity and request maintenance actions.
+      #
+      # Allowed values are:
+      #     true or false
+      maintenance = false
+
 [files]
   # The location of FTL's long-term database
   #
@@ -2097,7 +2140,7 @@
   all = true ### CHANGED, default = false
 
 # Configuration statistics:
-# 190 total entries out of which 128 entries are default
+# 195 total entries out of which 133 entries are default
 # --> 62 entries are modified
 # 3 entries are forced through environment:
 #   - misc.nice

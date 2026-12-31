@@ -20,13 +20,13 @@
 #include "datastructure.h"
 // INT_MIN, INT_MAX, ...
 #include <limits.h>
-// writeFTLtoml()
+// save_config()
 #include "config/toml_writer.h"
 // write_dnsmasq_config()
 #include "config/dnsmasq_config.h"
 // lock_shm()
 #include "shmem.h"
-// hash_password()
+// body_sha256_hex()
 #include "config/password.h"
 // main_pid()
 #include "signals.h"
@@ -37,6 +37,7 @@
 // CLUSTER_HDR_FROM
 #include "cluster/auth.h"
 #include <math.h>
+#include <nettle/sha2.h>
 
 static struct {
 	const char *name;
@@ -95,14 +96,14 @@ static struct {
 	{
 		.name = "Level3",
 		.v4 = { "4.2.2.1", "4.2.2.2" },
-		.v6 = {	"2001:4:112::1", "2001:4:112::2" },
+		.v6 = {	NULL, NULL },
 		.dot = { NULL, NULL },
 		.doh = { NULL, NULL }
 	},
 	{
 		.name = "Comodo",
 		.v4 = { "8.26.56.26", "8.20.247.20" },
-		.v6 = {	"2001:5a60::ad1:0ff", "2001:5a60::ad2:0ff" },
+		.v6 = {	NULL, NULL },
 		.dot = { NULL, NULL },
 		.doh = { NULL, NULL }
 	},
@@ -197,6 +198,8 @@ cJSON *addJSONConfValue(const enum conf_type conf_type, union conf_value *val)
 			return cJSON_CreateStringReference(get_temp_unit_str(val->temp_unit));
 		case CONF_ENUM_TLS_VERSION:
 			return cJSON_CreateStringReference(get_tls_version_str(val->tls_version));
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+			return cJSON_CreateStringReference(get_designated_resolver_mode_str(val->designated_resolver_mode));
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 			return cJSON_CreateStringReference(get_edns_mode_str(val->edns_mode));
 		case CONF_STRUCT_IN_ADDR:
@@ -278,6 +281,15 @@ int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed, cons
 		// good
 		if(cluster && !encrypted && conf_item->f & FLAG_CREDENTIAL)
 			continue;
+
+		// Return only the MCP allowlist, keyed like the configuration tool.
+		// Never build a response containing credentials for an assistant.
+		if(api != NULL && api->capture != NULL)
+		{
+			if(mcp_setting_allowed(conf_item))
+				cJSON_AddItemToObject(config_j, conf_item->k, addJSONConfValue(conf_item->t, &conf_item->v));
+			continue;
+		}
 
 		// Get path depth
 		unsigned int level = config_path_depth(conf_item->p);
@@ -462,6 +474,51 @@ int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed, cons
 	return 0;
 }
 
+#define CONFIG_ETAG_SIZE (2 * SHA256_DIGEST_SIZE + 3)
+
+// Tag of the configuration alone. Fields describing the request, e.g., "took",
+// are added to the answer afterwards.
+static bool config_etag(const cJSON *json, char tag[CONFIG_ETAG_SIZE])
+{
+	char *body = cJSON_PrintUnformatted(json);
+	if(body == NULL)
+		return false;
+
+	tag[0] = '"';
+	body_sha256_hex(body, strlen(body), tag + 1);
+	tag[CONFIG_ETAG_SIZE - 2] = '"';
+	tag[CONFIG_ETAG_SIZE - 1] = '\0';
+	cJSON_free(body);
+	return true;
+}
+
+// Compressing proxies turn the tag into W/"<digest>" or "<digest>-gzip". The
+// digest alone identifies the configuration, so only this part is compared.
+static bool matches_tag(const char *match, const char *tag)
+{
+	char digest[2 * SHA256_DIGEST_SIZE + 1];
+	snprintf(digest, sizeof(digest), "%s", tag + 1);
+	return match[strspn(match, " \t")] == '*' || strstr(match, digest) != NULL;
+}
+
+// A conditional PATCH must stay within the subtree that the client read.
+// The request body still includes the ancestors, e.g. {"dns":{"blockTTL":2}}.
+static bool within_scope(const char *path, const cJSON *conf)
+{
+	while(*path != '\0')
+	{
+		const size_t len = strcspn(path, "/");
+		if(!cJSON_IsObject(conf) || conf->child == NULL || conf->child->next != NULL ||
+		   strlen(conf->child->string) != len || strncmp(conf->child->string, path, len) != 0)
+			return false;
+		conf = conf->child;
+		path += len;
+		if(*path == '/')
+			path++;
+	}
+	return true;
+}
+
 static int api_config_get(struct ftl_conn *api, const bool refused)
 {
 	// Parse query string parameters
@@ -482,14 +539,33 @@ static int api_config_get(struct ftl_conn *api, const bool refused)
 		// A concurrent change frees the strings of the config it replaces. The
 		// JSON holds copies, so only building it needs the lock, not sending it
 		lock_config();
-		get_json_config(api, json, detailed, false, false);
+		const int ret = get_json_config(api, json, detailed, false, false);
 		unlock_config();
+		if(ret != 0)
+		{
+			JSON_DELETE(json);
+			return ret;
+		}
+
+		char tag[CONFIG_ETAG_SIZE];
+		if(!config_etag(json, tag))
+		{
+			JSON_DELETE(json);
+			return send_http_internal_error(api);
+		}
+		snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers),
+		         "ETag: %s\r\nAccess-Control-Expose-Headers: ETag", tag);
 	}
 
 	// ...and whether the push was taken, so the peer does not believe it
 	// caught up a node holding a newer configuration
 	if(from_cluster && api->method == HTTP_PATCH)
 		JSON_ADD_BOOL_TO_OBJECT(json, "taken", !refused);
+
+	// The web interface only needs to wait if FTL restarts. Writing the config
+	// file requests a restart itself when it takes in an edit that needs one
+	if(api->method == HTTP_PATCH)
+		JSON_ADD_BOOL_TO_OBJECT(json, "restart", api->ftl.restart || restart_pending());
 
 	// Build and return JSON response
 	JSON_SEND_OBJECT(json);
@@ -564,6 +640,14 @@ static bool syncable_item(const struct conf_item *item, void *ctx)
 		return false;
 	}
 
+	// No member hands out an empty list, not even one that is leaving
+	if(item == &config.cluster.members && push_differs(push, i) &&
+	   cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetObjectItem(push->conf, "cluster"), "members")) == 0)
+	{
+		note_refused(push, item, "empty");
+		return false;
+	}
+
 	// ...and only one this node holds an older version of. The same stamp is
 	// the version this node holds already, unless both are starting points
 	const double theirs = push->changed[i], ours = cluster_item_changed(i);
@@ -635,6 +719,32 @@ static bool push_stamps(const cJSON *stamps, double changed[CONFIG_ELEMENTS])
 	return true;
 }
 
+// Answer a change config_install() did not take, the config is as before
+static int send_install_error(struct ftl_conn *api, const bool written, const char *errbuf)
+{
+	if(!written)
+		return send_json_error(api, 500, "write_error", "Failed to save configuration", errbuf);
+	return send_json_error(api, 400, "bad_request", "Invalid configuration", errbuf);
+}
+
+// A legacy tool can open a fresh session on every run. Warn once per
+// source address, remembering the last eight without growing a client list.
+// The caller holds the config lock.
+static void warn_missing_if_match(const struct ftl_conn *api)
+{
+	static char warned[8][sizeof(api->request->remote_addr)] = { 0 };
+	static size_t next = 0;
+	const char *addr = api->request->remote_addr;
+	for(size_t i = 0; i < ArraySize(warned); i++)
+		if(strcmp(warned[i], addr) == 0)
+			return;
+
+	snprintf(warned[next], sizeof(warned[next]), "%s", addr);
+	next = (next + 1) % ArraySize(warned);
+	log_web(LOG_WARNING, "API client %s changed the configuration without If-Match. "
+	        "Send the ETag from the original GET to avoid overwriting concurrent changes.", addr);
+}
+
 // Sets *send_config when the caller is to answer with the full config, which it
 // does after releasing the config lock, and *refused for a peer's older push
 static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refused)
@@ -691,6 +801,32 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 		                       "bad_request",
 		                       "Cluster push carries an unusable timestamp",
 		                       NULL);
+	}
+
+	// api_config holds the config lock through both the comparison and install.
+	const char *match = mg_get_header(api->conn, "If-Match");
+	if(!from_cluster && match != NULL)
+	{
+		if(!within_scope(api->item, conf))
+			return send_json_error(api, 400, "bad_request",
+			                       "Conditional update outside the requested configuration path", NULL);
+
+		bool detailed = false;
+		get_bool_var(api->request->query_string, "detailed", &detailed);
+		cJSON *snapshot = JSON_NEW_OBJECT();
+		if(snapshot == NULL)
+			return send_http_internal_error(api);
+		const int status = get_json_config(api, snapshot, detailed, false, false);
+		char tag[CONFIG_ETAG_SIZE];
+		const bool tagged = status == 0 && config_etag(snapshot, tag);
+		JSON_DELETE(snapshot);
+		if(status != 0)
+			return status;
+		if(!tagged)
+			return send_http_internal_error(api);
+		if(!matches_tag(match, tag))
+			return send_json_error(api, 412, "precondition_failed",
+			                       "If-Match does not match the current configuration", NULL);
 	}
 
 	// One writer at a time from here to the install below, so two saves
@@ -765,14 +901,15 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 			push.num_refused = 1;
 			report_refused(api, &push);
 		}
-		return send_json_error(api, 400,
-		                       "bad_request",
-		                       "Invalid configuration",
-		                       errbuf);
+		return send_install_error(api, written, errbuf);
 	}
 
 	if(applied.changed)
 	{
+		// An MCP tool call has no headers to send the tag in
+		if(!from_cluster && api->capture == NULL && match == NULL)
+			warn_missing_if_match(api);
+
 		// A change of a peer's does not restart this node right away: the
 		// same document reaches every node within the same moment, and
 		// restarting all of them together leaves the network without a
@@ -784,7 +921,9 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 			api->ftl.restart_reason = "dnsmasq config changed";
 			api->ftl.restart = restart;
 		}
-		else if(applied.privacy_decreased)
+
+		// Needed even with ?restart=false, the hidden queries are read back in
+		if(!from_cluster && applied.privacy_decreased)
 		{
 			api->ftl.restart_reason = "Privacy level decreased";
 			api->ftl.restart = true;
@@ -805,14 +944,6 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 		}
 		*refused = dated && !taken;
 		report_refused(api, &push);
-
-		// Not in pihole.toml, so not this node's after a restart. Answered
-		// as a failure, which the peer tries again later
-		if(!written)
-			return send_json_error(api, 500,
-			                       "internal_error",
-			                       "The configuration could not be written",
-			                       NULL);
 	}
 
 	// The full config is returned by the caller
@@ -1115,60 +1246,25 @@ static int api_config_put_delete(struct ftl_conn *api)
 		                       hint);
 	}
 
-	// Reject a configuration whose paths conflict with each other. This runs
-	// before the dnsmasq config is generated, as that installs the generated
-	// file as a side effect of testing it.
-	{
-		char pathbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-		if(!validate_config_paths(&newconf, pathbuf, NULL))
-		{
-			free_config(&newconf, false);
-			cluster_sync_unlock();
-			return send_json_error(api, 400,
-			                       "bad_request",
-			                       "Invalid configuration",
-			                       pathbuf);
-		}
-	}
+	// Test, save and install the new configuration
+	const struct config_apply applied = {
+		.changed = true,
+		.dnsmasq_changed = dnsmasq_changed,
+		.rewrite_hosts = rewrite_hosts,
+	};
+	char errbuf[ERRBUF_SIZE] = { 0 };
+	bool written = true;
+	const bool installed = config_install(&newconf, &applied, false, NULL, errbuf, &written);
+	cluster_sync_unlock();
+	if(!installed)
+		return send_install_error(api, written, errbuf);
 
-	// We need to build a new config (and carefully test it!) whenever dnsmasq
-	// options have changed that need a restart of the resolver
 	if(dnsmasq_changed)
 	{
-		char errbuf[ERRBUF_SIZE] = { 0 };
-		// Request restart of FTL
-		if(write_dnsmasq_config(&newconf, DNSMASQ_TEST_INSTALL, errbuf))
-		{
-			api->ftl.restart_reason = "dnsmasq config changed";
-			// Only restart if the user didn't request otherwise
-			api->ftl.restart = restart;
-		}
-		else
-		{
-			// The new config did not work
-			free_config(&newconf, false);
-			cluster_sync_unlock();
-			return send_json_error(api, 400,
-			                       "bad_request",
-			                       "Invalid configuration",
-			                       errbuf);
-		}
+		api->ftl.restart_reason = "dnsmasq config changed";
+		// Only restart if the user didn't request otherwise
+		api->ftl.restart = restart;
 	}
-
-	// Install new configuration
-	replace_config(&newconf);
-
-	// Reload debug levels
-	set_debug_flags(&config);
-
-	// Store changed configuration to disk, and stamp it only once it is there
-	if(config_write())
-		config_stamp_local_change();
-	cluster_sync_unlock();
-
-	// Rewrite HOSTS file if required
-	if(rewrite_hosts)
-		write_custom_list();
 
 	// Send empty reply with matching HTTP status code
 	// 201 - Created or 204 - No content
@@ -1219,16 +1315,22 @@ int api_config(struct ftl_conn *api)
 		// Serializing and sending the full config can be slow with a slow
 		// client, so it happens after the lock is released
 		bool send_config = false, refused = false;
+		hold_reply(api);
 		lock_config();
 		const int ret = api_config_patch(api, &send_config, &refused);
 		unlock_config();
+		send_held_reply(api);
+		if(send_config && api->capture != NULL)
+			return send_json_success(api);
 		return send_config ? api_config_get(api, refused) : ret;
 	}
 	else if(api->method == HTTP_PUT || api->method == HTTP_DELETE)
 	{
+		hold_reply(api);
 		lock_config();
 		const int ret = api_config_put_delete(api);
 		unlock_config();
+		send_held_reply(api);
 		return ret;
 	}
 

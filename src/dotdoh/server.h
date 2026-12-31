@@ -55,6 +55,11 @@ bool dotdoh_source_allowed(const char *client_ip);
 // is copied under the same lock.
 char *dotdoh_cert_path(void) __attribute__((malloc));
 
+// Whether the certificate file differs from the version last seen, which is
+// updated. Each version is loaded once, and an unusable one is logged once.
+struct stat;
+bool dotdoh_cert_changed(const char *cert, struct stat *seen);
+
 // Borrow a connected, non-blocking loopback socket to dnsmasq from the shared
 // pool. Returns the socket, -1 when the pool is empty, or -2 when we already
 // hold as many dnsmasq TCP children as we may - the caller then refuses the
@@ -105,6 +110,11 @@ ssize_t dotdoh_server_resolve(const char *client, const char *dest,
                               const uint8_t *query, size_t qlen,
                               uint8_t *answer, size_t answer_sz);
 
+// The local address the client `peer` reaches us on, for a listener that cannot
+// read it off a connected socket: the source address the kernel uses towards that
+// peer. Leaves out empty when it cannot be determined
+void dotdoh_local_ip(const char *peer, char *out, size_t outlen);
+
 // Per-thread heap buffer of `size` bytes kept in the thread-local pointer
 // *slot: allocated on first use, freed at thread exit. Large buffers stay out of
 // static TLS, which glibc takes from every thread's stack. NULL when out of memory.
@@ -124,7 +134,7 @@ size_t FTL_dnsmasq_udp_query_max(void) __attribute__((pure));
 // Blocking TCP fallback for a framed, client-attributed DNS query.
 ssize_t dotdoh_tcp_exchange(const uint8_t *framed, size_t flen, uint8_t *answer, size_t answer_sz);
 
-// UDP handoff for DoT, DoQ and HTTP/2, answered from dnsmasq's main cache. A
+// UDP handoff for DoT, DoQ, HTTP/2 and HTTP/3, answered from dnsmasq's main cache. A
 // socket whose answer arrived goes back with dotdoh_udp_give(), any other one is
 // closed with dotdoh_fd_close(), the idle ones with dotdoh_udp_release()
 int dotdoh_udp_take(void);
@@ -164,6 +174,10 @@ void dotdoh_fd_close_inherited(int keep_fd);
 // uses on TCP, which does not collide.
 #define DOQ_PORT 853
 
+// Log why binding the port failed (errno). A port in use is a warning naming
+// the setting, anything else, e.g., no IPv6 on this host, is for debugging.
+void dotdoh_log_bind_error(const char *proto, const char *key, int family, int port);
+
 // FTL worker thread entry for the inbound DoT (DNS-over-TLS) listener on port
 // 853. Runs only when dns.dot is enabled. Terminates TLS itself (DoT is not
 // HTTP, so it needs its own raw-TLS listener) and resolves via
@@ -175,5 +189,9 @@ void *dotdoh_dot_thread(void *val);
 // is neither HTTP nor TCP) and drives the same loopback handoff to dnsmasq the DoT
 // listener uses, one non-blocking state machine per in-flight query.
 void *dotdoh_doq_thread(void *val);
+
+// Whether the inbound DoT/DoQ listener is currently running and serving queries
+bool dotdoh_dot_running(void);
+bool dotdoh_doq_running(void);
 
 #endif // DOTDOH_SERVER_H

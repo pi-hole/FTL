@@ -302,6 +302,7 @@ unsigned int cluster_member_addresses(char addrs[][CLUSTER_ADDRLEN], const unsig
 // A configuration a peer handed us asked FTL to restart. Not done there and
 // then: the nodes would all go down together
 void cluster_restart_later(const char *reason);
+bool cluster_restart_pending(void);
 
 // Take this node out of the cluster: the others are told, then clustering
 // stops here. Acted on by the cluster thread at its next round
@@ -311,6 +312,9 @@ bool cluster_leave_now(char *errbuf, bool *peers_told);
 // Whether the cluster thread is actually there. `cluster.enabled` says what the
 // administrator asked for, this says what happened
 bool cluster_running(void);
+
+// Whether this configuration makes the node a member of a cluster
+bool cluster_configured(const struct config *conf);
 
 // A peer read this node's status, which proves it alive where this node cannot
 // reach it, and said whether it serves nothing itself. Recorded by the web

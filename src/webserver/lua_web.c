@@ -93,13 +93,14 @@ int request_handler(struct mg_connection *conn, void *cbdata)
 	// (it is posted at /api)
 	if(strncmp(uri, admin_api_uri, strlen(admin_api_uri)) == 0)
 	{
-		const size_t hint_len = 38 + strlen(admin_api_uri) + 2*strlen(config.webserver.domain.v.s);
-		char *hint = calloc(hint_len, sizeof(char));
+		char *domain = copy_config_string(&config.webserver.domain);
+		char *hint = NULL;
+		if(domain == NULL ||
+		   asprintf(&hint, "The API is hosted at %s/api, not %s%s", domain, domain, admin_api_uri) < 0)
+			hint = NULL;
+		free(domain);
 		if(hint == NULL)
 			return send_http_internal_error(&api);
-		snprintf(hint, hint_len, "The API is hosted at %s/api, not %s%s",
-		         config.webserver.domain.v.s, config.webserver.domain.v.s, admin_api_uri);
-		hint[hint_len - 1u] = '\0';
 		// not found or invalid request
 		return send_json_error_free(&api, 400,
 		                            "bad_request",

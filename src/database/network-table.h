@@ -23,10 +23,12 @@ bool unify_hwaddr(sqlite3 *db);
 bool getMACfromIP(sqlite3 *db, char mac[MAXMACLEN], const char* ipaddr);
 int getAliasclientIDfromIP(sqlite3 *db, const char *ipaddr);
 bool getNameFromIP(sqlite3 *db, char hostn[MAXDOMAINLEN], const char* ipaddr);
+bool forget_local_name(const char *ipaddr, const char *name);
 bool getNameFromMAC(sqlite3 *db, const char *client, char hostn[MAXDOMAINLEN]);
 bool getIfaceFromIP(sqlite3 *db, char iface[MAXIFACESTRLEN], const char* ipaddr);
 void resolveNetworkTableNames(void);
 bool flush_network_table(void);
+time_t network_flushed_at(void);
 bool isMAC(const char *input) __attribute__ ((pure));
 
 typedef struct {

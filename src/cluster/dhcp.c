@@ -122,6 +122,11 @@ bool cluster_dhcp_release(void)
 	return was_held;
 }
 
+void cluster_dhcp_hold_back(void)
+{
+	held_back = true;
+}
+
 // A persisted dhcp.active says this node served when it stopped, not that it
 // still should: another node may have taken over meanwhile. Off until the first
 // round has asked. An internal restart keeps it, nobody takes over in the
@@ -218,6 +223,10 @@ static void vip_claim_failed(void)
 
 static void takeover_failed(void)
 {
+	// Failures long over say nothing about this one
+	if(double_time() - takeover_failed_until > CLUSTER_TAKEOVER_BACKOFF_MAX)
+		takeover_failures = 0;
+
 	double wait = CLUSTER_TAKEOVER_BACKOFF;
 	for(unsigned int i = 0; i < takeover_failures && wait < CLUSTER_TAKEOVER_BACKOFF_MAX; i++)
 		wait *= 2.0;
@@ -653,7 +662,7 @@ static void set_dhcp_active(const bool active, const char *reason, const bool te
 	newconf.dhcp.active.v.b = active;
 
 	char errbuf[ERRBUF_SIZE] = { 0 };
-	if(!write_dnsmasq_config(&newconf, test_config ? DNSMASQ_TEST_INSTALL : DNSMASQ_INSTALL, errbuf))
+	if(!write_dnsmasq_config(&newconf, test_config ? DNSMASQ_TEST_INSTALL : DNSMASQ_VALIDATED, errbuf))
 	{
 		log_err("cluster: cannot %s DHCP: %s", active ? "enable" : "disable",
 		        strlen(errbuf) > 0 ? errbuf : "the configuration was refused");
@@ -666,9 +675,6 @@ static void set_dhcp_active(const bool active, const char *reason, const bool te
 		takeover_failed();
 		return;
 	}
-
-	takeover_failed_until = 0.0;
-	takeover_failures = 0;
 
 	replace_config(&newconf);
 	const bool was_held = held_back;
@@ -790,6 +796,20 @@ void cluster_dhcp_round(struct cluster_peer *peers, const unsigned int num_peers
 			cluster_state_save(NULL);
 		}
 		return;
+	}
+
+	// Serving with a running resolver after the restart a takeover causes is
+	// what makes it one that worked
+	static bool served = false;
+	if(serving && !served)
+	{
+		served = true;
+		if(takeover_failures > 0)
+		{
+			takeover_failed_until = 0.0;
+			takeover_failures = 0;
+			cluster_state_save(NULL);
+		}
 	}
 
 	// A node the cluster no longer lists is on its own. It gives the address
