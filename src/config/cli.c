@@ -660,6 +660,16 @@ int prometheus_token_from_CLI(const bool revoke)
 		return EXIT_FAILURE;
 	}
 
+	// Prepared once the lock merged in pihole.toml, as set_config_from_CLI()
+	// does, so it cannot undo another writer's change
+	int fd;
+	if(!lock_config_install(&fd, NULL, NULL))
+	{
+		free(token);
+		free(hash);
+		return EXIT_FAILURE;
+	}
+
 	// Install the new hash, replacing (and thereby invalidating) any
 	// previously configured token. Ownership of hash is transferred to the
 	// config item here.
@@ -670,9 +680,15 @@ int prometheus_token_from_CLI(const bool revoke)
 		free(new_item->v.s);
 	new_item->v.s = hash;
 	new_item->t = CONF_STRING_ALLOCATED;
-	replace_config(&newconf);
 
-	if(!writeFTLtoml(false, NULL))
+	// Dated like any other change, so the token reaches the other members
+	// along with the credentials
+	const bool saved = save_locked_config(&newconf, false);
+	if(saved)
+		config_stamp_local_change();
+	release_install_lock(&fd);
+
+	if(!saved)
 	{
 		log_err("Failed to write config file");
 		free(token);

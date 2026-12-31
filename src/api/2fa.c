@@ -15,7 +15,7 @@
 #include "config/config.h"
 // generate_password()
 #include "config/password.h"
-// writeFTLtoml()
+// save_config()
 #include "config/toml_writer.h"
 // lock_shm(), unlock_shm()
 #include "shmem.h"
@@ -594,9 +594,25 @@ int generatePrometheusToken(struct ftl_conn *api)
 	new_item->v.s = hash;
 	new_item->t = CONF_STRING_ALLOCATED;
 	hash = NULL;
-	replace_config(&newconf);
-	writeFTLtoml(true, NULL);
+	// Dated like any other change, so the token reaches the other members
+	// along with the credentials. A token written to pihole.toml meanwhile
+	// wins over this one, the one shown would not work then
+	const char *stored = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tjson, "hash"));
+	const bool saved = save_config(&newconf) && stored != NULL &&
+	                   strcmp(config.webserver.api.prometheus.token.v.s, stored) == 0;
+	if(saved)
+		config_stamp_local_change();
 	unlock_config();
+
+	if(!saved)
+	{
+		cJSON_Delete(tjson);
+		return send_json_error(api,
+		                       500,
+		                       "internal_error",
+		                       "Failed to save Prometheus token",
+		                       "Check FTL.log for details");
+	}
 
 	// Send JSON response
 	cJSON *json = cJSON_CreateObject();

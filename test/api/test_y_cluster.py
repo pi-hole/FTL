@@ -1794,6 +1794,21 @@ class TestClusterPrometheusToken:
             r = requests.get(f"{FTL_URL}/api/metrics",
                              headers={"Authorization": f"Bearer {token}"}, timeout=10)
             assert r.status_code == 200, "the token pushed by a peer does not open /api/metrics"
+
+            # A token made on this node is dated, or it never reaches the others
+            def stamp():
+                status = _j(api_session.get(f"{FTL_URL}/api/cluster/status", timeout=10))
+                items = status["cluster"]["node"]["sync"]["config"]["items"]
+                return items.get("webserver.api.prometheus.token", 0)
+
+            pushed = stamp()
+            r = api_session.post(f"{FTL_URL}/api/auth/prometheus", timeout=10)
+            assert r.status_code == 200, r.text[:200]
+            made = _j(r)["prometheus"]["token"]
+            assert stamp() > pushed, "the token made on this node carries no newer stamp"
+            r = requests.get(f"{FTL_URL}/api/metrics",
+                             headers={"Authorization": f"Bearer {made}"}, timeout=10)
+            assert r.status_code == 200, "the token made on this node does not open /api/metrics"
         finally:
             _patch(api_session, {"webserver": {"api": {"prometheus": {"token": ""}}}})
             _patch(api_session, {"cluster": {"members": members, "sync": {"credentials": False}}},
