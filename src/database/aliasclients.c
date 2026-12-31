@@ -130,7 +130,7 @@ bool import_aliasclients(sqlite3 *db)
 
 		// Create a new (super-)client
 		char *aliasclient_str = NULL;
-		if(asprintf(&aliasclient_str, "aliasclient-%i", aliasclient_id) < 10)
+		if(asprintf(&aliasclient_str, ALIASCLIENT_PREFIX "%i", aliasclient_id) < 10)
 		{
 			log_err("Memory error in import_aliasclients()");
 			checkFTLDBrc(rc);

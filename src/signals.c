@@ -1495,6 +1495,18 @@ void start_crash_watchdog(void)
 	pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
+// Ignore the requests to a running FTL until dnsmasq and
+// handle_realtime_signals() handle them, a startup reads everything anew
+void ignore_request_signals(void)
+{
+	signal(SIGHUP, SIG_IGN);
+	signal(SIGUSR1, SIG_IGN);
+	signal(SIGUSR2, SIG_IGN);
+	for(int signum = SIGRTMIN; signum <= SIGRTMAX; signum++)
+		if(signum != SIGUSR32)
+			signal(signum, SIG_IGN);
+}
+
 // Register ordinary signals handler
 // Alternate signal stack so the crash handler can run even when the
 // regular stack has overflowed. The crash handler runs the backtrace,
@@ -1505,6 +1517,8 @@ void start_crash_watchdog(void)
 
 void handle_signals(void)
 {
+	ignore_request_signals();
+
 	// Install an alternate signal stack for crash handlers. Without
 	// this, a stack overflow fault cannot be diagnosed because the
 	// handler itself would overflow the same stack.
@@ -1660,11 +1674,29 @@ const char *get_term_source(void)
 #pragma GCC diagnostic pop
 #endif
 
+// Wait until one of the file descriptors is readable or the time is over.
+// Signals which do not start the shutdown do not end the wait
+static void wait_for_event(struct pollfd *fds, const nfds_t nfds, const int milliseconds)
+{
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	const int64_t end = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + milliseconds;
+
+	int64_t remaining = milliseconds;
+	while(poll(fds, nfds, (int)remaining) == -1 && errno == EINTR && !killed)
+	{
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		remaining = end - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+		if(remaining <= 0)
+			break;
+	}
+}
+
 // Interrupt idle and retry delays when shutdown starts.
 void wait_for_shutdown(const int milliseconds)
 {
 	struct pollfd wake = { .fd = shutdown_event_fd, .events = POLLIN };
-	poll(&wake, 1, milliseconds);
+	wait_for_event(&wake, 1, milliseconds);
 }
 
 void thread_sleepms(const enum thread_types thread, const int milliseconds)
@@ -1678,7 +1710,7 @@ void thread_sleepms(const enum thread_types thread, const int milliseconds)
 		{ .fd = shutdown_event_fd, .events = POLLIN },
 		{ .fd = term_event_fd, .events = POLLIN }
 	};
-	poll(wake, thread == GC ? 2 : 1, milliseconds);
+	wait_for_event(wake, thread == GC ? 2 : 1, milliseconds);
 }
 
 static void print_signal(int signum, siginfo_t *si, void *context)

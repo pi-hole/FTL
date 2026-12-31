@@ -96,14 +96,14 @@ static struct {
 	{
 		.name = "Level3",
 		.v4 = { "4.2.2.1", "4.2.2.2" },
-		.v6 = {	"2001:4:112::1", "2001:4:112::2" },
+		.v6 = {	NULL, NULL },
 		.dot = { NULL, NULL },
 		.doh = { NULL, NULL }
 	},
 	{
 		.name = "Comodo",
 		.v4 = { "8.26.56.26", "8.20.247.20" },
-		.v6 = {	"2001:5a60::ad1:0ff", "2001:5a60::ad2:0ff" },
+		.v6 = {	NULL, NULL },
 		.dot = { NULL, NULL },
 		.doh = { NULL, NULL }
 	},
@@ -637,6 +637,14 @@ static bool syncable_item(const struct conf_item *item, void *ctx)
 	{
 		if(config_env_pinned(item) && push_differs(push, i))
 			note_refused(push, item, "set through an environment variable");
+		return false;
+	}
+
+	// No member hands out an empty list, not even one that is leaving
+	if(item == &config.cluster.members && push_differs(push, i) &&
+	   cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetObjectItem(push->conf, "cluster"), "members")) == 0)
+	{
+		note_refused(push, item, "empty");
 		return false;
 	}
 
@@ -1307,18 +1315,22 @@ int api_config(struct ftl_conn *api)
 		// Serializing and sending the full config can be slow with a slow
 		// client, so it happens after the lock is released
 		bool send_config = false, refused = false;
+		hold_reply(api);
 		lock_config();
 		const int ret = api_config_patch(api, &send_config, &refused);
 		unlock_config();
+		send_held_reply(api);
 		if(send_config && api->capture != NULL)
 			return send_json_success(api);
 		return send_config ? api_config_get(api, refused) : ret;
 	}
 	else if(api->method == HTTP_PUT || api->method == HTTP_DELETE)
 	{
+		hold_reply(api);
 		lock_config();
 		const int ret = api_config_put_delete(api);
 		unlock_config();
+		send_held_reply(api);
 		return ret;
 	}
 

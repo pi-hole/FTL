@@ -104,6 +104,13 @@ typedef struct {
 	unsigned int intarrays_MAX;
 	unsigned int regex_change;
 	unsigned int aliasclients; // rows of the last alias-client import
+	// Special domains that are blocked. Forked TCP workers read them here, as
+	// their copy of the configuration is as old as the fork
+	struct {
+		bool mozillaCanary;
+		bool iCloudPrivateRelay;
+		unsigned char designatedResolver; // enum designated_resolver_mode
+	} blocking;
 	struct {
 		int gravity;
 		int antigravity;
@@ -228,6 +235,9 @@ void _unlock_shm(const char* func, const int line, const char* file);
 bool init_shmem(void);
 void destroy_shmem(void);
 void init_queries_shm_sz(void);
+void report_shm_shortage(void);
+size_t get_shm_room(void);
+bool is_shm_running_full(void) __attribute__((pure));
 #define addstr(str) _addstr(str, __FUNCTION__, __LINE__, __FILE__)
 size_t _addstr(const char *str, const char *func, const int line, const char *file);
 #define getstr(pos) _getstr(pos, __FUNCTION__, __LINE__, __FILE__)

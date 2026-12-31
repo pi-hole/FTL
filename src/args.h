@@ -28,7 +28,6 @@ const char *cli_over(void) __attribute__ ((pure));
 const char *cli_underline(void) __attribute__ ((pure));
 const char *cli_italics(void) __attribute__ ((pure));
 
-void test_dnsmasq_options(int argc, const char *argv[]);
 
 // Extended SGR sequence:
 //

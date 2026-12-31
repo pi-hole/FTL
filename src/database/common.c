@@ -241,6 +241,17 @@ sqlite3 *_dbopen_history(const char *func, const int line, const char *file)
 		const int rc = sqlite3_exec(db, "PRAGMA cache_size = -1024", NULL, NULL, NULL);
 		if(rc != SQLITE_OK)
 			log_debug(DEBUG_DATABASE, "Could not set history cache size: %s", sqlite3_errstr(rc));
+
+		// The range scan, ID bounds and name lookups of one history
+		// response must see the same export. Closing this request's
+		// read-only connection ends the transaction on all paths.
+		const int begin = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+		if(begin != SQLITE_OK)
+		{
+			log_err("Could not start history read: %s", sqlite3_errstr(begin));
+			dbclose(&db);
+			return NULL;
+		}
 	}
 	return db;
 }
@@ -337,6 +348,9 @@ static bool create_counter_table(sqlite3* db)
 // close cannot live in here
 static bool db_create_tables(sqlite3 *db)
 {
+	// All or nothing, an interrupted creation leaves an empty file
+	SQL_bool(db, "BEGIN");
+
 	// Create Queries table in the database
 	SQL_bool(db, CREATE_QUERIES_TABLE_V1);
 
@@ -353,6 +367,8 @@ static bool db_create_tables(sqlite3 *db)
 	// Most recent timestamp initialized to 00:00 1 Jan 1970
 	if(!db_set_FTL_property(db, DB_LASTTIMESTAMP, 0))
 		return false;
+
+	SQL_bool(db, "COMMIT");
 
 	return true;
 }
@@ -398,6 +414,11 @@ void SQLite3LogCallback(void *pArg, int iErrCode, const char *zMsg)
 		// and this will be handled over there.
 		log_debug(DEBUG_ANY, "SQLite3: %s (%d)", zMsg, iErrCode);
 	}
+	else if(primary == SQLITE_BUSY)
+	{
+		// Only the caller knows whether trying again later is enough
+		log_debug(DEBUG_DATABASE, "SQLite3: %s (%d)", zMsg, iErrCode);
+	}
 	else if(primary == SQLITE_INTERRUPT && killed)
 	{
 		// terminate_threads() aborts the initial import on purpose
@@ -409,10 +430,15 @@ void SQLite3LogCallback(void *pArg, int iErrCode, const char *zMsg)
 
 void db_init(void)
 {
-	// Check if database exists, if not create empty database
-	if(!file_exists(config.files.database.v.s))
+	// Check if database exists, if not create empty database. A file without
+	// any content is what an interrupted creation leaves behind
+	struct stat st = { 0 };
+	const bool is_empty = stat(config.files.database.v.s, &st) == 0 &&
+	                      S_ISREG(st.st_mode) && st.st_size == 0;
+	if(!file_exists(config.files.database.v.s) || is_empty)
 	{
-		log_warn("No database file found, creating new (empty) database at %s",
+		log_warn("%s, creating new (empty) database at %s",
+		         is_empty ? "Database file is empty" : "No database file found",
 		         config.files.database.v.s);
 		if (!db_create())
 		{

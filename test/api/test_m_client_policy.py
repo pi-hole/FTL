@@ -117,6 +117,22 @@ class TestClientGroupChange:
         assert _dig("regex5.ftl", "127.0.0.9", "+ednsopt=65001:020000000099") == _blocked()
 
 
+class TestUpstreamBlocked:
+
+    def test_forwarded_again_counts_once(self, api_session):
+        """A domain known as blocked upstream is counted as blocked once per
+        query, also if it has to be forwarded again. Queries with the CD bit
+        are not answered from the cache"""
+        for _ in range(3):
+            assert _dig("umbrella-cd.ftl", "127.0.0.12", "+cd") == "146.112.61.104"
+        r = api_session.get(f"{FTL_URL}/api/queries?domain=umbrella-cd.ftl", timeout=5)
+        assert r.status_code == 200, r.text
+        assert [q["status"] for q in r.json()["queries"]] == ["EXTERNAL_BLOCKED_IP"] * 3
+        r = api_session.get(f"{FTL_URL}/api/stats/top_domains?blocked=true&count=1000", timeout=5)
+        assert r.status_code == 200, r.text
+        assert [d["count"] for d in r.json()["domains"] if d["domain"] == "umbrella-cd.ftl"] == [3]
+
+
 class TestEmptyExactAllowlist:
     """Both checks need an exact allowlist without enabled entries"""
 

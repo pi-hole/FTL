@@ -48,7 +48,7 @@ components:
           To guard against lost updates, read the configuration before editing, then send its quoted `ETag` as `If-Match` on PATCH to the same URL.
           A change anywhere in this view can invalidate the tag. Use a narrower path such as `/config/dns` to avoid conflicts with unrelated sections.
 
-          This is also how the nodes of a cluster keep each other in step: a node hands its peers the items they lack, each with the time it was changed at, with exactly this request. It may carry up to 1 MiB, more than any other request, as `dns.hosts` on its own can outgrow that, and it is answered with `taken` alone. Such a request is signed with the shared cluster secret rather than carrying a session, and the items that never leave a node - the paths and addresses of one machine, anything dnsmasq or the webserver reads as configuration language - are dropped from it here, whatever the sender put in.
+          This is also how the nodes of a cluster keep each other in step: a node hands its peers the items they lack, each with the time it was changed at, with exactly this request. It may carry up to 1 MiB, more than any other request, as `dns.hosts` on its own can outgrow that, and the reply contains `taken`, `restart` and `took` without a copy of the configuration. Such a request is signed with the shared cluster secret rather than carrying a session, and the items that never leave a node - the paths and addresses of one machine, anything dnsmasq or the webserver reads as configuration language - are dropped from it here, whatever the sender put in.
 
           Credentials are dropped along with them unless `cluster.sync.credentials` is set and every entry in `cluster.members` is an `https://` one. With both true the passwords and the two-factor secret travel with the rest, which is what makes the nodes interchangeable down to the login.
         parameters:
@@ -72,14 +72,11 @@ components:
                           type: number
                         example:
                           misc.check.disk: 1735689600.5
-                  - $ref: 'common.yaml#/components/schemas/took'
               examples:
                 config_one:
                   $ref: 'config.yaml#/components/examples/config_one'
                 config_two:
                   $ref: 'config.yaml#/components/examples/config_two'
-                config:
-                  $ref: 'config.yaml#/components/examples/config'
         responses:
           '200':
             description: OK
@@ -96,17 +93,23 @@ components:
                         taken:
                           type: boolean
                           description: |
-                            Only in the answer to another cluster node's signed push, which carries nothing else: `false` when this node holds a version at least as new of every item the push dated and kept them all, `true` otherwise
+                            Only in the response to a signed cluster push. The value is `false` when this node already has an equally recent or newer version of every dated item and keeps them all. Otherwise it is `true`.
                           example: true
                     - $ref: 'common.yaml#/components/schemas/took'
                     - type: object
                       properties:
                         restart:
                           type: boolean
-                          description: Whether FTL restarts after sending the response, for this change or one still waiting for its restart. The restart may be delayed by misc.restart_delay.
+                          description: Whether FTL restarts after sending the response, for this change or one still waiting for its restart. The restart may be delayed by misc.restart_delay or staggered across cluster nodes.
                 examples:
                   config:
                     $ref: 'config.yaml#/components/examples/config'
+                  cluster:
+                    summary: Accepted cluster push with a pending restart
+                    value:
+                      taken: true
+                      restart: true
+                      took: 0.003
           '400':
             description: Bad request
             content:
@@ -960,6 +963,10 @@ components:
                   type: boolean
                 all:
                   type: boolean
+                  description: |
+                    True when all debug flags are enabled. To turn every debug flag off,
+                    send `{"debug":{"all":false}}` in the PATCH config object.
+                    With individual flags present, false can describe a mixed selection.
     config_item:
       type: object
       description: |
@@ -1099,7 +1106,7 @@ components:
                 v6: "https://dns.google@[2001:4860:4860:0:0:0:0:8888]/dns-query"
             - name: Level3
               v4: ["4.2.2.1", "4.2.2.2"]
-              v6: ["2001:4:112::1","2001:4:112::2"]
+              v6: []
               dot: {}
               doh: {}
     props:
@@ -1372,7 +1379,7 @@ components:
             dotdoh: false
             cluster: false
             all: false
-          took: 0.003
+        took: 0.003
     config_one:
       summary: One option
       value:

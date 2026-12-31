@@ -44,6 +44,8 @@
 #include "shmem.h"
 // inet_pton()
 #include <arpa/inet.h>
+// getaddrinfo()
+#include <netdb.h>
 // opendir(), readdir(), dirfd()
 #include <dirent.h>
 // isxdigit()
@@ -204,9 +206,11 @@ static int redirect_root_handler(struct mg_connection *conn, void *input)
 	// IP blocking mode where the browser connects using the blocked hostname.
 	// Use an exact-length comparison to prevent a prefix-match false positive
 	// (e.g. host "pi" incorrectly matching domain "pi.hole").
-	const size_t domain_len = strlen(config.webserver.domain.v.s);
-	if(host != NULL && host_len == domain_len &&
-	   strncasecmp(host, config.webserver.domain.v.s, host_len) == 0)
+	char *domain = copy_config_string(&config.webserver.domain);
+	const bool is_domain = host != NULL && domain != NULL && host_len == strlen(domain) &&
+	                       strncasecmp(host, domain, host_len) == 0;
+	free(domain);
+	if(is_domain)
 	{
 		// 308 Permanent Redirect from http://pi.hole -> http://pi.hole/admin/
 		if(strcmp(uri, "/") == 0 || strcmp(uri, config.webserver.paths.prefix.v.s) == 0)
@@ -221,8 +225,8 @@ static int redirect_root_handler(struct mg_connection *conn, void *input)
 	// Host did not match webserver.domain — not redirecting. When deployed
 	// behind a reverse proxy, ensure webserver.domain matches the Host header
 	// the proxy forwards (configure via WEBSERVER_DOMAIN in pihole.toml).
-	log_web_debug(DEBUG_API, "Not redirecting %s (Host: \"%.*s\" != domain: \"%s\")",
-	          uri, (int)host_len, host ? host : "", config.webserver.domain.v.s);
+	log_web_debug(DEBUG_API, "Not redirecting %s (Host \"%.*s\" is not webserver.domain)",
+	          uri, (int)host_len, host ? host : "");
 
 	// Serve "/" under the same rules as every other path (webserver.serve_all)
 	return request_handler(conn, input);
@@ -245,6 +249,11 @@ static int redirect_admin_handler(struct mg_connection *conn, void *input)
 	return 1;
 }
 
+// TLS terminator bookkeeping: the public TLS port it owns and the ephemeral
+// loopback backend port CivetWeb serves it on. Both 0 when TLS is off.
+static int terminator_port = 0;
+static int backend_port = 0;
+
 // Plaintext entries of webserver.port in terminator mode. CivetWeb has no TLS
 // listener a redirect ("...r") entry could point to, so these entries reach it
 // without the 'r' and begin_request_handler() redirects them to the terminator.
@@ -259,7 +268,62 @@ static struct plain_port
 static unsigned int n_plain_ports = 0;
 
 #ifdef HAVE_TLS
-// Parse a plaintext entry ("80", "+80", "1.2.3.4:80", "[::1]:80", plus flags)
+// Port and flags of a webserver.port entry of length len: what follows the last
+// colon, as the address or host name before it may contain an 's' or 'r', too
+static const char *entry_port(const char *ent, const size_t len)
+{
+	const char *colon = memrchr(ent, ':', len);
+	return colon != NULL ? colon + 1 : ent;
+}
+
+// Whether any entry of the comma-separated list carries the 's' flag
+static bool __attribute__((pure)) has_tls_entry(const char *list)
+{
+	for(const char *p = list; *p != '\0'; )
+	{
+		const size_t len = strcspn(p, ",");
+		const char *port = entry_port(p, len);
+		if(memchr(port, 's', len - (size_t)(port - p)) != NULL)
+			return true;
+		p += len + (p[len] == ',' ? 1 : 0);
+	}
+	return false;
+}
+
+// Resolve the host name of a webserver.port entry like CivetWeb does: the last
+// IPv4 address, or IPv6 if there is none. Digits and dots are no host name.
+static bool resolve_port_host(const char *host, const size_t len, char out[INET6_ADDRSTRLEN])
+{
+	char name[256];
+	if(len >= sizeof(name) || strspn(host, "0123456789.") >= len)
+		return false;
+	memcpy(name, host, len);
+	name[len] = '\0';
+
+	static const int families[2] = { AF_INET, AF_INET6 };
+	for(unsigned int i = 0; i < 2; i++)
+	{
+		const struct addrinfo hints = { .ai_family = families[i], .ai_socktype = SOCK_STREAM };
+		struct addrinfo *res = NULL;
+		if(getaddrinfo(name, NULL, &hints, &res) != 0)
+			continue;
+		const struct addrinfo *ai = res;
+		while(ai->ai_next != NULL)
+			ai = ai->ai_next;
+		struct sockaddr_storage ss = { 0 };
+		memcpy(&ss, ai->ai_addr, ai->ai_addrlen);
+		freeaddrinfo(res);
+		const void *addr = families[i] == AF_INET ?
+			(const void *)&((const struct sockaddr_in *)&ss)->sin_addr :
+			(const void *)&((const struct sockaddr_in6 *)&ss)->sin6_addr;
+		const bool ok = inet_ntop(families[i], addr, out, INET6_ADDRSTRLEN) != NULL;
+		if(ok)
+			return true;
+	}
+	return false;
+}
+
+// Parse a plaintext entry ("80", "+80", "1.2.3.4:80", "host:80", "[::1]:80", plus flags)
 // the way CivetWeb binds it
 static bool parse_plain_port(const char *ent, struct plain_port *pp)
 {
@@ -284,9 +348,13 @@ static bool parse_plain_port(const char *ent, struct plain_port *pp)
 	else if(strchr(p, ':') != NULL)
 	{
 		const char *end = strchr(p, ':');
-		if((size_t)(end - p) >= sizeof(a))
+		const size_t alen = (size_t)(end - p);
+		if(resolve_port_host(p, alen, a))
+			pp->af = strchr(a, ':') != NULL ? AF_INET6 : AF_INET;
+		else if(alen < sizeof(a))
+			memcpy(a, p, alen);
+		else
 			return false;
-		memcpy(a, p, (size_t)(end - p));
 		p = end + 1;
 	}
 	if(a[0] != '\0' && inet_pton(pp->af, a, pp->addr) != 1)
@@ -380,10 +448,12 @@ static int redirect_to_terminator(struct mg_connection *conn, const struct mg_re
 		snprintf(portstr, sizeof(portstr), ":%u", (unsigned int)port);
 
 	const char *query = ri->query_string;
+	char *domain = copy_config_string(&config.webserver.domain);
 	const int code = ftl_http_redirect(conn, 308, "https://%s%s%s%s%s",
-	                                   config.webserver.domain.v.s, portstr, enc,
+	                                   domain != NULL ? domain : "pi.hole", portstr, enc,
 	                                   query != NULL ? "?" : "",
 	                                   query != NULL ? query : "");
+	free(domain);
 	free(enc);
 	return code > 0 ? code : 500;
 }
@@ -524,17 +594,12 @@ static int acl_match_net(const char *ptr, const size_t len, const struct sockadd
 	return -1;
 }
 
-// Evaluate webserver.acl for sa the way CivetWeb's check_acl() does: deny by
-// default, the last matching entry wins, and a malformed entry denies
-bool webserver_acl_allows(const struct sockaddr_storage *sa)
+// Evaluate an access control list for sa the way CivetWeb's check_acl() does:
+// deny by default and the last matching entry wins. Returns 1 if sa is allowed,
+// 0 if not and -1 if an entry is malformed
+static int check_acl(const char *list, const struct sockaddr_storage *sa)
 {
-	if(!acl_configured)
-		return true;
-	if(web_acl == NULL)
-		return false;
-
 	int allowed = '-';
-	const char *list = web_acl;
 	while(*list != '\0')
 	{
 		// Split off the next comma-separated entry, trimming spaces and tabs
@@ -551,15 +616,30 @@ bool webserver_acl_allows(const struct sockaddr_storage *sa)
 
 		const int flag = ptr[0];
 		if(flag != '+' && flag != '-')
-			return false;
+			return -1;
 		const int matched = acl_match_net(ptr + 1, len - 1, sa);
 		if(matched < 0)
-			return false;
+			return -1;
 		if(matched)
 			allowed = flag;
 	}
 
-	return allowed == '+';
+	return allowed == '+' ? 1 : 0;
+}
+
+bool webserver_acl_allows(const struct sockaddr_storage *sa)
+{
+	if(!acl_configured)
+		return true;
+
+	return web_acl != NULL && check_acl(web_acl, sa) == 1;
+}
+
+// Whether CivetWeb starts with this access control list
+bool webserver_acl_valid(const char *acl)
+{
+	const struct sockaddr_storage any = { .ss_family = AF_INET6 };
+	return check_acl(acl, &any) >= 0;
 }
 
 // Parse the numeric address remote_addr into ss for acl_match_net(). ss stays
@@ -719,7 +799,12 @@ static int dns_query_plain(struct mg_connection *conn, const struct mg_request_i
 		return 400;
 	}
 
-	const ssize_t alen = dotdoh_server_resolve(client, NULL, query,
+	// The client only connected to the proxy, so pi.hole is answered with the
+	// address it reaches this machine on
+	char dest[INET6_ADDRSTRLEN];
+	dotdoh_local_ip(client, dest, sizeof(dest));
+
+	const ssize_t alen = dotdoh_server_resolve(client, dest[0] != '\0' ? dest : NULL, query,
 	                                           (size_t)qlen, answer, DNS_MSG_MAX);
 	if(alen <= 0)
 	{
@@ -823,7 +908,9 @@ static int forwarded_client(const struct mg_request_info *ri, char client[INET6_
 
 // Guard on the CivetWeb /dns-query path. Inbound DoH is normally served natively
 // by the front terminator over TLS (HTTP/1.1, HTTP/2, HTTP/3), so a /dns-query
-// reaching CivetWeb arrived over a plaintext hop.
+// reaching CivetWeb arrived over a plaintext hop. The exception is an HTTP/1.1
+// connection the terminator handed over for an earlier request that was not DoH:
+// it comes in on the loopback backend with `is_ssl` set.
 //
 // With dns.dohReverseProxy, a proxy in webserver.trustedProxies is believed that
 // the client used TLS if its PROXY v2 header says so (civetweb then sets `is_ssl`
@@ -845,7 +932,9 @@ static int dns_query_guard(struct mg_connection *conn, void *cbdata)
 	const struct mg_request_info *ri = mg_get_request_info(conn);
 	char client[INET6_ADDRSTRLEN] = "";
 	int st = 426;
-	if(ri != NULL && config.dns.dohReverseProxy.v.b)
+	const bool terminated = ri != NULL && ri->is_ssl && backend_port > 0 &&
+	                        ri->server_port == backend_port;
+	if(terminated || (ri != NULL && config.dns.dohReverseProxy.v.b))
 	{
 		if(ri->is_ssl)
 		{
@@ -1070,10 +1159,6 @@ static struct serverports
 	int protocol; // 1 = IPv4, 3 = IPv6
 } server_ports[MAXPORTS] = { 0 };
 static in_port_t https_port = 0;
-// TLS terminator bookkeeping: the public TLS port it owns and the ephemeral
-// loopback backend port CivetWeb serves it on. Both 0 when TLS is off.
-static int terminator_port = 0;
-static int backend_port = 0;
 // The bind address the operator scoped the secure port to ("" = all interfaces),
 // so the terminator honours it instead of always binding every interface.
 static char terminator_addr[64] = "";
@@ -1726,8 +1811,8 @@ static void str_append(char *dst, size_t dstsz, const char *src)
 }
 
 // Parse one secure webserver.port entry with CivetWeb's syntax, as these never
-// reach CivetWeb's own check: "[ipv6]:", "ipv4:" or "+" (none of them for a
-// bare port), a port 1-65535, then only the flags 'o', 'r' and 's', each at
+// reach CivetWeb's own check: "[ipv6]:", "ipv4:", "host:" or "+" (none of them
+// for a bare port), a port 1-65535, then only the flags 'o', 'r' and 's', each at
 // most once, 's' required and 'r' not with it. addr receives the address
 // without brackets, "0.0.0.0" for a bare port (IPv4 only, as CivetWeb binds
 // it) or "" for "+port" (one dual-stack socket), optional the 'o' flag.
@@ -1743,13 +1828,16 @@ static bool parse_tls_entry(const char *ent, char addr[64], int *port, bool *opt
 			return false;
 		const char *astart = v6 ? p + 1 : p;
 		const size_t alen = (size_t)(end - astart);
-		if(alen == 0 || alen >= 64)
-			return false;
-		memcpy(addr, astart, alen);
-		addr[alen] = '\0';
-		unsigned char tmp[sizeof(struct in6_addr)];
-		if(inet_pton(v6 ? AF_INET6 : AF_INET, addr, tmp) != 1)
-			return false;
+		if(v6 || !resolve_port_host(astart, alen, addr))
+		{
+			if(alen == 0 || alen >= 64)
+				return false;
+			memcpy(addr, astart, alen);
+			addr[alen] = '\0';
+			unsigned char tmp[sizeof(struct in6_addr)];
+			if(inet_pton(v6 ? AF_INET6 : AF_INET, addr, tmp) != 1)
+				return false;
+		}
 		p = end + (v6 ? 2 : 1);
 	}
 	else if(*p == '+')
@@ -1809,7 +1897,8 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 			continue;
 
 		// A secure entry (carries the 's' flag) is owned by the terminator
-		if(strchr(ent, 's') != NULL)
+		const char *flags = entry_port(ent, strlen(ent));
+		if(strchr(flags, 's') != NULL)
 		{
 			// Secure entries never reach CivetWeb, so a malformed one ("44s3",
 			// "443xs") must be rejected here rather than read as a port
@@ -1889,7 +1978,7 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 			plain_ports[n_plain_ports++] = pp;
 			size_t j = 0;
 			for(const char *c = ent; *c != '\0'; c++)
-				if(*c != 'r')
+				if(c < flags || *c != 'r')
 					plain[j++] = *c;
 			plain[j] = '\0';
 			ent = plain;
@@ -2041,7 +2130,7 @@ void http_init(void)
 	const char *listening_ports = config.webserver.port.v.s;
 #ifdef HAVE_TLS
 	const bool tls_used = config.webserver.port.v.s != NULL &&
-	                      strchr(config.webserver.port.v.s, 's') != NULL;
+	                      has_tls_entry(config.webserver.port.v.s);
 	char backend_ports[256];
 	terminator_port = 0;
 	backend_port = 0;
@@ -2259,6 +2348,14 @@ void http_init(void)
 		if(!webserver_option_known(key))
 		{
 			log_web(LOG_WARNING, "Ignoring unknown webserver.advancedOpts option \"%s\"", key);
+			free(key);
+			continue;
+		}
+
+		// CivetWeb still lists its TLS options, but the terminator owns TLS
+		if(strncmp(key, "ssl_", 4) == 0)
+		{
+			log_web(LOG_WARNING, "Ignoring webserver.advancedOpts option \"%s\", see webserver.tls for the supported TLS settings", key);
 			free(key);
 			continue;
 		}
@@ -2642,9 +2739,12 @@ void *webserver_thread(void *val)
 			{
 				log_web(LOG_INFO, "TLS certificate at %s is about to expire soon, generating new one",
 				         cert);
-				if(generate_certificate(cert, false,
-				             config.webserver.domain.v.s,
-				             config.webserver.tls.validity.v.ui))
+				char *domain = copy_config_string(&config.webserver.domain);
+				const bool renewed = domain != NULL &&
+				                     generate_certificate(cert, false, domain,
+				                                          config.webserver.tls.validity.v.ui);
+				free(domain);
+				if(renewed)
 				{
 					// Only the terminator needs a restart to serve the new
 					// certificate, DoT and DoQ reload the file on their own
