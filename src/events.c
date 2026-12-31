@@ -93,6 +93,8 @@ static const char *eventtext(const enum events event)
 			return "REIMPORT_ALIASCLIENTS";
 		case PARSE_NEIGHBOR_CACHE:
 			return "PARSE_NEIGHBOR_CACHE";
+		case RESOLVE_LOCAL_HOSTNAMES:
+			return "RESOLVE_LOCAL_HOSTNAMES";
 		case RESOLVE_NEW_HOSTNAMES:
 			return "RESOLVE_NEW_HOSTNAMES";
 		case SEARCH_LOOKUP_HASH_COLLISIONS:

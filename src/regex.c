@@ -16,10 +16,6 @@
 // data getter functions
 #include "datastructure.h"
 #include "database/gravity-db.h"
-// dbopen()
-#include "database/common.h"
-// add_per_client_regex_client()
-#include "shmem.h"
 #include "database/message-table.h"
 // init_shmem()
 #include "shmem.h"
@@ -29,6 +25,8 @@
 #include "args.h"
 // set_event()
 #include "events.h"
+// killed
+#include "signals.h"
 
 const char *regextype[REGEX_MAX] = { "deny", "allow", "CLI" };
 // Safety-measure for future extensions
@@ -267,6 +265,356 @@ static bool regex_backref_in_unbounded_repeat(const char *re)
 	return found;
 }
 
+// TRE copies every bounded repetition before it builds the automaton, so
+// nested bounds multiply, and optional parts or alternatives grow its position
+// sets with each copy. Up to these limits compiling takes some 40 MB at most
+#define REGEX_MAX_EXPANDED 16384u
+#define REGEX_MAX_WORK (1u << 19)
+// Estimates saturate here, far above both limits
+#define REGEX_SAT ((size_t)1 << 30)
+
+// Estimated size of a subexpression as TRE compiles it
+struct regex_size {
+	size_t atoms;   // literals, zero-width atoms and bracket items
+	size_t first;   // entries of the set of positions it can start with
+	size_t starts;  // positions in that set
+	size_t last;    // entries of the set of positions it can end with
+	size_t last_sq; // sum of the squared entries per position in that set
+	size_t work;    // nodes, set entries and transitions TRE allocates
+	bool nullable;
+};
+
+// A group being parsed: the union of its finished branches, the current
+// branch up to its last piece, and that piece, which repetitions apply to
+struct regex_frame {
+	struct regex_size alt, cat, piece;
+	bool has_alt, has_cat, has_piece, submatch;
+};
+
+static size_t regex_add(const size_t a, const size_t b)
+{
+	return a + b < REGEX_SAT ? a + b : REGEX_SAT;
+}
+
+static size_t regex_mul(const size_t a, const size_t b)
+{
+	return b == 0 || a < REGEX_SAT / b ? a * b : REGEX_SAT;
+}
+
+// An atom of n items sharing one position, e.g. a bracket expression or a
+// letter in both cases. TRE unites the items pairwise, and every union keeps
+// copies of both sets
+static struct regex_size regex_atom(const size_t n)
+{
+	return (struct regex_size){ .atoms = n, .first = n, .starts = 1, .last = n,
+	                            .last_sq = regex_mul(n, n), .work = regex_mul(n, n + 1) };
+}
+
+// Transitions from every end of a to every start of b. TRE allocates one per
+// pair of entries, and it finds the next free one for a position by walking
+// all it already has, which takes long for a position with many entries
+static size_t regex_trans(const struct regex_size *a, const struct regex_size *b)
+{
+	return regex_add(regex_mul(a->last, b->first), regex_mul(a->last_sq, b->starts));
+}
+
+// An empty atom, an assertion or an approximate matching parameter
+static const struct regex_size regex_zero = { .atoms = 1, .work = 1, .nullable = true };
+
+static struct regex_size regex_cat(const struct regex_size *a, const struct regex_size *b)
+{
+	struct regex_size r = {
+		.atoms = regex_add(a->atoms, b->atoms),
+		.first = a->nullable ? regex_add(a->first, b->first) : a->first,
+		.starts = a->nullable ? regex_add(a->starts, b->starts) : a->starts,
+		.last = b->nullable ? regex_add(a->last, b->last) : b->last,
+		.last_sq = b->nullable ? regex_add(a->last_sq, b->last_sq) : b->last_sq,
+		.nullable = a->nullable && b->nullable
+	};
+	// A nullable side gets new sets, and tre_match_empty() walks it
+	r.work = regex_add(regex_add(a->work, b->work), regex_trans(a, b));
+	if(a->nullable)
+		r.work = regex_add(r.work, regex_add(r.first, a->atoms));
+	if(b->nullable)
+		r.work = regex_add(r.work, regex_add(r.last, b->atoms));
+	return r;
+}
+
+static struct regex_size regex_union(const struct regex_size *a, const struct regex_size *b)
+{
+	struct regex_size r = {
+		.atoms = regex_add(a->atoms, b->atoms),
+		.first = regex_add(a->first, b->first),
+		.starts = regex_add(a->starts, b->starts),
+		.last = regex_add(a->last, b->last),
+		.last_sq = regex_add(a->last_sq, b->last_sq),
+		.nullable = a->nullable || b->nullable
+	};
+	r.work = regex_add(regex_add(a->work, b->work), regex_add(r.first, r.last));
+	return r;
+}
+
+// p{min,max}, max < 0 without upper bound, expanded like tre_expand_ast():
+// min copies followed by a looping copy or by nested optional ones
+static struct regex_size regex_repeat(const struct regex_size *p, const int min, const int max)
+{
+	if(min == 0 && max == 0)
+		return regex_zero;
+
+	// A loop adds transitions from its end back to its start
+	struct regex_size tail = *p;
+	if(max < 0)
+		tail.work = regex_add(tail.work, regex_trans(p, p));
+	if(min == 0)
+		tail.nullable = true;
+	if(min <= 1 && max <= 1)
+		return tail;
+
+	struct regex_size r = *p;
+	for(int i = 1; i < min; i++)
+		r = regex_cat(&r, p);
+	if(max == min)
+		return r;
+
+	tail.nullable = true;
+	for(int i = min + 1; i < max; i++)
+	{
+		tail = regex_cat(p, &tail);
+		tail.nullable = true;
+	}
+	return min == 0 ? tail : regex_cat(&r, &tail);
+}
+
+static void regex_end_piece(struct regex_frame *f)
+{
+	if(f->has_piece)
+		f->cat = f->has_cat ? regex_cat(&f->cat, &f->piece) : f->piece;
+	f->has_cat |= f->has_piece;
+	f->has_piece = false;
+}
+
+static void regex_add_piece(struct regex_frame *f, const struct regex_size *piece)
+{
+	regex_end_piece(f);
+	f->piece = *piece;
+	f->has_piece = true;
+}
+
+static void regex_end_branch(struct regex_frame *f)
+{
+	regex_end_piece(f);
+	const struct regex_size *branch = f->has_cat ? &f->cat : &regex_zero;
+	f->alt = f->has_alt ? regex_union(&f->alt, branch) : *branch;
+	f->has_alt = true;
+	f->has_cat = false;
+}
+
+// Count the items TRE makes of a bracket expression, p points behind the '['.
+// A letter counts twice for its other case, a class as up to four ranges.
+// Returns NULL for a malformed expression, regcomp() reports it
+static const char *regex_bracket(const char *p, size_t *items)
+{
+	// A complement has at most one range more
+	*items = *p == '^';
+	p += *items;
+	const char *start = p;
+	while(*p != ']' || p == start)
+	{
+		if(*p == '\0' || (*p == '[' && (p[1] == '.' || p[1] == '=')))
+			return NULL;
+		if(p[1] == '-' && p[2] != '\0' && p[2] != ']')
+		{
+			// One more for each case the range has letters of
+			const unsigned char lo = p[0], hi = p[2];
+			*items += 1u + (lo <= 'z' && hi >= 'a') + (lo <= 'Z' && hi >= 'A');
+			p += 3;
+		}
+		else if(*p == '[' && p[1] == ':')
+		{
+			const char *end = strchr(p + 2, ':');
+			if(end == NULL || end[1] != ']')
+				return NULL;
+			*items += 4;
+			p = end + 2;
+		}
+		else
+			*items += isalpha((unsigned char)*p++) ? 2 : 1;
+	}
+	return p + 1;
+}
+
+// A repetition count, -1 without digits. TRE refuses more than RE_DUP_MAX
+static int regex_count(const char **p)
+{
+	int n = -1;
+	for(; **p >= '0' && **p <= '9'; (*p)++)
+		if(n <= RE_DUP_MAX)
+			n = 10 * (n < 0 ? 0 : n) + (**p - '0');
+	return n;
+}
+
+// Parse "{min,max}" behind p, TRE's approximate matching parameters may follow
+// the counts. Returns NULL without a closing brace
+static const char *regex_bound(const char *p, int *min, int *max, bool *approx)
+{
+	*min = *max = regex_count(&p);
+	if(*p == ',')
+	{
+		p++;
+		*min = *min < 0 ? 0 : *min;
+		*max = regex_count(&p);
+	}
+	*approx = *p != '}';
+	if(*min < 0)
+		*min = *max = 1;
+	p = strchr(p, '}');
+	return p != NULL ? p + 1 : NULL;
+}
+
+// Return why compiling this pattern would take too much memory, or NULL. The
+// estimate follows TRE's parser and tre_expand_ast(), it errs on the large side
+const char *regex_too_complex(const char *re)
+{
+	// One frame per open group, frame 0 is the whole pattern
+	size_t nframes = 1;
+	for(const char *c = re; *c != '\0'; c++)
+		if(*c == '(')
+			nframes++;
+	struct regex_frame *frames = calloc(nframes, sizeof(*frames));
+	if(frames == NULL)
+		return "Out of memory";
+
+	// TRE's group depth. A flags group "(?i)" or a comment opens a frame that
+	// the enclosing group's ')' closes, but it does not count
+	size_t top = 0, depth = 0;
+	bool expanded = false, backref = false;
+	const char *p = re;
+	while(*p != '\0')
+	{
+		struct regex_frame *f = &frames[top];
+		const char c = *p++;
+		struct regex_size atom = regex_atom(1);
+		if(c == '(')
+		{
+			// TRE's extensions are flags, a comment or "(?:"
+			const bool submatch = *p != '?';
+			if(!submatch)
+			{
+				p += strspn(p + 1, "inrU-") + 1;
+				if(*p == '#')
+					p = strchr(p, ')');
+				if(p == NULL || (*p != ':' && *p != ')'))
+					break;
+				depth += *p++ == ':';
+			}
+			depth += submatch;
+			memset(&frames[++top], 0, sizeof(*frames));
+			frames[top].submatch = submatch;
+			continue;
+		}
+		else if(c == ')' && depth > 0)
+		{
+			depth--;
+			regex_end_branch(f);
+			// TRE may put an empty atom in front of a submatch
+			atom = f->submatch ? regex_cat(&regex_zero, &f->alt) : f->alt;
+			f = &frames[--top];
+		}
+		else if(c == '|')
+		{
+			regex_end_branch(f);
+			continue;
+		}
+		else if(c == '*' || c == '+' || c == '?' || c == '{')
+		{
+			int min = c == '+', max = c == '?' ? 1 : -1;
+			bool approx = false;
+			if(c == '{' && (p = regex_bound(p, &min, &max, &approx)) == NULL)
+				break;
+			expanded |= min > 1 || max > 1;
+			// A repetition without an atom in front repeats an empty one
+			if(!f->has_piece)
+				regex_add_piece(f, &regex_zero);
+			f->piece = regex_repeat(&f->piece, min, max);
+			// Parameter nodes enclose an approximate repetition
+			if(approx)
+			{
+				f->piece = regex_cat(&regex_zero, &f->piece);
+				f->piece = regex_cat(&f->piece, &regex_zero);
+			}
+			// A trailing '?' makes the repetition minimal
+			p += *p == '?';
+			continue;
+		}
+		else if(c == '[')
+		{
+			size_t items = 0;
+			if((p = regex_bracket(p, &items)) == NULL)
+				break;
+			atom = regex_atom(items);
+		}
+		else if(c == '^' || c == '$')
+			atom = regex_zero;
+		else if(c == '.' || isalpha((unsigned char)c))
+			atom = regex_atom(2);
+		else if(c == '\\')
+		{
+			const char e = *p++;
+			if(e == '\0')
+				break;
+			if(e == 'Q')
+			{
+				// Literal text up to "\E" or the end of the pattern, a
+				// repetition behind it repeats an empty atom
+				const char *end = strstr(p, "\\E");
+				for(; *p != '\0' && p != end; p++)
+				{
+					atom = regex_atom(isalpha((unsigned char)*p) ? 2 : 1);
+					regex_add_piece(f, &atom);
+				}
+				regex_end_piece(f);
+				p += end != NULL ? 2 : 0;
+				continue;
+			}
+			if(e == 'b' || e == 'B' || e == '<' || e == '>')
+				atom = regex_zero;
+			else if(e >= '0' && e <= '9')
+				backref = true;
+			else if(strchr("wWsSdD", e) != NULL)
+				atom = regex_atom(5);
+			else if(e == 'x' && *p == '{')
+			{
+				if((p = strchr(p, '}')) == NULL)
+					break;
+				p++;
+			}
+			else if(e == 'x')
+				for(int i = 0; i < 2 && isxdigit((unsigned char)*p); i++)
+					p++;
+		}
+		regex_add_piece(f, &atom);
+	}
+
+	// Close what is still open, regcomp() reports unbalanced groups
+	while(true)
+	{
+		regex_end_branch(&frames[top]);
+		if(top == 0)
+			break;
+		top--;
+		regex_add_piece(&frames[top], &frames[top + 1].alt);
+	}
+	const struct regex_size total = frames[0].alt;
+	free(frames);
+
+	// Back-references make TRE tag the submatches, and the tags attached to
+	// set entries and transitions take several times their memory
+	const size_t work = backref ? regex_mul(total.work, 4) : total.work;
+	if(total.atoms <= REGEX_MAX_EXPANDED && work <= REGEX_MAX_WORK)
+		return NULL;
+	return expanded ? "Repetitions expand too much" : "Regex is too complex";
+}
+
 bool compile_regex(const char *regexin, regexData *regex, char **message)
 {
 	// Extract possible Pi-hole extensions
@@ -498,6 +846,18 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 		return false;
 	}
 
+	// Refuse patterns TRE would need too much memory for
+	const char *too_complex = regex_too_complex(rgxbuf);
+	if(too_complex != NULL)
+	{
+		*message = strdup(too_complex);
+		regex->available = false;
+		if(regex->ext.cname_target != NULL)
+			free(regex->ext.cname_target);
+		free(rgxbuf);
+		return false;
+	}
+
 	// We use the extended RegEx flavor (ERE) and specify that matching should
 	// always be case INsensitive
 	const int errcode = regcomp(&regex->regex, rgxbuf, REG_EXTENDED | REG_ICASE | REG_NOSUB);
@@ -521,6 +881,17 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 	return true;
 }
 
+// Check if the regex is assigned to any of the given groups
+static bool __attribute__((pure)) regex_in_groups(const regexData *regex, const int32_t *group_ids, const int group_count)
+{
+	for(unsigned int i = 0; i < regex->num_groups; i++)
+		for(int j = 0; j < group_count; j++)
+			if(regex->groups[i] == group_ids[j])
+				return true;
+
+	return false;
+}
+
 static int match_regex(const char *input, DNSCacheData *dns_cache, const int clientID,
                        const enum regex_type regexid, const bool regextest, cJSON *json)
 {
@@ -538,10 +909,16 @@ static int match_regex(const char *input, DNSCacheData *dns_cache, const int cli
 		read_regex_from_database();
 	}
 
-	// Pre-compute pointer to this client's per-regex enabled row.
-	// Avoids repeating the row-offset multiply and bounds check on every
-	// iteration. clientID == -1 means "check all regex" (testing mode).
-	const bool *client_regex_row = (clientID >= 0) ? get_client_regex_row((unsigned int)clientID) : NULL;
+	// Groups of this client, a regex applies if it is in any of them.
+	// clientID == -1 means "check all regex" (testing mode)
+	int group_count = 0;
+	const int32_t *group_ids = NULL;
+	if(clientID >= 0)
+	{
+		const clientsData *client = getClient(clientID, true);
+		if(client != NULL)
+			group_ids = getintarray(client->groupspos, &group_count);
+	}
 
 	// Loop over all configured regex filters of this type
 	for(unsigned int index = 0; index < num_regex[regexid]; index++)
@@ -555,16 +932,8 @@ static int match_regex(const char *input, DNSCacheData *dns_cache, const int cli
 			continue;
 		}
 		// ... and are enabled for this client
-		int regexID = index;
-		if(regexid == REGEX_ALLOW)
-			regexID += num_regex[REGEX_DENY];
-		else if(regexid == REGEX_CLI)
-			regexID += num_regex[REGEX_DENY] +
-			           num_regex[REGEX_ALLOW];
-
-		// Only use regular expressions enabled for this client
 		// We allow clientID = -1 to get all regex (for testing)
-		if(client_regex_row != NULL && !client_regex_row[regexID])
+		if(clientID >= 0 && !regex_in_groups(regex, group_ids, group_count))
 		{
 			if(config.debug.regex.v.b)
 			{
@@ -788,7 +1157,7 @@ void resolve_regex_cnames(void)
 	if(jobs == NULL)
 		return;
 
-	for(unsigned int i = 0; i < num_jobs; i++)
+	for(unsigned int i = 0; !killed && i < num_jobs; i++)
 	{
 		struct cname_job *job = &jobs[i];
 		log_debug(DEBUG_REGEX, "Resolving CNAME target \"%s\" for regex filter %i",
@@ -881,13 +1250,6 @@ void free_regex(void)
 		return;
 	}
 
-	// Reset client configuration
-	log_debug(DEBUG_DATABASE, "Resetting per-client regex settings");
-	for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
-	{
-		reset_per_client_regex(clientID);
-	}
-
 	// Free regex datastructure
 	// Loop over regex types
 	for(enum regex_type regexid = REGEX_DENY; regexid < REGEX_MAX; regexid++)
@@ -925,6 +1287,11 @@ void free_regex(void)
 				free(regex[index].ext.cname_target);
 				regex[index].ext.cname_target = NULL;
 			}
+
+			// Also free the list of groups
+			free(regex[index].groups);
+			regex[index].groups = NULL;
+			regex[index].num_groups = 0;
 		}
 
 		log_debug(DEBUG_DATABASE, "Loop done, freeing regex pointer (%p)", regex);
@@ -934,29 +1301,35 @@ void free_regex(void)
 	}
 }
 
-// This function does three things:
-//   1. Allocate additional memory if required
-//   2. Reset all regex to false for this client
-//   3. Load regex enabled/disabled state
-void reload_per_client_regex(clientsData *client, sqlite3 *ftl_db)
+// Store the groups a regex is assigned to, given as a comma-separated list. A
+// regex in no group applies to no client
+static void set_regex_groups(regexData *regex, const char *groups)
 {
-	// Ensure there is enough memory in the shared memory object
-	add_per_client_regex(client->id);
+	if(groups == NULL)
+		return;
 
-	// Zero-initialize (or wipe previous) regex
-	reset_per_client_regex(client->id);
+	unsigned int count = 1;
+	for(const char *p = groups; *p != '\0'; p++)
+		if(*p == ',')
+			count++;
 
-	// Load regex per-group deny regex for this client
-	if(num_regex[REGEX_DENY] > 0)
-		gravityDB_get_regex_client_groups(client, num_regex[REGEX_DENY],
-		                                  deny_regex, REGEX_DENY,
-		                                  "vw_regex_denylist", ftl_db);
+	regex->groups = calloc(count, sizeof(*regex->groups));
+	if(regex->groups == NULL)
+	{
+		log_err("Memory allocation failed in set_regex_groups(), regex with DB ID %d applies to no client",
+		        regex->database_id);
+		return;
+	}
 
-	// Load regex per-group allow regex for this client
-	if(num_regex[REGEX_ALLOW] > 0)
-		gravityDB_get_regex_client_groups(client, num_regex[REGEX_ALLOW],
-		                                  allow_regex, REGEX_ALLOW,
-		                                  "vw_regex_allowlist", ftl_db);
+	const char *p = groups;
+	while(regex->num_groups < count)
+	{
+		char *end = NULL;
+		regex->groups[regex->num_groups++] = (int32_t)strtol(p, &end, 10);
+		if(*end != ',')
+			break;
+		p = end + 1;
+	}
 }
 
 static void read_regex_table(const enum regex_type regexid)
@@ -1041,6 +1414,10 @@ static void read_regex_table(const enum regex_type regexid)
 
 		// Store database ID
 		regex[num_regex[regexid]-1].database_id = rowid;
+
+		// Store the groups the regex applies to
+		if(regex[index].available)
+			set_regex_groups(&regex[index], gravityDB_getGroups());
 	}
 
 	// Finalize statement and close gravity database handle
@@ -1067,26 +1444,6 @@ void read_regex_from_database(void)
 
 	// Read and compile regex whitelist
 	read_regex_table(REGEX_ALLOW);
-
-	// Loop over all clients and ensure we have enough space and load
-	// per-client regex data, not all of the regex read and compiled above
-	// will also be used by all clients
-	log_debug(DEBUG_DATABASE, "Loading per-client regex data");
-	// One pihole-FTL.db connection for the network table lookups of all
-	// clients rather than one per lookup. NULL lets each lookup open its own
-	sqlite3 *ftl_db = dbopen(false, false);
-	for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
-	{
-		// Get client pointer
-		clientsData *client = getClient(clientID, true);
-		// Skip invalid and alias-clients
-		if(client == NULL || client->flags.aliasclient)
-			continue;
-
-		reload_per_client_regex(client, ftl_db);
-	}
-	if(ftl_db != NULL)
-		dbclose(&ftl_db);
 
 	// This process is now up to date with the shared regex generation
 	regex_change = counters->regex_change;

@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 void sha256_raw_to_hex(uint8_t *data, char *buffer);
+void body_sha256_hex(const char *data, const size_t len, char *out);
 char *create_password(const char *password) __attribute__((malloc));
 bool get_secure_randomness(uint8_t *buffer, const size_t length);
 enum password_result verify_login(const char *password);

@@ -231,6 +231,20 @@ sqlite3* _dbopen(const bool readonly, const bool create, const char *func, const
 	return db;
 }
 
+// History requests read each page of their range about once, so the default
+// cache of up to 16 MiB per web worker only adds to the peak memory
+sqlite3 *_dbopen_history(const char *func, const int line, const char *file)
+{
+	sqlite3 *db = _dbopen(true, false, func, line, file);
+	if(db != NULL)
+	{
+		const int rc = sqlite3_exec(db, "PRAGMA cache_size = -1024", NULL, NULL, NULL);
+		if(rc != SQLITE_OK)
+			log_debug(DEBUG_DATABASE, "Could not set history cache size: %s", sqlite3_errstr(rc));
+	}
+	return db;
+}
+
 int dbquery(sqlite3* db, const char *format, ...)
 {
 	va_list args;

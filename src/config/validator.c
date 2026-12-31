@@ -558,6 +558,15 @@ bool validate_filepath_empty(union conf_value *val, const char *key, char err[VA
 	return validate_filepath(val, key, err);
 }
 
+// Never accept a raw bearer token in the hash setting.
+bool validate_mcp_hash(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+{
+	if(val->s && (!*val->s || (strlen(val->s) == 64 && strspn(val->s, "0123456789abcdef") == 64)))
+		return true;
+	snprintf(err, VALIDATOR_ERRBUF_LEN, "%s requires an empty string or 64 lowercase hexadecimal digits", key);
+	return false;
+}
+
 // Validate the TOTP secret: empty (2FA off) or a base32 string of at most 32
 // characters (the 20 byte secret), which is what verifyTOTP() can decode
 bool validate_totp_secret(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
@@ -866,9 +875,17 @@ const char *filter_regex_unsupported(const regex_t *preg)
 // Validate a single regular expression
 static bool validate_regex(const char *regex, char err[VALIDATOR_ERRBUF_LEN])
 {
-	// Compile regex
+	const char *too_complex = regex_too_complex(regex);
+	if(too_complex != NULL)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", too_complex);
+		return false;
+	}
+
+	// Compile regex with the flags the filters are used with, tracking
+	// submatches would only take more memory
 	regex_t preg = { 0 };
-	const int ret = regcomp(&preg, regex, REG_EXTENDED);
+	const int ret = regcomp(&preg, regex, REG_EXTENDED | REG_ICASE | REG_NOSUB);
 	if(ret != 0)
 	{
 		regerror(ret, &preg, err, VALIDATOR_ERRBUF_LEN);

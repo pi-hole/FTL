@@ -60,8 +60,6 @@ static sqlite3_stmt *gravity_shared_stmt = NULL;
 static sqlite3_stmt *antigravity_shared_stmt = NULL;
 static sqlite3_stmt *allowlist_shared_stmt = NULL;
 static sqlite3_stmt *denylist_shared_stmt = NULL;
-static sqlite3_stmt *regex_deny_groups_stmt = NULL;
-static sqlite3_stmt *regex_allow_groups_stmt = NULL;
 
 // Per-statement cache of the last-bound carray groupspos. Since addintarray()
 // deduplicates, clients sharing the same group set share the same groupspos.
@@ -215,8 +213,6 @@ static sqlite3_stmt *parent_gravity_shared_stmt __attribute__((unused)) = NULL;
 static sqlite3_stmt *parent_antigravity_shared_stmt __attribute__((unused)) = NULL;
 static sqlite3_stmt *parent_allowlist_shared_stmt __attribute__((unused)) = NULL;
 static sqlite3_stmt *parent_denylist_shared_stmt __attribute__((unused)) = NULL;
-static sqlite3_stmt *parent_regex_deny_groups_stmt __attribute__((unused)) = NULL;
-static sqlite3_stmt *parent_regex_allow_groups_stmt __attribute__((unused)) = NULL;
 
 // Private prototypes
 static bool gravityDB_open(void);
@@ -270,10 +266,6 @@ void gravityDB_forked(void)
 	allowlist_shared_stmt = NULL;
 	parent_denylist_shared_stmt = denylist_shared_stmt;
 	denylist_shared_stmt = NULL;
-	parent_regex_deny_groups_stmt = regex_deny_groups_stmt;
-	regex_deny_groups_stmt = NULL;
-	parent_regex_allow_groups_stmt = regex_allow_groups_stmt;
-	regex_allow_groups_stmt = NULL;
 
 	// Reset carray bind cache for the new process
 	last_bound_gravity = 0;
@@ -462,7 +454,8 @@ static bool gravityDB_open(void)
 
 	// Prepare shared statements using carray() for group filtering.
 	// One statement per process, reused across all clients by rebinding
-	// the carray parameter before each call.
+	// the carray parameter before each call. EXISTS scans the few groups of
+	// the client directly, IN would build a temporary index on every match.
 	//
 	// IMPORTANT: All queries go through views (vw_gravity, vw_antigravity,
 	// vw_allowlist, vw_denylist) rather than hitting base tables directly.
@@ -480,25 +473,17 @@ static bool gravityDB_open(void)
 	// "pihole -g", not on individual table modifications.
 	struct { sqlite3_stmt **stmt; const char *sql; const char *name; } shared_stmts[] = {
 		{ &gravity_shared_stmt,
-		  "SELECT adlist_id FROM vw_gravity WHERE domain = ?1 AND group_id IN carray(?2);",
+		  "SELECT adlist_id FROM vw_gravity WHERE domain = ?1 AND EXISTS (SELECT 1 FROM carray(?2) WHERE value = group_id);",
 		  "gravity" },
 		{ &antigravity_shared_stmt,
-		  "SELECT adlist_id FROM vw_antigravity WHERE domain = ?1 AND group_id IN carray(?2);",
+		  "SELECT adlist_id FROM vw_antigravity WHERE domain = ?1 AND EXISTS (SELECT 1 FROM carray(?2) WHERE value = group_id);",
 		  "antigravity" },
 		{ &allowlist_shared_stmt,
-		  "SELECT id FROM vw_allowlist WHERE domain = ?1 AND group_id IN carray(?2);",
+		  "SELECT id FROM vw_allowlist WHERE domain = ?1 AND EXISTS (SELECT 1 FROM carray(?2) WHERE value = group_id);",
 		  "allowlist" },
 		{ &denylist_shared_stmt,
-		  "SELECT id FROM vw_denylist WHERE domain = ?1 AND group_id IN carray(?2);",
+		  "SELECT id FROM vw_denylist WHERE domain = ?1 AND EXISTS (SELECT 1 FROM carray(?2) WHERE value = group_id);",
 		  "denylist" },
-		// DISTINCT eliminates duplicate IDs when a regex domain appears in multiple
-		// groups that are all present in the client's carray.
-		{ &regex_deny_groups_stmt,
-		  "SELECT DISTINCT id FROM vw_regex_denylist WHERE group_id IN carray(?1);",
-		  "regex_deny_groups" },
-		{ &regex_allow_groups_stmt,
-		  "SELECT DISTINCT id FROM vw_regex_allowlist WHERE group_id IN carray(?1);",
-		  "regex_allow_groups" },
 	};
 	for(unsigned int i = 0; i < sizeof(shared_stmts)/sizeof(shared_stmts[0]); i++)
 	{
@@ -1214,17 +1199,6 @@ bool gravityDB_prepare_client_statements(clientsData *client)
 		// deduplicates, so an unchanged group set keeps its position
 		if(!first_lookup && client->groupspos != old_groupspos)
 			FTL_reset_client_domain_data(client->id);
-
-		// The client's groups were just (re-)resolved. The per-client
-		// regex enable/disable state is cached separately (match_regex()
-		// reads a cached row) and must be rebuilt for the new groups,
-		// otherwise regex allow/deny decisions would keep using the
-		// previous groups after an identity change cleared found_group.
-		// FTL_check_blocking() calls this via gravityDB_ensure_client_groups()
-		// before any list or regex lookup. It does not recurse: found_group
-		// is set now, so gravityDB_get_regex_client_groups() will not
-		// re-enter get_client_groupids().
-		reload_per_client_regex(client, NULL);
 	}
 
 	return true;
@@ -1274,7 +1248,6 @@ void gravityDB_close(void)
 	sqlite3_stmt **shared[] = {
 		&gravity_shared_stmt, &antigravity_shared_stmt,
 		&allowlist_shared_stmt, &denylist_shared_stmt,
-		&regex_deny_groups_stmt, &regex_allow_groups_stmt,
 	};
 	for(unsigned int i = 0; i < sizeof(shared)/sizeof(shared[0]); i++)
 	{
@@ -1329,9 +1302,9 @@ bool gravityDB_getTable(const unsigned char list)
 	else if(list == EXACT_ALLOW_TABLE)
 		querystr = "SELECT domain, id FROM vw_allowlist GROUP BY id";
 	else if(list == REGEX_DENY_TABLE)
-		querystr = "SELECT domain, id FROM vw_regex_denylist GROUP BY id";
+		querystr = "SELECT domain, id, group_concat(group_id) FROM vw_regex_denylist GROUP BY id";
 	else if(list == REGEX_ALLOW_TABLE)
-		querystr = "SELECT domain, id FROM vw_regex_allowlist GROUP BY id";
+		querystr = "SELECT domain, id, group_concat(group_id) FROM vw_regex_allowlist GROUP BY id";
 
 	// Prepare SQLite3 statement
 	int rc = sqlite3_prepare_v2(gravity_db, querystr, -1, &table_stmt, NULL);
@@ -1382,6 +1355,13 @@ inline const char* gravityDB_getDomain(int *rowid)
 	if(rowid != NULL)
 		*rowid = -1;
 	return NULL;
+}
+
+// Get the comma-separated groups of the regex last returned by
+// gravityDB_getDomain(), NULL if it is in no group
+const char *gravityDB_getGroups(void)
+{
+	return (const char*)sqlite3_column_text(table_stmt, 2);
 }
 
 // Finalize statement of a gravity database transaction
@@ -1562,17 +1542,16 @@ static enum db_result domain_in_list(const char *domain, sqlite3_stmt *stmt, con
 
 void gravityDB_reload_groups(clientsData *client)
 {
-	// Re-resolve the client's groups and rebuild its per-client regex
-	// state. finalize clears found_group so prepare re-runs
-	// get_client_groupids() and reload_per_client_regex() for the
-	// (possibly different) group set.
+	// Re-resolve the client's groups. finalize clears found_group so
+	// prepare re-runs get_client_groupids() for the (possibly different)
+	// group set.
 	gravityDB_finalize_client_statements(client);
 	gravityDB_prepare_client_statements(client);
 }
 
 // Re-resolve the client's groups if an identity change cleared found_group.
 // in_allowlist() and in_denylist() return early when their list is empty, so
-// this must run before the regex checks, which read the per-client regex row
+// this must run before the regex checks, which match the client's groups
 void gravityDB_ensure_client_groups(clientsData *client)
 {
 	if(client->flags.found_group || !gravity_ensure_open())
@@ -1923,71 +1902,6 @@ void gravityDB_dump_perf_stats(void)
 	memset(gravity_perf, 0, sizeof(gravity_perf));
 }
 
-bool gravityDB_get_regex_client_groups(clientsData *client, const unsigned int numregex, const regexData *regex,
-                                       const unsigned char type, const char* table, sqlite3 *ftl_db)
-{
-	log_debug(DEBUG_REGEX, "Getting regex client groups for client with ID %u", client->id);
-
-	if(!client->flags.found_group && !get_client_groupids(client, ftl_db))
-		return false;
-
-	// Select the appropriate shared statement for this regex type
-	sqlite3_stmt *query_stmt = (type == REGEX_ALLOW) ? regex_allow_groups_stmt
-	                                                 : regex_deny_groups_stmt;
-	if(query_stmt == NULL)
-	{
-		log_err("gravityDB_get_regex_client_groups(%s): Shared statement not available", table);
-		return false;
-	}
-
-	// Bind client's group_id array via carray (parameter ?1). A client in no
-	// group at all must not reach the step below: the statement is shared
-	// between all clients and sqlite3_reset() keeps bindings, so skipping the
-	// bind would leave the previously processed client's array in place and
-	// hand this client that client's regexes. The gravity, allowlist and
-	// denylist lookups return early here for the same reason
-	int group_count = 0;
-	const int32_t *group_ids = getintarray(client->groupspos, &group_count);
-	if(group_ids == NULL || group_count <= 0)
-	{
-		log_debug(DEBUG_REGEX, "Regex %s: Client %s is in no group, no regex applies",
-		          regextype[type], getstr(client->ippos));
-		return true;
-	}
-
-	sqlite3_carray_bind(query_stmt, 1, (void*)group_ids, group_count,
-	                    SQLITE_CARRAY_INT32, SQLITE_STATIC);
-
-	// Perform query
-	log_debug(DEBUG_REGEX, "Regex %s: Querying associated regexes for client %s (groups: %s)",
-	          regextype[type], getstr(client->ippos), fmt_intarray(client->groupspos, (char[256]){0}, 256));
-	int rc;
-	while((rc = sqlite3_step(query_stmt)) == SQLITE_ROW)
-	{
-		const int result = sqlite3_column_int(query_stmt, 0);
-		for(unsigned int regexID = 0; regexID < numregex; regexID++)
-		{
-			if(regex[regexID].database_id == result)
-			{
-				// Regular expressions are stored in one array
-				if(type == REGEX_ALLOW)
-					regexID += get_num_regex(REGEX_DENY);
-				set_per_client_regex(client->id, regexID, true);
-
-				log_debug(DEBUG_REGEX, "Regex %s: Enabling regex with DB ID %i for client %s",
-				          regextype[type], result, getstr(client->ippos));
-
-				break;
-			}
-		}
-	}
-
-	// Reset statement for reuse (shared, not finalized)
-	sqlite3_reset(query_stmt);
-
-	return true;
-}
-
 // Writes get their own connection. sqlite3_busy_handler() is a property of the
 // connection, and the shared one is deliberately left without one so a DNS
 // lookup never waits for the database (see gravityDB_open()). A write does want
@@ -2010,6 +1924,41 @@ sqlite3 *gravityDB_write_open(const char **message)
 		log_err("gravityDB_write_open() - Cannot set busy handler: %s", sqlite3_errmsg(db));
 
 	return db;
+}
+
+// Called with SHM locked. Wait for other writers without blocking DNS, the
+// RESERVED lock still lets the resolver read. SHM is taken back before any
+// page is written, as a spill or COMMIT locks the resolver out
+bool gravityDB_write_begin(sqlite3 *db)
+{
+	unlock_shm();
+	const int rc = sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", NULL, NULL, NULL);
+	lock_shm();
+	return rc == SQLITE_OK;
+}
+
+// A copy of url without any user:pass@ to be freed, NULL when out of memory
+char *strip_url_userinfo(const char *url)
+{
+	const char *host = url != NULL ? strstr(url, "://") : NULL;
+	if(host == NULL)
+		return url != NULL ? strdup(url) : NULL;
+	host += 3;
+	const char *at = NULL;
+	for(const char *p = host; *p && *p != '/' && *p != '?' && *p != '#'; p++)
+		if(*p == '@')
+			at = p;
+	if(at == NULL)
+		return strdup(url);
+
+	const size_t prefix = host - url;
+	char *clean = calloc(prefix + strlen(at + 1) + 1, 1);
+	if(clean != NULL)
+	{
+		memcpy(clean, url, prefix);
+		strcat(clean, at + 1);
+	}
+	return clean;
 }
 
 static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
@@ -2092,7 +2041,7 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 			{
 				// Name is not to be changed
 				querystr = "INSERT INTO \"group\" (name,enabled,description) VALUES (:item,:enabled,:comment) "
-				           "ON CONFLICT(name) DO UPDATE SET enabled = :enabled, description = :comment;";
+				           "ON CONFLICT(name) DO UPDATE SET enabled = :enabled, description = CASE WHEN :keep THEN description ELSE :comment END;";
 			}
 			else
 			{
@@ -2103,10 +2052,10 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 		        listtype == GRAVITY_ADLISTS_BLOCK ||
 		        listtype == GRAVITY_ADLISTS_ALLOW)
 			querystr = "INSERT INTO adlist (address,enabled,comment,type) VALUES (:item,:enabled,:comment,:type) "\
-			           "ON CONFLICT(address,type) DO UPDATE SET enabled = :enabled, comment = :comment, type = :type;";
+			           "ON CONFLICT(address,type) DO UPDATE SET enabled = :enabled, comment = CASE WHEN :keep THEN comment ELSE :comment END, type = :type;";
 		else if(listtype == GRAVITY_CLIENTS)
 			querystr = "INSERT INTO client (ip,comment) VALUES (:item,:comment) "\
-			           "ON CONFLICT(ip) DO UPDATE SET comment = :comment;";
+			           "ON CONFLICT(ip) DO UPDATE SET comment = CASE WHEN :keep THEN comment ELSE :comment END;";
 		else // domainlist
 			// The row is inserted at the type named in the URI unless
 			// the request points at an existing row of another type,
@@ -2114,7 +2063,7 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 			querystr = "INSERT INTO domainlist (domain,type,enabled,comment) VALUES (:item,"\
 			           "CASE WHEN EXISTS (SELECT 1 FROM domainlist WHERE domain = :item AND type = :oldtype) THEN :oldtype ELSE :type END,"\
 			           ":enabled,:comment) "\
-			           "ON CONFLICT(domain,type) DO UPDATE SET type = :type, enabled = :enabled, comment = :comment;";
+			           "ON CONFLICT(domain,type) DO UPDATE SET type = :type, enabled = :enabled, comment = CASE WHEN :keep THEN comment ELSE :comment END;";
 	}
 
 	int rc = sqlite3_prepare_v2(db, querystr, -1, &stmt, NULL);
@@ -2233,6 +2182,16 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 		return false;
 	}
 
+	// Preserve an omitted comment atomically, without reading the old row.
+	// Ordinary REST PUTs still replace the comment, including with NULL.
+	const int keep_idx = sqlite3_bind_parameter_index(stmt, ":keep");
+	if(keep_idx > 0 && sqlite3_bind_int(stmt, keep_idx, row->keep_comment) != SQLITE_OK)
+	{
+		*message = sqlite3_errmsg(db);
+		sqlite3_finalize(stmt);
+		return false;
+	}
+
 	// Bind comment string to prepared statement (if requested)
 	const int comment_idx = sqlite3_bind_parameter_index(stmt, ":comment");
 	if(comment_idx > 0 && (rc = sqlite3_bind_text(stmt, comment_idx, row->comment, -1, SQLITE_STATIC)) != SQLITE_OK)
@@ -2271,7 +2230,17 @@ static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, table
 	{
 		log_debug(DEBUG_API, "SQL: %s", querystr);
 		if(item_idx > 0)
-			log_debug(DEBUG_API, "     :item = \"%s\"", row->item);
+		{
+			// Credentials in a subscription URL stay out of the log
+			const bool adlists = listtype == GRAVITY_ADLISTS ||
+			                     listtype == GRAVITY_ADLISTS_BLOCK ||
+			                     listtype == GRAVITY_ADLISTS_ALLOW;
+			char *item = adlists ? strip_url_userinfo(row->item) : NULL;
+			log_debug(DEBUG_API, "     :item = \"%s\"", !adlists ? row->item :
+			          item != NULL ? item : "(unable to display)");
+			if(item != NULL)
+				free(item);
+		}
 		if(type_idx > 0)
 			log_debug(DEBUG_API, "     :type = %i", row->type_int);
 		if(oldtype_idx > 0)
@@ -2357,17 +2326,17 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 		return false;
 	}
 
-	// Begin transaction
-	const char *querystr = "BEGIN TRANSACTION;";
-	int rc = sqlite3_exec(db, querystr, NULL, NULL, NULL);
-	if(rc != SQLITE_OK)
+	// IMMEDIATE waits for other writers here, outside of the SHM lock
+	if(!gravityDB_write_begin(db))
 	{
 		*message = sqlite3_errmsg(db);
-		log_err("gravityDB_delFromTable(%d): SQL error exec(\"%s\"): %s",
-		        listtype, querystr, *message);
+		log_err("gravityDB_delFromTable(%d): Cannot begin transaction: %s",
+		        listtype, *message);
 		return false;
 	}
 
+	const char *querystr;
+	int rc;
 	// Create temporary table for JSON argument
 	if(hasType)
 		// Create temporary table for domains to be deleted
@@ -2502,10 +2471,13 @@ static bool delFromTable(sqlite3 *db, const enum gravity_list_type listtype, con
 			log_debug(DEBUG_API, "SQL: %s", querystr);
 			if(item_idx > 0)
 			{
-				char *escaped = escape_control_chars(item->valuestring);
+				char *clean = adlists ? strip_url_userinfo(item->valuestring) : NULL;
+				char *escaped = escape_control_chars(adlists ? clean : item->valuestring);
 				log_debug(DEBUG_API, "     :item = \"%s\"",
 				          escaped != NULL ? escaped : "(unable to display)");
 				free(escaped);
+				if(clean != NULL)
+					free(clean);
 			}
 			if(type_idx > 0)
 				log_debug(DEBUG_API, "     :type = %i", cJSON_IsNumber(type) ? type->valueint : -1);
@@ -2892,12 +2864,14 @@ bool gravityDB_readTableGetRow(const enum gravity_list_type listtype, tablerow *
 	// Perform step
 	const int rc = sqlite3_step(read_stmt);
 
-	// Ensure no old data stayed in here
-	memset(row, 0, sizeof(*row));
-
 	// Valid row
 	if(rc == SQLITE_ROW)
 	{
+		// Callers that only count rows pass NULL and skip decoding them
+		if(row == NULL)
+			return true;
+
+		memset(row, 0, sizeof(*row));
 		const int cols = sqlite3_column_count(read_stmt);
 		for(int c = 0; c < cols; c++)
 		{
@@ -3134,7 +3108,14 @@ static bool edit_groups(sqlite3 *db, const enum gravity_list_type listtype, cJSO
 	if(config.debug.api.v.b)
 	{
 		log_debug(DEBUG_API, "SQL: %s", get_querystr);
-		log_debug(DEBUG_API, "     :item = \"%s\"", row->item);
+		const bool adlists = listtype == GRAVITY_ADLISTS ||
+		                     listtype == GRAVITY_ADLISTS_BLOCK ||
+		                     listtype == GRAVITY_ADLISTS_ALLOW;
+		char *item = adlists ? strip_url_userinfo(row->item) : NULL;
+		log_debug(DEBUG_API, "     :item = \"%s\"", !adlists ? row->item :
+		          item != NULL ? item : "(unable to display)");
+		if(item != NULL)
+			free(item);
 		log_debug(DEBUG_API, "     :type = \"%d\"", row->type_int);
 	}
 

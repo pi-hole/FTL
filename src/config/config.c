@@ -181,6 +181,7 @@ void free_config_path(char **paths)
 			free(paths[i]);
 			paths[i] = NULL;
 		}
+	free(paths);
 }
 
 bool __attribute__ ((pure)) check_paths_equal(char **paths1, char **paths2, unsigned int max_level)
@@ -345,6 +346,7 @@ void duplicate_config(struct config *dst, struct config *src)
 			case CONF_ENUM_TEMP_UNIT:
 			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
+			case CONF_ENUM_DESIGNATED_RESOLVER:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
 			case CONF_ALL_DEBUG_BOOL:
@@ -560,6 +562,7 @@ bool compare_config_item(const enum conf_type t, const union conf_value *val1, c
 		case CONF_ENUM_TEMP_UNIT:
 		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
+		case CONF_ENUM_DESIGNATED_RESOLVER:
 		case CONF_STRUCT_IN_ADDR:
 		case CONF_STRUCT_IN6_ADDR:
 		case CONF_ALL_DEBUG_BOOL:
@@ -617,6 +620,7 @@ void free_config(struct config *conf, const bool terminating)
 			case CONF_ENUM_TEMP_UNIT:
 			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
+			case CONF_ENUM_DESIGNATED_RESOLVER:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
 			case CONF_ALL_DEBUG_BOOL:
@@ -857,7 +861,7 @@ void initConfig(struct config *conf)
 	conf->dns.doh.c = validate_stub;
 
 	conf->dns.dohReverseProxy.k = "dns.dohReverseProxy";
-	conf->dns.dohReverseProxy.h = "Serve DoH to a trusted reverse proxy that terminates TLS in front of Pi-hole. The client-facing connection stays HTTPS; the proxy handles the encryption and forwards plain HTTP to Pi-hole. This requires the proxy to be listed in webserver.trustedProxies and to announce the client's TLS in a PROXY protocol v2 header, e.g., HAProxy with send-proxy-v2-ssl: only such a proxy is believed, and the client address it announces is used to attribute the query. Any other plain HTTP request is still refused, so enabling this alone never exposes DNS queries in cleartext.";
+	conf->dns.dohReverseProxy.h = "Serve DoH to a trusted reverse proxy that terminates TLS in front of Pi-hole. The client-facing connection stays HTTPS; the proxy handles the encryption and forwards plain HTTP to Pi-hole. This requires the proxy to be listed in webserver.trustedProxies and to announce the client's TLS, in a PROXY protocol v2 header (e.g., HAProxy with send-proxy-v2-ssl) or with X-Forwarded-Proto (e.g., nginx, Traefik or Caddy): only such a proxy is believed, and the client address it announces is used to attribute the query. Any other plain HTTP request is still refused, so enabling this alone never exposes DNS queries in cleartext.\n\n The proxy has to connect to a webserver.port entry without the redirect flag (r), as a redirect port answers a request that announces its TLS in X-Forwarded-Proto with a redirect.";
 	conf->dns.dohReverseProxy.t = CONF_BOOL;
 	conf->dns.dohReverseProxy.d.b = false;
 	conf->dns.dohReverseProxy.f = FLAG_RESTART_FTL;
@@ -989,9 +993,18 @@ void initConfig(struct config *conf)
 	conf->dns.specialDomains.iCloudPrivateRelay.c = validate_stub; // Only type-based checking
 
 	conf->dns.specialDomains.designatedResolver.k = "dns.specialDomains.designatedResolver";
-	conf->dns.specialDomains.designatedResolver.h = "Should Pi-hole always reply with NODATA to all queries to zone resolver.arpa to prevent devices from bypassing Pi-hole using Discovery of Designated Resolvers?\n\n This is based on recommendations at the end of RFC 9462, section 4.";
-	conf->dns.specialDomains.designatedResolver.t = CONF_BOOL;
-	conf->dns.specialDomains.designatedResolver.d.b = true;
+	conf->dns.specialDomains.designatedResolver.h = "How to answer the resolver.arpa zone, which devices use to find encrypted DNS servers (RFC 9462).";
+	{
+		struct enum_options designatedResolver[] =
+		{
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_FORWARD), "Forward to upstream servers (devices may bypass Pi-hole)" },
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_BLOCK), "Reply with an empty answer" },
+			{ get_designated_resolver_mode_str(DESIGNATED_RESOLVER_SYNTHESIZE), "Advertise Pi-hole's own encrypted DNS. Most devices ignore it, as Pi-hole's certificate has no IP address" }
+		};
+		CONFIG_ADD_ENUM_OPTIONS(conf->dns.specialDomains.designatedResolver.a, designatedResolver);
+	}
+	conf->dns.specialDomains.designatedResolver.t = CONF_ENUM_DESIGNATED_RESOLVER;
+	conf->dns.specialDomains.designatedResolver.d.designated_resolver_mode = DESIGNATED_RESOLVER_BLOCK;
 	conf->dns.specialDomains.designatedResolver.c = validate_stub; // Only type-based checking
 
 	// sub-struct dns.reply_addr
@@ -1468,7 +1481,7 @@ void initConfig(struct config *conf)
 	conf->webserver.domain.c = validate_domain;
 
 	conf->webserver.trustedProxies.k = "webserver.trustedProxies";
-	conf->webserver.trustedProxies.h = "Reverse proxies whose PROXY protocol v2 header is believed, e.g., HAProxy with send-proxy-v2-ssl. Requests over a connection from one of these addresses are attributed to the client the header announces instead of to the proxy, and they count as HTTPS if the header says the client used TLS. The header of any other peer is ignored. A proxy on the same host connects from 127.0.0.1 or ::1, and trusting those lets every local process choose the client its requests are attributed to.\n\n Example: [ \"192.168.1.10\", \"10.0.0.0/24\" ]";
+	conf->webserver.trustedProxies.h = "Reverse proxies trusted to name the client. Over a connection from one of these addresses, a PROXY protocol v2 header (e.g., HAProxy with send-proxy-v2-ssl) names the client of all its requests and whether that client used TLS. With dns.dohReverseProxy enabled, a DoH request from such a proxy without that header is served if X-Forwarded-Proto is \"https\" (e.g., nginx, Traefik or Caddy), and it is attributed to the client X-Forwarded-For names. The headers of any other peer are ignored. A proxy on the same host connects from 127.0.0.1 or ::1, and trusting those lets every local process choose the client its requests are attributed to.\n\n Example: [ \"192.168.1.10\", \"10.0.0.0/24\" ]";
 	conf->webserver.trustedProxies.a = cJSON_CreateStringReference("Array of IP addresses and/or subnets in CIDR notation");
 	conf->webserver.trustedProxies.t = CONF_JSON_STRING_ARRAY;
 	conf->webserver.trustedProxies.f = FLAG_RESTART_FTL;
@@ -1476,7 +1489,7 @@ void initConfig(struct config *conf)
 	conf->webserver.trustedProxies.c = validate_cidr_array;
 
 	conf->webserver.acl.k = "webserver.acl";
-	conf->webserver.acl.h = "Webserver access control list (ACL) allowing for restrictions to be put on the list of IP addresses which have access to the web server. The ACL is a comma separated list of IP subnets, where each subnet is prepended by either a - or a + sign. A plus sign means allow, where a minus sign means deny.\n\n If a subnet mask is omitted, such as -1.2.3.4, this means to deny only that single IP address. If this value is not set (empty string), all accesses are allowed. Otherwise, the default setting is to deny all accesses. On each request the full list is traversed, and the last (!) match wins. IPv6 addresses may be specified in CIDR-form [a:b::c]/64. IPv4 clients are matched as IPv4 also on a dual-stack port (\"+80\"), and [::ffff:a.b.c.d] is the same entry as a.b.c.d.\n\n DNS-over-HTTPS on the webserver's HTTPS port follows dns.listeningMode instead, like DNS-over-TLS on port 853. A client the ACL refuses can still send DNS-over-HTTPS queries if dns.doh is enabled and dns.listeningMode allows it, all its other requests are refused.\n\n Example 1: \"+127.0.0.1,+[::1]\" ---> deny all access, except from 127.0.0.1 and ::1\n\n Example 2: \"+192.168.0.0/16\" ---> deny all accesses, except from the 192.168.0.0/16 subnet\n\n Example 3: \"+[::]/0\" ---> allow only IPv6 access.";
+	conf->webserver.acl.h = "Webserver access control list (ACL) allowing for restrictions to be put on the list of IP addresses which have access to the web server. The ACL is a comma separated list of IP subnets, where each subnet is prepended by either a - or a + sign. A plus sign means allow, where a minus sign means deny.\n\n If a subnet mask is omitted, such as -1.2.3.4, this means to deny only that single IP address. If this value is not set (empty string), all accesses are allowed. Otherwise, the default setting is to deny all accesses. On each request the full list is traversed, and the last (!) match wins. IPv6 addresses may be specified in CIDR-form [a:b::c]/64. IPv4 clients are matched as IPv4 also on a dual-stack port (\"+80\"), and [::ffff:a.b.c.d] is the same entry as a.b.c.d.\n\n DNS-over-HTTPS on the webserver's HTTPS port follows dns.listeningMode instead, like DNS-over-TLS on port 853. A client the ACL refuses can still send DNS-over-HTTPS queries if dns.doh is enabled and dns.listeningMode allows it, all its other requests are refused. Behind a reverse proxy listed in webserver.trustedProxies, the ACL applies to the client the proxy announces, and DNS-over-HTTPS queries of a refused client are refused as well.\n\n Example 1: \"+127.0.0.1,+[::1]\" ---> deny all access, except from 127.0.0.1 and ::1\n\n Example 2: \"+192.168.0.0/16\" ---> deny all accesses, except from the 192.168.0.0/16 subnet\n\n Example 3: \"+[::]/0\" ---> allow only IPv6 access.";
 	conf->webserver.acl.a = cJSON_CreateStringReference("A valid ACL");
 	conf->webserver.acl.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
 	conf->webserver.acl.t = CONF_STRING;
@@ -1753,6 +1766,44 @@ void initConfig(struct config *conf)
 	conf->webserver.api.temp.unit.t = CONF_ENUM_TEMP_UNIT;
 	conf->webserver.api.temp.unit.d.temp_unit = TEMP_UNIT_C;
 	conf->webserver.api.temp.unit.c = validate_stub; // Only type-based checking
+
+	// sub-struct webserver.api.mcp
+	conf->webserver.api.mcp.tokenHash.k = "webserver.api.mcp.tokenHash";
+	conf->webserver.api.mcp.tokenHash.h = "SHA-256 hash of the MCP bearer token. Empty disables MCP.";
+	conf->webserver.api.mcp.tokenHash.a = cJSON_CreateStringReference("An empty string or a SHA-256 digest in hexadecimal");
+	conf->webserver.api.mcp.tokenHash.t = CONF_STRING;
+	conf->webserver.api.mcp.tokenHash.f = FLAG_WRITE_ONLY | FLAG_API_READ_ONLY;
+	conf->webserver.api.mcp.tokenHash.d.s = (char*)"";
+	conf->webserver.api.mcp.tokenHash.c = validate_mcp_hash;
+
+	// The token stays on this node, so its permissions do as well
+	conf->webserver.api.mcp.blocking.k = "webserver.api.mcp.blocking";
+	conf->webserver.api.mcp.blocking.h = "Allow MCP to change blocking permanently or for a specified time.";
+	conf->webserver.api.mcp.blocking.t = CONF_BOOL;
+	conf->webserver.api.mcp.blocking.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.blocking.d.b = false;
+	conf->webserver.api.mcp.blocking.c = validate_stub;
+
+	conf->webserver.api.mcp.management.k = "webserver.api.mcp.management";
+	conf->webserver.api.mcp.management.h = "Allow MCP to edit domains, subscriptions, clients and groups. This can also bypass blocking, e.g., via allow rules or disabled groups.";
+	conf->webserver.api.mcp.management.t = CONF_BOOL;
+	conf->webserver.api.mcp.management.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.management.d.b = false;
+	conf->webserver.api.mcp.management.c = validate_stub;
+
+	conf->webserver.api.mcp.config.k = "webserver.api.mcp.config";
+	conf->webserver.api.mcp.config.h = "Allow MCP to change selected DNS, DHCP and resolver settings.";
+	conf->webserver.api.mcp.config.t = CONF_BOOL;
+	conf->webserver.api.mcp.config.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.config.d.b = false;
+	conf->webserver.api.mcp.config.c = validate_stub;
+
+	conf->webserver.api.mcp.maintenance.k = "webserver.api.mcp.maintenance";
+	conf->webserver.api.mcp.maintenance.h = "Allow MCP to update gravity and request maintenance actions.";
+	conf->webserver.api.mcp.maintenance.t = CONF_BOOL;
+	conf->webserver.api.mcp.maintenance.f = FLAG_NO_CLUSTER;
+	conf->webserver.api.mcp.maintenance.d.b = false;
+	conf->webserver.api.mcp.maintenance.c = validate_stub;
 
 	// struct files
 	// Note: files.pid is hardcoded as FTL_PID_FILE — see GHSA-6w8x-p785-6pm4
@@ -2278,6 +2329,14 @@ void reset_config_default(struct conf_item *conf_item)
 	}
 }
 
+// A new web password revokes the MCP token, unless the environment pins it
+void revoke_mcp_token(struct config *conf)
+{
+	struct conf_item *item = &conf->webserver.api.mcp.tokenHash;
+	if(!(item->f & FLAG_ENV_VAR))
+		reset_config_default(item);
+}
+
 
 // Remove the entries of a list that its validator rejects on their own and
 // return whether what remains passes, leaving the rejection in valerr otherwise
@@ -2736,6 +2795,7 @@ const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type
 		case CONF_ENUM_TEMP_UNIT:
 		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
+		case CONF_ENUM_DESIGNATED_RESOLVER:
 			return "enum (string)";
 		case CONF_ENUM_PRIVACY_LEVEL:
 			return "enum (unsigned integer)";
@@ -3022,6 +3082,19 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 			log_debug(DEBUG_CONFIG, "%s = %d", conf_item->k, conf_item->v.blocking_mode);
 			break;
 		}
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+		{
+			// Check type
+			if(!cJSON_IsString(elem))
+				return "not of type string";
+			const int mode = get_designated_resolver_mode_val(elem->valuestring);
+			if(mode == -1)
+				return "invalid option";
+			// Set item
+			conf_item->v.designated_resolver_mode = mode;
+			log_debug(DEBUG_CONFIG, "%s = %d", conf_item->k, conf_item->v.designated_resolver_mode);
+			break;
+		}
 		case CONF_ENUM_REFRESH_HOSTNAMES:
 		{
 			// Check type
@@ -3177,6 +3250,26 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 	return NULL;
 }
 
+// Called under the SHM lock. Only flag known clients, the resolver asks
+// dnsmasq for the new name so other hosts sources keep their precedence
+static void mark_host_client(const cJSON *entry)
+{
+	const char *line = cJSON_GetStringValue(entry);
+	char ip[INET6_ADDRSTRLEN];
+	if(line == NULL || sscanf(line, "%45s", ip) != 1)
+		return;
+
+	// Use the spelling of the client table for IPv6
+	struct in6_addr addr;
+	if(inet_pton(AF_INET6, ip, &addr) == 1 && inet_ntop(AF_INET6, &addr, ip, sizeof(ip)) == NULL)
+		return;
+
+	const int id = findClientID(ip, false, false, 0);
+	clientsData *client = id < 0 ? NULL : getClient(id, true);
+	if(client != NULL)
+		client->flags.local_name_changed = true;
+}
+
 void replace_config(struct config *newconf)
 {
 	// Lock shared memory
@@ -3185,6 +3278,24 @@ void replace_config(struct config *newconf)
 	config_generation++;
 
 	const enum blocking_status before = get_blockingstatus();
+
+	// Flag the addresses of changed and removed records, the resolver
+	// is notified once the new hosts file is written
+	if(!cli_mode && counters != NULL && counters->clients > 0)
+	{
+		const cJSON *old = cJSON_GetArrayItem(config.dns.hosts.v.json, 0);
+		const cJSON *new = cJSON_GetArrayItem(newconf->dns.hosts.v.json, 0);
+		while(old != NULL || new != NULL)
+		{
+			if(!cJSON_Compare(old, new, true))
+			{
+				mark_host_client(old);
+				mark_host_client(new);
+			}
+			old = old == NULL ? NULL : old->next;
+			new = new == NULL ? NULL : new->next;
+		}
+	}
 
 	// A new password, app password or 2FA secret ends all sessions, whichever
 	// way the configuration arrives (API, Teleporter archive or pihole.toml)
@@ -3240,8 +3351,9 @@ void remember_config(struct config *conf)
 // Outside read-only mode the caller holds the install lock, so no other writer
 // can get in between. An item changed on both sides keeps the value the CLI
 // set: the file's in the daemon, our own in the CLI. Returns true if FTL needs
-// to restart
-bool merge_config_file(void)
+// to restart. A candidate about to replace the running config takes in the same
+// changes
+bool merge_config_file(struct config *candidate)
 {
 	// Without a snapshot (pihole-FTL migrate v6) the config written is the
 	// one meant to replace the file
@@ -3307,6 +3419,27 @@ bool merge_config_file(void)
 				rewrite_hosts = true;
 		}
 		free_config(&ours, false);
+
+		if(candidate != NULL)
+		{
+			struct config taken;
+			duplicate_config(&taken, &fileconf);
+			for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
+			{
+				struct conf_item *file_item = get_conf_item(&taken, i);
+				struct conf_item *base_item = get_conf_item(base, i);
+				if(file_item->f & FLAG_PSEUDO_ITEM ||
+				   compare_config_item(file_item->t, &file_item->v, &base_item->v))
+					continue;
+
+				// The candidate's value is freed with taken below
+				struct conf_item *new_item = get_conf_item(candidate, i);
+				const struct conf_item tmp = *new_item;
+				*new_item = *file_item;
+				*file_item = tmp;
+			}
+			free_config(&taken, false);
+		}
 
 		if(merged.misc.privacylevel.v.privacy_level < config.misc.privacylevel.v.privacy_level)
 		{
@@ -3534,8 +3667,8 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 
 		// Whoever names dhcp.active decides it, also where the cluster held
 		// it back, and pihole.toml is written with what they named
-		if(item == &config.dhcp.active && cluster_dhcp_release())
-			result->changed = true;
+		if(item == &config.dhcp.active && cluster_dhcp_held_back())
+			result->changed = result->dhcp_decided = true;
 
 		// An item that can only be set in pihole.toml, and one that is
 		// never handed out, are not taken from a document
@@ -3711,6 +3844,10 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 			result->privacy_decreased = true;
 	}
 
+	// Set through the password or the hash itself
+	if(strcmp(newconf->webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+		revoke_mcp_token(newconf);
+
 	return true;
 }
 
@@ -3747,21 +3884,31 @@ bool config_install(struct config *newconf, const struct config_apply *result,
 		return false;
 	}
 
-	replace_config(newconf);
+	// Written before it takes effect, so a failed write leaves this node on
+	// the configuration the file still holds
+	const bool released = result->dhcp_decided && cluster_dhcp_release();
+	if(!save_config(newconf))
+	{
+		if(released)
+			cluster_dhcp_hold_back();
+
+		// Testing the new configuration also installed its dnsmasq.conf
+		if(result->dnsmasq_changed && !write_dnsmasq_config(&config, DNSMASQ_INSTALL, errbuf))
+			log_err("Could not restore dnsmasq.conf: %s", errbuf);
+		snprintf(errbuf, ERRBUF_SIZE, "%s could not be written, see FTL.log for details", GLOBALTOMLPATH);
+		if(written != NULL)
+			*written = false;
+		return false;
+	}
 	set_debug_flags(&config);
 
 	// Stamped only once the file holds it. A stamp on disk for values that
 	// are not has the next start read the old file as a change made while
 	// down and hand it to every peer
-	if(config_write())
-	{
-		if(from_cluster && changed != NULL)
-			config_stamp_cluster_change(changed);
-		else if(!from_cluster)
-			config_stamp_local_change();
-	}
-	else if(written != NULL)
-		*written = false;
+	if(from_cluster && changed != NULL)
+		config_stamp_cluster_change(changed);
+	else if(!from_cluster)
+		config_stamp_local_change();
 
 	if(result->rewrite_hosts)
 		write_custom_list();
