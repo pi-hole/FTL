@@ -33,10 +33,10 @@ FTL_URL = "http://127.0.0.1"
 # DNSSEC-dependent counters below flaky.  If you add or remove queries in
 # test_suite.bats, update these.
 
-TOTAL       = 134
-FORWARDED   = 41
-DNSKEY      = 4
-TOP_DOMAIN  = "localhost"
+TOTAL       = 157
+FORWARDED   = 46
+DNSKEY      = 5
+TOP_DOMAIN  = "_dns.resolver.arpa"
 
 
 # ---------------------------------------------------------------------------
@@ -846,22 +846,22 @@ class TestStatsSummary:
         assert q["total"] == TOTAL, json.dumps(data, indent=2)
         assert sum(q["status"].values()) == q["total"]
         assert sum(q["replies"].values()) == q["total"]
-        assert q["blocked"] == 52
+        assert q["blocked"] == 55
         assert q["forwarded"] == FORWARDED
-        assert q["cached"] == 41
-        assert q["unique_domains"] == 72
+        assert q["cached"] == 56
+        assert q["unique_domains"] == 79
         assert q["status"]["UNKNOWN"] == 0
         assert q["status"]["GRAVITY"] == 7
         assert q["status"]["FORWARDED"] == FORWARDED
-        assert q["status"]["CACHE"] == 41
+        assert q["status"]["CACHE"] == 56
         assert q["status"]["REGEX"] == 21
         assert q["status"]["DENYLIST"] == 5
-        assert q["status"]["SPECIAL_DOMAIN"] == 2
-        assert q["types"]["A"] == 71
-        assert q["types"]["AAAA"] == 19
+        assert q["status"]["SPECIAL_DOMAIN"] == 5
+        assert q["types"]["A"] == 79
+        assert q["types"]["AAAA"] == 21
 
-        assert data["clients"]["active"] == 11
-        assert data["clients"]["total"] == 11
+        assert data["clients"]["active"] == 12
+        assert data["clients"]["total"] == 12
         assert data["gravity"]["domains_being_blocked"] == 8
 
 
@@ -879,7 +879,7 @@ class TestStatsTopDomains:
         assert counts == sorted(counts, reverse=True), \
             f"Not sorted descending: {counts}"
         assert data["total_queries"] == TOTAL
-        assert data["blocked_queries"] == 52
+        assert data["blocked_queries"] == 55
 
     def test_top_domains_blocked(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/top_domains?blocked=true", timeout=5))
@@ -977,11 +977,11 @@ class TestStatsUpstreams:
         assert data["forwarded_queries"] == FORWARDED
 
         blocklist = next(u for u in upstreams if u["ip"] == "blocklist")
-        assert blocklist["count"] == 52
+        assert blocklist["count"] == 55
         assert blocklist["port"] == -1
 
         cache = next(u for u in upstreams if u["ip"] == "cache")
-        assert cache["count"] == 41
+        assert cache["count"] == 56
         assert cache["port"] == -1
 
 
@@ -994,9 +994,9 @@ class TestStatsQueryTypes:
     def test_query_types(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/query_types", timeout=5), dump="query_types")
         assert data["types"] == {
-            "A": 71, "AAAA": 19, "ANY": 3, "SRV": 1, "SOA": 0,
-            "PTR": 8, "TXT": 11, "NAPTR": 1, "MX": 1, "DS": 6,
-            "RRSIG": 0, "DNSKEY": DNSKEY, "NS": 0, "SVCB": 3, "HTTPS": 3,
+            "A": 79, "AAAA": 21, "ANY": 3, "SRV": 1, "SOA": 0,
+            "PTR": 8, "TXT": 12, "NAPTR": 1, "MX": 1, "DS": 7,
+            "RRSIG": 0, "DNSKEY": DNSKEY, "NS": 0, "SVCB": 13, "HTTPS": 3,
             "OTHER": 1,
         }, json.dumps(data, indent=2)
 
@@ -1009,7 +1009,7 @@ class TestStatsRecentBlocked:
 
     def test_recent_blocked(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/recent_blocked", timeout=5))
-        assert "denied.ftl" in data["blocked"], json.dumps(data, indent=2)
+        assert "foo.resolver.arpa" in data["blocked"], json.dumps(data, indent=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1275,8 +1275,8 @@ class TestInfo:
         assert db["regex"]["allowed"] == {"total": 2, "enabled": 2}
         assert db["regex"]["denied"] == {"total": 11, "enabled": 11}
         assert ftl["privacy_level"] == 0
-        assert ftl["clients"]["total"] == 11
-        assert ftl["clients"]["active"] == 11
+        assert ftl["clients"]["total"] == 12
+        assert ftl["clients"]["active"] == 12
 
     def test_info_login(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/info/login", timeout=5))
@@ -1442,13 +1442,13 @@ class TestPADD:
         data = _j(api_session.get(f"{FTL_URL}/api/padd", timeout=5), dump="padd")
         assert data["blocking"] == "enabled"
         assert data["gravity_size"] == 8
-        assert data["active_clients"] == 11
+        assert data["active_clients"] == 12
         assert data["top_domain"] == TOP_DOMAIN
         assert data["top_blocked"] == "denied.ftl"
         assert data["top_client"] == "127.0.0.1"
         q = data["queries"]
         assert q["total"] == TOTAL, json.dumps(data, indent=2)
-        assert q["blocked"] == 52
+        assert q["blocked"] == 55
         cache = data["cache"]
         assert cache["size"] == 10000
 

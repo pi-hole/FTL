@@ -198,6 +198,8 @@ cJSON *addJSONConfValue(const enum conf_type conf_type, union conf_value *val)
 			return cJSON_CreateStringReference(get_temp_unit_str(val->temp_unit));
 		case CONF_ENUM_TLS_VERSION:
 			return cJSON_CreateStringReference(get_tls_version_str(val->tls_version));
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+			return cJSON_CreateStringReference(get_designated_resolver_mode_str(val->designated_resolver_mode));
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 			return cJSON_CreateStringReference(get_edns_mode_str(val->edns_mode));
 		case CONF_STRUCT_IN_ADDR:
