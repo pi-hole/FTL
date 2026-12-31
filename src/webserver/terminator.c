@@ -206,6 +206,26 @@ bool terminator_proxy_token_hex(char *out, size_t outsz)
 	return true;
 }
 
+#ifndef HAVE_HTTP3
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return false;
+}
+
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	(void)port;
+	return false;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 // Passed to each detached handler: the client fd plus our own reference to the
 // SSL_CTX, taken while it is live, so terminator_stop() can free the context
 // without racing a handler that has not yet reached SSL_new().
@@ -239,6 +259,19 @@ static unsigned n_quic_fds = 0;
 static pthread_t quic_tid;
 static bool quic_tid_valid = false;
 static volatile bool quic_running = false;
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=pure"
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return quic_running;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 // Where each QUIC socket is bound, so Alt-Svc on an h2 connection only names
 // the HTTP/3 ports reachable on the address that connection arrived on.
 static struct sockaddr_in6 quic_addrs[TERMINATOR_MAX_LISTENERS];
@@ -246,6 +279,16 @@ static bool quic_v6only[TERMINATOR_MAX_LISTENERS];
 // The OpenSSL QUIC listener on each socket, created before the event loop
 // starts and freed by it
 static SSL *quic_listeners[TERMINATOR_MAX_LISTENERS];
+
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	if(!quic_running)
+		return false;
+	for(unsigned i = 0; i < n_quic_fds; i++)
+		if(ntohs(quic_addrs[i].sin6_port) == port)
+			return true;
+	return false;
+}
 
 #ifdef HAVE_HTTP2
 // Build the Alt-Svc value for the TCP connection on fd: every HTTP/3 port whose
@@ -2760,12 +2803,14 @@ struct h3_stream {
 	bool error;              // gateway error: backend torn down, stream ending
 	bool reset;              // QUIC RESET_STREAM sent, stop writing this stream
 	bool send_concluded;     // response FIN queued (SSL_stream_conclude called)
+	bool write_blocked;      // QUIC takes no more response data for now
 };
 
 struct h3_conn {
 	struct h3_conn *next;
 	SSL *ssl;              // OpenSSL QUIC connection object
 	nghttp3_conn *h3;
+	int h3_err;            // nghttp3 error that made the connection dead
 	struct h3_stream *streams;
 	uint64_t requests;     // request streams accepted so far
 	bool dead;             // scheduled for teardown
@@ -3590,8 +3635,17 @@ static int h3_cb_stream_close(nghttp3_conn *h3, int64_t stream_id,
 	return 0;
 }
 
+// The client gave up on a request before it was complete. No response would ever
+// end the stream, so end it here. One that is already under way still ends it
+static void h3_request_aborted(struct h3_stream *s)
+{
+	if(SSL_get_stream_type(s->ssl) == SSL_STREAM_TYPE_BIDI &&
+	   !s->resp_headers_sent && !s->resolving)
+		h3_reset_stream(s);
+}
+
 // Read all currently available bytes from a stream and feed them to nghttp3.
-// Returns 0 normally, -1 on a fatal nghttp3 error (connection must be torn down).
+// Returns 0 normally, an nghttp3 error if the connection must be torn down.
 static int h3_stream_pump_read(struct h3_stream *s)
 {
 	uint8_t buf[16384];
@@ -3601,9 +3655,10 @@ static int h3_stream_pump_read(struct h3_stream *s)
 		const int r = SSL_read_ex(s->ssl, buf, sizeof(buf), &nread);
 		if(r == 1 && nread > 0)
 		{
-			if(nghttp3_conn_read_stream2(s->conn->h3, s->id, buf, nread, 0,
-			                             h3_now()) < 0)
-				return -1;
+			const nghttp3_ssize rc = nghttp3_conn_read_stream2(s->conn->h3, s->id, buf,
+			                                                   nread, 0, h3_now());
+			if(rc < 0)
+				return (int)rc;
 			continue;
 		}
 		const int err = SSL_get_error(s->ssl, r);
@@ -3612,23 +3667,36 @@ static int h3_stream_pump_read(struct h3_stream *s)
 		if(err == SSL_ERROR_ZERO_RETURN)
 		{
 			// Clean end of the receiving side. Feed FIN to nghttp3 only for a
-			// graceful finish; a reset just stops reads.
+			// graceful finish.
 			s->read_done = true;
-			if(SSL_get_stream_read_state(s->ssl) == SSL_STREAM_STATE_FINISHED &&
-			   nghttp3_conn_read_stream2(s->conn->h3, s->id, NULL, 0, 1,
-			                             h3_now()) < 0)
-				return -1;
-			return 0;
+			if(SSL_get_stream_read_state(s->ssl) != SSL_STREAM_STATE_FINISHED)
+			{
+				h3_request_aborted(s);
+				return 0;
+			}
+			const nghttp3_ssize rc = nghttp3_conn_read_stream2(s->conn->h3, s->id, NULL,
+			                                                   0, 1, h3_now());
+			return rc < 0 ? (int)rc : 0;
 		}
 		// Reset or connection-level error: stop reading this stream.
 		s->read_done = true;
+		h3_request_aborted(s);
 		return 0;
 	}
 }
 
-// Drain nghttp3's pending stream writes to the QUIC streams. Returns 0 or -1.
+// Drain nghttp3's pending stream writes to the QUIC streams. Returns 0 or an
+// nghttp3 error.
 static int h3_conn_pump_write(struct h3_conn *c)
 {
+	for(struct h3_stream *s = c->streams; s != NULL; s = s->next)
+	{
+		if(!s->write_blocked)
+			continue;
+		s->write_blocked = false;
+		nghttp3_conn_unblock_stream(c->h3, s->id);
+	}
+
 	for(;;)
 	{
 		nghttp3_vec vec[16];
@@ -3637,7 +3705,7 @@ static int h3_conn_pump_write(struct h3_conn *c)
 		const nghttp3_ssize n = nghttp3_conn_writev_stream(c->h3, &sid, &fin,
 		                                                   vec, 16);
 		if(n < 0)
-			return -1;
+			return (int)n;
 		if(n == 0 && sid == -1)
 			break; // nothing more to write right now
 
@@ -3650,13 +3718,14 @@ static int h3_conn_pump_write(struct h3_conn *c)
 		}
 
 		size_t total = 0;
-		bool blocked = false;
-		for(nghttp3_ssize i = 0; i < n && !blocked; i++)
+		bool blocked = false, stopped = false;
+		for(nghttp3_ssize i = 0; i < n && !blocked && !stopped; i++)
 		{
 			size_t off = 0;
 			while(off < vec[i].len)
 			{
 				size_t written = 0;
+				ERR_clear_error();
 				const int r = SSL_write_ex(s->ssl, vec[i].base + off,
 				                           vec[i].len - off, &written);
 				if(r == 1)
@@ -3666,27 +3735,45 @@ static int h3_conn_pump_write(struct h3_conn *c)
 				}
 				else
 				{
-					// Stream send buffer full or not yet writable: retry later.
-					blocked = true;
+					// Send buffer full or handshake not finished: retry later.
+					// Any other error is final, e.g., the client does not
+					// want the rest
+					const int err = SSL_get_error(s->ssl, r);
+					blocked = err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ;
+					stopped = !blocked;
 					break;
 				}
 			}
 		}
 
-		if(nghttp3_conn_add_write_offset(c->h3, sid, total) != 0)
-			return -1;
+		if(stopped)
+		{
+			// The connection cannot go on without its control streams
+			if(s->uni_local)
+				return NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM;
+			h3_reset_stream(s);
+			continue;
+		}
+
+		int rc = nghttp3_conn_add_write_offset(c->h3, sid, total);
 		// OpenSSL owns retransmission once bytes are accepted, so nghttp3 may
 		// release its copy immediately.
-		if(total > 0 && nghttp3_conn_add_ack_offset(c->h3, sid, total) != 0)
-			return -1;
+		if(rc == 0 && total > 0)
+			rc = nghttp3_conn_add_ack_offset(c->h3, sid, total);
+		if(rc != 0)
+			return rc;
 
 		if(fin && !blocked)
 		{
 			SSL_stream_conclude(s->ssl, 0); // send FIN once all data is flushed
 			s->send_concluded = true;
 		}
+		// Go on with the other streams
 		if(blocked)
-			break;
+		{
+			nghttp3_conn_block_stream(c->h3, sid);
+			s->write_blocked = true;
+		}
 	}
 	return 0;
 }
@@ -4356,18 +4443,24 @@ static void *quic_accept_loop(void *arg)
 			{
 				if(!h3_stream_wants_read(s))
 					continue;
-				if(h3_stream_pump_read(s) < 0)
-				{
-					c->dead = true;
+				c->h3_err = h3_stream_pump_read(s);
+				if(c->h3_err != 0)
 					break;
-				}
 			}
-			if(c->dead)
-				continue;
-			if(h3_conn_pump_write(c) < 0)
-				c->dead = true;
-			else
+			if(c->h3_err == 0)
+				c->h3_err = h3_conn_pump_write(c);
+			if(c->h3_err == 0)
+			{
 				h3_conn_reap_streams(c); // reclaim finished request streams
+				continue;
+			}
+			// Tell the client, it would otherwise wait for its idle timeout
+			c->dead = true;
+			const SSL_SHUTDOWN_EX_ARGS args = {
+				.quic_error_code = nghttp3_err_infer_quic_app_error_code(c->h3_err),
+			};
+			SSL_shutdown_ex(c->ssl, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_BLOCK,
+			                &args, sizeof(args));
 		}
 
 		// Send what the streams queued above
@@ -5045,5 +5138,23 @@ bool terminator_proxy_token_hex(char *out, size_t outsz)
 		out[0] = '\0';
 	return false;
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool terminator_h3_running(void)
+{
+	return false;
+}
+
+bool terminator_h3_running_on_port(const in_port_t port)
+{
+	(void)port;
+	return false;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #endif // HAVE_TLS

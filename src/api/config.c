@@ -26,7 +26,7 @@
 #include "config/dnsmasq_config.h"
 // lock_shm()
 #include "shmem.h"
-// hash_password()
+// body_sha256_hex()
 #include "config/password.h"
 // main_pid()
 #include "signals.h"
@@ -37,6 +37,7 @@
 // CLUSTER_HDR_FROM
 #include "cluster/auth.h"
 #include <math.h>
+#include <nettle/sha2.h>
 
 static struct {
 	const char *name;
@@ -197,6 +198,8 @@ cJSON *addJSONConfValue(const enum conf_type conf_type, union conf_value *val)
 			return cJSON_CreateStringReference(get_temp_unit_str(val->temp_unit));
 		case CONF_ENUM_TLS_VERSION:
 			return cJSON_CreateStringReference(get_tls_version_str(val->tls_version));
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+			return cJSON_CreateStringReference(get_designated_resolver_mode_str(val->designated_resolver_mode));
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 			return cJSON_CreateStringReference(get_edns_mode_str(val->edns_mode));
 		case CONF_STRUCT_IN_ADDR:
@@ -471,6 +474,51 @@ int get_json_config(struct ftl_conn *api, cJSON *json, const bool detailed, cons
 	return 0;
 }
 
+#define CONFIG_ETAG_SIZE (2 * SHA256_DIGEST_SIZE + 3)
+
+// Tag of the configuration alone. Fields describing the request, e.g., "took",
+// are added to the answer afterwards.
+static bool config_etag(const cJSON *json, char tag[CONFIG_ETAG_SIZE])
+{
+	char *body = cJSON_PrintUnformatted(json);
+	if(body == NULL)
+		return false;
+
+	tag[0] = '"';
+	body_sha256_hex(body, strlen(body), tag + 1);
+	tag[CONFIG_ETAG_SIZE - 2] = '"';
+	tag[CONFIG_ETAG_SIZE - 1] = '\0';
+	cJSON_free(body);
+	return true;
+}
+
+// Compressing proxies turn the tag into W/"<digest>" or "<digest>-gzip". The
+// digest alone identifies the configuration, so only this part is compared.
+static bool matches_tag(const char *match, const char *tag)
+{
+	char digest[2 * SHA256_DIGEST_SIZE + 1];
+	snprintf(digest, sizeof(digest), "%s", tag + 1);
+	return match[strspn(match, " \t")] == '*' || strstr(match, digest) != NULL;
+}
+
+// A conditional PATCH must stay within the subtree that the client read.
+// The request body still includes the ancestors, e.g. {"dns":{"blockTTL":2}}.
+static bool within_scope(const char *path, const cJSON *conf)
+{
+	while(*path != '\0')
+	{
+		const size_t len = strcspn(path, "/");
+		if(!cJSON_IsObject(conf) || conf->child == NULL || conf->child->next != NULL ||
+		   strlen(conf->child->string) != len || strncmp(conf->child->string, path, len) != 0)
+			return false;
+		conf = conf->child;
+		path += len;
+		if(*path == '/')
+			path++;
+	}
+	return true;
+}
+
 static int api_config_get(struct ftl_conn *api, const bool refused)
 {
 	// Parse query string parameters
@@ -491,8 +539,22 @@ static int api_config_get(struct ftl_conn *api, const bool refused)
 		// A concurrent change frees the strings of the config it replaces. The
 		// JSON holds copies, so only building it needs the lock, not sending it
 		lock_config();
-		get_json_config(api, json, detailed, false, false);
+		const int ret = get_json_config(api, json, detailed, false, false);
 		unlock_config();
+		if(ret != 0)
+		{
+			JSON_DELETE(json);
+			return ret;
+		}
+
+		char tag[CONFIG_ETAG_SIZE];
+		if(!config_etag(json, tag))
+		{
+			JSON_DELETE(json);
+			return send_http_internal_error(api);
+		}
+		snprintf(pi_hole_extra_headers, sizeof(pi_hole_extra_headers),
+		         "ETag: %s\r\nAccess-Control-Expose-Headers: ETag", tag);
 	}
 
 	// ...and whether the push was taken, so the peer does not believe it
@@ -657,6 +719,24 @@ static int send_install_error(struct ftl_conn *api, const bool written, const ch
 	return send_json_error(api, 400, "bad_request", "Invalid configuration", errbuf);
 }
 
+// A legacy tool can open a fresh session on every run. Warn once per
+// source address, remembering the last eight without growing a client list.
+// The caller holds the config lock.
+static void warn_missing_if_match(const struct ftl_conn *api)
+{
+	static char warned[8][sizeof(api->request->remote_addr)] = { 0 };
+	static size_t next = 0;
+	const char *addr = api->request->remote_addr;
+	for(size_t i = 0; i < ArraySize(warned); i++)
+		if(strcmp(warned[i], addr) == 0)
+			return;
+
+	snprintf(warned[next], sizeof(warned[next]), "%s", addr);
+	next = (next + 1) % ArraySize(warned);
+	log_web(LOG_WARNING, "API client %s changed the configuration without If-Match. "
+	        "Send the ETag from the original GET to avoid overwriting concurrent changes.", addr);
+}
+
 // Sets *send_config when the caller is to answer with the full config, which it
 // does after releasing the config lock, and *refused for a peer's older push
 static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refused)
@@ -713,6 +793,32 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 		                       "bad_request",
 		                       "Cluster push carries an unusable timestamp",
 		                       NULL);
+	}
+
+	// api_config holds the config lock through both the comparison and install.
+	const char *match = mg_get_header(api->conn, "If-Match");
+	if(!from_cluster && match != NULL)
+	{
+		if(!within_scope(api->item, conf))
+			return send_json_error(api, 400, "bad_request",
+			                       "Conditional update outside the requested configuration path", NULL);
+
+		bool detailed = false;
+		get_bool_var(api->request->query_string, "detailed", &detailed);
+		cJSON *snapshot = JSON_NEW_OBJECT();
+		if(snapshot == NULL)
+			return send_http_internal_error(api);
+		const int status = get_json_config(api, snapshot, detailed, false, false);
+		char tag[CONFIG_ETAG_SIZE];
+		const bool tagged = status == 0 && config_etag(snapshot, tag);
+		JSON_DELETE(snapshot);
+		if(status != 0)
+			return status;
+		if(!tagged)
+			return send_http_internal_error(api);
+		if(!matches_tag(match, tag))
+			return send_json_error(api, 412, "precondition_failed",
+			                       "If-Match does not match the current configuration", NULL);
 	}
 
 	// One writer at a time from here to the install below, so two saves
@@ -792,6 +898,10 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config, bool *refus
 
 	if(applied.changed)
 	{
+		// An MCP tool call has no headers to send the tag in
+		if(!from_cluster && api->capture == NULL && match == NULL)
+			warn_missing_if_match(api);
+
 		// A change of a peer's does not restart this node right away: the
 		// same document reaches every node within the same moment, and
 		// restarting all of them together leaves the network without a
