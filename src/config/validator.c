@@ -861,9 +861,17 @@ bool validate_webroot(union conf_value *val, const char *key, char err[VALIDATOR
 // Validate a single regular expression
 static bool validate_regex(const char *regex, char err[VALIDATOR_ERRBUF_LEN])
 {
-	// Compile regex
+	const char *too_complex = regex_too_complex(regex);
+	if(too_complex != NULL)
+	{
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", too_complex);
+		return false;
+	}
+
+	// Compile regex with the flags the filters are used with, tracking
+	// submatches would only take more memory
 	regex_t preg = { 0 };
-	const int ret = regcomp(&preg, regex, REG_EXTENDED);
+	const int ret = regcomp(&preg, regex, REG_EXTENDED | REG_ICASE | REG_NOSUB);
 	if(ret != 0)
 	{
 		regerror(ret, &preg, err, VALIDATOR_ERRBUF_LEN);

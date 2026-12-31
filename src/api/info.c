@@ -14,8 +14,6 @@
 #include "api/api.h"
 // sysinfo(), get_nprocs_conf()
 #include <sys/sysinfo.h>
-// get_blockingstatus()
-#include "config/setupVars.h"
 // counters
 #include "shmem.h"
 // get_FTL_db_stats()
@@ -1179,7 +1177,7 @@ int api_info_login(struct ftl_conn *api)
 {
 	cJSON *json = JSON_NEW_OBJECT();
 
-	const bool dns = get_blockingstatus() != DNS_FAILED;
+	const bool dns = !dnsmasq_failed;
 	JSON_ADD_BOOL_TO_OBJECT(json, "dns", dns);
 
 	JSON_ADD_NUMBER_TO_OBJECT(json, "https_port", get_https_port());

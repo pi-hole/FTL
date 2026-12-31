@@ -35,12 +35,29 @@ typedef struct {
 } SharedMemory;
 
 typedef struct {
+	double expires; // Monotonic deadline in seconds, zero for no expiration
+	int64_t added; // Creation time of the gravity row, survives a rename
+	int32_t id; // Gravity ID, or a pinned SHM client ID for BLOCKING_ADDRESS
+	int32_t domain_id; // Pinned SHM domain ID of an allowed domain, -1 otherwise
+	enum blocking_scope scope:2;
+	bool enabled:1;
+} blocking_override;
+
+typedef struct {
+	blocking_override overrides[256];
+	unsigned int count:9; // Includes the full table (256)
+	bool master_disabled:1; // Also visible to already forked TCP workers
+	bool global_exempt:1;
+} blocking_overrides;
+
+typedef struct {
 	int version;
 	pid_t pid;
 	unsigned int global_shm_counter;
 	size_t next_str_pos;
 	size_t next_intarray_pos;
 	unsigned int qps[QPS_AVGLEN];
+	blocking_overrides blocking;
 } ShmSettings;
 
 typedef struct {
@@ -122,6 +139,14 @@ typedef struct {
 } countersStruct;
 
 extern countersStruct *counters;
+extern blocking_overrides *blocking_rules;
+
+// Called under the SHM lock. The timer and group lookup paths have already
+// resolved any overlapping overrides, including the master switch.
+static inline bool blocking_exempts(const clientsData *client)
+{
+	return client != NULL ? client->flags.exempt : blocking_rules->global_exempt;
+}
 
 // Number of elements in the recycle arrays
 // Default: 65535 (which is 2^16 - 1)
