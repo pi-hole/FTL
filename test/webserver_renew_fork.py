@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""The webserver must come back after renewing its TLS certificate while a
+"""The webserver must keep serving after renewing its TLS certificate while a
 dnsmasq TCP worker is alive (#3368).
 
-dnsmasq forks a worker for every TCP DNS connection. A worker that keeps a
-copy of the webserver's listening sockets keeps the ports bound, so the
-restart that follows the renewal fails with EADDRINUSE.
+dnsmasq forks a worker for every TCP DNS connection. The renewed certificate
+is reloaded in place, so the web server must keep serving while such a worker
+is alive.
 
 test/expired.pem is a certificate issued by "CN=pi.hole, O=Pi-hole" that
 expired in 2020, so FTL treats it as its own and renews it two seconds after
 the webserver starts. Switching webserver.tls.cert to a copy of it restarts
 FTL. As soon as the new webserver is up, a TCP DNS connection is opened and
-kept open across the renewal. While the webserver restarts after the renewal,
-more connections follow, 0.1 s apart, until the new webserver initializes.
+kept open across the renewal.
 
 Prints "up" or "down". Restores webserver.tls.cert afterwards, through the
 API if the webserver is up and by restarting FTL by hand if it is not, so
@@ -143,6 +142,7 @@ shutil.chown(CERT, "pihole", "pihole")
 os.chmod(CERT, 0o600)
 
 web_off = restart_with(CERT)
+ftl_off = os.path.getsize(FTL_LOG)
 conn = None
 more = []
 try:
@@ -154,31 +154,27 @@ try:
     query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + name + struct.pack("!HH", 1, 1)
     conn.sendall(struct.pack("!H", len(query)) + query)
     conn.recv(4096)
-    if "Restarting HTTP server" in log_since(WEB_LOG, web_off):
+    if "The new certificate is valid" in log_since(WEB_LOG, web_off):
         print("SKIP: the worker was forked only after the renewal")
         raise SystemExit(0)
 
-    # Keep forking workers while the webserver restarts, until the new one
-    # initializes. With the first worker alive, mg_stop() takes up to CivetWeb's
-    # poll interval, and a worker forked meanwhile must not keep the ports bound
-    wait_for(lambda: "Restarting HTTP server" in log_since(WEB_LOG, web_off),
-             "the webserver restart", timeout=30)
+    # Keep forking workers while the certificate is reloaded. The web server
+    # must stay up and the TLS terminator must not be restarted.
+    wait_for(lambda: "Reloading TLS certificate" in log_since(WEB_LOG, web_off),
+             "the TLS certificate reload", timeout=30)
     end = time.time() + 5
     while time.time() < end and len(more) < 8 and \
-          "Initializing HTTP server" not in log_since(WEB_LOG, web_off).split("Restarting HTTP server", 1)[1]:
+          "The new certificate is valid" not in log_since(WEB_LOG, web_off):
         c = socket.create_connection(("127.0.0.1", 53), timeout=10)
         more.append(c)
         c.sendall(struct.pack("!H", len(query)) + query)
         c.recv(4096)
         time.sleep(0.1)
-    if len(more) == 0:
-        print("SKIP: the webserver restarted before a worker was forked")
-        raise SystemExit(0)
 
     wait_for(lambda: "The new certificate is valid" in log_since(WEB_LOG, web_off),
              "the certificate renewal")
     log = log_since(WEB_LOG, web_off)
-    up = web_up() and "cannot bind" not in log
+    up = web_up() and "cannot bind" not in log and "Failed to reload" not in log
     print("up" if up else "down")
     if not up:
         print(log)

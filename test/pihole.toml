@@ -1343,6 +1343,8 @@
     # The *.pem file can be created using `cp server.crt server.pem && cat server.key >>
     # server.pem` if you have these files instead
     #
+    # The file is reloaded automatically when it changes.
+    #
     # Allowed values are:
     #     A valid TLS certificate file (*.pem)
     cert = "/etc/pihole/test.pem" ### CHANGED, default = "/etc/pihole/tls.pem"
