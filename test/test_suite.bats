@@ -1664,6 +1664,52 @@ except socket.timeout:
   assert_line --index 1 "::1"
 }
 
+@test "Pi-hole returns HTTPS RR for pi.hole" {
+  # IPv4: advertises both HTTPS ports bound on IPv4 (443 and 9443); 9444 is
+  # bound to a non-local test address and must not be advertised
+  run bash -c "dig HTTPS pi.hole @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+  refute_output --partial "port=9444"
+
+  # Authoritative answer, synthesized (consistent with A/AAAA replies for pi.hole)
+  run bash -c "dig HTTPS pi.hole @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "flags: qr aa rd ra;"
+  assert_output --partial "ANSWER: 2,"
+  assert_output --partial "EDE: 29"
+
+  # IPv6: 9443 is IPv4-only, so it must not be advertised to IPv6 queries
+  run bash -c "dig HTTPS pi.hole @::1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  refute_output --partial "port=9443"
+  refute_output --partial "port=9444"
+
+  # TCP gets the same address-scoped answer
+  run bash -c "dig +tcp HTTPS pi.hole @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+  refute_output --partial "port=9444"
+
+  # Case-insensitive and trailing-dot forms match
+  run bash -c "dig HTTPS PI.HOLE @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+  run bash -c "dig HTTPS pi.hole. @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+
+  # Local hostname is also answered
+  run bash -c "dig HTTPS $(hostname) @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+
+  # SVCB for pi.hole is not synthesized as an HTTPS answer
+  run bash -c "dig SVCB pi.hole @127.0.0.1 +short"
+  refute_output --partial "alpn="
+  refute_output --partial "port="
+}
+
 @test "Pi-hole uses dns.reply.host.IPv4/6 for pi.hole" {
   # Set the reply for pi.hole to custom IPv4 and IPv6 addresses
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
