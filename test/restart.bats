@@ -123,8 +123,9 @@ wait_for_blocking() {
   run set_blocking '{"blocking":null}'
   assert_output --partial '"blocking":"disabled","timer":null'
 
-  # Disabled for a while, then enabled
-  run set_blocking '{"blocking":false,"timer":1}'
+  # Disabled for a while, then enabled. The timer already runs while
+  # pihole.toml is written before the reply
+  run set_blocking '{"blocking":false,"timer":5}'
   assert_output --partial '"blocking":"disabled","timer":'
   run toml_active
   assert_output --partial "active = true"
