@@ -71,6 +71,15 @@ static bool matches_filter(const tablerow *row, const enum gravity_list_type lis
 	const char *value = listtype == GRAVITY_ADLISTS ? row->address :
 	                    listtype == GRAVITY_GROUPS ? row->name :
 	                    listtype == GRAVITY_CLIENTS ? row->client : row->domain;
+	// Match what is returned, credentials in a URL must not be guessable
+	if(listtype == GRAVITY_ADLISTS && value != NULL)
+	{
+		char *clean = strip_url_userinfo(value);
+		const bool matched = clean != NULL && strcasestr(clean, filter) != NULL;
+		if(clean != NULL)
+			free(clean);
+		return matched;
+	}
 	if(value && strcasestr(value, filter))
 		return true;
 

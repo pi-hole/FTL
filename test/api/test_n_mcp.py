@@ -355,6 +355,8 @@ def test_management(auth, admin):
         listed = value(call(auth, "lists", filter="mcp-credentials"))["lists"]
         for rows in (added, listed):
             assert [r["address"] for r in rows] == ["https://example.org/mcp-credentials@list"]
+        assert not value(call(auth, "lists", filter="user:secret"))["lists"]
+        assert value(call(auth, "lists", filter="https://example.org/mcp"))["lists"]
     finally:
         assert value(call(auth, "delete_list", **key))["status"] == "deleted"
 

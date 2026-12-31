@@ -1937,6 +1937,30 @@ bool gravityDB_write_begin(sqlite3 *db)
 	return rc == SQLITE_OK;
 }
 
+// A copy of url without any user:pass@ to be freed, NULL when out of memory
+char *strip_url_userinfo(const char *url)
+{
+	const char *host = url != NULL ? strstr(url, "://") : NULL;
+	if(host == NULL)
+		return url != NULL ? strdup(url) : NULL;
+	host += 3;
+	const char *at = NULL;
+	for(const char *p = host; *p && *p != '/' && *p != '?' && *p != '#'; p++)
+		if(*p == '@')
+			at = p;
+	if(at == NULL)
+		return strdup(url);
+
+	const size_t prefix = host - url;
+	char *clean = calloc(prefix + strlen(at + 1) + 1, 1);
+	if(clean != NULL)
+	{
+		memcpy(clean, url, prefix);
+		strcat(clean, at + 1);
+	}
+	return clean;
+}
+
 static bool addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
                        const char **message, const enum http_method method)
 {

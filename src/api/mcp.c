@@ -16,6 +16,7 @@
 
 #include "config/password.h"
 #include "config/toml_writer.h"
+#include "database/gravity-db.h"
 #include <nettle/memops.h>
 #include <pthread.h>
 
@@ -480,24 +481,18 @@ static void strip_userinfo(cJSON *rows)
 	cJSON_ArrayForEach(row, rows)
 	{
 		const char *url = cJSON_GetStringValue(json_member(row, "address"));
-		const char *host = url ? strstr(url, "://") : NULL;
-		if(host == NULL)
+		if(url == NULL)
 			continue;
-		host += 3;
-		const char *at = NULL;
-		for(const char *p = host; *p && *p != '/' && *p != '?' && *p != '#'; p++)
-			if(*p == '@')
-				at = p;
-		if(at == NULL)
+		char *clean = strip_url_userinfo(url);
+		if(clean != NULL && strcmp(clean, url) == 0)
+		{
+			free(clean);
 			continue;
+		}
 
-		const size_t prefix = host - url;
-		char *clean = calloc(prefix + strlen(at + 1) + 1, 1);
 		cJSON *item = NULL;
 		if(clean != NULL)
 		{
-			memcpy(clean, url, prefix);
-			strcat(clean, at + 1);
 			item = cJSON_CreateString(clean);
 			free(clean);
 		}
