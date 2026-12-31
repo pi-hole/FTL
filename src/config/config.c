@@ -181,6 +181,7 @@ void free_config_path(char **paths)
 			free(paths[i]);
 			paths[i] = NULL;
 		}
+	free(paths);
 }
 
 bool __attribute__ ((pure)) check_paths_equal(char **paths1, char **paths2, unsigned int max_level)
