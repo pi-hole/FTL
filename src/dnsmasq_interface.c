@@ -1516,6 +1516,8 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	query->CNAME_domainID = -1;
 	// This query is not yet known ad forwarded or blocked
 	query->flags.blocked = false;
+	query->flags.exempt = false;
+	query->flags.inspected_cname = false;
 	query->flags.allowed = false;
 
 	// Indicator that this query was not forwarded so far
@@ -1693,7 +1695,7 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 
 		// The query keeps the list ID of its verdict, the cache entry can
 		// be reset or decided anew later on
-		if(dns_cache_entry != NULL)
+		if(dns_cache_entry != NULL && !query->flags.exempt)
 			query->list_id = dns_cache_entry->list_id;
 	}
 
@@ -2430,12 +2432,6 @@ static void cname_memo_add(const char *name, const clientsData *client, const en
 
 static bool FTL_check_blocking(const char *domainstr, queriesData *query, clientsData *client, domainsData *domain, DNSCacheData *dns_cache)
 {
-	// Only check blocking conditions when global blocking is enabled
-	if(get_blockingstatus() == BLOCKING_DISABLED)
-	{
-		return false;
-	}
-
 	// Callers supply pre-fetched pointers to avoid redundant SHM lookups.
 	if(query == NULL || domain == NULL || client == NULL || dns_cache == NULL)
 	{
@@ -2447,6 +2443,16 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 	// decisions read below, and the allow-regex check relies on them even
 	// when the exact allowlist is skipped
 	gravityDB_ensure_client_groups(client);
+
+	// A paused lookup must not populate the per-client verdict cache. An
+	// allowed domain covers its CNAME chain, but no other name in there.
+	if(!query->flags.inspected_cname &&
+	   (blocking_exempts(client) ||
+	    (domain->allowances > 0 && domain_allowed(client->id, domain->id))))
+	{
+		query->flags.exempt = true;
+		return false;
+	}
 
 	// If this cache record can expire, check if it is still valid and/or if
 	// caching is generally disabled
@@ -2981,6 +2987,15 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 		return false;
 	}
 
+	// Keep the policy of the original request throughout the chain, even
+	// if a timer started or expired while we waited for the reply.
+	query->flags.inspected_cname = true;
+	if(query->flags.exempt)
+	{
+		unlock_shm();
+		return false;
+	}
+
 	// Example to make the terminology used in here clear:
 	// CNAME abc -> 123
 	// CNAME 123 -> 456
@@ -3125,7 +3140,8 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 
 	// The checks of the CNAME target ran on this query's cache entry, the
 	// list that blocked or allowed the chain stays with the query
-	query->list_id = dns_cache->list_id;
+	if(!query->flags.exempt)
+		query->list_id = dns_cache->list_id;
 
 	// Debug logging for deep CNAME inspection (if enabled)
 	log_debug(DEBUG_QUERIES, "Query %d: CNAME %s ---> %s", id, src, dst);
@@ -3321,7 +3337,10 @@ void FTL_dnsmasq_reload(void)
 	check_capabilities(true);
 
 	// Report blocking mode
-	log_info("Blocking status is %s", get_blocking_status_str(get_blockingstatus()));
+	lock_shm();
+	const enum blocking_status status = get_blockingstatus();
+	unlock_shm();
+	log_info("Blocking status is %s", get_blocking_status_str(status));
 
 	// Set resolver as ready
 	resolver_ready = true;
@@ -4590,11 +4609,9 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 		exit(EXIT_FAILURE);
 	}
 
-	// Start thread that will stay in the background until host names needs to
-	// be resolved. If configuration does not ask for never resolving hostnames
-	// (e.g. on CI builds), the thread is never started)
+	// Start thread that will stay in the background until host names or the
+	// CNAME targets of regex need to be resolved
 	if(dnsmasq_start &&
-	   resolve_names() &&
 	   pthread_create( &threads[DNSclient], &attr, DNSclient_thread, NULL ) != 0)
 	{
 		log_crit("Unable to create DNS client thread. Exiting...");
@@ -5197,6 +5214,29 @@ void FTL_query_in_progress(const int id)
 	unlock_shm();
 }
 
+// dnsmasq combines identical UDP questions and inspects a CNAME only once.
+// At the first reply the other requestors have not been answered yet. Use
+// dnsmasq's per-requestor truncation path for those with a different policy:
+// their TCP retry gets an independent decision. Ordinary answers and clients
+// with the same exemption continue to share the original response.
+static void separate_cname_replies(const queriesData *original)
+{
+	for(struct frec *f = daemon->frec_list; f != NULL; f = f->next)
+	{
+		if(f->sentto == NULL || (int)f->frec_src.log_id != original->id)
+			continue;
+
+		for(struct frec_src *src = f->frec_src.next; src != NULL; src = src->next)
+		{
+			const int idx = findQueryID((int)src->log_id);
+			const queriesData *other = idx < 0 ? NULL : getQuery(idx, true);
+			if(other != NULL && other->flags.exempt != original->flags.exempt)
+				src->udp_pkt_size = 0;
+		}
+		break;
+	}
+}
+
 void FTL_multiple_replies(const int id, int *firstID)
 {
 	// We are in the loop that iterates over all aggregated queries for the same
@@ -5226,6 +5266,10 @@ void FTL_multiple_replies(const int id, int *firstID)
 
 	if(*firstID == -1)
 	{
+		const queriesData *original = getQuery(queryID, true);
+		if(original != NULL && original->flags.inspected_cname)
+			separate_cname_replies(original);
+
 		// This is not yet a duplicate, we just store the dnsmasq ID of the
 		// successful reply here. It is looked up again for every duplicate
 		// as the GC may move the queries while the lock is released
@@ -5253,6 +5297,17 @@ void FTL_multiple_replies(const int id, int *firstID)
 	// this reply and keeps its own
 	if(duplicated_query->status == QUERY_CACHE_STALE || duplicated_query->status == QUERY_CACHE)
 	{
+		unlock_shm();
+		return;
+	}
+
+	// A truncated reply carries no CNAME verdict. Do not copy the other
+	// client's list ID, blocked count or cached result to the retrying client.
+	if(source_query->flags.inspected_cname &&
+	   source_query->flags.exempt != duplicated_query->flags.exempt)
+	{
+		duplicated_query->flags.complete = true;
+		query_set_reply(0, REPLY_OTHER, NULL, duplicated_query, double_time());
 		unlock_shm();
 		return;
 	}

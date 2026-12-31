@@ -122,6 +122,11 @@ static void recycle(const bool pressure)
 		if(client->flags.rate_limited || client->rate_limit > 0)
 			goto keep_client;
 
+		// An address override pins this slot until the pause is removed.
+		// Reusing its ID would apply it to an unrelated IP address.
+		if(has_address_override(clientID, true))
+			goto keep_client;
+
 		// A full recycle table would lose the slot for good, keep the
 		// client for a later run instead
 		if(!set_next_recycled_ID(CLIENTS, clientID))
@@ -173,7 +178,8 @@ keep_client:
 			continue;
 
 		// Skip if still referenced by any query or CNAME chain
-		if(domain->count > 0 || domain->cname_refcount > 0)
+		// or if it is temporarily allowed for a client
+		if(domain->count > 0 || domain->cname_refcount > 0 || domain->allowances > 0)
 			goto keep_domain;
 
 		// Only recycle domains when their last query was more than 24

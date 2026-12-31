@@ -1544,12 +1544,18 @@ static bool compile_filter_regex_json(struct ftl_conn *api, const char *path, cJ
 		}
 
 		// Compile regex
-		int rc = regcomp(&(*regex)[i], filter->valuestring, REG_EXTENDED | REG_ICASE | REG_NOSUB);
+		const char *too_complex = regex_too_complex(filter->valuestring);
+		int rc = too_complex == NULL ?
+		         regcomp(&(*regex)[i], filter->valuestring, REG_EXTENDED | REG_ICASE | REG_NOSUB) :
+		         REG_ESPACE;
 		if(rc != 0)
 		{
 			// Failed to compile regex
 			char errbuf[1024] = { 0 };
-			regerror(rc, &(*regex)[i], errbuf, sizeof(errbuf));
+			if(too_complex != NULL)
+				snprintf(errbuf, sizeof(errbuf), "%s", too_complex);
+			else
+				regerror(rc, &(*regex)[i], errbuf, sizeof(errbuf));
 			log_web(LOG_ERR, "Failed to compile regex \"%s\": %s",
 			        filter->valuestring, errbuf);
 
