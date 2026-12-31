@@ -862,6 +862,20 @@ bool validate_webroot(union conf_value *val, const char *key, char err[VALIDATOR
 	return webroot_confined(key, val->s, norm, &nlen, real, &rlen, err);
 }
 
+// Back-references and TRE's approximate matching let a crafted pattern make the
+// matcher work exponentially long, and filters are matched under the SHM lock.
+// Filters need neither. TRE reports both from the compiled pattern, whatever
+// syntax they were written in
+const char *filter_regex_unsupported(const regex_t *preg)
+{
+	if(tre_have_backrefs(preg))
+		return "back-references are not supported";
+	if(tre_have_approx(preg))
+		return "approximate matching is not supported";
+
+	return NULL;
+}
+
 // Validate a single regular expression
 static bool validate_regex(const char *regex, char err[VALIDATOR_ERRBUF_LEN])
 {
@@ -883,10 +897,14 @@ static bool validate_regex(const char *regex, char err[VALIDATOR_ERRBUF_LEN])
 		return false;
 	}
 
+	const char *unsupported = filter_regex_unsupported(&preg);
+	if(unsupported != NULL)
+		snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", unsupported);
+
 	// Free regex
 	regfree(&preg);
 
-	return true;
+	return unsupported == NULL;
 }
 
 // Validate array of regexes
