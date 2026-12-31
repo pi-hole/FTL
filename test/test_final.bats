@@ -138,6 +138,22 @@ load 'bats_helper.bash'
   fi
 }
 
+@test "DS and DNSKEY bypass gravity but honor explicit denies" {
+  run dig @127.0.0.1 gravity.ftl A
+  assert_output --partial "EDE: 15 (Blocked): (gravity)"
+
+  for type in DS DNSKEY; do
+    # Only the upstream's negative answer includes the zone SOA.
+    run dig @127.0.0.1 gravity.ftl "$type" +noall +authority
+    assert_output --partial "SOA"
+
+    run dig @127.0.0.1 denied.ftl "$type"
+    assert_output --partial "EDE: 15 (Blocked): (denylist)"
+    run dig @127.0.0.1 regex5.ftl "$type"
+    assert_output --partial "EDE: 15 (Blocked): (regex)"
+  done
+}
+
 @test "Blocking enabled through the config drops the verdicts recorded while it was off" {
   # PATCH /api/config and pihole.toml (written with --config here) change the
   # blocking status without /api/dns/blocking. Runs after the config file

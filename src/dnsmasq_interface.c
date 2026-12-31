@@ -1946,9 +1946,11 @@ static bool check_domain_blocked(const char *domain,
 		return false;
 	}
 
-	// Check domains against gravity domains
+	// A downstream resolver may need a blocked parent's DS or DNSKEY to
+	// validate an allowed child. Skip only gravity so explicit denies still apply.
 	PERF_START(_pcdb_grav);
-	const enum db_result gravity = in_gravity(domain, &abp, client, false, &list_id);
+	const enum db_result gravity = (query->type == TYPE_DS || query->type == TYPE_DNSKEY)
+	                               ? NOT_FOUND : in_gravity(domain, &abp, client, false, &list_id);
 	PERF_END(_pcdb_grav, PERF_STAT_CDB_GRAVITY);
 	if(gravity == FOUND)
 	{
