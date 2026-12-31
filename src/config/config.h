@@ -73,6 +73,7 @@ union conf_value {
 	enum temp_unit temp_unit;                   // enum temp_unit value
 	enum tls_version tls_version;               // enum tls_version value
 	enum edns_mode edns_mode;                   // enum edns_mode value
+	enum designated_resolver_mode designated_resolver_mode; // enum designated_resolver_mode value
 	struct in_addr in_addr;                     // struct in_addr value
 	struct in6_addr in6_addr;                   // struct in6_addr value
 	cJSON *json;                                // cJSON * value
@@ -98,6 +99,7 @@ enum conf_type {
 	CONF_ENUM_BLOCKING_EDNS_MODE,
 	CONF_ENUM_TEMP_UNIT,
 	CONF_ENUM_TLS_VERSION,
+	CONF_ENUM_DESIGNATED_RESOLVER,
 	CONF_STRUCT_IN_ADDR,
 	CONF_STRUCT_IN6_ADDR,
 	CONF_JSON_STRING_ARRAY,
@@ -355,6 +357,13 @@ struct config {
 				struct conf_item unit;
 			} temp;
 			struct {
+				struct conf_item tokenHash;
+				struct conf_item blocking;
+				struct conf_item management;
+				struct conf_item config;
+				struct conf_item maintenance;
+			} mcp;
+			struct {
 				struct conf_item token;
 				struct conf_item perEntityMetrics;
 				struct conf_item topN;
@@ -495,6 +504,7 @@ struct config_apply {
 	bool dnsmasq_changed;      // an item requiring a restart changed
 	bool rewrite_hosts;        // the custom HOSTS file has to be written again
 	bool privacy_decreased;    // hidden queries have to be read back in
+	bool dhcp_decided;         // dhcp.active was named while the cluster held it back
 	const char *failed_key;    // the item that made this fail, NULL if none
 	enum config_apply_error failure;
 	char error[VALIDATOR_ERRBUF_LEN];
@@ -516,12 +526,12 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
                        struct config_apply *result);
 
 // Install a configuration prepared by config_apply_json(): write the dnsmasq
-// configuration, replace the running one, persist it and rewrite what is
+// configuration, persist it, replace the running one and rewrite what is
 // generated from it. from_cluster marks a configuration a peer handed us, which
 // is not a change made on this node: changed carries, per item, the time it was
 // changed at on whichever node that was, and zero for an item not taken.
-// Returns false if the dnsmasq configuration is not usable. *written (unless
-// NULL) says whether pihole.toml holds the result
+// Returns false if the configuration is not usable or could not be written, and
+// the running one stays. *written (unless NULL) is false for the latter
 bool config_install(struct config *newconf, const struct config_apply *result,
                     const bool from_cluster, const double *changed, char *errbuf,
                     bool *written);
@@ -546,11 +556,12 @@ void config_stamp_baseline(const bool which[CONFIG_ELEMENTS]);
 void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS]);
 void reread_config(void);
 void remember_config(struct config *conf);
-bool merge_config_file(void);
+bool merge_config_file(struct config *candidate);
 bool reread_config_deferred(void);
 bool validate_config(struct config *conf, const bool reset, char err[VALIDATOR_ERRBUF_LEN]);
 // Restore a single config item to its compiled-in default
 void reset_config_default(struct conf_item *conf_item);
+void revoke_mcp_token(struct config *conf);
 bool create_migration_target_v6(void);
 bool create_default_config(const char *filename);
 

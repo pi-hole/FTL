@@ -196,6 +196,8 @@ int send_json_success(struct ftl_conn *api)
 
 int send_http_internal_error(struct ftl_conn *api)
 {
+	if(api->capture != NULL)
+		return 500;
 	return mg_send_http_error(api->conn, 500, "Internal server error");
 }
 

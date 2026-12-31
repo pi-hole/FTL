@@ -19,6 +19,7 @@ set(sources
         config.c
         dhcp.c
         dns.c
+        mcp.c
         network.c
         padd.c
         prometheus.c

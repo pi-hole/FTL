@@ -1152,6 +1152,40 @@ class TestClusterLeases:
             if _saved_dhcp_active() != "false":
                 _cold_start_with_dhcp(api_session, "false")
 
+    def test_config_change_keeps_dhcp_held_back(self, standby, api_session):
+        """Another setting saved while DHCP waits for the cluster, or a save
+        that failed, must not write the waiting state to pihole.toml."""
+        if os.geteuid() != 0 or not os.path.exists(FTL_BINARY):
+            pytest.skip("needs to stop and start the FTL of test/run.sh")
+
+        def running():
+            r = api_session.get(f"{FTL_URL}/api/config/dhcp/active", timeout=10)
+            return _j(r)["config"]["dhcp"]["active"]
+
+        url = f"{FTL_URL}/api/config/misc/delay_startup"
+        delay = _j(api_session.get(url, timeout=10))["config"]["misc"]["delay_startup"]
+        blocked = TOML_FILE + ".tmp"
+        _FakePeer.down = True
+        try:
+            _cold_start_with_dhcp(api_session, "true")
+            assert running() is False
+
+            os.mkdir(blocked)
+            try:
+                r = api_session.patch(f"{FTL_URL}/api/config", timeout=25,
+                                      json={"config": {"dhcp": {"active": False}}})
+                assert r.status_code == 500, r.text[:200]
+            finally:
+                os.rmdir(blocked)
+
+            _patch(api_session, {"misc": {"delay_startup": delay + 1}})
+            assert running() is False
+            assert _saved_dhcp_active() == "true"
+        finally:
+            _FakePeer.down = False
+            _wait_for_answer(_saved_dhcp_active, "false")
+            _patch(api_session, {"misc": {"delay_startup": delay}})
+
 
 # ---------------------------------------------------------------------------
 # The lists

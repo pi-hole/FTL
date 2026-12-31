@@ -170,6 +170,41 @@ wait_for_blocking() {
   assert_output "up"
 }
 
+@test "PATCH /api/config tells whether FTL restarts" {
+  patch_restart() {  # $1 = config object, $2 = query string
+    curl -s -X PATCH -d "{\"config\":$1}" "${FTL_URL}/api/config$2" | jq -c .restart
+  }
+  for _ in $(seq 1 150); do
+    curl -s -o /dev/null --max-time 2 "${FTL_URL}/api/auth" && break
+    sleep 0.2
+  done
+  # Long enough that nothing restarts before the end of this test
+  run patch_restart '{"misc":{"restart_delay":60}}'
+  assert_output "false"
+
+  # A rejected change
+  run patch_restart '{"dns":{"cache":{"size":"many"}}}'
+  assert_output "null"
+  run patch_restart '{"dns":{"cache":{"size":10001}}}' "?restart=false"
+  assert_output "false"
+
+  # This save itself needs no restart, but the edit of the file it takes in does
+  ./pihole-FTL --config dns.cache.size 10002 >/dev/null
+  run patch_restart '{"misc":{"check":{"load":true}}}'
+  assert_output "true"
+  # Still waiting for the delay
+  run patch_restart '{"misc":{"check":{"load":false}}}' "?restart=false"
+  assert_output "true"
+
+  # Without a delay, FTL restarts right away
+  patch_restart '{"misc":{"restart_delay":0}}'
+  before=$(stat -c%s "$FTL_LOG")
+  run patch_restart '{"dns":{"cache":{"size":10000}}}'
+  assert_output "true"
+  run ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
+  assert_success
+}
+
 @test "A stop wins over a delayed restart that falls due at the same time" {
   # FTL is frozen until the restart is due and the stop is pending, so the
   # housekeeping thread meets both in the same round
@@ -180,9 +215,11 @@ wait_for_blocking() {
     sleep 0.2
   done
   pid=$(cat /run/pihole-FTL.pid)
-  curl -s -o /dev/null -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config"
+  curl -fsS -X PATCH -d '{"config":{"misc":{"restart_delay":2}}}' "${FTL_URL}/api/config" |
+    jq -e '.restart == false' >/dev/null
   before=$(stat -c%s "$FTL_LOG")
-  curl -s -o /dev/null -X PATCH -d '{"config":{"dns":{"cache":{"size":10001}}}}' "${FTL_URL}/api/config"
+  curl -fsS -X PATCH -d '{"config":{"dns":{"cache":{"size":10001}}}}' "${FTL_URL}/api/config" |
+    jq -e '.restart == true' >/dev/null
   run ./pihole-FTL wait-for "Restart requested" "$FTL_LOG" 10 "$before"
   assert_success
   kill -STOP "$pid"

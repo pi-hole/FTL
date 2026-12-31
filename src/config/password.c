@@ -92,6 +92,20 @@ void sha256_raw_to_hex(uint8_t *data, char *buffer)
 	}
 }
 
+void body_sha256_hex(const char *data, const size_t len, char *out)
+{
+	uint8_t digest[SHA256_DIGEST_SIZE];
+	struct sha256_ctx ctx;
+	sha256_init(&ctx);
+	sha256_update(&ctx, len, (const uint8_t *)data);
+#if NETTLE_VERSION_MAJOR >= 4
+	sha256_digest(&ctx, digest);
+#else
+	sha256_digest(&ctx, SHA256_DIGEST_SIZE, digest);
+#endif
+	sha256_raw_to_hex(digest, out);
+}
+
 // Compute the (single) SHA-256 hex digest of a NUL-terminated string.
 //
 // This is used to store and verify high-entropy API tokens (e.g. the

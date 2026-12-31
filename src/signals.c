@@ -38,6 +38,8 @@
 #include "timers.h"
 // struct config
 #include "config/config.h"
+// cluster_restart_pending()
+#include "cluster/cluster.h"
 
 volatile sig_atomic_t killed = 0;
 // Created after dnsmasq closes inherited descriptors, before worker threads
@@ -888,6 +890,7 @@ const char * const thread_names[THREADS_MAX] = {
 	"dotdoh-dot",
 	"dotdoh-doq",
 	"cluster",
+	"log-writer",
 };
 
 // Private prototypes
@@ -1816,6 +1819,16 @@ void check_pending_restart(void)
 
 	if(reason != NULL)
 		restart_ftl(reason);
+}
+
+// Whether FTL is about to restart, no matter which change asked for it
+bool restart_pending(void)
+{
+	pthread_mutex_lock(&restart_lock);
+	const bool delayed = restart_first_request > 0;
+	pthread_mutex_unlock(&restart_lock);
+
+	return delayed || cluster_restart_pending() || exit_code == RESTART_FTL_CODE;
 }
 
 // Whether a stop had arrived when decide_exit_code() ran
