@@ -22,6 +22,13 @@
 bool api_requests_active(void);
 int api_handler(struct mg_connection *conn, void *ignored);
 
+// Model Context Protocol
+int api_mcp(struct ftl_conn *api);
+int api_mcp_token(struct ftl_conn *api);
+int mcp_authorize(struct ftl_conn *api);
+bool mcp_setting_allowed(const struct conf_item *item) __attribute__((const));
+int api_tool_call(struct ftl_conn *api, const char *route);
+
 // Statistic methods
 int __attribute__((pure)) cmpdesc(const void *a, const void *b);
 unsigned int get_active_clients(void);
@@ -52,7 +59,7 @@ int api_queries_suggestions(struct ftl_conn *api);
 bool compile_filter_regex(struct ftl_conn *api, const struct conf_item *item,
                           regex_t **regex, unsigned int *N_regex, int *ret);
 void free_filter_regex(regex_t *regex, const unsigned int N_regex);
-bool matches_filter(const regex_t *regex, const unsigned int N_regex, const char *str);
+bool matches_exclude_filter(const regex_t *regex, const unsigned int N_regex, const char *str);
 
 // Statistics methods (database)
 int api_stats_database_top_items(struct ftl_conn *api);

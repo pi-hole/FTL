@@ -166,8 +166,8 @@ int api_history_clients(struct ftl_conn *api)
 		const clientsData *client = getClient(clientID, true);
 		if(client == NULL)
 			continue;
-		excluded[clientID] = matches_filter(regex_clients, N_regex_clients, getstr(client->ippos)) ||
-		                     matches_filter(regex_clients, N_regex_clients, getstr(client->namepos));
+		excluded[clientID] = matches_exclude_filter(regex_clients, N_regex_clients, getstr(client->ippos)) ||
+		                     matches_exclude_filter(regex_clients, N_regex_clients, getstr(client->namepos));
 	}
 
 	// Get MAX_CLIENTS clients with the highest number of queries

@@ -302,6 +302,7 @@ unsigned int cluster_member_addresses(char addrs[][CLUSTER_ADDRLEN], const unsig
 // A configuration a peer handed us asked FTL to restart. Not done there and
 // then: the nodes would all go down together
 void cluster_restart_later(const char *reason);
+bool cluster_restart_pending(void) __attribute__ ((pure));
 
 // Take this node out of the cluster: the others are told, then clustering
 // stops here. Acted on by the cluster thread at its next round

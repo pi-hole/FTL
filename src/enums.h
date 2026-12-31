@@ -90,6 +90,13 @@ enum blocking_mode {
 	MODE_MAX
 } __attribute__ ((packed));
 
+enum designated_resolver_mode {
+	DESIGNATED_RESOLVER_FORWARD = 0,
+	DESIGNATED_RESOLVER_BLOCK,
+	DESIGNATED_RESOLVER_SYNTHESIZE,
+	DESIGNATED_RESOLVER_MAX
+} __attribute__ ((packed));
+
 enum regex_type {
 	REGEX_DENY,
 	REGEX_ALLOW,
@@ -166,6 +173,7 @@ enum debug_flag {
 enum events {
 	RELOAD_GRAVITY,
 	RESOLVE_NEW_HOSTNAMES,
+	RESOLVE_LOCAL_HOSTNAMES,
 	RERESOLVE_HOSTNAMES,
 	RERESOLVE_HOSTNAMES_FORCE,
 	REIMPORT_ALIASCLIENTS,
@@ -257,6 +265,7 @@ enum thread_types {
 	DOTDOH_DOT,
 	DOTDOH_DOQ,
 	CLUSTER,
+	LOG_WRITER,
 	THREADS_MAX
 } __attribute__ ((packed));
 
@@ -281,6 +290,7 @@ enum message_type {
 	CLUSTER_MESSAGE,
 	QUERY_DATABASE_MESSAGE,
 	CAPABILITY_MESSAGE,
+	LOG_FILE_MESSAGE,
 	MAX_MESSAGE,
 } __attribute__ ((packed));
 
@@ -366,6 +376,7 @@ enum api_flags {
 	API_DOMAINS = 1 << 0,
 	API_PARSE_JSON = 1 << 1,
 	API_BATCHDELETE = 1 << 2,
+	API_MCP = 1 << 3,
 };
 
 enum verify_result {

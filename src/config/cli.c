@@ -243,6 +243,21 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			}
 			break;
 		}
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+		{
+			const int mode = get_designated_resolver_mode_val(value);
+			if(mode != -1)
+				conf_item->v.designated_resolver_mode = mode;
+			else
+			{
+				char *allowed = NULL;
+				CONFIG_ITEM_ARRAY(conf_item->a, allowed);
+				log_err("Config setting %s is invalid, allowed options are: %s", conf_item->k, allowed);
+				free(allowed);
+				return false;
+			}
+			break;
+		}
 		case CONF_ENUM_REFRESH_HOSTNAMES:
 		{
 			const int refresh_hostnames = get_refresh_hostnames_val(value);
@@ -528,6 +543,10 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	{
 		// Config item changed
 
+		// Set through the password or the hash itself
+		if(strcmp(newconf.webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+			revoke_mcp_token(&newconf);
+
 		// Validate new value (if validation function is defined)
 		{
 			char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
@@ -567,12 +586,6 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 				return DNSMASQ_TEST_FAILED;
 			}
 		}
-		else if(conf_item == &config.dns.hosts && !test_only)
-		{
-			// We need to rewrite the custom.list file but do not
-			// need to restart dnsmasq
-			write_custom_list();
-		}
 
 		// Test mode stops here: nothing is installed, nothing is written
 		if(test_only)
@@ -607,8 +620,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	}
 
 	putchar('\n');
-	writeFTLtoml(false, NULL);
-	return OKAY;
+	return writeFTLtoml(false, NULL) ? OKAY : FAIL;
 }
 
 int get_config_from_CLI(const char *key, const bool quiet)

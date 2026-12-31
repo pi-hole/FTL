@@ -73,20 +73,6 @@ static bool constant_time_equal(const char *a, const char *b, const size_t len)
 	return diff == 0;
 }
 
-static void body_sha256_hex(const char *data, const size_t len, char out[CLUSTER_SIGLEN])
-{
-	uint8_t digest[SHA256_DIGEST_SIZE];
-	struct sha256_ctx ctx;
-	sha256_init(&ctx);
-	sha256_update(&ctx, len, (const uint8_t *)data);
-#if NETTLE_VERSION_MAJOR >= 4
-	sha256_digest(&ctx, digest);
-#else
-	sha256_digest(&ctx, SHA256_DIGEST_SIZE, digest);
-#endif
-	sha256_raw_to_hex(digest, out);
-}
-
 static void hmac_hex(const char *key, const size_t keylen,
                      const char *data, const size_t len, char out[CLUSTER_SIGLEN])
 {
