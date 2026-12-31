@@ -31,6 +31,8 @@ _Thread_local bool exchange_timed_out;
 #ifdef HAVE_TLS
 
 #include "framing.h"
+// dotdoh_fd_track(), dotdoh_fd_close()
+#include "server.h"
 #ifdef HAVE_HTTP2
 // DoH: an https:// upstream that negotiates "h2" via ALPN is driven by nghttp2.
 #include <nghttp2/nghttp2.h>
@@ -56,6 +58,9 @@ _Thread_local bool exchange_timed_out;
 #define TLS_CONNECT_TIMEOUT_MS 5000
 #define TLS_CONNECT_STAGGER_MS 250
 #define TLS_EXCHANGE_TIMEOUT_MS 10000
+
+// Least time between two warnings about failing connections to one upstream
+#define UPSTREAM_LOG_INTERVAL_S 60
 
 // Learned per-upstream idle window (ms): how long a pooled connection may sit
 // idle before we assume the server closed it and rebuild via resumption. Seeded
@@ -120,6 +125,7 @@ struct tls_pool {
 	SSL_SESSION *sess;             // newest resumption ticket, or NULL
 	uint64_t idle_est_ms;          // learned idle window
 	struct dotdoh_stats stats;
+	struct upstream_failures failures; // atomic, not guarded by the lock
 };
 
 enum hs_outcome { HS_RESUMED, HS_FRESH_COLD, HS_FULL_FALLBACK };
@@ -140,6 +146,50 @@ static int ms_left(uint64_t deadline, int cap)
 		return 0;
 	const uint64_t left = deadline - n;
 	return left < (uint64_t)cap ? (int)left : cap;
+}
+
+void upstream_failed(struct upstream_failures *f, const char *format, ...)
+{
+	const uint32_t now = (uint32_t)(now_ms() / 1000u) + 1u;
+	uint32_t last = atomic_load(&f->last);
+	if((last != 0 && now - last < UPSTREAM_LOG_INTERVAL_S) ||
+	   !atomic_compare_exchange_strong(&f->last, &last, now))
+	{
+		atomic_fetch_add(&f->skipped, 1);
+		return;
+	}
+
+	char msg[2 * UURI_HOST_MAX + 256];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(msg, sizeof(msg), format, args);
+	va_end(args);
+
+	const unsigned int skipped = atomic_exchange(&f->skipped, 0);
+	if(skipped > 0)
+		log_warn("%s (and %u more failed attempts)", msg, skipped);
+	else
+		log_warn("%s", msg);
+	atomic_store(&f->failing, true);
+}
+
+void upstream_connected(struct upstream_failures *f, const struct upstream_uri *u)
+{
+	if(atomic_exchange(&f->failing, false))
+		log_info("dotdoh: connected to upstream %s (%s#%d) again",
+		         u->verify_name, u->connect_host, u->port);
+}
+
+const char *tls_handshake_error(const SSL *ssl, const bool timed_out)
+{
+	if(timed_out)
+		return "timed out";
+	const long err = SSL_get_verify_result(ssl);
+	if(err == X509_V_ERR_CERT_NOT_YET_VALID)
+		return "certificate is not yet valid, check the system time";
+	if(err != X509_V_OK)
+		return X509_verify_cert_error_string(err);
+	return "connection closed or protocol error";
 }
 
 // Capture a fresh TLS 1.3 ticket into the owning pool so the next (re)connect can
@@ -297,6 +347,8 @@ static int net_connect_timeout(int *out_fd, const char *host,
 			                      addr->ai_protocol);
 			if(fd < 0)
 				continue;
+			// A forked dnsmasq TCP worker must not keep the connection open
+			dotdoh_fd_track(fd);
 
 			// Requests are small writes (an h2 POST is HEADERS, then DATA): send
 			// each at once instead of letting Nagle wait for the server's ACK
@@ -306,7 +358,7 @@ static int net_connect_timeout(int *out_fd, const char *host,
 			// Non-blocking connect, then wait for writability within the deadline.
 			if(connect(fd, addr->ai_addr, addr->ai_addrlen) != 0 && errno != EINPROGRESS)
 			{
-				close(fd);
+				dotdoh_fd_close(fd);
 				continue;
 			}
 			pending[n++] = (struct pollfd){ .fd = fd, .events = POLLOUT };
@@ -338,14 +390,14 @@ static int net_connect_timeout(int *out_fd, const char *host,
 				ret = 0;
 				goto done;
 			}
-			close(pending[i].fd);
+			dotdoh_fd_close(pending[i].fd);
 			pending[i] = pending[--n];
 		}
 	}
 
 done:
 	for(nfds_t i = 0; i < n; i++)
-		close(pending[i].fd);
+		dotdoh_fd_close(pending[i].fd);
 	freeaddrinfo(res);
 	return ret;
 }
@@ -389,7 +441,7 @@ static void conn_teardown(struct tls_conn *c)
 	}
 	if(c->fd >= 0)
 	{
-		close(c->fd);
+		dotdoh_fd_close(c->fd);
 		c->fd = -1;
 	}
 	c->connected = false;
@@ -414,7 +466,7 @@ static bool conn_connect(struct tls_pool *p, struct tls_conn *c,
 	                       ms_left(deadline, TLS_CONNECT_TIMEOUT_MS)) != 0)
 	{
 		if(!killed)
-			log_warn("dotdoh: connect to %s#%d failed", u->connect_host, u->port);
+			upstream_failed(&p->failures, "dotdoh: connect to %s#%d failed", u->connect_host, u->port);
 		goto fail;
 	}
 
@@ -482,15 +534,17 @@ static bool conn_connect(struct tls_pool *p, struct tls_conn *c,
 		const int err = SSL_get_error(c->ssl, rc);
 		if(err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
 		{
-			log_warn("dotdoh: TLS handshake with %s (%s#%d) failed",
-			         u->verify_name, u->connect_host, u->port);
+			upstream_failed(&p->failures, "dotdoh: TLS handshake with %s (%s#%d) failed: %s",
+			                u->verify_name, u->connect_host, u->port,
+			                tls_handshake_error(c->ssl, false));
 			goto fail;
 		}
 		if(!ssl_io_wait(c->fd, err, deadline))
 		{
 			if(!killed)
-				log_warn("dotdoh: TLS handshake with %s (%s#%d) timed out",
-				         u->verify_name, u->connect_host, u->port);
+				upstream_failed(&p->failures, "dotdoh: TLS handshake with %s (%s#%d) failed: %s",
+				                u->verify_name, u->connect_host, u->port,
+				                tls_handshake_error(c->ssl, true));
 			goto fail;
 		}
 	}
@@ -511,6 +565,7 @@ static bool conn_connect(struct tls_pool *p, struct tls_conn *c,
 	*outcome = SSL_session_reused(c->ssl) ? HS_RESUMED
 	         : (tried_resume ? HS_FULL_FALLBACK : HS_FRESH_COLD);
 	c->connected = true;
+	upstream_connected(&p->failures, u);
 	return true;
 
 fail:

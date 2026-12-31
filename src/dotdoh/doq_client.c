@@ -39,13 +39,11 @@
 #include "quic_common.h"
 
 #include <openssl/quic.h>
-#include <openssl/bio.h>
 #include <openssl/ssl.h>
 
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <unistd.h>
 
 // Overall budget (ms) for one DoQ exchange (connect + handshake + query +
 // answer), so a bad upstream cannot pin a worker; on expiry, dnsmasq fails over.
@@ -68,8 +66,10 @@ static const unsigned char DOQ_ALPN[] = { 3, 'd', 'o', 'q' };
 struct doq_pool {
 	struct upstream_uri u;      // upstream descriptor (immutable)
 	int max;                    // connection cap (immutable; informational here)
-	pthread_mutex_t lock;       // guards stats
+	pthread_mutex_t lock;       // guards stats and peer
 	struct dotdoh_stats stats;
+	struct quic_peer peer;      // address that worked last
+	struct upstream_failures failures;
 };
 
 struct doq_pool *doq_pool_new(const struct upstream_uri *u, int max_conns)
@@ -229,103 +229,48 @@ static ssize_t doq_exchange_on_conn(SSL *conn, int fd, const uint8_t *query, siz
 ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
                           uint8_t *answer, size_t answer_sz)
 {
-	SSL_CTX *qctx = quic_client_ctx();
-	if(qctx == NULL || p == NULL || query == NULL || answer == NULL)
+	if(quic_client_ctx() == NULL || p == NULL || query == NULL || answer == NULL)
 		return -1;
 	// A query shorter than the DNS header has no Message ID to zero and restore
 	// (RFC 9250 Sec. 4.2.1), and is malformed anyway.
 	if(qlen < DNS_HEADER_LEN || qlen > DNS_MSG_MAX)
 		return -1;
 
-	const struct upstream_uri *u = &p->u;
 	const uint64_t start = quic_now_ms();
 	const uint64_t deadline = start + DOQ_EXCHANGE_TIMEOUT_MS;
 
-	// 1. Connected, non-blocking UDP socket to the upstream.
-	int fd = -1;
-	BIO_ADDR *peer = NULL;
-	if(!quic_udp_connect(u->connect_host, u->port, deadline, &fd, &peer))
-	{
-		log_warn("dotdoh: DoQ connect to %s#%d failed", u->connect_host, u->port);
-		goto setup_failed;
-	}
-
-	// 2. QUIC connection object over that socket.
-	SSL *conn = SSL_new(qctx);
-	BIO *bio = conn != NULL ? BIO_new_dgram(fd, BIO_CLOSE) : NULL;
-	if(conn == NULL || bio == NULL)
-	{
-		// SSL_set_bio() has not run, so the SSL does not own the fd: a BIO
-		// (BIO_CLOSE) closes it on BIO_free(), else close it directly;
-		// SSL_free() alone would leak it.
-		if(bio != NULL)
-			BIO_free(bio);
-		else
-			close(fd);
-		if(conn != NULL)
-			SSL_free(conn);
-		BIO_ADDR_free(peer);
-		goto setup_failed;
-	}
-	SSL_set_bio(conn, bio, bio); // SSL owns the BIO (and the fd via BIO_CLOSE)
-
-	// ALPN "doq", the initial peer address, non-blocking mode and manual stream
-	// control - we open and drive the request stream by hand.
-	SSL_set_alpn_protos(conn, DOQ_ALPN, sizeof(DOQ_ALPN));
-	SSL_set1_initial_peer_addr(conn, peer);
-	BIO_ADDR_free(peer);
-	SSL_set_blocking_mode(conn, 0);
-	SSL_set_default_stream_mode(conn, SSL_DEFAULT_STREAM_MODE_NONE);
-
-	ssize_t rv = -1;
-	bool connected = false;
-	uint64_t setup_ms = 0;
-
-	// 3. Handshake (fail-closed: a bad chain or hostname aborts here), then the
-	// single query/answer stream.
-	if(quic_bind_verify_name(conn, u->verify_name) &&
-	   quic_do_handshake(conn, fd, deadline))
-	{
-		connected = true;
-		setup_ms = quic_now_ms() - start;
-		rv = doq_exchange_on_conn(conn, fd, query, qlen, answer, answer_sz, deadline);
-	}
-
-	// 4. Accounting + teardown.
 	pthread_mutex_lock(&p->lock);
-	if(connected)
+	struct quic_peer peer = p->peer;
+	pthread_mutex_unlock(&p->lock);
+
+	int fd = -1;
+	SSL *conn = quic_connect(&p->u, DOQ_ALPN, sizeof(DOQ_ALPN), &peer, &p->failures, deadline, &fd);
+	if(conn == NULL)
 	{
-		p->stats.setup_ms += setup_ms;
-		p->stats.conns_opened++;
-		p->stats.handshakes_fresh_cold++; // DoQ exchange = one fresh connection
-		p->stats.sessions_closed++;
-		p->stats.queries_per_session_sum += (rv >= 0) ? 1u : 0u;
-		if(rv >= 0 && p->stats.queries_per_session_max < 1)
-			p->stats.queries_per_session_max = 1;
-	}
-	else
+		pthread_mutex_lock(&p->lock);
 		record_setup_failure(&p->stats);
+		record_exchange(&p->stats, false, false, quic_now_ms() >= deadline);
+		pthread_mutex_unlock(&p->lock);
+		return -1;
+	}
+	const uint64_t setup_ms = quic_now_ms() - start;
+
+	const ssize_t rv = doq_exchange_on_conn(conn, fd, query, qlen, answer, answer_sz, deadline);
+
+	pthread_mutex_lock(&p->lock);
+	p->peer = peer;
+	p->stats.setup_ms += setup_ms;
+	p->stats.conns_opened++;
+	p->stats.handshakes_fresh_cold++; // DoQ exchange = one fresh connection
+	p->stats.sessions_closed++;
+	p->stats.queries_per_session_sum += (rv >= 0) ? 1u : 0u;
+	if(rv >= 0 && p->stats.queries_per_session_max < 1)
+		p->stats.queries_per_session_max = 1;
 	record_exchange(&p->stats, rv >= 0, false, rv < 0 && quic_now_ms() >= deadline);
 	pthread_mutex_unlock(&p->lock);
 
-	// Best-effort immediate close so the upstream does not wait on us; do not
-	// block the worker flushing it. Without the stream flush OpenSSL sends the
-	// CONNECTION_CLOSE from within this call; with it, the close would wait
-	// until the upstream acknowledged our query, and SSL_free() below would
-	// discard it.
-	// No args means the default application error code 0, which is
-	// DOQ_NO_ERROR.
-	SSL_shutdown_ex(conn, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_BLOCK |
-	                SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH, NULL, 0);
-	SSL_free(conn); // frees the datagram BIO and closes the UDP fd
+	quic_close(conn);
 	return rv;
-
-setup_failed:
-	pthread_mutex_lock(&p->lock);
-	record_setup_failure(&p->stats);
-	record_exchange(&p->stats, false, false, quic_now_ms() >= deadline);
-	pthread_mutex_unlock(&p->lock);
-	return -1;
 }
 
 void doq_pool_get_stats(struct doq_pool *p, struct dotdoh_stats *out)

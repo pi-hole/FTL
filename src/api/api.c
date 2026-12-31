@@ -192,7 +192,8 @@ static int handle_request(struct mg_connection *conn)
 		{ false },
 		{ 0 },
 		{ API_FLAG_NONE, 0 },
-		NULL
+		NULL,
+		{ false }
 	};
 
 	if(config.debug.api.v.b)

@@ -177,6 +177,7 @@ off_t get_FTL_db_stats(struct stat *st)
 	if(stat(config.files.database.v.s, st) == 0)
 		return st->st_size;
 	log_err("Cannot stat %s: %s", config.files.database.v.s, strerror(errno));
+	memset(st, 0, sizeof(*st));
 	return 0;
 }
 
@@ -398,8 +399,11 @@ int create_new_file(const char *path, const mode_t mode)
 // Credits: https://stackoverflow.com/a/2180157 (modified)
 static int copy_file(const char *source, const char *destination)
 {
+	// The copy is handed to the pihole user, who also owns the source directory.
+	// Root therefore copies neither a link nor anything but a regular file
+	const bool is_root = geteuid() == 0;
 	int input, output;
-	if ((input = open(source, O_RDONLY)) == -1)
+	if ((input = open(source, O_RDONLY | O_CLOEXEC | (is_root ? O_NOFOLLOW | O_NONBLOCK : 0))) == -1)
 	{
 			log_warn("copy_file(): Failed to open \"%s\" read-only: %s", source, strerror(errno));
 			return -1;
@@ -408,6 +412,12 @@ static int copy_file(const char *source, const char *destination)
 	if (fstat(input, &fileinfo) == -1)
 	{
 			log_warn("copy_file(): Failed to stat \"%s\": %s", source, strerror(errno));
+			close(input);
+			return -1;
+	}
+	if (is_root && (!S_ISREG(fileinfo.st_mode) || fileinfo.st_nlink > 1))
+	{
+			log_warn("copy_file(): Not copying \"%s\": it is not a regular file or has several hard links", source);
 			close(input);
 			return -1;
 	}

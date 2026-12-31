@@ -21,6 +21,10 @@
 #include "config/config.h"
 // readPID()
 #include "daemon.h"
+// file_exists()
+#include "files.h"
+// kill()
+#include <signal.h>
 
 #define PROCESS_NAME   "pihole-FTL"
 
@@ -214,6 +218,43 @@ bool another_FTL(void)
 	// we have successfully started up (and possibly forked).
 	log_info("No other running FTL process found.");
 	return false;
+}
+
+// Does the process handle this signal? The default action of a real-time signal
+// is to end the process
+static bool signal_caught(const pid_t pid, const int signum)
+{
+	char filename[64] = { 0 };
+	snprintf(filename, sizeof(filename), "/proc/%d/status", pid);
+	FILE *file = fopen(filename, "r");
+	if(file == NULL)
+		return false;
+
+	char line[256];
+	unsigned long long caught = 0;
+	while(fgets(line, sizeof(line), file))
+		if(sscanf(line, "SigCgt: %llx", &caught) == 1)
+			break;
+	fclose(file);
+
+	return (caught >> (signum - 1)) & 1;
+}
+
+// Have a running FTL reload the lists, as "pihole reloadlists" does. One that
+// is still starting does not handle the signal yet and reads them by itself
+void reload_running_FTL(void)
+{
+	if(!file_exists(FTL_PID_FILE))
+		return;
+
+	const pid_t pid = readPID();
+	char pname[PROC_PATH_SIZ] = { 0 };
+	if(pid <= 0 || pid == getpid() || !get_process_name(pid, pname) ||
+	   strcasecmp(pname, PROCESS_NAME) != 0 || !signal_caught(pid, SIGRTMIN))
+		return;
+
+	if(kill(pid, SIGRTMIN) != 0)
+		log_warn("Cannot have the running FTL reload the lists: %s", strerror(errno));
 }
 
 bool getProcessMemory(struct proc_mem *mem, const unsigned long total_memory)

@@ -86,6 +86,10 @@ setup() {
 @test "Number of compiled regex filters as expected" {
   run bash -c 'grep "Compiled [0-9]* allow" /var/log/pihole/FTL.log'
   assert_line --partial --index 0 "Compiled 2 allow and 11 deny regex"
+  # They are in use before the first query, not only after the history import
+  run bash -c "grep -m2 -oE 'Compiled [0-9]+ allow|Imported [0-9]+ queries' /var/log/pihole/FTL.log"
+  assert_line --partial --index 0 "Compiled 2 allow"
+  assert_line --partial --index 1 "Imported"
 }
 
 @test "Denied domain is blocked" {
@@ -1170,6 +1174,12 @@ setup() {
   assert_success
   assert_line --partial --index 5 "- A"
   assert_line --partial --index 6 "- HTTPS"
+
+  # A list of all types is used to its end
+  run bash -c './pihole-FTL regex-test "f" f\;querytype=A,AAAA,ANY,SRV,SOA,PTR,TXT,NAPTR,MX,DS,RRSIG,DNSKEY,NS,OTHER,SVCB,HTTPS'
+  assert_success
+  assert_line --partial "- SVCB"
+  assert_line --partial "- HTTPS"
 }
 
 @test "Regex Test 52: Option \";querytype=ANY,HTTPS,SVCB;reply=refused\" working as expected (ONLY matching ANY, HTTPS or SVCB queries)" {
@@ -1954,6 +1964,8 @@ except socket.timeout:
     before="$output"
 
     for value in 0 1 53 65534 65535 00053 +53 ' 53 '; do
+      # Nobody could log in without a session
+      [[ "$key" == "webserver.api.max_sessions" && "$value" == 0 ]] && continue
       echo "Testing $key with valid value '$value'"
       case "$value" in
         00053|+53|' 53 ') expected=53 ;;
@@ -1988,6 +2000,86 @@ except socket.timeout:
       assert_output "$before"
     done
   done
+}
+
+@test "CLI and environment do not read other numbers than given" {
+  for value in 10k 1e3 -1 99999999999 '1 2' ''; do
+    run ./pihole-FTL --config -t dns.cache.size "$value"
+    assert_line --index 0 "Config setting dns.cache.size is invalid, allowed options are: unsigned integer"
+    assert_failure 2
+  done
+  for value in 1x 99999999999; do
+    run ./pihole-FTL --config -t dns.cache.optimizer "$value"
+    assert_line --index 0 "Config setting dns.cache.optimizer is invalid, allowed options are: integer"
+    assert_failure 2
+  done
+  for value in 70C nan 1e999; do
+    run ./pihole-FTL --config -t webserver.api.temp.limit "$value"
+    assert_line --index 0 "Config setting webserver.api.temp.limit is invalid, allowed options are: double"
+    assert_failure 2
+  done
+  run ./pihole-FTL --config -t dns.cache.optimizer -1
+  assert_equal "${lines[-1]}" "-1"
+  # A negative number keeps the queries forever
+  run ./pihole-FTL --config -t database.maxDBdays -1
+  assert_equal "${lines[-1]}" "4294967295"
+
+  # A variable an older version accepted keeps its effect
+  run env FTLCONF_database_maxDBdays="365 # one year" ./pihole-FTL --config database.maxDBdays
+  assert_equal "${lines[-1]}" "365"
+  run env FTLCONF_webserver_session_timeout=-1 ./pihole-FTL --config webserver.session.timeout
+  assert_equal "${lines[-1]}" "4294967295"
+  run env FTLCONF_dns_port=99999 ./pihole-FTL --config dns.port
+  assert_equal "${lines[-1]}" "53"
+}
+
+@test "Config validation: values that end DNS or the web interface are rejected" {
+  for value in 192.168.0.0/24 +1.2.3 '+127.0.0.0/8, +300.1.1.1' '+[::1' '+10.0.0.0/33'; do
+    run ./pihole-FTL --config -t webserver.acl "$value"
+    assert_line --index 0 --partial "Invalid value: webserver.acl: "
+    assert_failure 3
+  done
+  for value in '' '+127.0.0.0/8, +10.0.0.0/8' '+[::]/0,-1.2.3.4' '+[::ffff:127.0.0.0]/126'; do
+    run ./pihole-FTL --config -t webserver.acl "$value"
+    assert_success
+  done
+
+  # A malformed TLS entry is only ignored, so it matters if there is no other
+  for value in abc '80o,8o80' '127.0.0.1:8o80' 99999 192.168.1.300:80 44s3 ','; do
+    run ./pihole-FTL --config -t webserver.port "$value"
+    assert_line --index 0 --partial "Invalid value: webserver.port: "
+    assert_failure 3
+  done
+  for value in '' '80o,443os,[::]:80o,[::]:443os' '+80r, 443s' '127.0.0.1:80,8080' '80o,44s3' '[::1]:80'; do
+    run ./pihole-FTL --config -t webserver.port "$value"
+    assert_success
+  done
+
+  # A list in the environment that is not valid is not replaced by the default,
+  # which is open to everyone
+  run env FTLCONF_webserver_acl=10.0.0.0/8 ./pihole-FTL --config webserver.acl
+  assert_equal "${lines[-1]}" "10.0.0.0/8"
+
+  for option in "webserver.session.timeout 0" "webserver.api.max_sessions 0" "dns.tcpLimit 65536"; do
+    run ./pihole-FTL --config -t ${option}
+    assert_line --index 0 --partial "Invalid value: ${option% *}: "
+    assert_failure 3
+  done
+
+  # dnsmasq checks the interface only after its own configuration test
+  run env FTLCONF_dns_interface=nonexisting0 ./pihole-FTL --config -t dns.listeningMode BIND
+  assert_output --partial 'dns.listeningMode is BIND, but interface "nonexisting0" does not exist or has no address'
+  assert_failure 3
+  for interface in lo 'l*'; do
+    run env FTLCONF_dns_interface="${interface}" ./pihole-FTL --config -t dns.listeningMode BIND
+    assert_success
+  done
+}
+
+@test "The password hash cannot be set while the environment has the password" {
+  run env FTLCONF_webserver_api_password=secret ./pihole-FTL --config -t webserver.api.pwhash ""
+  assert_output --partial "Config option webserver.api.pwhash is read-only (set via environmental variable)"
+  assert_failure 5
 }
 
 @test "An empty files.database is rejected" {
@@ -2445,10 +2537,12 @@ except socket.timeout:
 
 @test "A config change that cannot be saved fails on the CLI" {
   # A directory in place of the temporary file cannot be opened for writing
-  mkdir /etc/pihole/pihole.toml.tmp
+  # The lock waits until FTL has finished writing the restored file
+  flock /etc/pihole/pihole.toml.lock mkdir /etc/pihole/pihole.toml.tmp
   run ./pihole-FTL --config ntp.sync.count 42
   rmdir /etc/pihole/pihole.toml.tmp
   assert_failure 1
+  refute_line "42"
   run ./pihole-FTL --config ntp.sync.count
   refute_output "42"
 }
@@ -2901,6 +2995,30 @@ print("OK" if children >= 45 else children)'
   assert_success
   run bash -c 'rm test/pihole-FTL.db.sql.[1-2]'
   assert_success
+
+  # An existing output file is only replaced by a valid result
+  echo "keep" > /tmp/gzip-keep
+  echo "This is not a GZIP archive" > /tmp/gzip-keep.gz
+  run ./pihole-FTL gzip /tmp/gzip-keep.gz
+  assert_failure
+  run cat /tmp/gzip-keep
+  assert_output "keep"
+  run ./pihole-FTL gzip /tmp/gzip-keep /tmp/gzip-keep
+  assert_success
+  run bash -c 'gzip -dc < /tmp/gzip-keep'
+  assert_output "keep"
+  rm -f /tmp/gzip-keep /tmp/gzip-keep.gz
+}
+
+@test "Embedded sqlite3_rsync synchronizes two local databases" {
+  rm -f /tmp/rsync-origin.db* "/tmp/rsync replica.db"*
+  run ./pihole-FTL sqlite3 /tmp/rsync-origin.db "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(42);"
+  assert_success
+  run ./pihole-FTL sqlite3_rsync /tmp/rsync-origin.db "/tmp/rsync replica.db"
+  assert_success
+  run ./pihole-FTL sqlite3 "/tmp/rsync replica.db" "SELECT x FROM t;"
+  assert_output "42"
+  rm -f /tmp/rsync-origin.db* "/tmp/rsync replica.db"*
 }
 
 @test "TAR parser regression harness" {
@@ -2956,6 +3074,27 @@ print("OK" if children >= 45 else children)'
   assert_line --index 0 "localhost"
 }
 
+@test "Resolving something that is not an IP address fails" {
+  for address in nonsense 1:2:zz; do
+    run ./pihole-FTL ptr "${address}"
+    assert_failure
+    assert_output "Error: Invalid IP address \"${address}\""
+  done
+}
+
+count_list_reloads() {
+  grep -c 'Compiled [0-9]* allow and' /var/log/pihole/FTL.log
+}
+
+# Wait until there are more list reloads than the given number
+wait_for_list_reload() {
+  for _ in {1..120}; do
+    [[ "$(count_list_reloads)" -gt "$1" ]] && return 0
+    sleep 0.25
+  done
+  return 1
+}
+
 @test "Teleporter export and import work with a quote in files.gravity" {
   cp /etc/pihole/gravity.db "/tmp/grav'ity.db"
   run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter"
@@ -2966,17 +3105,22 @@ print("OK" if children >= 45 else children)'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as zin, zipfile.ZipFile(sys.argv[1] + ".db.zip", "w") as zout:
     for item in zin.infolist():
+        # Up to v6.9, the database was stored under the path in files.gravity
+        name = "tmp/grav'ity.db" if item.filename == "etc/pihole/gravity.db" else item.filename
         if item.filename != "etc/pihole/pihole.toml":
-            zout.writestr(item, zin.read(item))
+            zout.writestr(name, zin.read(item))
 EOF
+  before="$(count_list_reloads)"
   run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter ${filename}.db.zip"
   assert_output --partial "Replaced table group in /tmp/grav'ity.db"
   assert_output --partial "Replaced table client_by_group in /tmp/grav'ity.db"
-  assert_line --index -7 "Imported etc/pihole/gravity.db->group"
-  assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
+  assert_line --index -7 "Imported tmp/grav'ity.db->group"
+  assert_line --index -1 "Imported tmp/grav'ity.db->client_by_group"
   refute_output --partial "Imported etc/pihole/pihole.toml"
   assert_success
   run bash -c "rm ${filename} ${filename}.db.zip \"/tmp/grav'ity.db\""
+  # The next test writes to the database FTL reloads the lists from
+  wait_for_list_reload "${before}"
 }
 
 @test "Create, verify and re-import Teleporter file via CLI" {
@@ -2987,6 +3131,7 @@ EOF
 #  run bash -c 'zipinfo ${filename}'
 #  printf "%s\n" "${lines[@]}"
 #  assert_success
+  before="$(count_list_reloads)"
   run bash -c "./pihole-FTL --teleporter ${filename}"
   assert_line --index -9 "Imported etc/pihole/pihole.toml"
   assert_line --index -8 "Imported etc/pihole/dhcp.leases"
@@ -2999,6 +3144,9 @@ EOF
   assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
   assert_success
   run bash -c "rm ${filename}"
+
+  # The running FTL reloads the lists
+  wait_for_list_reload "${before}"
 }
 
 @test "Teleporter import via CLI is refused in read-only mode" {

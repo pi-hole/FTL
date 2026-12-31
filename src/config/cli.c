@@ -9,7 +9,6 @@
 *  Please see LICENSE file for your rights under this license. */
 
 #include "FTL.h"
-#include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
 #include "config/cli.h"
@@ -27,6 +26,8 @@
 #include "config/password.h"
 // check_capability()
 #include "capabilities.h"
+// has_env_value()
+#include "config/env.h"
 // suggest_closest_conf_key()
 #include "config/suggest.h"
 // CLI colors
@@ -42,7 +43,7 @@ enum exit_codes {
 } __attribute__((packed));
 
 // Read a TOML value from a table depending on its type
-static bool readStringValue(struct conf_item *conf_item, const char *value, struct config *newconf)
+static bool readStringValue(struct conf_item *conf_item, const char *value)
 {
 	if(conf_item == NULL || value == NULL)
 	{
@@ -53,32 +54,12 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 	switch(conf_item->t)
 	{
 		case CONF_BOOL:
-		{
-			if(strcasecmp(value, "true") == 0 || strcasecmp(value, "yes") == 0)
-				conf_item->v.b = true;
-			else if(strcasecmp(value, "false") == 0 || strcasecmp(value, "no") == 0)
-				conf_item->v.b = false;
-			else
-			{
-				log_err("Config setting %s is invalid, allowed options are: [ true, false, yes, no ]", conf_item->k);
-				return false;
-			}
-			break;
-		}
 		case CONF_ALL_DEBUG_BOOL:
 		{
 			if(strcasecmp(value, "true") == 0 || strcasecmp(value, "yes") == 0)
-			{
-				set_all_debug(newconf, true);
 				conf_item->v.b = true;
-				set_debug_flags(newconf);
-			}
 			else if(strcasecmp(value, "false") == 0 || strcasecmp(value, "no") == 0)
-			{
-				set_all_debug(newconf, false);
 				conf_item->v.b = false;
-				set_debug_flags(newconf);
-			}
 			else
 			{
 				log_err("Config setting %s is invalid, allowed options are: [ true, false, yes, no ]", conf_item->k);
@@ -88,10 +69,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_INT:
 		{
-			int val;
-			if(sscanf(value, "%i", &val) == 1)
-				conf_item->v.i = val;
-			else
+			if(parse_conf_number(conf_item, value) != NUMBER_OKAY)
 			{
 				log_err("Config setting %s is invalid, allowed options are: integer", conf_item->k);
 				return false;
@@ -100,10 +78,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_UINT:
 		{
-			unsigned int val;
-			if(sscanf(value, "%u", &val) == 1)
-				conf_item->v.ui = val;
-			else
+			if(parse_conf_number(conf_item, value) != NUMBER_OKAY)
 			{
 				log_err("Config setting %s is invalid, allowed options are: unsigned integer", conf_item->k);
 				return false;
@@ -112,24 +87,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_UINT16:
 		{
-			const char *start = value;
-			while(isspace((unsigned char)*start))
-				start++;
-
-			char *end = NULL;
-			errno = 0;
-			const unsigned long val = strtoul(start, &end, 10);
-
-			// Reject invalid conversions before narrowing to uint16_t
-			const bool valid = errno == 0 && end != start &&
-				             *start != '-' && val <= UINT16_MAX;
-
-			while(isspace((unsigned char)*end))
-				end++;
-
-			if(valid && *end == '\0')
-				conf_item->v.u16 = (uint16_t)val;
-			else
+			if(parse_conf_number(conf_item, value) != NUMBER_OKAY)
 			{
 				log_err("Config setting %s is invalid, allowed options are: unsigned integer (16 bit)", conf_item->k);
 				return false;
@@ -138,10 +96,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_LONG:
 		{
-			long val;
-			if(sscanf(value, "%li", &val) == 1)
-				conf_item->v.l = val;
-			else
+			if(parse_conf_number(conf_item, value) != NUMBER_OKAY)
 			{
 				log_err("Config setting %s is invalid, allowed options are: long integer", conf_item->k);
 				return false;
@@ -150,10 +105,7 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 		}
 		case CONF_DOUBLE:
 		{
-			double val;
-			if(sscanf(value, "%lf", &val) == 1)
-				conf_item->v.d = val;
-			else
+			if(parse_conf_number(conf_item, value) != NUMBER_OKAY)
 			{
 				log_err("Config setting %s is invalid, allowed options are: double", conf_item->k);
 				return false;
@@ -441,40 +393,60 @@ static void log_unknown_conf_key(const char *key)
 	free(escaped);
 }
 
-int set_config_from_CLI(const char *key, const char *value, const bool test_only)
+// Check the proposal without installing it. A repeated assignment can be
+// a retry after the TOML write succeeded but a derived file failed.
+static int apply_cli_config(struct config *newconf, struct conf_item *new_item,
+                            struct conf_item *item, const bool changed, const bool test_only)
 {
-	// Testing whether a config value is valid never writes to the config file
-	if(!test_only)
+	const bool dnsmasq = item->f & FLAG_RESTART_FTL;
+	char errbuf[ERRBUF_SIZE] = { 0 };
+	if(dnsmasq && !write_dnsmasq_config(newconf, DNSMASQ_TEST_ONLY, errbuf))
 	{
-		// Check if we are either
-		// - root, or
-		// - pihole with CAP_CHOWN capability on the pihole-FTL binary
-		const uid_t euid = geteuid();
-		const struct passwd *current_user = getpwuid(euid);
-		const bool is_root = euid == 0;
-		const bool is_pihole = current_user != NULL && strcmp(current_user->pw_name, "pihole") == 0;
-		const bool have_chown_cap = check_capability(CAP_CHOWN);
-		if(!is_root && !(is_pihole && have_chown_cap))
-		{
-			if(is_pihole)
-				printf("Permission error: CAP_CHOWN is missing on the binary\n");
-			else
-				printf("Permission error: User %s is not allowed to edit Pi-hole's config\n",
-				       current_user != NULL ? current_user->pw_name : "(unknown)");
-
-			printf("Please run this command using sudo\n\n");
-			return EXIT_FAILURE;
-		}
-
-		// Return early if the user tries to change some settings but the config
-		// is in read-only mode
-		if(config.misc.readOnly.v.b)
-		{
-			printf("Config is in read-only mode, changes are not allowed (misc.readOnly = true)\n");
-			return EXIT_FAILURE;
-		}
+		log_debug(DEBUG_CONFIG, "Config item %s: dnsmasq config test failed", item->k);
+		free_config(newconf, false);
+		return DNSMASQ_TEST_FAILED;
 	}
 
+	if(test_only)
+	{
+		writeTOMLvalue(stdout, -1, new_item->t, &new_item->v);
+		putchar('\n');
+		free_config(newconf, false);
+		return OKAY;
+	}
+
+	// save_locked_config() consumes the proposal. From here on item points
+	// at the saved value in the global config.
+	if(!save_locked_config(newconf, false))
+	{
+		log_err("Could not save %s to "GLOBALTOMLPATH, item->k);
+		return FAIL;
+	}
+
+	if(changed)
+		config_stamp_local_change();
+
+	if(dnsmasq && !write_dnsmasq_config(&config, DNSMASQ_INSTALL, errbuf))
+	{
+		log_err("Saved %s to "GLOBALTOMLPATH" but could not update dnsmasq.conf", item->k);
+		return FAIL;
+	}
+
+	// The running FTL writes custom.list when it takes in the new file
+	writeTOMLvalue(stdout, -1, item->t, &item->v);
+	putchar('\n');
+	return OKAY;
+}
+
+static int env_forced(struct config *newconf, const char *key)
+{
+	log_err("Config option %s is read-only (set via environmental variable)", key);
+	free_config(newconf, false);
+	return ENV_VAR_FORCED;
+}
+
+static int set_config_item(const char *key, const char *value, const bool test_only)
+{
 	// Identify config option
 	struct config newconf;
 	duplicate_config(&newconf, &config);
@@ -489,12 +461,8 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 			continue;
 
 		// Check if this is a read-only config option (forced by env var)
-		if(item->f & FLAG_ENV_VAR)
-		{
-			log_err("Config option %s is read-only (set via environmental variable)", key);
-			free_config(&newconf, false);
-			return ENV_VAR_FORCED;
-		}
+		if(config_env_pinned(get_conf_item(&config, i)))
+			return env_forced(&newconf, key);
 
 		// Check if this the special read-only config option
 		if(item->f & FLAG_API_CLI_READ_ONLY)
@@ -529,7 +497,7 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	}
 
 	// Parse value
-	if(!readStringValue(new_item, value, &newconf))
+	if(!readStringValue(new_item, value))
 	{
 		free_config(&newconf, false);
 		return VALUE_INVALID;
@@ -538,8 +506,27 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	// Check if value changed compared to current value
 	// Also check if this is the password config item change as this
 	// actually changed pwhash behind the scenes
-	if(!compare_config_item(conf_item->t, &new_item->v, &conf_item->v) ||
-	   conf_item->t == CONF_PASSWORD)
+	bool changed = !compare_config_item(conf_item->t, &new_item->v, &conf_item->v) ||
+	               conf_item->t == CONF_PASSWORD;
+
+	if(new_item->t == CONF_ALL_DEBUG_BOOL)
+	{
+		// An explicit --config debug.all false disables all flags. In
+		// TOML the same false merely records that some flags are off.
+		// Flags set through the environment keep their value.
+		for(unsigned int i = 0; i < DEBUG_ELEMENTS-1; i++)
+		{
+			struct conf_item *flag = get_debug_item(&newconf, i);
+			if(flag->v.b == new_item->v.b || has_env_value(flag))
+				continue;
+			flag->v.b = new_item->v.b;
+			changed = true;
+		}
+	}
+	else if((newconf.debug.all.f & FLAG_ENV_VAR) && newconf.debug.all.v.b != all_debug_enabled(&newconf))
+		return env_forced(&newconf, newconf.debug.all.k);
+
+	if(changed)
 	{
 		// Config item changed
 
@@ -564,63 +551,67 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 			}
 		}
 
-		// The path rules span several items and are checked on the
-		// assembled configuration
+		// The path and cluster rules span several items and are checked
+		// on the assembled configuration
 		char pathbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-		if(!validate_config_paths(&newconf, pathbuf, NULL))
+		if(!validate_config_paths(&newconf, pathbuf, NULL) ||
+		   !validate_cluster_config(&newconf, pathbuf))
 		{
 			free_config(&newconf, false);
 			log_err("Invalid value: %s", pathbuf);
 			return 3;
 		}
-
-		// Is this a dnsmasq option we need to check?
-		if(conf_item->f & FLAG_RESTART_FTL)
-		{
-			char errbuf[ERRBUF_SIZE] = { 0 };
-			if(!write_dnsmasq_config(&newconf, test_only ? DNSMASQ_TEST_ONLY : DNSMASQ_TEST_INSTALL, errbuf))
-			{
-				// Test failed
-				log_debug(DEBUG_CONFIG, "Config item %s: dnsmasq config test failed", conf_item->k);
-				free_config(&newconf, false);
-				return DNSMASQ_TEST_FAILED;
-			}
-		}
-
-		// Test mode stops here: nothing is installed, nothing is written
-		if(test_only)
-		{
-			writeTOMLvalue(stdout, -1, new_item->t, &new_item->v);
-			putchar('\n');
-			free_config(&newconf, false);
-			return OKAY;
-		}
-
-		// Install new configuration
-		replace_config(&newconf);
-		config_stamp_local_change();
-
-		// Print value
-		writeTOMLvalue(stdout, -1, new_item->t, &new_item->v);
 	}
 	else
-	{
-		// No change
 		log_debug(DEBUG_CONFIG, "Config item %s: Unchanged", conf_item->k);
-		free_config(&newconf, false);
 
-		// Print value
-		writeTOMLvalue(stdout, -1, conf_item->t, &conf_item->v);
+	return apply_cli_config(&newconf, new_item, conf_item, changed, test_only);
+}
 
-		if(test_only)
+int set_config_from_CLI(const char *key, const char *value, const bool test_only)
+{
+	// Testing whether a config value is valid never writes to the config file
+	if(!test_only)
+	{
+		// Check if we are either
+		// - root, or
+		// - pihole with CAP_CHOWN capability on the pihole-FTL binary
+		const uid_t euid = geteuid();
+		const struct passwd *current_user = getpwuid(euid);
+		const bool is_root = euid == 0;
+		const bool is_pihole = current_user != NULL && strcmp(current_user->pw_name, "pihole") == 0;
+		const bool have_chown_cap = check_capability(CAP_CHOWN);
+		if(!is_root && !(is_pihole && have_chown_cap))
 		{
-			putchar('\n');
-			return OKAY;
+			if(is_pihole)
+				printf("Permission error: CAP_CHOWN is missing on the binary\n");
+			else
+				printf("Permission error: User %s is not allowed to edit Pi-hole's config\n",
+				       current_user != NULL ? current_user->pw_name : "(unknown)");
+
+			printf("Please run this command using sudo\n\n");
+			return EXIT_FAILURE;
+		}
+
+		// Return early if the user tries to change some settings but the config
+		// is in read-only mode
+		if(config.misc.readOnly.v.b)
+		{
+			printf("Config is in read-only mode, changes are not allowed (misc.readOnly = true)\n");
+			return EXIT_FAILURE;
 		}
 	}
 
-	putchar('\n');
-	return writeFTLtoml(false, NULL) ? OKAY : FAIL;
+	if(test_only)
+		return set_config_item(key, value, true);
+
+	int fd;
+	if(!lock_config_install(&fd, NULL, NULL))
+		return FAIL;
+
+	const int status = set_config_item(key, value, false);
+	release_install_lock(&fd);
+	return status;
 }
 
 int get_config_from_CLI(const char *key, const bool quiet)
@@ -699,7 +690,8 @@ int get_config_from_CLI(const char *key, const bool quiet)
 
 	// Use return status if this is a boolean value
 	// and we are in quiet mode
-	if(quiet && conf_item != NULL && conf_item->t == CONF_BOOL)
+	if(quiet && conf_item != NULL &&
+	   (conf_item->t == CONF_BOOL || (exactMatch && conf_item->t == CONF_ALL_DEBUG_BOOL)))
 		return conf_item->v.b ? OKAY : FAIL;
 
 	return OKAY;

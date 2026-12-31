@@ -118,12 +118,13 @@ assert_padded() {  # $1 = transport (dot|doh)
 # dig target ("@IP -p PORT") of the Nth (1-based, config order) armed upstream,
 # read from FTL's log. The proxy binds a randomised loopback tuple per process
 # (127.0.0.0/8 + random port), so the port cannot be assumed - the deterministic
-# 5300+N is only a getrandom-failure fallback. The last seven "armed on" lines are
-# this run's seven upstreams (DoT, DoH/h2, DoH/h1.1, DoH3, DoQ, DoQ via quic://,
-# DoQ with a mismatched certificate name).
+# 5300+N is only a getrandom-failure fallback. The last ten "armed on" lines are
+# this run's ten upstreams (DoT, DoH/h2, DoH/h1.1, DoH3, DoQ, DoQ via quic://,
+# DoQ with a mismatched certificate name, DoQ and DoH3 to a host with a dead
+# address, DoT to a closed port).
 proxy_tuple() {  # $1 = 1-based slot -> "IP#PORT"
   grep -oE "armed on 127\.[0-9.]+#[0-9]+" /var/log/pihole/FTL.log |
-    tail -n 7 | sed -n "${1}p" | grep -oE "127\.[0-9.]+#[0-9]+"
+    tail -n 10 | sed -n "${1}p" | grep -oE "127\.[0-9.]+#[0-9]+"
 }
 
 proxy_at() {  # $1 = 1-based slot -> "@IP -p PORT"
@@ -197,7 +198,17 @@ set_debug_dotdoh() {  # $1 = true|false
 
 setup_file() {
   ensure_shim || return 1
-  # Arm four encrypted upstreams in a fixed order; each takes the next proxy slot,
+  # two-addresses.ftl resolves to an address that drops every packet, then to the
+  # shim. Where /etc/hosts is read-only, the tests using the name are skipped
+  if (printf '127.0.0.99 two-addresses.ftl\n127.0.0.1 two-addresses.ftl\n' >> /etc/hosts) 2>/dev/null; then
+    python3 -c 'import socket, time
+socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for s, port in zip(socks, (8854, 8444)):
+    s.bind(("127.0.0.99", port))
+time.sleep(600)' > /dev/null 2>&1 3>&- &
+    echo $! > "${BATS_FILE_TMPDIR}/blackhole.pid"
+  fi
+  # Arm these encrypted upstreams in a fixed order; each takes the next proxy slot,
   # so proxy_at reads their randomised loopback tuples back in this order:
   #   1  DoT           (tls://,   shim :8853)
   #   2  DoH over h2   (https://, shim :8443, ALPN "h2")
@@ -206,16 +217,26 @@ setup_file() {
   #   5  DoQ           (doq://,   shim :8854, QUIC)
   #   6  DoQ via quic:// (the AdGuard/dnsproxy spelling of the same scheme)
   #   7  DoQ to a name the shim certificate does not carry (must fail closed)
-  # Slot 7 is armed last and is the only upstream whose verify name is
-  # "wrong.pi.hole", so its (unique) armed marker means FTL accepted every
+  #   8  DoQ to a host name whose first address never answers
+  #   9  DoH3 to the same host
+  #  10  DoT to a closed port
+  # Slot 10 is armed last and is the only upstream whose verify name is
+  # "closed.pi.hole", so its (unique) armed marker means FTL accepted every
   # upstream. This only arms the config; the shim's QUIC listeners are UDP and not
   # covered by ensure_shim's TCP checks, so the DoH3 and DoQ tests wait on their
   # readiness markers before querying.
-  api_patch_dns "{\"upstreamCA\":\"$(pwd)/test/test_ca.crt\",\"upstreams\":[\"tls://pi.hole@127.0.0.1#8853\",\"https://pi.hole@127.0.0.1#8443/dns-query\",\"https://pi.hole@127.0.0.1#8445/dns-query\",\"h3://pi.hole@127.0.0.1#8444/dns-query\",\"doq://pi.hole@127.0.0.1#8854\",\"quic://pi.hole@127.0.0.1#8854\",\"doq://wrong.pi.hole@127.0.0.1#8854\"]}" \
-                "dotdoh: DoQ upstream wrong.pi.hole armed"
+  api_patch_dns "{\"upstreamCA\":\"$(pwd)/test/test_ca.crt\",\"upstreams\":[\"tls://pi.hole@127.0.0.1#8853\",\"https://pi.hole@127.0.0.1#8443/dns-query\",\"https://pi.hole@127.0.0.1#8445/dns-query\",\"h3://pi.hole@127.0.0.1#8444/dns-query\",\"doq://pi.hole@127.0.0.1#8854\",\"quic://pi.hole@127.0.0.1#8854\",\"doq://wrong.pi.hole@127.0.0.1#8854\",\"doq://pi.hole@two-addresses.ftl#8854\",\"h3://pi.hole@two-addresses.ftl#8444/dns-query\",\"tls://closed.pi.hole@127.0.0.1#9\"]}" \
+                "dotdoh: DoT upstream closed.pi.hole armed"
 }
 
 teardown_file() {
+  if [[ -f "${BATS_FILE_TMPDIR}/blackhole.pid" ]]; then
+    kill "$(cat "${BATS_FILE_TMPDIR}/blackhole.pid")" 2>/dev/null || true
+    # A bind mount in containers, so it cannot be replaced by another file
+    grep -v two-addresses.ftl /etc/hosts > "${BATS_FILE_TMPDIR}/hosts"
+    cat "${BATS_FILE_TMPDIR}/hosts" > /etc/hosts
+  fi
+
   # Restore the plaintext upstream. It arms no proxy, so wait instead for the
   # regex recompile that every (re)start logs to know FTL is back up.
   #
@@ -384,6 +405,42 @@ for transport, port in [("DoT", 8853), ("DoH", 8443)]:
   wait_for_quic_shim "$SHIM_DOQ_READY" "DoQ" || false
   run bash -c "dig +short +tries=1 +time=5 $(proxy_at 7) a.ftl"
   refute_output --partial "192.168.1.1"
+  # The log says why
+  run grep -F "QUIC handshake with wrong.pi.hole (127.0.0.1#8854) failed: hostname mismatch" /var/log/pihole/FTL.log
+  assert_success
+}
+
+@test "dotdoh-client: a QUIC upstream whose first address is dead is reached over the next one" {
+  [[ -f "${BATS_FILE_TMPDIR}/blackhole.pid" ]] || skip "/etc/hosts is read-only"
+  wait_for_quic_shim "$SHIM_DOQ_READY" "DoQ" || false
+  wait_for_quic_shim "$SHIM_H3_READY" "HTTP/3" || false
+  local slot
+  for slot in 8 9; do
+    run bash -c "dig +short +tries=1 +time=9 $(proxy_at $slot) a.ftl"
+    assert_output --partial "192.168.1.1"
+    # The address that worked is tried first from now on
+    run bash -c "dig +short +tries=1 +time=2 $(proxy_at $slot) a.ftl"
+    assert_output --partial "192.168.1.1"
+  done
+}
+
+@test "dotdoh-client: an unreachable upstream is not logged for every query" {
+  local i before
+  before=$(stat -c%s /var/log/pihole/FTL.log)
+  for i in $(seq 1 10); do
+    dig +short +tries=1 +time=1 $(proxy_at 10) a.ftl > /dev/null || true
+  done
+  run bash -c "tail -c +$((before + 1)) /var/log/pihole/FTL.log | grep -c 'dotdoh: connect to 127.0.0.1#9 failed'"
+  assert_output "1"
+}
+
+@test "dotdoh-client: the padding of an answer does not reach plain DNS clients" {
+  local proto
+  for proto in +notcp +tcp; do
+    run bash -c "dig +edns +tries=1 +time=5 $proto $(proxy_at 1) padded-a.ftl"
+    assert_output --partial "EDNS: version: 0"
+    refute_output --partial "PAD"
+  done
 }
 
 @test "dotdoh-client: the DoQ-forwarded query is padded (RFC 8467)" {

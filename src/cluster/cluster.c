@@ -1130,6 +1130,14 @@ static bool read_refused(struct cluster_peer *peer)
 // item holds defaults, which are never worth handing to anybody
 static bool peer_lacks(const struct cluster_peer *peer, bool include[CONFIG_ELEMENTS])
 {
+	// Switched off here or without members, this node keeps its settings to
+	// itself until the restart ends the thread
+	lock_shm();
+	const bool member = cluster_configured(&config);
+	unlock_shm();
+	if(!member)
+		return false;
+
 	double ours[CONFIG_ELEMENTS];
 	cluster_item_stamps(ours);
 	uint64_t values[CONFIG_ELEMENTS];
@@ -1216,12 +1224,18 @@ static volatile bool round_now = false;
 // prompts two ordinary polls, retaining the usual VIP activation checks.
 static atomic_bool released = false;
 
+// Who held the address last. A member that leaves is off the list by the time
+// it says that it gave the address back
+static char last_holder[CLUSTER_HASHLEN] = "";
+
 void cluster_note_release(const char *from)
 {
 	if(from == NULL || !cluster_plain_id(from))
 		return;
 
 	cluster_lock();
+	if(strcmp(last_holder, from) == 0)
+		atomic_store(&released, true);
 	for(unsigned int i = 0; i < state.num_peers; i++)
 		if(!state.peers[i].is_self && state.peers[i].vip_held &&
 		   strcmp(state.peers[i].id, from) == 0)
@@ -1243,6 +1257,12 @@ static volatile bool running = false;
 
 // Two machines with one identity, which no election can tell apart
 bool duplicate_identity = false;
+
+bool cluster_configured(const struct config *conf)
+{
+	return conf->cluster.enabled.v.b && conf->cluster.members.v.json != NULL &&
+	       cJSON_GetArraySize(conf->cluster.members.v.json) > 0;
+}
 
 bool cluster_running(void)
 {
@@ -1505,6 +1525,21 @@ static char *without_us(void)
 	return body;
 }
 
+// Have the peer place the address in two quick rounds instead of waiting for
+// its next two polls
+static void tell_released(struct cluster_peer *peer)
+{
+	cJSON *answer = NULL;
+	char err[CLUSTER_STRLEN] = "";
+	if(cluster_http_json(peer, "/api/cluster/status?vip_released=true", &answer,
+	                     err, sizeof(err), NULL, 0))
+		cJSON_Delete(answer);
+	else
+		log_debug(DEBUG_CLUSTER, "cluster: cannot notify %s of VIP release: %s", peer->url, err);
+}
+
+static void restart_now(const char *reason);
+
 static void do_leave(void)
 {
 	// Only a node the others actually list has a removal to hand them, and
@@ -1647,7 +1682,17 @@ static void do_leave(void)
 	if(handing_dhcp_back)
 		log_info("cluster: DHCP was handed back, another node takes it over");
 
-	cluster_restart_later("cluster: left the cluster");
+	// The others place the address right away, their next rounds would find it
+	// on a machine that is no member any more
+	char address[CLUSTER_STRLEN] = "";
+	if(vip_claimed_address(address, sizeof(address)) && vip_release(address))
+		for(unsigned int i = 0; i < num_peers; i++)
+			if(peers[i].reachable && !peers[i].is_self)
+				tell_released(&peers[i]);
+
+	// The others wait at least one step of the stagger, so this node is back
+	// before the first of them restarts
+	restart_now("cluster: left the cluster");
 }
 
 
@@ -1660,15 +1705,20 @@ static bool restart_held = false;
 
 void cluster_restart_later(const char *reason)
 {
+	// Both a webserver thread and the cluster thread can schedule a
+	// restart. Publish the deadline, reason and delay together.
+	cluster_lock();
 	if(restart_at > 0.0)
+	{
+		cluster_unlock();
 		return; // one is already waiting
+	}
 
 	// Read out of the published snapshot rather than out of the cluster
 	// thread's own array: this runs on a webserver thread, and update_peers()
 	// rebuilds those entries while it does
 	unsigned int slot = 0, members = 1;
 	bool holds_vip = false, know_slot = false;
-	cluster_lock();
 	for(unsigned int i = 0; i < state.num_peers; i++)
 		if(state.peers[i].is_self)
 		{
@@ -1677,7 +1727,6 @@ void cluster_restart_later(const char *reason)
 		}
 	members = state.num_peers > 0 ? state.num_peers : 1;
 	holds_vip = state.vip_held;
-	cluster_unlock();
 
 	// Each node takes its own place in the member list, so no two pick the
 	// same moment - and whoever the clients are actually talking to goes
@@ -1693,36 +1742,58 @@ void cluster_restart_later(const char *reason)
 	restart_at = double_time() + delay;
 	restart_reason = reason;
 	restart_delay = delay;
+	cluster_unlock();
 
 	log_info("cluster: restarting in %.0f s", delay);
 }
 
-bool __attribute__ ((pure)) cluster_restart_pending(void)
+// ...without a place in the stagger, also where a later one is waiting
+static void restart_now(const char *reason)
 {
-	return restart_at > 0.0;
+	cluster_lock();
+	restart_at = double_time();
+	restart_reason = reason;
+	restart_delay = 0.0;
+	cluster_unlock();
+}
+
+bool cluster_restart_pending(void)
+{
+	cluster_lock();
+	const bool pending = restart_at > 0.0;
+	cluster_unlock();
+	return pending;
 }
 
 // Is that restart due yet? Looked at once per tick
 static void restart_due(void)
 {
+	cluster_lock();
 	if(restart_at <= 0.0)
+	{
+		cluster_unlock();
 		return;
+	}
 
 	// Not while gravity runs. The stop would wait for the run anyway, and
 	// every node runs the same rebuild for the same change, so they would all
 	// restart together when it ends
 	if(gravity_running)
 	{
-		if(!restart_held)
-			log_info("cluster: restart held until gravity has finished");
+		const bool announce = !restart_held;
 		restart_held = true;
+		cluster_unlock();
+		if(announce)
+			log_info("cluster: restart held until gravity has finished");
 		return;
 	}
 	if(restart_held)
 	{
 		restart_held = false;
-		restart_at = double_time() + restart_delay;
-		log_info("cluster: restarting in %.0f s", restart_delay);
+		const double delay = restart_delay;
+		restart_at = double_time() + delay;
+		cluster_unlock();
+		log_info("cluster: restarting in %.0f s", delay);
 		return;
 	}
 
@@ -1735,19 +1806,20 @@ static void restart_due(void)
 	// waits behind every member and behind the one holding the virtual IP -
 	// two places past the last slot, not one
 	const double ahead = restart_at - double_time();
-	if(ahead > (CLUSTER_MAX_PEERS + 2) * CLUSTER_RESTART_STAGGER + 1.0)
+	const bool clock_moved = ahead > (CLUSTER_MAX_PEERS + 2) * CLUSTER_RESTART_STAGGER + 1.0;
+	if(ahead > 0.0 && !clock_moved)
 	{
-		log_info("cluster: clock moved, restarting now");
-		restart_at = 0.0;
-		restart_ftl(restart_reason != NULL ? restart_reason : "cluster: config synchronized");
+		cluster_unlock();
 		return;
 	}
 
-	if(ahead > 0.0)
-		return;
-
+	const char *reason = restart_reason;
 	restart_at = 0.0;
-	restart_ftl(restart_reason != NULL ? restart_reason : "cluster: config synchronized");
+	cluster_unlock();
+
+	if(clock_moved)
+		log_info("cluster: clock moved, restarting now");
+	restart_ftl(reason != NULL ? reason : "cluster: config synchronized");
 }
 
 // A member this node reaches, or one a member it reaches still reaches. Both
@@ -2107,6 +2179,20 @@ static void adopt_local_edit(const char *hash, const double written)
 // and it was not a synchronization that changed it
 static void note_local_changes(void)
 {
+	// A stamp from before the clock was set back would keep the peers' lists out
+	const double now = double_time();
+	if(sync_state.gravity_changed > now || pending_gravity > now)
+	{
+		struct cluster_sync_state snapshot;
+		cluster_lock();
+		sync_state.gravity_changed = fmin(sync_state.gravity_changed, now);
+		sync_state.pending_changed = fmin(sync_state.pending_changed, now);
+		pending_gravity = fmin(pending_gravity, now);
+		snapshot = sync_state;
+		cluster_unlock();
+		cluster_state_save(&snapshot);
+	}
+
 	char confhash[CLUSTER_HASHLEN] = "", gravityhash[CLUSTER_HASHLEN] = "";
 	double written = 0.0;
 	bool replaced = false;
@@ -2191,6 +2277,13 @@ static void note_local_changes(void)
 			// that fails waits and tries again, and a restart inside that
 			// wait would otherwise find nothing owed - leaving this node
 			// advertising lists it never built its blocking database from
+			publish_pending_gravity(stamp, cluster_node_id(), gravityhash);
+		}
+		// ...and an owed rebuild of this node's own covers these lists now.
+		// One that is running does not, it may swap the edit out again
+		else if(stamp > 0.0 && gravity_state == GRAVITY_OWED)
+		{
+			owe_gravity(stamp, cluster_node_id(), gravityhash);
 			publish_pending_gravity(stamp, cluster_node_id(), gravityhash);
 		}
 	}
@@ -2381,10 +2474,21 @@ static void settle_gravity(void)
 		return;
 	}
 
-	// An edit made through FTL on the peer's tables, which nothing was built
-	// from, is this node's. The rebuild stays owed
-	if(strlen(pending_hash) > 0 && strcmp(gravityhash, pending_hash) != 0 &&
-	   strcmp(pending_gravity_id, cluster_node_id()) != 0 && written > 0.0 && !replaced)
+	// An edit a round recorded while this node's own rebuild ran, which is
+	// what the rebuild is owed for from now on
+	if(strcmp(pending_gravity_id, cluster_node_id()) == 0 &&
+	   strcmp(gravityhash, sync_state.gravity_hash) == 0)
+	{
+		if(strcmp(gravityhash, pending_hash) != 0 && sync_state.gravity_changed > 0.0)
+		{
+			owe_gravity(sync_state.gravity_changed, cluster_node_id(), gravityhash);
+			publish_pending_gravity(sync_state.gravity_changed, cluster_node_id(), gravityhash);
+		}
+	}
+	// An edit made through FTL which nothing was built from, also one on the
+	// peer's tables, is this node's. The rebuild stays owed
+	else if(strlen(pending_hash) > 0 && strcmp(gravityhash, pending_hash) != 0 &&
+	        written > 0.0 && !replaced)
 		adopt_local_edit(gravityhash, written);
 
 	// The tables are the peer's but nothing was built from them. The
@@ -2790,6 +2894,11 @@ static void take_gravity(const bool member)
 	gravity_state = GRAVITY_IDLE;
 	cluster_unlock();
 
+	// Recorded as it arrived: an edit made here since is a difference the next
+	// round finds and dates
+	if(strlen(imported) > 0)
+		memcpy(gravityhash, imported, sizeof(gravityhash));
+
 	// Adopt the version we just took over - this content is now theirs, not
 	// a change of ours - but only if we really did end up with it
 	if(strcmp(gravityhash, strlen(imported) > 0 ? imported : peer->gravityhash) == 0)
@@ -3174,6 +3283,8 @@ static void publish_state(void)
 		status->dhcp_configured = peer->dhcp_configured;
 		status->dhcp_active = peer->dhcp_active;
 		status->vip_held = peer->vip_held;
+		if(peer->vip_held && !peer->is_self)
+			memcpy(last_holder, peer->id, sizeof(last_holder));
 	}
 
 	cluster_unlock();
@@ -3939,16 +4050,7 @@ static void cluster_round(void)
 	// Tell the elected peer only after publishing the release. Otherwise
 	// clients wait one or two entire poll intervals for the next claim.
 	if(yielding && !vip_claimed())
-	{
-		cJSON *answer = NULL;
-		char err[CLUSTER_STRLEN] = "";
-		struct cluster_peer *peer = &peers[leader_idx];
-		if(cluster_http_json(peer, "/api/cluster/status?vip_released=true", &answer,
-		                     err, sizeof(err), NULL, 0))
-			cJSON_Delete(answer);
-		else
-			log_debug(DEBUG_CLUSTER, "cluster: cannot notify %s of VIP release: %s", peer->url, err);
-	}
+		tell_released(&peers[leader_idx]);
 
 	// Last, because it is a whole database rather than an answer to a
 	// question: a peer taking its time over it would otherwise hold this

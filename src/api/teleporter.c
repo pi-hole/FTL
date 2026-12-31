@@ -27,6 +27,8 @@
 // cluster_sync_lock()
 #include "cluster/sync.h"
 #include "files.h"
+// isspace()
+#include <ctype.h>
 //basename()
 #include <libgen.h>
 // restart_ftl()
@@ -212,7 +214,9 @@ static int field_get(const char *key, const char *value, size_t valuelen, void *
 		cJSON *json = cJSON_ParseWithLengthOpts(value, valuelen, &json_error, false);
 		if(json == NULL)
 		{
-			log_web(LOG_ERR, "Unable to parse JSON data in API request, error at: %.20s", json_error);
+			const size_t left = value + valuelen - json_error;
+			log_web(LOG_ERR, "Unable to parse JSON data in API request, error at: %.*s",
+			        (int)(left < 20 ? left : 20), json_error);
 			data->invalid_import = true;
 			return MG_FORM_FIELD_HANDLE_ABORT;
 		}
@@ -270,6 +274,7 @@ static int free_upload_data(struct upload_data *data)
 // Private function prototypes
 static int process_received_zip(struct ftl_conn *api, struct upload_data *data);
 static int process_received_tar_gz(struct ftl_conn *api, struct upload_data *data);
+static void migrate_received_config(void);
 
 static int api_teleporter_POST(struct ftl_conn *api)
 {
@@ -378,7 +383,6 @@ static int api_teleporter_POST(struct ftl_conn *api)
 		// otherwise install a copy taken before it and answer 200 to both
 		cluster_sync_lock();
 		const int code = process_received_zip(api, &data);
-		cluster_note_list_write();
 		cluster_sync_unlock();
 		return code;
 	}
@@ -394,7 +398,6 @@ static int api_teleporter_POST(struct ftl_conn *api)
 	{
 		cluster_sync_lock();
 		const int code = process_received_tar_gz(api, &data);
-		cluster_note_list_write();
 		cluster_sync_unlock();
 		return code;
 	}
@@ -412,10 +415,16 @@ static int process_received_zip(struct ftl_conn *api, struct upload_data *data)
 	char hint[ERRBUF_SIZE];
 	memset(hint, 0, sizeof(hint));
 	cJSON *json_files = JSON_NEW_ARRAY();
-	const char *error = read_teleporter_zip(data->data, data->filesize, 0, hint, data->import, json_files);
+	struct teleporter_result result = { 0 };
+	const char *error = read_teleporter_zip(data->data, data->filesize, 0, hint, data->import, json_files, &result);
+	// A later file can fail after a successful list restore.
+	if(result.lists)
+		cluster_note_list_write();
 	if(error != NULL)
 	{
-		const size_t msglen = strlen(error) + strlen(hint) + 4;
+		const bool partial = cJSON_GetArraySize(json_files) > 0;
+		const char *note = " (the files before it in the archive were imported)";
+		const size_t msglen = strlen(error) + strlen(hint) + strlen(note) + 4;
 		char *msg = calloc(msglen, sizeof(char));
 		strncpy(msg, error, msglen);
 		if(strlen(hint) > 0)
@@ -424,8 +433,19 @@ static int process_received_zip(struct ftl_conn *api, struct upload_data *data)
 			strcat(msg, ": ");
 			strcat(msg, hint);
 		}
+		if(partial)
+			strcat(msg, note);
 		free_upload_data(data);
 		cJSON_Delete(json_files);
+		// Apply what was restored even though the import failed later
+		if(result.restart || partial)
+		{
+			api->ftl.restart_reason = "Teleporter (ZIP) import";
+			api->ftl.restart = true;
+		}
+		if(result.write_error)
+			return send_json_error_free(api, 500, "internal_error",
+			                            "Failed to install the Teleporter configuration", msg, true, true);
 		return send_json_error_free(api, 400,
 		                            "bad_request",
 		                            "Invalid request",
@@ -435,11 +455,13 @@ static int process_received_zip(struct ftl_conn *api, struct upload_data *data)
 	// Free allocated memory
 	free_upload_data(data);
 
-	// Signal FTL we want to restart for re-import. An import is a deliberate
-	// one-off, so it takes effect immediately instead of being collected
-	api->ftl.restart_reason = "Teleporter (ZIP) import";
-	api->ftl.restart = true;
-	api->ftl.restart_now = true;
+	// Apply the restored files immediately. An empty selection changes nothing.
+	if(cJSON_GetArraySize(json_files) > 0)
+	{
+		api->ftl.restart_reason = "Teleporter (ZIP) import";
+		api->ftl.restart = true;
+		api->ftl.restart_now = true;
+	}
 
 	// Send response
 	cJSON *json = JSON_NEW_OBJECT();
@@ -622,8 +644,10 @@ static bool import_json_table(cJSON *json, struct teleporter_files *file)
 	}
 
 	// Build dynamic SQL insertion statement
-	// "INSERT OR IGNORE INTO table (column1, column2, ...) VALUES (?, ?, ...);"
-	char *sql = sqlite3_mprintf("INSERT OR IGNORE INTO \"%s\" (", file->table_name);
+	// REPLACE, as tr_group_zero has recreated the default group and entries of a
+	// list type imported later may still hold an ID of this one
+	// "INSERT OR REPLACE INTO table (column1, column2, ...) VALUES (?, ?, ...);"
+	char *sql = sqlite3_mprintf("INSERT OR REPLACE INTO \"%s\" (", file->table_name);
 	for(size_t i = 0; i < file->num_columns; i++)
 	{
 		char *sql2 = sqlite3_mprintf("%s%s", sql, file->columns[i]);
@@ -843,8 +867,9 @@ static int process_received_tar_gz(struct ftl_conn *api, struct upload_data *dat
 		}
 		else if(json_error != NULL)
 		{
-			log_web(LOG_ERR, "Unable to parse JSON file \"%s\", error at: %.20s",
-			        teleporter_v5_files[i].filename, json_error);
+			const size_t left = file + fileSize - json_error;
+			log_web(LOG_ERR, "Unable to parse JSON file \"%s\", error at: %.*s",
+			        teleporter_v5_files[i].filename, (int)(left < 20 ? left : 20), json_error);
 		}
 		else
 		{
@@ -853,7 +878,12 @@ static int process_received_tar_gz(struct ftl_conn *api, struct upload_data *dat
 		}
 	}
 
-	// Temporarily write further files to to disk so we can import them on restart
+	// Only the list files have been handled at this point.
+	if(cJSON_GetArraySize(imported_files) > 0)
+		cluster_note_list_write();
+
+	// Migrate the configuration only if we actually restored a config file.
+	bool have_config = false;
 	struct {
 		const char *archive_name;
 		const char *destination;
@@ -933,10 +963,35 @@ static int process_received_tar_gz(struct ftl_conn *api, struct upload_data *dat
 				continue;
 			}
 			fclose(fp);
+			if(i != 1) // DHCP leases have their own selection
+				have_config = true;
 			JSON_COPY_STR_TO_ARRAY(imported_files, extract_files[i].destination);
 		}
 	}
 
+	// Free allocated memory
+	free(archive);
+	free_upload_data(data);
+
+	if(have_config)
+		migrate_received_config();
+
+	// Apply the restored files immediately. An empty selection changes nothing.
+	if(cJSON_GetArraySize(imported_files) > 0)
+	{
+		api->ftl.restart_reason = "Teleporter (TAR.GZ) import";
+		api->ftl.restart = true;
+		api->ftl.restart_now = true;
+	}
+
+	// Send response
+	cJSON *json = JSON_NEW_OBJECT();
+	JSON_ADD_ITEM_TO_OBJECT(json, "files", imported_files);
+	JSON_SEND_OBJECT(json);
+}
+
+static void migrate_received_config(void)
+{
 	// No other change of the config may run until the migration below has
 	// installed the imported one, and webserver.port is read right here
 	lock_config();
@@ -947,7 +1002,12 @@ static int process_received_tar_gz(struct ftl_conn *api, struct upload_data *dat
 		log_err("Unable to open file \""SETUPVARS_CONF"\" for appending: %s", strerror(errno));
 	else
 	{
-		fprintf(fp, "WEB_PORTS=%s\n", config.webserver.port.v.s);
+		// Without spaces, a value in setupVars.conf ends at the first one
+		fputs("WEB_PORTS=", fp);
+		for(const char *c = config.webserver.port.v.s; *c != '\0'; c++)
+			if(!isspace((unsigned char)*c))
+				fputc(*c, fp);
+		fputc('\n', fp);
 		fclose(fp);
 	}
 
@@ -974,27 +1034,12 @@ static int process_received_tar_gz(struct ftl_conn *api, struct upload_data *dat
 		free(fname);
 	}
 
-	// Free allocated memory
-	free(archive);
-	free_upload_data(data);
-
 	// Migrate the config to v6 on a copy of the running config, which
 	// migrate_config_v6() installs once it is complete
 	struct config conf = { 0 };
 	duplicate_config(&conf, &config);
 	migrate_config_v6(&conf);
 	unlock_config();
-
-	// Signal FTL we want to restart for re-import. An import is a deliberate
-	// one-off, so it takes effect immediately instead of being collected
-	api->ftl.restart_reason = "Teleporter (TAR.GZ) import";
-	api->ftl.restart = true;
-	api->ftl.restart_now = true;
-
-	// Send response
-	cJSON *json = JSON_NEW_OBJECT();
-	JSON_ADD_ITEM_TO_OBJECT(json, "files", imported_files);
-	JSON_SEND_OBJECT(json);
 }
 
 int api_teleporter(struct ftl_conn *api)

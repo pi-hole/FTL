@@ -885,7 +885,7 @@ bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDA
 
 #else
 
-bool validate_tls_groups(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
+bool __attribute__ ((const)) validate_tls_groups(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN])
 {
 	// Without TLS support there is no server the list could apply to
 	(void)val;

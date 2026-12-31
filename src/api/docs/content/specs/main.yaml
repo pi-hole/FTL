@@ -190,14 +190,40 @@ paths:
                 properties:
                   token:
                     type: string
+                  took:
+                    type: number
         '401':
           description: Unauthorized
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: 'common.yaml#/components/errors/unauthorized'
+                  - $ref: 'common.yaml#/components/schemas/took'
         '403':
           description: Administrator session required or configuration is read-only
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: 'common.yaml#/components/errors/forbidden'
+                  - $ref: 'common.yaml#/components/schemas/took'
         '409':
           description: Remove the current token before creating another
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: 'common.yaml#/components/errors/bad_request'
+                  - $ref: 'common.yaml#/components/schemas/took'
         '500':
           description: Token creation or storage failed
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: 'cluster.yaml#/components/errors/internal_error'
+                  - $ref: 'common.yaml#/components/schemas/took'
     delete:
       tags:
         - Authentication
@@ -207,12 +233,36 @@ paths:
       responses:
         '200':
           description: Token removed
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: 'common.yaml#/components/schemas/success'
+                  - $ref: 'common.yaml#/components/schemas/took'
         '401':
           description: Unauthorized
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: 'common.yaml#/components/errors/unauthorized'
+                  - $ref: 'common.yaml#/components/schemas/took'
         '403':
           description: Administrator session required or configuration is read-only
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: 'common.yaml#/components/errors/forbidden'
+                  - $ref: 'common.yaml#/components/schemas/took'
         '500':
           description: Token removal failed
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: 'cluster.yaml#/components/errors/internal_error'
+                  - $ref: 'common.yaml#/components/schemas/took'
 
   /auth:
     $ref: 'auth.yaml#/components/paths/auth'
