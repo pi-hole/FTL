@@ -41,7 +41,7 @@
 #include "gc.h"
 
 /// The version of shared memory used
-#define SHARED_MEMORY_VERSION 23
+#define SHARED_MEMORY_VERSION 24
 
 // Every struct below is stored in shared memory, so a change to any of their
 // layouts makes a segment written by an older build unreadable and needs the
@@ -51,7 +51,7 @@
 // The sizes are not the same everywhere. size_t members make them follow the
 // word size, and a 32-bit target aligns double to either 8 (ARM EABI) or 4
 // (i386), which moves the members after it again - clientsData is 688 bytes on
-// 64-bit, 672 on armhf and 668 on i386. All three are pinned rather than only
+// 64-bit, 672 on both armhf and i386. All three are pinned rather than only
 // the one this happens to be compiled for. sizeof and _Alignof are constant
 // expressions, so this needs no per-architecture #ifdef
 #define SHM_STRUCT_SIZE(w64, arm32, x86_32) \
@@ -63,7 +63,7 @@
 
 ASSERT_SHM_SIZE(queriesData,            64,     64,     64);
 ASSERT_SHM_SIZE(domainsData,            48,     40,     40);
-ASSERT_SHM_SIZE(clientsData,           688,    672,    668);
+ASSERT_SHM_SIZE(clientsData,           688,    672,    672);
 ASSERT_SHM_SIZE(upstreamsData,          64,     56,     52);
 ASSERT_SHM_SIZE(DNSCacheData,           40,     40,     40);
 // overTimeData is the one of these that ends in a time_t, whose alignment is 8
@@ -77,7 +77,9 @@ _Static_assert(sizeof(overTimeData) ==
                "overTimeData changed size - bump SHARED_MEMORY_VERSION");
 ASSERT_SHM_SIZE(struct lookup_table,     8,      8,      8);
 ASSERT_SHM_SIZE(fifologData,        565280, 557088, 557072);
-ASSERT_SHM_SIZE(ShmSettings,           152,    140,    140);
+ASSERT_SHM_SIZE(blocking_override,      32,     32,     28);
+ASSERT_SHM_SIZE(blocking_overrides,   8200,   8200,   7172);
+ASSERT_SHM_SIZE(ShmSettings,          8352,   8344,   7312);
 ASSERT_SHM_SIZE(countersStruct,        400,    400,    400);
 
 /// The name of the shared memory. Use this when connecting to the shared memory.
@@ -115,6 +117,7 @@ static bool shm_pressure_mode = false;
 
 // Global counters struct
 countersStruct *counters = NULL;
+blocking_overrides *blocking_rules = NULL;
 #define SHARED_FIFO_LOG_NAME "fifo-log"
 
 /// The pointer in shared memory to the shared string buffer
@@ -1065,6 +1068,8 @@ bool init_shmem()
 
 	shmSettings = (ShmSettings*)shm_settings.ptr;
 	shmSettings->version = SHARED_MEMORY_VERSION;
+	blocking_rules = &shmSettings->blocking;
+	blocking_rules->master_disabled = blocking_rules->global_exempt = !config.dns.blocking.active.v.b;
 	shmSettings->global_shm_counter = 0;
 	shmSettings->pid = shmem_pid = getpid();
 

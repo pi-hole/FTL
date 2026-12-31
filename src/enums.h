@@ -125,6 +125,13 @@ enum blocking_status {
 	BLOCKING_UNKNOWN
 } __attribute__ ((packed));
 
+enum blocking_scope {
+	BLOCKING_GLOBAL,
+	BLOCKING_GROUP,
+	BLOCKING_CLIENT,
+	BLOCKING_ADDRESS
+} __attribute__ ((packed));
+
 enum debug_flag {
 	DEBUG_NONE = 0,
 	DEBUG_DATABASE,

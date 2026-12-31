@@ -59,6 +59,8 @@ typedef struct {
 		// query stops being a forwarded one, or by the GC when it expires
 		bool upstream_counted :1;
 		bool has_ede :1;
+		bool exempt :1; // Never cache a verdict for an unfiltered query
+		bool inspected_cname :1; // The reply may depend on the original client
 	} flags;
 } queriesData;
 
@@ -89,12 +91,9 @@ typedef struct {
 typedef struct {
 	// Hot fields ordered first for cache locality; cold overTime[] array at
 	// end. Contains size_t fields -> size differs by architecture (64-bit:
-	// 688 bytes for OVERTIME_SLOTS=145; 32-bit: ~668 bytes).
-	// On 64-bit, 4 bytes between hash (offset 48) and groupspos (offset
-	// 56) are intentional alignment padding: they ensure ippos lands at
-	// offset 64, the start of cache line 1. Without them, ippos would be
-	// at offset 60 and straddle the cache line boundary (bytes 60–67),
-	// causing a split load on every client IP comparison.
+	// 688 bytes for OVERTIME_SLOTS=145; 32-bit: 672 bytes).
+	// On 64-bit gravity_id fills the padding between hash and groupspos,
+	// keeping ippos at the start of the next cache line (offset 64).
 	unsigned char magic;
 	// -1 before the first MAC lookup, 0 if it found none. Explicitly signed,
 	// plain char is unsigned on ARM and RISC-V
@@ -106,6 +105,7 @@ typedef struct {
 		bool aliasclient:1;
 		bool rate_limited:1;
 		bool in_database:1;
+		bool exempt:1; // Effective blocking exemption, updated under the SHM lock
 		bool groups_looked_up:1; // get_client_groupids() ran at least once
 		// Name was inherited from network_addresses or from the previous
 		// owner of the address, not resolved via PTR. Such a name must
@@ -123,6 +123,7 @@ typedef struct {
 	unsigned int rate_limit;
 	unsigned int numQueriesARP;
 	uint32_t hash;
+	int32_t gravity_id; // Matching gravity client, or -1 for the default group fallback
 	size_t groupspos; // SHM intarray: client's assigned group IDs
 	size_t ippos;
 	size_t namepos;
@@ -139,8 +140,8 @@ typedef struct {
 typedef struct {
 	// Contains size_t and double fields -> size differs by architecture
 	// (64-bit: 48 bytes; 32-bit: ~40 bytes). The whole struct fits in a
-	// single 64-byte cache line, so internal padding (6 bytes on 64-bit: 2
-	// before count and 4 before domainpos) has no cache impact.
+	// single 64-byte cache line, so internal padding (4 bytes before
+	// domainpos on 64-bit) has no cache impact.
 	// Reordering to put 4-byte fields first would eliminate internal
 	// padding but cannot reduce total size below 48 bytes (struct alignment
 	// requires a multiple of 8).
@@ -148,6 +149,7 @@ typedef struct {
 	struct domain_flags {
 		bool in_database:1;
 	} flags;
+	uint16_t allowances; // Clients this domain is temporarily allowed for
 	int count;
 	int blockedcount;
 	int cname_refcount;

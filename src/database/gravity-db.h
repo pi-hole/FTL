@@ -43,6 +43,7 @@ typedef struct {
 } tablerow;
 
 bool gravityDB_reopen(void);
+int gravityDB_blocking_target(enum blocking_scope scope, const char *name, int32_t id, char **label, int64_t *added);
 void gravityDB_forked(void);
 void gravityDB_reload_groups(clientsData *client);
 bool gravityDB_prepare_client_statements(clientsData *client);
