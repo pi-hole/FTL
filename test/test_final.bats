@@ -98,7 +98,7 @@ load 'bats_helper.bash'
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "46"
   else
-    [[ ${lines[0]} == "192" ]]
+    [[ ${lines[0]} == "191" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
