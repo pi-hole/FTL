@@ -510,7 +510,7 @@ def test_import_restores_only_what_is_selected(ftl, ftl_url, api_session):
         with open(DHCP_LEASES, "wb") as fp:
             fp.write(leases)
 
-    with open(FTL_LOG, "r") as f:
+    with open(FTL_LOG, "r", errors="replace") as f:
         f.seek(pos)
         assert f.read().count("Restarting FTL: ") == 1
     assert _current_toml() == toml
