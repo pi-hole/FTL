@@ -196,7 +196,6 @@ static bool readStringValue(struct conf_item *conf_item, const char *value, stru
 			// Store new password hash
 			conf_item->v.s = pwhash;
 			conf_item->t = CONF_STRING_ALLOCATED;
-			revoke_mcp_token(newconf);
 			break;
 		}
 		case CONF_ENUM_PTR_TYPE:
@@ -528,6 +527,10 @@ int set_config_from_CLI(const char *key, const char *value, const bool test_only
 	   conf_item->t == CONF_PASSWORD)
 	{
 		// Config item changed
+
+		// Set through the password or the hash itself
+		if(strcmp(newconf.webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+			revoke_mcp_token(&newconf);
 
 		// Validate new value (if validation function is defined)
 		{

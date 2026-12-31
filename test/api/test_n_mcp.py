@@ -456,3 +456,14 @@ def test_password_change_revokes_token(auth, admin):
     admin["X-FTL-SID"] = login.json()["session"]["sid"]
     assert requests.post(MCP, headers=auth, json={}, timeout=5).status_code == 404
     assert digest not in Path("/etc/pihole/pihole.toml").read_text()
+
+    # Clearing the hash itself revokes a token as well
+    auth.update(provision(admin))
+    digest = hashlib.sha256(auth["Authorization"].split()[1].encode()).hexdigest()
+    assert digest in Path("/etc/pihole/pihole.toml").read_text()
+    configure(admin, pwhash="")
+    assert requests.post(MCP, headers=auth, json={}, timeout=5).status_code == 404
+    assert digest not in Path("/etc/pihole/pihole.toml").read_text()
+    configure({}, password=PASSWORD)
+    login = requests.post(BASE + "/api/auth", json={"password": PASSWORD}, timeout=10)
+    admin["X-FTL-SID"] = login.json()["session"]["sid"]

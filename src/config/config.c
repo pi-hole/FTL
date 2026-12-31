@@ -3026,8 +3026,6 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 
 			if(!set_and_check_password(conf_item, elem->valuestring))
 				return "password hash verification failed";
-			if(strcmp(newconf->webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
-				revoke_mcp_token(newconf);
 
 			break;
 		}
@@ -3818,6 +3816,10 @@ bool config_apply_json(struct config *newconf, cJSON *conf, config_accept_fn wan
 		   new_item->v.privacy_level < item->v.privacy_level)
 			result->privacy_decreased = true;
 	}
+
+	// Set through the password or the hash itself
+	if(strcmp(newconf->webserver.api.pwhash.v.s, config.webserver.api.pwhash.v.s) != 0)
+		revoke_mcp_token(newconf);
 
 	return true;
 }
