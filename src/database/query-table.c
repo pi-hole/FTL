@@ -29,6 +29,8 @@
 #include "files.h"
 // name_history_import(), client_name_at()
 #include "name-history.h"
+// nextafter()
+#include <math.h>
 
 // The database thread's own connection to pihole-FTL.db, kept open
 static sqlite3 *querydb = NULL;
@@ -69,6 +71,8 @@ static struct {
 	int key;   // packed type and key (CNAME_domainID or list_id)
 	int db_id; // corresponding addinfo_by_id row ID in the database; 0 if the slot is empty
 } addinfo_id_cache[ADDINFO_CACHE_SLOTS] = {{0}};
+// Export runs also cache CNAME domain IDs between chunks.
+static unsigned int addinfo_generation = 0;
 
 // Pack addinfo type and key into a single integer
 static inline int addinfo_pack(const int type, const int key)
@@ -116,6 +120,7 @@ static inline void store_addinfo_id(const int type, const int key, const int db_
 void clear_addinfo_id_cache(void)
 {
 	memset(addinfo_id_cache, 0, sizeof(addinfo_id_cache));
+	addinfo_generation++;
 }
 
 // Linking table rows shared by all queries whose privacy level hides their
@@ -140,6 +145,7 @@ static int step_and_count(sqlite3 *db, sqlite3_stmt *stmt, int64_t *changes, sql
 // Private prototypes
 static bool count_queries_on_disk(void);
 static bool disk_db_maxid(sqlite3_int64 *maxid);
+static void get_earliest_timestamp_in_DB(sqlite3 *db, double *earliest_timestamp);
 
 // Open the database thread's connection to pihole-FTL.db, which the startup
 // import reads through and the export writes through. On failure, error says
@@ -281,8 +287,14 @@ void init_query_database(void)
 		// Try to import queries from long-term database if available
 		// Skip if we are not supposed to load queries from disk or if
 		// flushing the message table found the database broken
-		if(config.database.DBimport.v.b && !FTLDBerror())
-			count_queries_on_disk();
+		if(!FTLDBerror())
+		{
+			// A single index lookup supplies the minimum even when the
+			// import is disabled. Leave the full count to the DB thread.
+			get_earliest_timestamp_in_DB(querydb, &diskdb_earliest_timestamp);
+			if(config.database.DBimport.v.b)
+				count_queries_on_disk();
+		}
 	}
 	else
 		// Without the connection no query is stored until FTL is restarted
@@ -470,16 +482,26 @@ static void get_earliest_timestamp_in_DB(sqlite3 *db, double *earliest_timestamp
 	sqlite3_finalize(stmt);
 }
 
+// Initialize the cached disk statistics in the DB thread. Counting all
+// rows can read the entire timestamp index, even with no history to load.
+void count_disk_queries(void)
+{
+	if(!killed && querydb != NULL && !FTLDBerror())
+		diskdb_queries_count = get_number_of_queries_in_DB(querydb, &diskdb_earliest_timestamp);
+}
+
 static double import_from = 0.0;
 static double import_until = 0.0;
+static bool import_ignore_localhost = false;
 static int counted_queries = 0;
 static sqlite3_int64 import_min_id = 0;
 
 // The history window of the import at startup
-void get_import_window(double *from, double *until)
+void get_import_window(double *from, double *until, bool *ignore_localhost)
 {
 	*from = import_from;
 	*until = import_until;
+	*ignore_localhost = import_ignore_localhost;
 }
 
 // Position of the first query the export has not stored yet, counted in
@@ -502,17 +524,11 @@ unsigned int __attribute__((pure)) get_export_index(void)
 	return idx <= counters->queries ? idx : 0;
 }
 
-// Count the queries of the history window on disk and reserve their slots in
-// shared memory, the import fills them in the database thread. Live queries
-// coming in meanwhile take the slots above
-static bool count_queries_on_disk(void)
+// The queries on disk in the history window and the lowest ID among them, the
+// import reads the IDs from there upwards. DB_FAILED if they cannot be counted
+static int count_window(sqlite3_int64 *min_id)
 {
-	// Set time range for counting queries
-	import_until = double_time();
-	import_from = import_until - config.webserver.api.maxHistory.v.ui;
-
-	// The import reads the IDs from the lowest one of the window upwards
-	counted_queries = DB_FAILED;
+	int count = DB_FAILED;
 	sqlite3_stmt *stmt = NULL;
 	if(sqlite3_prepare_v2(querydb, "SELECT COUNT(*), IFNULL(MIN(id), 0) FROM query_storage "
 	                               "WHERE timestamp BETWEEN ?1 AND ?2", -1, &stmt, NULL) == SQLITE_OK &&
@@ -520,10 +536,56 @@ static bool count_queries_on_disk(void)
 	   sqlite3_bind_double(stmt, 2, import_until) == SQLITE_OK &&
 	   sqlite3_step(stmt) == SQLITE_ROW)
 	{
-		counted_queries = sqlite3_column_int(stmt, 0);
-		import_min_id = sqlite3_column_int64(stmt, 1);
+		count = sqlite3_column_int(stmt, 0);
+		*min_id = sqlite3_column_int64(stmt, 1);
 	}
 	sqlite3_finalize(stmt);
+	return count;
+}
+
+// Move the start of the history window behind the newest query that does not
+// fit when only this many do
+static bool shorten_window(const size_t fits)
+{
+	bool okay = false;
+	sqlite3_stmt *stmt = NULL;
+	if(sqlite3_prepare_v2(querydb, "SELECT timestamp FROM query_storage WHERE timestamp BETWEEN ?1 AND ?2 "
+	                               "ORDER BY timestamp DESC LIMIT 1 OFFSET ?3", -1, &stmt, NULL) == SQLITE_OK &&
+	   sqlite3_bind_double(stmt, 1, import_from) == SQLITE_OK &&
+	   sqlite3_bind_double(stmt, 2, import_until) == SQLITE_OK &&
+	   sqlite3_bind_int64(stmt, 3, (sqlite3_int64)fits) == SQLITE_OK &&
+	   sqlite3_step(stmt) == SQLITE_ROW)
+	{
+		import_from = nextafter(sqlite3_column_double(stmt, 0), INFINITY);
+		okay = true;
+	}
+	sqlite3_finalize(stmt);
+	return okay;
+}
+
+// Count the queries of the history window on disk and reserve their slots in
+// shared memory, the import fills them in the database thread. Live queries
+// coming in meanwhile take the slots above
+static bool count_queries_on_disk(void)
+{
+	// Use one set of import criteria for the whole startup, including
+	// requests served from disk while the import is in progress.
+	import_until = double_time();
+	import_from = import_until - config.webserver.api.maxHistory.v.ui;
+	import_ignore_localhost = config.dns.ignoreLocalhost.v.b;
+
+	counted_queries = count_window(&import_min_id);
+
+	// Import only the newest queries when not all fit into shared memory
+	const size_t fits = get_shm_room() / sizeof(queriesData);
+	if(counted_queries > 0 && (size_t)counted_queries > fits)
+	{
+		const int on_disk = counted_queries;
+		counted_queries = shorten_window(fits) ? count_window(&import_min_id) : DB_FAILED;
+		if(counted_queries >= 0)
+			log_warn("Not enough room in /dev/shm for the %d queries of the history, importing only the newest %d",
+			         on_disk, counted_queries);
+	}
 	log_debug(DEBUG_DATABASE, "count_queries_on_disk(): Going to import %i queries from disk database",
 	          counted_queries);
 
@@ -585,9 +647,10 @@ void get_db_info(const bool disk, uint64_t *count, double *earliest_timestamp)
 		// No query is older than the first one by more than the disorder.
 		// While the import runs, its slots are still empty and the query
 		// log reads the window of the import from the disk
-		const queriesData *oldest = db_import_done && counters->queries > 0 ? getQuery(0, true) : NULL;
+		const bool imported = db_import_done;
+		const queriesData *oldest = imported && counters->queries > 0 ? getQuery(0, true) : NULL;
 		*earliest_timestamp = oldest != NULL ? oldest->timestamp - counters->query_time_disorder :
-		                      db_import_done ? 0.0 : import_from;
+		                      imported ? 0.0 : import_from;
 	}
 	unlock_shm();
 }
@@ -654,7 +717,7 @@ bool delete_old_queries_batch(sqlite3 *db, const double until, int64_t *deleted)
 	if(changes >= DATABASE_DELETE_BATCH)
 		return true;
 
-	diskdb_earliest_timestamp = until;
+	get_earliest_timestamp_in_DB(db, &diskdb_earliest_timestamp);
 	log_deleted_old_queries(*deleted, true);
 
 	return false;
@@ -705,6 +768,8 @@ bool delete_recent_queries_from_db(const double mintime)
 
 	// Finalize statement
 	sqlite3_finalize(stmt);
+	if(okay && deleted > 0)
+		get_earliest_timestamp_in_DB(db, &diskdb_earliest_timestamp);
 
 	// Get size of on-disk database
 	struct stat st;
@@ -1050,6 +1115,67 @@ static void release_import_slots(const size_t imported_queries)
 	unlock_shm();
 }
 
+// Room in shared memory for a domain besides its name: the record, its place in
+// the lookup table and the terminator
+#define DOMAIN_ROOM (sizeof(domainsData) + 16u)
+
+// Raise the lowest ID to import until the domains fit into shared memory besides
+// the reserved query slots. Returns the number of queries left to import
+static int limit_import_domains(void)
+{
+	const size_t shm_room = get_shm_room();
+	const double room = shm_room;
+	int queries = counted_queries;
+
+	// Reading the names is not needed if they fit in any case
+	if((double)queries * (DOMAIN_ROOM + MAXDOMAINLEN) <= room)
+		return queries;
+
+	sqlite3_stmt *sum = NULL, *first = NULL;
+	bool okay = sqlite3_prepare_v2(querydb, "SELECT COUNT(*), IFNULL(SUM(LENGTH(domain)), 0) FROM domain_by_id "
+	                                        "WHERE id IN (SELECT domain FROM query_storage "
+	                                        "WHERE id >= ?1 AND +timestamp BETWEEN ?2 AND ?3)",
+	                               -1, &sum, NULL) == SQLITE_OK &&
+	            sqlite3_prepare_v2(querydb, "SELECT id FROM query_storage "
+	                                        "WHERE id >= ?1 AND +timestamp BETWEEN ?2 AND ?3 "
+	                                        "ORDER BY id DESC LIMIT 1 OFFSET ?4",
+	                               -1, &first, NULL) == SQLITE_OK &&
+	            sqlite3_bind_double(sum, 2, import_from) == SQLITE_OK &&
+	            sqlite3_bind_double(sum, 3, import_until) == SQLITE_OK &&
+	            sqlite3_bind_double(first, 2, import_from) == SQLITE_OK &&
+	            sqlite3_bind_double(first, 3, import_until) == SQLITE_OK;
+
+	// A smaller part has fewer domains, but not always in proportion
+	while(okay && queries > 0)
+	{
+		okay = sqlite3_bind_int64(sum, 1, import_min_id) == SQLITE_OK &&
+		       sqlite3_step(sum) == SQLITE_ROW;
+		const double needed = okay ? sqlite3_column_double(sum, 0) * DOMAIN_ROOM + sqlite3_column_double(sum, 1) : 0.0;
+		sqlite3_reset(sum);
+		if(!okay || needed <= room)
+			break;
+
+		const int fits = (int)(0.95 * queries * room / needed);
+		okay = sqlite3_bind_int64(first, 1, import_min_id) == SQLITE_OK &&
+		       sqlite3_bind_int(first, 4, fits) == SQLITE_OK &&
+		       sqlite3_step(first) == SQLITE_ROW;
+		if(okay)
+		{
+			import_min_id = sqlite3_column_int64(first, 0) + 1;
+			queries = fits;
+		}
+		sqlite3_reset(first);
+	}
+	sqlite3_finalize(sum);
+	sqlite3_finalize(first);
+
+	if(queries < counted_queries && !killed)
+		log_warn("Not enough room in /dev/shm for the domains of %d queries, importing only the newest %d",
+		         counted_queries, queries);
+
+	return queries;
+}
+
 // Get most recent 24 hours data from long-term database
 void DB_read_queries(void)
 {
@@ -1084,12 +1210,9 @@ void DB_read_queries(void)
 	}
 
 	size_t imported_queries = 0, read_rows = 0;
+	int expected_rows = 0;
 	sqlite3_stmt *stmt = NULL;
 	int rc = SQLITE_DONE;
-
-	// The query log can offer the whole disk while the import runs, only the
-	// row count waits until it is done
-	get_earliest_timestamp_in_DB(querydb, &diskdb_earliest_timestamp);
 
 	// Nothing to read when no query on disk is in the history window. The
 	// lowest ID of the window would be 0 then, the whole table
@@ -1097,6 +1220,8 @@ void DB_read_queries(void)
 		goto count_disk;
 
 	log_info("Parsing queries in database");
+
+	expected_rows = limit_import_domains();
 
 	// Prepare SQLite3 statement
 	rc = sqlite3_prepare_v2(querydb, querystr, -1, &stmt, NULL);
@@ -1122,6 +1247,17 @@ void DB_read_queries(void)
 		// Cancellation-point before the shared memory is locked: the
 		// main thread tears down what the loop below uses once we are gone
 		BREAK_IF_KILLED();
+
+		// FTL cannot run without room in shared memory, but with less
+		// history. The garbage collection makes room after the import
+		if(is_shm_running_full())
+		{
+			log_warn("Shared memory is running full, importing only %zu of %d queries",
+			         imported_queries, expected_rows);
+			expected_rows = read_rows;
+			rc = SQLITE_DONE;
+			break;
+		}
 		read_rows++;
 
 		const sqlite3_int64 dbID = sqlite3_column_int64(stmt, 0);
@@ -1170,7 +1306,7 @@ void DB_read_queries(void)
 		}
 
 		// Check if user wants to skip queries coming from localhost
-		if(config.dns.ignoreLocalhost.v.b &&
+		if(import_ignore_localhost &&
 		   (strcmp(clientIP, "127.0.0.1") == 0 || strcmp(clientIP, "::1") == 0))
 		{
 			continue;
@@ -1292,20 +1428,26 @@ void DB_read_queries(void)
 		query->flags.complete = true; // Mark as all information is available
 		query->flags.blocked = false;
 		query->flags.allowed = false;
+		query->flags.unchecked = false;
 		// List ID and extended DNS error, NULL counts as none
 		query->list_id = sqlite3_column_type(stmt, 11) == SQLITE_INTEGER ? sqlite3_column_int(stmt, 11) : -1;
 		query_set_ede(query, sqlite3_column_type(stmt, 12) == SQLITE_INTEGER ? sqlite3_column_int(stmt, 12) : -1);
 
-		// Set lastQuery timer for network table
+		// The importer reads by ID, not by timestamp, and live queries
+		// can already have updated these entries during startup.
 		clientsData *client = getClient(clientID, true);
-		client->lastQuery = queryTimeStamp;
+		if(queryTimeStamp < client->firstSeen)
+			client->firstSeen = queryTimeStamp;
+		if(queryTimeStamp > client->lastQuery)
+			client->lastQuery = queryTimeStamp;
 
 		// Update client's overTime data structure
 		change_clientcount(client, 0, 0, timeidx, 1, false);
 
 		// Get domain pointer
 		domainsData *domain = getDomain(domainID, true);
-		domain->lastQuery = queryTimeStamp;
+		if(queryTimeStamp > domain->lastQuery)
+			domain->lastQuery = queryTimeStamp;
 
 		// Get additional information from the additional_info column if applicable
 		if(status == QUERY_GRAVITY_CNAME ||
@@ -1326,7 +1468,8 @@ void DB_read_queries(void)
 				domainsData *cdomain = getDomain(CNAMEdomainID, true);
 				if(cdomain != NULL)
 				{
-					cdomain->lastQuery = queryTimeStamp;
+					if(queryTimeStamp > cdomain->lastQuery)
+						cdomain->lastQuery = queryTimeStamp;
 					cdomain->cname_refcount++;
 				}
 			}
@@ -1369,7 +1512,8 @@ void DB_read_queries(void)
 					upstreamsData *upstream = getUpstream(upstreamID, true);
 					if(upstream != NULL)
 					{
-						upstream->lastQuery = queryTimeStamp;
+						if(queryTimeStamp > upstream->lastQuery)
+							upstream->lastQuery = queryTimeStamp;
 						upstream->count++;
 						query->flags.upstream_counted = true;
 					}
@@ -1407,8 +1551,11 @@ void DB_read_queries(void)
 
 	if(!killed && (int)imported_queries < counted_queries)
 	{
-		log_warn("Database %s has changed during import: Expected to import %i queries, but found only %zu",
-		         config.files.database.v.s, counted_queries, imported_queries);
+		// Intentionally skipped rows (e.g. localhost) still occupy a
+		// reserved slot and do not indicate that the database changed.
+		if(read_rows < (size_t)expected_rows)
+			log_warn("Database %s has changed during import: Expected to read %i queries, but found only %zu",
+			         config.files.database.v.s, expected_rows, read_rows);
 
 		// Slots reserved for rows skipped above are still empty
 		release_import_slots(imported_queries);
@@ -1418,10 +1565,8 @@ void DB_read_queries(void)
 	sqlite3_finalize(stmt);
 
 count_disk:
-	// The rows on disk, for disk=true and /api/info/database, also when the
-	// import failed. Counted last as this can read the whole timestamp index
-	if(!killed)
-		diskdb_queries_count = get_number_of_queries_in_DB(querydb, &diskdb_earliest_timestamp);
+	// Initialize disk statistics even after a failed import.
+	count_disk_queries();
 
 	if(killed)
 		log_info("Aborted import after %zu queries, FTL is shutting down", imported_queries);
@@ -1522,6 +1667,7 @@ struct export_run {
 	unsigned int n_domains, n_clients, n_upstreams;
 	struct found_addinfo *addinfo;
 	unsigned int n_addinfo, cap_addinfo;
+	unsigned int strings_generation, addinfo_generation;
 	// The strings of the current chunk
 	char *room;
 	size_t used;
@@ -1858,6 +2004,36 @@ static bool store_row(struct export_row *r, struct export_run *run)
 	return true;
 }
 
+static void free_found_rows(struct export_run *run)
+{
+	if(run->domains != NULL)
+		free(run->domains);
+	if(run->clients != NULL)
+		free(run->clients);
+	if(run->upstreams != NULL)
+		free(run->upstreams);
+	run->domains = run->clients = run->upstreams = NULL;
+}
+
+// GC can run while SQLite writes a chunk. After compaction a new name
+// can occupy the old offset, and a recycled domain ID can refer to a
+// different CNAME. Discard these lookups before reusing or publishing
+// them. The caller holds the SHM lock.
+static void check_export_cache(struct export_run *run)
+{
+	const unsigned int generation = get_strings_generation();
+	if(run->strings_generation != generation)
+	{
+		free_found_rows(run);
+		run->strings_generation = generation;
+	}
+	if(run->addinfo_generation != addinfo_generation)
+	{
+		run->n_addinfo = 0;
+		run->addinfo_generation = addinfo_generation;
+	}
+}
+
 // Write the IDs of the linking rows found in a committed run to shared
 // memory, where the entries are still the same. The caller holds the SHM lock
 static void keep_found_rows(const struct export_run *run)
@@ -1898,12 +2074,7 @@ static void keep_found_rows(const struct export_run *run)
 // Release what one export run allocated
 static void free_export_run(struct export_run *run)
 {
-	if(run->domains != NULL)
-		free(run->domains);
-	if(run->clients != NULL)
-		free(run->clients);
-	if(run->upstreams != NULL)
-		free(run->upstreams);
+	free_found_rows(run);
 	if(run->addinfo != NULL)
 		free(run->addinfo);
 	if(run->room != NULL)
@@ -1963,6 +2134,7 @@ static bool store_ready_queries(const bool final)
 			run.n_upstreams = counters->upstreams;
 			started = true;
 		}
+		check_export_cache(&run);
 		// The garbage collector may have removed queries a day past the
 		// cutoff, the export goes on with the oldest one left
 		const unsigned int removed = get_queries_removed();
@@ -2035,10 +2207,13 @@ static bool store_ready_queries(const bool final)
 		// The next export continues behind these queries, with the IDs of
 		// the linking rows found now
 		lock_shm();
+		check_export_cache(&run);
 		keep_found_rows(&run);
 		export_pos = pos;
 		unlock_shm();
 		diskdb_queries_count += run.inserted;
+		if(run.inserted > 0)
+			get_earliest_timestamp_in_DB(querydb, &diskdb_earliest_timestamp);
 	}
 	else
 	{

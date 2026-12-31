@@ -160,6 +160,14 @@ int __attribute__((pure)) is_log_fd(const int fd)
 	       fd == dnsmasq_syslog_fd;
 }
 
+// The log directory belongs to the pihole user, so root does not follow a
+// symbolic link in it
+static int open_log(const char *path)
+{
+	const int nofollow = geteuid() == 0 ? O_NOFOLLOW : 0;
+	return open(path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|nofollow, S_IRUSR|S_IWUSR|S_IRGRP);
+}
+
 // Reopen the log if requested.  Must be called with log->lock held.
 // Testing reopen_needed before fd == -1 lets SIGUSR2 revive a log whose
 // initial open failed (missing directory, transient EACCES, ...) and makes
@@ -173,7 +181,7 @@ static void reopen_log_fd(struct log_fd *log)
 	if(log->fd != -1)
 		close(log->fd);
 	if(log->path != NULL)
-		log->fd = open(log->path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+		log->fd = open_log(log->path);
 	else
 		log->fd = -1;
 }
@@ -273,10 +281,10 @@ static void set_log_path(struct log_fd *log, const char *path)
 }
 
 // Without pihole.log, send a dnsmasq line to syslog in the format dnsmasq
-// itself sends: at daemon facility, tagged dnsmasq[pid], dnsmasq-dhcp[pid], ...
+// itself sends: at the given facility, tagged dnsmasq[pid], dnsmasq-dhcp[pid], ...
 // The socket is non-blocking, so a line is dropped rather than waited for when
 // syslog cannot keep up. Returns false if pihole.log is used
-bool FTL_syslog_dnsmasq(const int priority, const char *func, const char *message)
+bool FTL_syslog_dnsmasq(const int facility, const int priority, const char *func, const char *message)
 {
 	if(!dnsmasq_log_syslog)
 		return false;
@@ -292,7 +300,7 @@ bool FTL_syslog_dnsmasq(const int priority, const char *func, const char *messag
 
 	// Cut at the length dnsmasq uses for its own syslog lines
 	char line[1024];
-	int len = snprintf(line, sizeof(line), "<%d>%.15s dnsmasq%s[%d]: %s", LOG_DAEMON | priority,
+	int len = snprintf(line, sizeof(line), "<%d>%.15s dnsmasq%s[%d]: %s", facility | priority,
 	                   ctime_str + 4, func ? func : "", getpid(), message ? message : "");
 	if(len < 0)
 	{
@@ -347,7 +355,7 @@ void open_log_fds(bool ftl)
 		if(config.files.log.ftl.v.s != NULL)
 		{
 			set_log_path(&ftl_log, config.files.log.ftl.v.s);
-			ftl_log.fd = open(ftl_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+			ftl_log.fd = open_log(ftl_log.path);
 			if(ftl_log.fd == -1)
 			{
 				printf("ERROR: Opening of FTL log (%s) failed: %s\nUsing syslog instead!\n",
@@ -364,7 +372,7 @@ void open_log_fds(bool ftl)
 		set_log_path(&webserver_log, config.files.log.webserver.v.s);
 		if(webserver_log.fd >= 0)
 			close(webserver_log.fd);
-		webserver_log.fd = open(webserver_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+		webserver_log.fd = open_log(webserver_log.path);
 		if(webserver_log.fd == -1)
 		{
 			log_warn("webserver.log is unavailable (%s); warnings are still relayed to the FTL log",
@@ -382,7 +390,7 @@ void open_log_fds(bool ftl)
 		set_log_path(&dnsmasq_log, no_file ? NULL : config.files.log.dnsmasq.v.s);
 		if(dnsmasq_log.fd >= 0)
 			close(dnsmasq_log.fd);
-		dnsmasq_log.fd = no_file ? -1 : open(dnsmasq_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+		dnsmasq_log.fd = no_file ? -1 : open_log(dnsmasq_log.path);
 		if(dnsmasq_log.fd == -1 && !no_file)
 		{
 			dnsmasq_log_failed(errno);
@@ -1570,7 +1578,8 @@ bool flush_dnsmasq_log(void)
 		dnsmasq_log_failed(errno);
 		trunc_err = -1;          // no log file open
 	}
-	else if(ftruncate(dnsmasq_log.fd, 0) == -1)
+	// EINVAL: not a regular file, e.g., /dev/null, there is nothing to truncate
+	else if(ftruncate(dnsmasq_log.fd, 0) == -1 && errno != EINVAL)
 		trunc_err = errno;       // the fd stays usable for future writes
 	pthread_mutex_unlock(&dnsmasq_log.lock);
 	pthread_mutex_unlock(&log_write_lock);

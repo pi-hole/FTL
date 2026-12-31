@@ -15,7 +15,7 @@
 #include "log.h"
 // data getter functions
 #include "datastructure.h"
-// set_gc_interval()
+// set_gc_interval(), get_max_overtime_slot()
 #include "gc.h"
 
 overTimeData *overTime = NULL;
@@ -61,24 +61,18 @@ static void initSlot(const unsigned int index, const time_t timestamp)
 
 void initOverTime(void)
 {
-	// Get current timestamp
-	time_t now = time(NULL);
+	set_gc_interval();
 
-	// Get the garbage collection interval
-	const unsigned int GCinterval = set_gc_interval();
-
-	// Get the centered timestamp of the end of the next garbage collection interval
-	// This is necessary to construct all slots until the point where we are moving
-	// the entire overTime structure into the future (i.e., generate "new" slots)
-	//                    Get beginning of       Advance to   Center this interval at
-	//                    previous GC interval   next GC int. 5 minutes less than full
-	//                    vvvvvvvvvvvvvvvvvvvvvv vvvvvvvvvvvv vvvvvvvvvvvvvvvvvvvvvvvvv
-	const time_t newest = now - now % GCinterval + GCinterval - (OVERTIME_INTERVAL / 2);
-	// Oldest timestamp is (OVERTIME_SLOTS-1) times the OVERTIME_INTERVAL in the past
-	const time_t oldest = newest - (OVERTIME_SLOTS-1) * OVERTIME_INTERVAL;
+	// Both history graphs start at slot zero. Put the current interval
+	// in their last visible slot even before the first GC run. The graph
+	// interval stays at ten minutes even when GC runs every minute.
+	const time_t now = time(NULL);
+	const time_t current = now - now % OVERTIME_INTERVAL + OVERTIME_INTERVAL / 2;
+	const time_t oldest = current - get_max_overtime_slot() * OVERTIME_INTERVAL;
 
 	if(config.debug.overtime.v.b)
 	{
+		const time_t newest = oldest + (OVERTIME_SLOTS - 1) * OVERTIME_INTERVAL;
 		char first[20], last[20];
 		struct tm tm_o = { 0 }, tm_n = { 0 };
 		localtime_r(&oldest, &tm_o);

@@ -18,6 +18,7 @@
 
 bool get_process_name(const pid_t pid, char name[PROC_PATH_SIZ]);
 bool another_FTL(void);
+void reload_running_FTL(void);
 
 struct proc_mem {
 	// Memory currently resident in RAM (in kB)

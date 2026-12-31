@@ -638,7 +638,7 @@ bool compile_regex(const char *regexin, regexData *regex, char **message)
 			// - ";querytype=!AAAA" (match everything but AAAA queries)
 			// - ";querytype=A,AAAA" (match only A and AAAA queries)
 			// - ";querytype=!A,AAAA" (match everything but A and AAAA queries)
-			if(sscanf(part, "querytype=%63s", extra))
+			if(sscanf(part, "querytype=%255s", extra))
 			{
 				// Warn if specified more than one querytype option
 				if(regex->ext.query_type != 0)
@@ -1328,9 +1328,12 @@ void free_regex(void)
 				regex[index].ext.cname_target = NULL;
 			}
 
-			// Also free the list of groups
-			free(regex[index].groups);
-			regex[index].groups = NULL;
+			// Also free the list of groups (if any)
+			if(regex[index].groups != NULL)
+			{
+				free(regex[index].groups);
+				regex[index].groups = NULL;
+			}
 			regex[index].num_groups = 0;
 		}
 

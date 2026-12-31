@@ -342,14 +342,16 @@ static void print_dhcp_offer(struct in_addr source, struct dhcp_packet_data *off
 		// Interpret option data, see RFC 1497 and RFC 2132, Section 3 for further details
 		// A nice summary can be found in https://tools.ietf.org/html/rfc2132#section-3
 		bool found = false;
+		const char *known_name = NULL;
 		for (unsigned int i = 0; opttab[i].name != NULL; i++)
 		{
 			if(opttab[i].val != opttype)
 				continue;
 
-			found = true;
+			known_name = opttab[i].name;
 			if(opttab[i].size & OT_ADDR_LIST)
 			{
+				found = optlen >= 4;
 				for(unsigned int n = 0; n < optlen/4; n++)
 				{
 					struct in_addr addr_list = { 0 };
@@ -362,6 +364,7 @@ static void print_dhcp_offer(struct in_addr source, struct dhcp_packet_data *off
 			}
 			else if(opttab[i].size & OT_NAME)
 			{
+				found = true;
 				char *buffer = escape_data((char*)&offer_packet->options[x], optlen);
 				printf("%s: \"%s\"\n", opttab[i].name, buffer);
 				if(buffer != NULL)
@@ -369,6 +372,7 @@ static void print_dhcp_offer(struct in_addr source, struct dhcp_packet_data *off
 			}
 			else if(opttab[i].size & OT_TIME)
 			{
+				found = true;
 				uint32_t time = 0;
 				// Copy at most the advertised option length so a
 				// short/truncated option cannot read past the buffer
@@ -394,6 +398,7 @@ static void print_dhcp_offer(struct in_addr source, struct dhcp_packet_data *off
 			{
 				if(opttype == 53) // DHCP MESSAGE TYPE
 				{
+					found = true;
 					switch(offer_packet->options[x])
 					{
 						case 1:
@@ -432,6 +437,7 @@ static void print_dhcp_offer(struct in_addr source, struct dhcp_packet_data *off
 					uint32_t number = 0;
 					if(optlen <= 4)
 					{
+						found = true;
 						// Numbers are sent in network byte order,
 						// assemble them byte by byte so this works
 						// for any length and host byte order
@@ -443,7 +449,7 @@ static void print_dhcp_offer(struct in_addr source, struct dhcp_packet_data *off
 			}
 		}
 
-		// Log some special messages that are not handled by dnsmasq
+		// Log options dnsmasq does not know or has no display type for
 		if(!found)
 		{
 			if(opttype == 252) // WPAD configuration (this is a non-standard extension)
@@ -529,7 +535,10 @@ static void print_dhcp_offer(struct in_addr source, struct dhcp_packet_data *off
 			}
 			else
 			{
-				printf("Unknown option %d:", opttype);
+				if(known_name != NULL)
+					printf("%s (option %d):", known_name, opttype);
+				else
+					printf("Unknown option %d:", opttype);
 				// Print bytes
 				for(unsigned i = 0; i < optlen; i++)
 					printf(" %02X", (unsigned char)offer_packet->options[x+i]);

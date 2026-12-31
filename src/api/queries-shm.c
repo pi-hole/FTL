@@ -96,8 +96,8 @@ struct qlog_cache {
 	unsigned int n;
 };
 
-// Private copy of a string of the shared string pool, by pool position (the
-// pool only grows, positions are stable)
+// Private copy of a string of the shared string pool, by position within
+// one generation of the pool
 struct qlog_str {
 	size_t pos;
 	const char *str;
@@ -115,6 +115,7 @@ struct qlog_scan {
 	const struct qlog_request *req;
 	bool heap_mode;  // keep the first rows in a heap instead of reading in order
 	bool count_only; // only count the matching queries
+	bool count_matches; // the cursor bound alone cannot tell us the count
 	bool flip;       // in the opposite order, see queries_from_shm()
 	bool desc;       // read the array newest first
 	double disorder; // see track_query_time()
@@ -127,6 +128,7 @@ struct qlog_scan {
 	// Open addressing, power of two, at most half full
 	struct qlog_str *strs;
 	unsigned int n_strs, cap_strs;
+	unsigned int strings_generation;
 	// The string copies, newest block first. A pool string takes at most
 	// str_max bytes with its terminator, the strings of one position at most
 	// room bytes
@@ -300,6 +302,16 @@ static const char *query_client_name(const queriesData *query, size_t *pos)
 	return *pos > 0 ? getstr(*pos) : "";
 }
 
+// The address of the alias-client managing the client of a query, empty if none
+static const char *query_alias_ip(const queriesData *query)
+{
+	const clientsData *client = getClient(query->clientID, true);
+	if(client == NULL || client->aliasclient_id < 0)
+		return "";
+	const clientsData *alias = getClient(client->aliasclient_id, true);
+	return alias != NULL ? getstr(alias->ippos) : "";
+}
+
 // "ip#port" of the upstream a query was forwarded to, NULL if none, in the
 // newest string block. Built once per upstream that exists when the request
 // arrives, each time for a newer one. Called with the SHM lock held
@@ -346,10 +358,10 @@ static int query_type(const queriesData *query)
  * Filters
  * ------------------------------------------------------------------------- */
 
-// The = or LIKE of a filter parameter (LIKE without ESCAPE)
+// The = or LIKE of a filter parameter, LIKE with '\' as escape character
 static bool filter_matches(const char *pattern, const bool like, const char *str)
 {
-	return like ? sqlite3_strlike(pattern, str, 0) == 0 : strcmp(pattern, str) == 0;
+	return like ? sqlite3_strlike(pattern, str, '\\') == 0 : strcmp(pattern, str) == 0;
 }
 
 // A column search, LIKE with '\' as escape character
@@ -409,10 +421,10 @@ static bool domain_passes(const struct qlog_request *req, const char *domain)
 }
 
 // Client filters, client search and client exclusion regexes. A client
-// without a name has an empty one
-static bool client_passes(const struct qlog_request *req, const char *ip, const char *name)
+// without a name has an empty one, alias is the address of its alias-client
+static bool client_passes(const struct qlog_request *req, const char *ip, const char *name, const char *alias)
 {
-	if(req->has_client_ip && !filter_matches(req->client_ip, req->client_ip_like, ip))
+	if(req->has_client_ip && !filter_matches(req->client_ip, req->client_ip_like, req->client_ip_alias ? alias : ip))
 		return false;
 	if(req->has_client_name && !filter_matches(req->client_name, req->client_name_like, name))
 		return false;
@@ -512,7 +524,7 @@ static bool query_matches(struct qlog_scan *s, const queriesData *query)
 		if(query->privacylevel >= PRIVACY_HIDE_DOMAINS_CLIENTS)
 		{
 			if(s->hidden_client < 0)
-				s->hidden_client = client_passes(req, HIDDEN_CLIENT, HIDDEN_CLIENT);
+				s->hidden_client = client_passes(req, HIDDEN_CLIENT, HIDDEN_CLIENT, "");
 			match = s->hidden_client;
 		}
 		else
@@ -526,7 +538,7 @@ static bool query_matches(struct qlog_scan *s, const queriesData *query)
 				name = query_client_name(query, &namepos);
 			if((match = cache_get(&s->clients, query->clientID, ippos, namepos)) < 0)
 			{
-				match = client_passes(req, ip, name);
+				match = client_passes(req, ip, name, query_alias_ip(query));
 				if(req->N_regex_clients > 0)
 					s->evals++;
 				cache_set(&s->clients, query->clientID, ippos, namepos, match);
@@ -823,7 +835,7 @@ static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsign
 		heap_offer(s, query, pos);
 		// In time order, no query further on can enter a full heap once
 		// one is more than the disorder bound past its last row
-		if(s->req->sort == QLOG_SORT_TIME && !s->req->filtering && s->n_heap == s->k &&
+		if(s->req->sort == QLOG_SORT_TIME && !s->count_matches && s->n_heap == s->k &&
 		   (s->desc ? query->timestamp + s->disorder < s->heap[0].k.num :
 		              query->timestamp - s->disorder > s->heap[0].k.num))
 			s->done = true;
@@ -836,7 +848,7 @@ static void scan_query(struct qlog_scan *s, const unsigned int idx, const unsign
 		return;
 	if(s->n_page < (unsigned int)s->req->length)
 		query_row(s, query, &s->page[s->n_page++]);
-	else if(!s->req->filtering)
+	else if(!s->count_matches)
 		s->done = true;
 }
 
@@ -861,6 +873,25 @@ static bool scan_reserve(struct qlog_scan *s)
 	return str_table_reserve(s, (s->heap_mode ? 1 : 4) * QLOG_CHUNK) && block_reserve(s);
 }
 
+// Compaction between chunks can give an old position to a different string.
+// Drop the position lookups outside the lock, retaining the copies the heap
+// and page point into. The upstream cache is keyed only by upstream ID.
+static void relock_scan(struct qlog_scan *s)
+{
+	lock_shm_reader();
+	if(s->strings_generation == get_strings_generation())
+		return;
+
+	unlock_shm();
+	if(s->strs != NULL)
+		memset(s->strs, 0, s->cap_strs * sizeof(*s->strs));
+	s->n_strs = 0;
+	memset(s->domains.state, 0, s->domains.n);
+	memset(s->clients.state, 0, s->clients.n);
+	lock_shm_reader();
+	s->strings_generation = get_strings_generation();
+}
+
 // Read the positions [lo, hi) of the array in the scan's direction, the SHM
 // lock taken per chunk of them. Called and returns with the SHM lock held
 static void scan(struct qlog_scan *s, const unsigned int lo, const unsigned int hi)
@@ -878,7 +909,7 @@ static void scan(struct qlog_scan *s, const unsigned int lo, const unsigned int 
 			// Let DNS in between two chunks, make room for the next
 			unlock_shm();
 			const bool ok = scan_reserve(s);
-			lock_shm_reader();
+			relock_scan(s);
 			if(!ok)
 			{
 				s->oom = true;
@@ -922,7 +953,7 @@ static void read_page(struct qlog_scan *s)
 		{
 			unlock_shm();
 			const bool ok = str_table_reserve(s, 4 * QLOG_CHUNK) && block_reserve(s);
-			lock_shm_reader();
+			relock_scan(s);
 			if(!ok)
 			{
 				s->oom = true;
@@ -943,9 +974,18 @@ static void read_page(struct qlog_scan *s)
 void shm_query_log_counts(sqlite3_int64 *newest_id, sqlite3_int64 *total)
 {
 	lock_shm();
-	*newest_id = counters->next_query_id - 1;
 	*total = get_query_count() - counters->queries_maxprivacy;
+	*newest_id = *total > 0 ? counters->next_query_id - 1 : -1;
 	unlock_shm();
+}
+
+// The highest query ID assigned so far, -1 if there is none
+sqlite3_int64 shm_last_query_id(void)
+{
+	lock_shm();
+	const sqlite3_int64 id = counters->next_query_id - 1;
+	unlock_shm();
+	return id;
 }
 
 // Fill the queries array from shared memory and count the matching queries.
@@ -976,6 +1016,11 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 	s.desc = (s.heap_mode || req->sort == QLOG_SORT_TIME) ? req->sort_desc : true;
 	unsigned int lo = 0, hi = 0;
 	scan_bounds(req, &lo, &hi);
+	// With only a cursor, hi already counts the queries up to that ID.
+	// Keep it before converting to absolute positions for the scan.
+	const unsigned int available = hi;
+	// Without a supplied cursor the total already excludes hidden queries.
+	s.count_matches = req->filtering || (req->cursor_set && counters->queries_maxprivacy > 0);
 	const unsigned int removed = get_queries_removed();
 	lo += removed;
 	hi += removed;
@@ -993,6 +1038,7 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 		s.n_upstream_str = n_upstreams;
 
 	lock_shm_reader();
+	s.strings_generation = get_strings_generation();
 
 	// A page in the back half of a sorted result is the mirrored page of the
 	// opposite order, read backwards. With the ID as the last key, the order
@@ -1050,7 +1096,7 @@ int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON
 	int ret = 0;
 	for(unsigned int i = 0; i < s.n_page && !s.oom && ret == 0; i++)
 		ret = add_query_item(api, queries, &s.page[i]);
-	*records = s.counted;
+	*records = s.count_matches ? s.counted : available;
 
 	// Release everything the scan owns
 	while(s.block != NULL)

@@ -63,6 +63,9 @@ typedef struct {
 		// the query log and the database (dns.ignoreLocalhost). It holds
 		// its client and domain through their hiddencount only
 		bool hidden :1;
+		// The lists could not be checked (database busy), so being
+		// answered says nothing about the domain
+		bool unchecked :1;
 		bool exempt :1; // Never cache a verdict for an unfiltered query
 		bool inspected_cname :1; // The reply may depend on the original client
 	} flags;
@@ -119,6 +122,9 @@ typedef struct {
 		bool local_name_changed:1; // re-resolve after a dns.hosts edit
 		bool unnamed_ipv6:1; // no name yet, look once more when refreshing
 		bool hidden_only:1; // only hidden queries have counted this client
+		bool local_name_removed:1; // current name matched an edited hosts line
+		bool retry_name:1; // looked up already, look once more when due
+		bool name_invalidated:1; // discard an in-flight lookup after a network change
 	} flags;
 	int count;
 	int blockedcount;
@@ -240,6 +246,7 @@ unsigned int get_cached_count(void) __attribute__ ((pure));
 void _query_set_status(queriesData *query, const enum query_status new_status, const bool init, const char *func, const int line, const char *file);
 
 void FTL_reload_all_domainlists(void);
+void reset_dns_cache_entry(DNSCacheData *dns_cache);
 void FTL_reset_per_client_domain_data(void);
 void FTL_reset_client_domain_data(const unsigned int clientID);
 

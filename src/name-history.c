@@ -31,6 +31,30 @@ struct name_entry {
 static struct name_entry *entries = NULL;
 static unsigned int n_entries = 0, cap_entries = 0;
 
+// Each entry may be the only reference to its string during compaction
+size_t name_history_count(void)
+{
+	return n_entries;
+}
+
+// As for the records in shared memory, first copy all strings, then update
+// their positions only if compact_strings() installs the new pool. The second
+// pass uses the same map with the SHM lock still held, so it cannot fail
+bool name_history_move_strings(size_t (*move)(size_t), const bool commit)
+{
+	for(unsigned int i = 0; i < n_entries; i++)
+	{
+		if(entries[i].namepos == 0)
+			continue;
+		const size_t pos = move(entries[i].namepos);
+		if(pos == 0 || pos > UINT32_MAX)
+			return false;
+		if(commit)
+			entries[i].namepos = (uint32_t)pos;
+	}
+	return true;
+}
+
 // Position of the client's first entry with an until_id above id, or of the
 // first entry of the next client
 static unsigned int __attribute__((pure)) upper_bound(const unsigned int clientID, const int64_t id)

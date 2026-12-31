@@ -12,6 +12,7 @@
 #include "api.h"
 #include "webserver/json_macros.h"
 #include "version.h"
+#include "signals.h"
 #include <math.h>
 
 #include "config/password.h"
@@ -184,7 +185,7 @@ enum parameter {
 	BLOCKING = 1 << 12, DURATION = 1 << 13, ITEM = 1 << 14, RULE_TYPE = 1 << 15,
 	KIND = 1 << 16, LIST_TYPE = 1 << 17, ENABLED = 1 << 18, COMMENT = 1 << 19,
 	GROUPS = 1 << 20, SETTINGS = 1 << 21, DEVICE_ID = 1 << 22, LEASE_IP = 1 << 23,
-	FILTER = 1 << 24, OFFSET = 1 << 25, LIMIT = 1 << 26,
+	FILTER = 1 << 24, OFFSET = 1 << 25, LIMIT = 1 << 26, SERIES = 1 << 27,
 	PAGE = FILTER | OFFSET | LIMIT,
 	RANGE = FROM | UNTIL, TOP = COUNT | BLOCKED
 };
@@ -221,7 +222,8 @@ static const struct {
 	{ GROUPS,    "groups",      "array",   0 },
 	{ SETTINGS,  "settings",    "object",  0 },
 	{ DEVICE_ID, "device_id",   "integer", INT32_MAX },
-	{ LEASE_IP,  "ip",          "string",  45 }
+	{ LEASE_IP,  "ip",          "string",  45 },
+	{ SERIES,    "N",           "integer", 100 }
 };
 
 struct tool {
@@ -248,7 +250,7 @@ static const struct tool tools[] = {
 	{ "query_types", "DNS query type distribution", "/api/stats/query_types", 0, 0, MCP_MONITOR, HTTP_GET },
 	{ "upstreams", "Upstream usage and response times", "/api/stats/upstreams", 0, 0, MCP_MONITOR, HTTP_GET },
 	{ "history", "DNS traffic over time", "/api/history", 0, 0, MCP_MONITOR, HTTP_GET },
-	{ "client_history", "DNS traffic by client over time", "/api/history/clients", 0, 0, MCP_MONITOR, HTTP_GET },
+	{ "client_history", "DNS traffic by client over time. N limits the clients, lower it if the result is too large.", "/api/history/clients", 0, SERIES, MCP_MONITOR, HTTP_GET },
 	{ "database_history", "DNS traffic over a Unix time range in seconds", "/api/history/database", RANGE, 0, MCP_MONITOR, HTTP_GET },
 	{ "database_summary", "DNS totals over a Unix time range in seconds", "/api/stats/database/summary", RANGE, 0, MCP_MONITOR, HTTP_GET },
 	{ "database_top_domains", "Top domains over a Unix time range in seconds", "/api/stats/database/top_domains", RANGE, TOP, MCP_MONITOR, HTTP_GET },
@@ -284,7 +286,7 @@ static const struct tool tools[] = {
 	{ "put_client", "Create or replace a client by IP, subnet, MAC or hostname. Omitted groups stay unchanged, omitted comment stays unchanged.", "/api/clients", ITEM, GROUPS | COMMENT, MCP_MANAGE, HTTP_PUT },
 	{ "delete_client", "Remove a client by identifier", "/api/clients", ITEM, 0, MCP_MANAGE, HTTP_DELETE },
 	{ "get_config", "Read editable DNS, DHCP and resolver settings, including upstreams and local records", "/api/config", 0, 0, MCP_MONITOR, HTTP_GET },
-	{ "set_config", "Change settings by dotted key. Arrays replace all entries. Read current values first. May restart FTL.", "/api/config", SETTINGS, 0, MCP_CONFIG, HTTP_PATCH },
+	{ "set_config", "Change settings by dotted key. Arrays replace all entries. Read current values first. May restart FTL, the result includes restart_requested then.", "/api/config", SETTINGS, 0, MCP_CONFIG, HTTP_PATCH },
 	{ "update_gravity", "Download subscriptions and rebuild gravity. Wait for completion.", "/api/action/gravity", 0, 0, MCP_MAINTAIN, HTTP_POST },
 	{ "restart_dns", "Restart FTL and briefly interrupt DNS", "/api/action/restartdns", 0, 0, MCP_DESTRUCTIVE, HTTP_POST },
 	{ "flush_logs", "Flush the DNS logs", "/api/action/flush/logs", 0, 0, MCP_DESTRUCTIVE, HTTP_POST },
@@ -509,7 +511,9 @@ static void strip_userinfo(cJSON *rows)
 // into shared memory or stack buffers that are only valid at the send site.
 int capture_json(struct ftl_conn *api, cJSON *object, int code)
 {
-	if(api->ftl.restart)
+	// set_config returns a short acknowledgment instead of api_config_get().
+	// Report a pending restart there too, without scheduling it a second time.
+	if(api->ftl.restart || (api->method == HTTP_PATCH && code == 200 && restart_pending()))
 		cJSON_AddBoolToObject(object, "restart_requested", true);
 	if(code == 204)
 		cJSON_AddStringToObject(object, "status", "deleted");

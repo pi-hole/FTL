@@ -15,6 +15,8 @@
 #include "regex_r.h"
 // sqlite3_int64
 #include "database/sqlite3.h"
+// FORWARD_UPSTREAM_MAX
+#include "database/common.h"
 
 // Hard upper bound on the number of query rows materialized into a single
 // JSON response. This prevents /api/queries from exhausting memory by
@@ -51,10 +53,13 @@ enum qlog_upstream {
 };
 
 // A /api/queries request after parsing. A string filter with a '*' in it is
-// a LIKE pattern ('*' replaced by '%'), the column searches are LIKE patterns
-// with '\' as escape character
+// a LIKE pattern ('*' replaced by '%'), as are the column searches, both with
+// '\' as escape character. The filters' buffers have room for the escapes
 struct qlog_request {
 	bool disk;
+	// Criteria of the startup import when serving the memory log from disk
+	double window_from, window_until;
+	bool ignore_localhost;
 	int draw;
 	int length;
 	unsigned int start;
@@ -66,14 +71,15 @@ struct qlog_request {
 	bool has_from, has_until;
 	double from, until;
 	bool has_domain, domain_like;
-	char domain[512];
+	char domain[2*512];
 	enum qlog_upstream upstream;
 	bool upstream_like;
-	char upstreamname[256];
-	bool has_client_ip, client_ip_like;
-	char client_ip[512];
+	char upstreamname[2*FORWARD_UPSTREAM_MAX];
+	// An alias-client selects the queries of the clients it manages
+	bool has_client_ip, client_ip_like, client_ip_alias;
+	char client_ip[2*512];
 	bool has_client_name, client_name_like;
-	char client_name[512];
+	char client_name[2*512];
 	// The type is the stored value: the enum value of a mapped type, 100 +
 	// the DNS type of any other. OTHER selects every value from 100 on
 	bool has_type, type_other;
@@ -111,6 +117,7 @@ bool qlog_client_excluded(const struct qlog_request *req, const char *client_ip,
 
 // The query log from shared memory, see queries-shm.c
 void shm_query_log_counts(sqlite3_int64 *newest_id, sqlite3_int64 *total);
+sqlite3_int64 shm_last_query_id(void);
 int queries_from_shm(struct ftl_conn *api, const struct qlog_request *req, cJSON *queries,
                      unsigned int *records);
 

@@ -21,6 +21,8 @@
 #include <string.h>
 // free()
 #include <stdlib.h>
+// pthread_atfork()
+#include <pthread.h>
 // logging routines
 #include "log.h"
 // struct config
@@ -328,6 +330,107 @@ static sqlite3_mem_methods ersatzMethods = {
 	0
 };
 
+// The mutexes SQLite uses. A fork waits until none is held, as TCP workers inherit
+// them and the list of open files they protect. Recursive ones are left out: each
+// belongs to one connection of the parent and can be held for a whole statement
+struct sqlite3_mutex {
+	pthread_mutex_t mutex;
+	bool recursive;
+};
+
+static pthread_rwlock_t fork_lock = PTHREAD_RWLOCK_INITIALIZER;
+static sqlite3_mutex static_mutexes[SQLITE_MUTEX_STATIC_VFS3 - SQLITE_MUTEX_RECURSIVE];
+
+static int mutexInit(void)
+{
+	return SQLITE_OK;
+}
+
+static int mutexEnd(void)
+{
+	return SQLITE_OK;
+}
+
+static sqlite3_mutex *mutexAlloc(int type)
+{
+	if(type > SQLITE_MUTEX_RECURSIVE)
+		return type <= SQLITE_MUTEX_STATIC_VFS3 ?
+		       &static_mutexes[type - SQLITE_MUTEX_RECURSIVE - 1] : NULL;
+
+	sqlite3_mutex *p = calloc(1, sizeof(*p));
+	if(p == NULL)
+		return NULL;
+
+	p->recursive = type == SQLITE_MUTEX_RECURSIVE;
+	pthread_mutexattr_t attr;
+	pthread_mutexattr_init(&attr);
+	if(p->recursive)
+		pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&p->mutex, &attr);
+	pthread_mutexattr_destroy(&attr);
+	return p;
+}
+
+static void mutexFree(sqlite3_mutex *p)
+{
+	pthread_mutex_destroy(&p->mutex);
+	free(p);
+}
+
+static void mutexEnter(sqlite3_mutex *p)
+{
+	if(!p->recursive)
+		pthread_rwlock_rdlock(&fork_lock);
+	pthread_mutex_lock(&p->mutex);
+}
+
+static void mutexLeave(sqlite3_mutex *p)
+{
+	pthread_mutex_unlock(&p->mutex);
+	if(!p->recursive)
+		pthread_rwlock_unlock(&fork_lock);
+}
+
+static int mutexTry(sqlite3_mutex *p)
+{
+	if(!p->recursive)
+		pthread_rwlock_rdlock(&fork_lock);
+	if(pthread_mutex_trylock(&p->mutex) == 0)
+		return SQLITE_OK;
+	if(!p->recursive)
+		pthread_rwlock_unlock(&fork_lock);
+	return SQLITE_BUSY;
+}
+
+static sqlite3_mutex_methods mutexMethods = {
+	mutexInit,
+	mutexEnd,
+	mutexAlloc,
+	mutexFree,
+	mutexEnter,
+	mutexTry,
+	mutexLeave,
+	NULL,
+	NULL
+};
+
+static void fork_prepare(void)
+{
+	pthread_rwlock_wrlock(&fork_lock);
+}
+
+static void fork_parent(void)
+{
+	pthread_rwlock_unlock(&fork_lock);
+}
+
+static void fork_child(void)
+{
+	// glibc only lets the thread that locked it unlock it, and the child's
+	// thread has another ID
+	pthread_rwlock_init(&fork_lock, NULL);
+}
+
 /**
  * @brief Initializes the Pi-hole SQLite3 extensions and the SQLite3 engine.
  *
@@ -336,8 +439,17 @@ static sqlite3_mem_methods ersatzMethods = {
  */
 void pihole_sqlite3_initalize(void)
 {
+	// Set up the mutexes
+	for(unsigned int i = 0; i < ArraySize(static_mutexes); i++)
+		pthread_mutex_init(&static_mutexes[i].mutex, NULL);
+	int rc = sqlite3_config(SQLITE_CONFIG_MUTEX, &mutexMethods);
+	if(rc == SQLITE_OK)
+		pthread_atfork(fork_prepare, fork_parent, fork_child);
+	else
+		log_warn("Error while setting up SQLite3 mutexes: %s", sqlite3_errstr(rc));
+
 	// Set up memory allocation tracing
-	int rc = sqlite3_config(SQLITE_CONFIG_GETMALLOC, &memtraceBase);
+	rc = sqlite3_config(SQLITE_CONFIG_GETMALLOC, &memtraceBase);
 	if (rc == SQLITE_OK)
 	{
 		// Set our memory allocation tracing methods

@@ -79,8 +79,8 @@ static unsigned int GCinterval = 600;
 // seconds on really slow systems
 static unsigned int GCdelay = 60;
 
-// Global boolean indicating whether the asynchronous database import is done
-bool db_import_done = false;
+// The DB thread publishes completion to the API, GC and main threads.
+_Atomic bool db_import_done = false;
 
 // Recycle old clients and domains in our internal data structure
 // This has the side-effect of recycling intermediate domains
@@ -260,9 +260,13 @@ keep_domain:
 			goto keep_cache;
 
 		// A full recycle table would lose the slot for good, keep the
-		// entry and its CNAME reference for a later run instead
+		// entry and its CNAME reference for a later run instead. Its
+		// verdict is dropped, the domain and client IDs may be reused
 		if(!set_next_recycled_ID(DNS_CACHE, cacheID))
+		{
+			reset_dns_cache_entry(cache);
 			goto keep_cache;
+		}
 
 		// If this cache entry held a CNAME domain reference, decrement
 		// that domain's cname_refcount. CNAME_domainID is initialized
@@ -350,17 +354,15 @@ keep_cache:
 /**
  * @brief Computes the maximum overtime slot to send.
  *
- * This function calculates the maximum overtime slot based on the
- * configuration settings for the webserver API's maximum history value.
- * The calculation involves converting the maximum history value from
- * hours to seconds, dividing by the overtime interval, and adjusting
- * the result to get the correct slot number.
+ * Round up the history in seconds. A 15-minute window, for example,
+ * can touch three ten-minute intervals including the current one.
  *
  * @return The maximum overtime slot as an unsigned integer.
  */
 unsigned int __attribute__((pure)) get_max_overtime_slot(void)
 {
-	return min(config.webserver.api.maxHistory.v.ui, MAXLOGAGE * 3600) / OVERTIME_INTERVAL;
+	const unsigned int history = min(config.webserver.api.maxHistory.v.ui, MAXLOGAGE * 3600);
+	return (history + OVERTIME_INTERVAL - 1) / OVERTIME_INTERVAL;
 }
 
 // Subtract rate-limitation count from individual client counters
@@ -456,17 +458,21 @@ unsigned int __attribute__((pure)) get_queries_removed(void)
 
 void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 {
+	// Don't run GC when the async database import is not done yet. The run
+	// stays due and is done once the import is
+	if(!db_import_done)
+		return;
+
 	doGC = false;
+
+	// Under pressure, queries the periodic export has not stored yet may be
+	// removed below. Store those that are ready first
+	if(shm_pressure && !flush)
+		export_queries_to_disk(false);
+
 	// Update lastGCrun timer
 	if(lastGCrun != NULL)
 		*lastGCrun = now + GCdelay - (now + GCdelay)%GCinterval;
-
-	// Don't run GC when the async database import is not done yet
-	if(!db_import_done)
-	{
-		log_debug(DEBUG_GC, "Skipping GC as async database import is not done yet");
-		return;
-	}
 
 	// Lock FTL's data structure, since it is likely that it will be changed here
 	// Requests should not be processed/answered when data is about to change
@@ -522,8 +528,8 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 	}
 
 	// When shared memory runs full, remove the older half of the queries
-	// in memory, too, but none younger than SHM_PRESSURE_MIN_AGE. The
-	// database keeps them
+	// in memory, too, but none younger than SHM_PRESSURE_MIN_AGE. This does
+	// not wait for an export that fails, FTL cannot run without room
 	const bool pressure = shm_pressure && !flush;
 	shm_pressure = false;
 	time_t removetime = mintime;
@@ -559,21 +565,26 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 		if(query == NULL)
 			continue;
 
-		// Test if this query is too new
-		if(query->timestamp > removetime)
-			break;
+		// An explicit flush removes every query present under the lock.
+		// Query times have fractional seconds and can be out of order,
+		// so the integer GC cutoff cannot delimit a flush.
+		if(!flush)
+		{
+			if(query->timestamp > removetime)
+				break;
 
-		// Under pressure, remove no more queries than the recycle table
-		// takes the domains and cache entries of in one run
-		if(query->timestamp > mintime && removed >= RECYCLE_ARRAY_LEN)
-			break;
+			// Under pressure, remove no more queries than the recycle
+			// table takes the domains and cache entries of in one run.
+			if(query->timestamp > mintime && removed >= RECYCLE_ARRAY_LEN)
+				break;
+		}
 
 		// A hidden query never entered any statistic, so nothing has to be
 		// given back here either - only the references that keep its client,
 		// domain and cache record alive (below) were taken for it
 		const bool hidden = query->flags.hidden;
 
-		// Not stored for a day
+		// Not stored for a day, or removed early under pressure
 		if(i >= keep_from && !hidden && query->privacylevel < PRIVACY_MAXIMUM)
 			dropped++;
 
@@ -661,7 +672,10 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 		last_removed_id = query->db;
 	}
 
-	if(dropped > 0)
+	if(dropped > 0 && pressure)
+		log_warn("Removed %u queries from memory before they were stored in %s",
+		         dropped, config.files.database.v.s);
+	else if(dropped > 0)
 		log_warn("Removed %u queries from memory that could not be stored in %s for a day",
 		         dropped, config.files.database.v.s);
 
@@ -693,13 +707,13 @@ void runGC(const time_t now, time_t *lastGCrun, const bool flush)
 			retrack_query_times();
 	}
 
-	// Recycle old clients and domains
-	recycle(pressure);
-
-	// Client names no query in memory was made with any more
+	// Drop unused client names before recycle() compacts the string pool
 	oldest = counters->queries > 0 ? getQuery(0, true) : NULL;
 	if(counters->queries == 0 || oldest != NULL)
 		name_history_gc(oldest != NULL ? oldest->db : counters->next_query_id);
+
+	// Recycle old clients and domains
+	recycle(pressure);
 
 	// Determine if overTime memory needs to get moved. A flush keeps the
 	// current window, the removed queries were already subtracted above
@@ -767,9 +781,10 @@ void *GC_thread(void *val)
 	// Set thread name
 	prctl(PR_SET_NAME, thread_names[GC], 0, 0, 0);
 
-	// Remember when we last ran the actions
-	time_t lastGCrun = time(NULL) - time(NULL)%GCinterval;
 	lastRateLimitCleaner = time(NULL);
+	// Continue from the interval the over-time window ends with, the clock may
+	// have passed it since initOverTime()
+	time_t lastGCrun = overTime[get_max_overtime_slot()].timestamp - OVERTIME_INTERVAL / 2;
 	time_t lastResourceCheck = 0;
 	time_t lastCPUcheck = 0;
 
@@ -811,14 +826,15 @@ void *GC_thread(void *val)
 
 		// Calculate average CPU usage
 		// This is done once every ten seconds to get averaged values
-		if(now - lastCPUcheck >= CPU_AVERAGE_INTERVAL)
+		// A time in the future dates from before a backwards clock step
+		if(now < lastCPUcheck || now - lastCPUcheck >= CPU_AVERAGE_INTERVAL)
 		{
 			lastCPUcheck = now;
 			calc_cpu_usage(CPU_AVERAGE_INTERVAL);
 		}
 
 		// Check available resources
-		if(now - lastResourceCheck >= RCinterval)
+		if(now < lastResourceCheck || now - lastResourceCheck >= RCinterval)
 		{
 			// Check load averages
 			check_load();
@@ -834,6 +850,9 @@ void *GC_thread(void *val)
 			lastResourceCheck = now;
 		}
 
+		// Warn about shared memory running full
+		report_shm_shortage();
+
 		// Show a failed write to pihole.log in the web interface
 		report_dnsmasq_log_error();
 
@@ -841,7 +860,7 @@ void *GC_thread(void *val)
 		if(killed)
 			break;
 
-		if(now + GCdelay - lastGCrun >= GCinterval || doGC)
+		if(now + (time_t)GCdelay < lastGCrun || now + GCdelay - lastGCrun >= GCinterval || doGC)
 			runGC(now, &lastGCrun, false);
 
 		// Intermediate cancellation-point

@@ -26,6 +26,8 @@
 #include "procps.h"
 // getcpu_percentage()
 #include "daemon.h"
+// nladdr_local()
+#include "tools/netlink.h"
 
 static cJSON *get_host_model(void)
 {
@@ -45,6 +47,30 @@ static cJSON *get_host_model(void)
 	}
 
 	return cJSON_CreateNull();
+}
+
+// Subset of config. The caller holds lock_shm()
+static int get_config_obj(struct ftl_conn *api, cJSON *jconfig)
+{
+	JSON_ADD_BOOL_TO_OBJECT(jconfig, "dhcp_active", config.dhcp.active.v.b);
+	JSON_ADD_ITEM_TO_OBJECT(jconfig, "dhcp_start", addJSONConfValue(config.dhcp.start.t, &config.dhcp.start.v));
+	JSON_ADD_ITEM_TO_OBJECT(jconfig, "dhcp_end", addJSONConfValue(config.dhcp.end.t, &config.dhcp.end.v));
+	JSON_ADD_BOOL_TO_OBJECT(jconfig, "dhcp_ipv6", config.dhcp.ipv6.v.b);
+	JSON_COPY_STR_TO_OBJECT(jconfig, "dns_domain", config.dns.domain.name.v.s);
+	JSON_ADD_NUMBER_TO_OBJECT(jconfig, "dns_port", config.dns.port.v.u16);
+	JSON_ADD_NUMBER_TO_OBJECT(jconfig, "dns_num_upstreams", cJSON_GetArraySize(config.dns.upstreams.v.json));
+	JSON_ADD_BOOL_TO_OBJECT(jconfig, "dns_dnssec", config.dns.dnssec.v.b);
+
+	// Disabled rules remain in dns.revServers
+	bool revServer_active = false;
+	const cJSON *server = NULL;
+	cJSON_ArrayForEach(server, config.dns.revServers.v.json)
+		if(cJSON_IsString(server) && strncmp(server->valuestring, "true,", 5) == 0)
+			revServer_active = true;
+	JSON_ADD_BOOL_TO_OBJECT(jconfig, "dns_revServer_active", revServer_active);
+	JSON_ADD_NUMBER_TO_OBJECT(jconfig, "privacy_level", config.misc.privacylevel.v.privacy_level);
+
+	return 0;
 }
 
 int api_padd(struct ftl_conn *api)
@@ -264,8 +290,7 @@ int api_padd(struct ftl_conn *api)
 					{
 						if(v4_addrs == 0)
 						{
-							cJSON *_addr = cJSON_GetObjectItemCaseSensitive(addr, "address");
-							JSON_COPY_STR_TO_OBJECT(iface_v4, "addr", cJSON_GetStringValue(_addr));
+							JSON_COPY_STR_TO_OBJECT(iface_v4, "addr", nladdr_local(addr));
 						}
 						v4_addrs++;
 					}
@@ -295,8 +320,7 @@ int api_padd(struct ftl_conn *api)
 					{
 						if(v6_addrs == 0)
 						{
-							cJSON *_addr = cJSON_GetObjectItemCaseSensitive(addr, "address");
-							JSON_COPY_STR_TO_OBJECT(iface_v6, "addr", cJSON_GetStringValue(_addr));
+							JSON_COPY_STR_TO_OBJECT(iface_v6, "addr", nladdr_local(addr));
 						}
 						v6_addrs++;
 					}
@@ -342,16 +366,16 @@ int api_padd(struct ftl_conn *api)
 
 	// subset of config
 	cJSON *jconfig = JSON_NEW_OBJECT();
-	JSON_ADD_BOOL_TO_OBJECT(jconfig, "dhcp_active", config.dhcp.active.v.b);
-	JSON_ADD_ITEM_TO_OBJECT(jconfig, "dhcp_start", addJSONConfValue(config.dhcp.start.t, &config.dhcp.start.v));
-	JSON_ADD_ITEM_TO_OBJECT(jconfig, "dhcp_end", addJSONConfValue(config.dhcp.end.t, &config.dhcp.end.v));
-	JSON_ADD_BOOL_TO_OBJECT(jconfig, "dhcp_ipv6", config.dhcp.ipv6.v.b);
-	JSON_COPY_STR_TO_OBJECT(jconfig, "dns_domain", config.dns.domain.name.v.s);
-	JSON_ADD_NUMBER_TO_OBJECT(jconfig, "dns_port", config.dns.port.v.u16);
-	JSON_ADD_NUMBER_TO_OBJECT(jconfig, "dns_num_upstreams", cJSON_GetArraySize(config.dns.upstreams.v.json));
-	JSON_ADD_BOOL_TO_OBJECT(jconfig, "dns_dnssec", config.dns.dnssec.v.b);
-	JSON_ADD_BOOL_TO_OBJECT(jconfig, "dns_revServer_active", cJSON_GetArraySize(config.dns.revServers.v.json) > 0);
-	JSON_ADD_NUMBER_TO_OBJECT(jconfig, "privacy_level", config.misc.privacylevel.v.privacy_level);
+	// replace_config() frees the previous config under this lock
+	lock_shm();
+	const int cret = get_config_obj(api, jconfig);
+	unlock_shm();
+	if(cret != 0)
+	{
+		// get_config_obj() has answered already and freed jconfig
+		JSON_DELETE(json);
+		return cret;
+	}
 	JSON_ADD_ITEM_TO_OBJECT(json, "config", jconfig);
 
 	// subset of info/ftl

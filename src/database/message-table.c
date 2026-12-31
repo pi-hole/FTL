@@ -1158,8 +1158,10 @@ static void format_verify_message(char *plain, const int sizeof_plain, char *htm
 static void format_teleporter_skipped_message(char *plain, const int sizeof_plain, char *html, const int sizeof_html,
                                               const char *key)
 {
-	if(snprintf(plain, sizeof_plain,
-	            "Teleporter import skipped %s: this setting can only be changed on the host", key) >= sizeof_plain)
+	const bool cluster = strncmp(key, "cluster.", 8) == 0;
+	if(snprintf(plain, sizeof_plain, "Teleporter import skipped %s: %s", key,
+	            cluster ? "a cluster member keeps its cluster settings" :
+	                      "this setting can only be changed on the host") >= sizeof_plain)
 		log_warn("format_teleporter_skipped_message(): Buffer too small to hold plain message, warning truncated");
 
 	// Return early if HTML text is not required
@@ -1172,7 +1174,15 @@ static void format_teleporter_skipped_message(char *plain, const int sizeof_plai
 	if(escaped_key == NULL)
 		return;
 
-	if(snprintf(html, sizeof_html,
+	if(cluster)
+	{
+		if(snprintf(html, sizeof_html,
+		            "The imported Teleporter archive contained another value for <code>%s</code>, which was <strong>not</strong> applied.<br><br>"
+		            "A node that is part of a cluster keeps its cluster settings. Everything else in the archive was imported as usual.",
+		            escaped_key) >= sizeof_html)
+			log_warn("format_teleporter_skipped_message(): Buffer too small to hold HTML message, warning truncated");
+	}
+	else if(snprintf(html, sizeof_html,
 	            "The imported Teleporter archive contained a value for <code>%s</code>, which was <strong>not</strong> applied.<br><br>"
 	            "This setting can only be changed on the host itself, not through the web interface or the API. "
 	            "Everything else in the archive was imported as usual and the value configured on this host was kept.<br><br>"
@@ -1768,6 +1778,66 @@ void logg_regex_warning(const char *type, const char *warning, const int dbindex
 	add_message(REGEX_MESSAGE, regex, type, warning, dbindex);
 }
 
+// Hands the SQL of warnings found while DNS waits, possibly in a forked TCP
+// worker, to the database thread. Sending never blocks
+static int queue_fds[2] = { -1, -1 };
+
+void init_queued_warnings(void)
+{
+	if(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, queue_fds) != 0)
+		log_warn("Cannot queue warnings for the database: %s", strerror(errno));
+}
+
+// Hand the messages held since hold_messages() over to the database thread
+static void queue_held_messages(const char *what)
+{
+	if(sqlite3_str_length(held_messages) > 0)
+		sqlite3_str_appendall(held_messages, "COMMIT;");
+	const int len = sqlite3_str_length(held_messages);
+	if(len > 0 && send(queue_fds[0], sqlite3_str_value(held_messages), len, MSG_NOSIGNAL) != len)
+		log_warn("Cannot store warning for %s: %s", what, strerror(errno));
+	sqlite3_free(sqlite3_str_finish(held_messages));
+	held_messages = NULL;
+}
+
+// Called by the database thread, the only reader. Warnings stay in the socket
+// while another writer holds the database, the next call tries again
+void write_queued_warnings(void)
+{
+	char byte;
+	ssize_t len;
+	// MSG_TRUNC returns the full length of the message
+	while((len = recv_nowarn(queue_fds[1], &byte, 1, MSG_PEEK | MSG_TRUNC)) > 0)
+	{
+		char *sql = calloc(len + 1, sizeof(char));
+		if(sql == NULL)
+			break;
+
+		int rc = SQLITE_CANTOPEN;
+		sqlite3 *db = dbopen(false, false);
+		if(db != NULL && recv(queue_fds[1], sql, len, MSG_PEEK) == len)
+		{
+			// Only the last call before the termination waits
+			if(!killed)
+				sqlite3_busy_timeout(db, 0);
+			rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+			checkFTLDBrc(rc);
+		}
+		free(sql);
+		// This also ends the transaction if it failed
+		dbclose(&db);
+
+		if(rc == SQLITE_BUSY)
+			break;
+		if(rc != SQLITE_OK)
+			log_err("Encountered error while trying to store a queued warning in long-term database: %s", sqlite3_errstr(rc));
+
+		// Remove the message from the socket
+		if(recv(queue_fds[1], &byte, 1, 0) < 0)
+			break;
+	}
+}
+
 void logg_subnet_warning(const char *ip, const int matching_count, const char *matching_ids,
                          const int matching_bits, const char *chosen_match_text,
                          const int chosen_match_id)
@@ -1782,9 +1852,10 @@ void logg_subnet_warning(const char *ip, const int matching_count, const char *m
 	// Log to FTL.log
 	log_warn("%s", buf);
 
-	// Log to database
+	// Hand over to the database thread
+	hold_messages();
 	add_message(SUBNET_MESSAGE, ip, matching_count, names, matching_ids, chosen_match_text, chosen_match_id);
-
+	queue_held_messages(ip);
 
 	free(names);
 }
@@ -2116,9 +2187,15 @@ void log_capability_warning(const char *name, const char *what, const bool store
 	// Log to FTL.log
 	log_warn("%s", buf);
 
-	// Log to database so it is visible from the web interface
+	// Log to database so it is visible from the web interface. A reload
+	// checks in the DNS thread, which must not wait for the database
+	const bool queue = store && queue_fds[0] >= 0;
+	if(queue)
+		hold_messages();
 	if(store)
 		add_message(CAPABILITY_MESSAGE, name, what);
+	if(queue)
+		queue_held_messages(name);
 }
 
 // Returns false if the message could not be stored

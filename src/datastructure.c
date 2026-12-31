@@ -163,7 +163,7 @@ void queryIDMap_clear(void)
 int findQueryID(const int id)
 {
 	// Queries imported from the database carry no dnsmasq ID (-1)
-	if(id < 0)
+	if(id < 0 || counters->queries == 0)
 		return -1;
 
 	// Try O(1) direct-mapped cache lookup
@@ -775,7 +775,7 @@ void query_set_ede(queriesData *query, const int ede)
 }
 
 // Forget the blocking decision cached in one per-client DNS cache entry
-static void reset_dns_cache_entry(DNSCacheData *dns_cache)
+void reset_dns_cache_entry(DNSCacheData *dns_cache)
 {
 	// Reset blocking status
 	dns_cache->blocking_status = QUERY_UNKNOWN;
@@ -822,7 +822,7 @@ void FTL_reset_client_domain_data(const unsigned int clientID)
 
 // Reloads all domainlists and performs a few extra tasks such as cleaning the
 // message table
-// May only be called from the database thread
+// May only be called from the database thread, or before that is started
 void FTL_reload_all_domainlists(void)
 {
 	// Warnings about the lists are stored after releasing the lock, DNS
@@ -1482,9 +1482,13 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 
 	// Memorize this in the DNS cache if blocked due to the response
 	// We do not cache intermittent statuses as they are subject to change
+	const bool unchecked = query->flags.unchecked &&
+	                       (new_status == QUERY_FORWARDED ||
+	                        new_status == QUERY_CACHE ||
+	                        new_status == QUERY_CACHE_STALE);
 	// A reply to a query made during a pause may arrive after it ended.
 	// Keep the last filtered verdict intact, even for these late replies.
-	if(!init && !query->flags.exempt &&
+	if(!init && !unchecked && !query->flags.exempt &&
 	   new_status != QUERY_UNKNOWN &&
 	   new_status != QUERY_DBBUSY &&
 	   new_status != QUERY_IN_PROGRESS &&
@@ -1583,13 +1587,13 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 		          timeidx, overTime[timeidx].cached, get_query_status_str(new_status), query->id);
 	}
 
-	if(in_window && old_status == QUERY_FORWARDED && !init)
+	if(in_window && is_forwarded(old_status) && !init)
 	{
 		overTime[timeidx].forwarded--;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].forwarded-- = %d (old_status = %s), ID = %d",
 		          timeidx, overTime[timeidx].forwarded, get_query_status_str(old_status), query->id);
 	}
-	if(in_window && new_status == QUERY_FORWARDED)
+	if(in_window && is_forwarded(new_status))
 	{
 		overTime[timeidx].forwarded++;
 		log_debug(DEBUG_OVERTIME, "overTime[%d].forwarded++ = %d (new_status = %s), ID = %d",

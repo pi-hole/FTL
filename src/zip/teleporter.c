@@ -41,8 +41,6 @@
 #include "config/dnsmasq_config.h"
 // lock_shm(), unlock_shm()
 #include "shmem.h"
-// rotate_file()
-#include "files.h"
 // cJSON
 #include "webserver/cJSON/cJSON.h"
 // set_event()
@@ -53,6 +51,12 @@
 #include "signals.h"
 // sqliteBusyCallback()
 #include "database/common.h"
+// cluster_configured()
+#include "cluster/cluster.h"
+// reload_running_FTL()
+#include "procps.h"
+// open()
+#include <fcntl.h>
 
 #define ZIPNAME_TOML "etc/pihole/pihole.toml"
 #define ZIPNAME_DHCPLEASES "etc/pihole/dhcp.leases"
@@ -311,10 +315,8 @@ const char *generate_teleporter_zip(mz_zip_archive *zip, char filename[128], voi
 		sqlite3_free(dbbuf);
 	}
 	else
-	{
-		mz_zip_writer_end(zip);
-		return "Failed to create FTL database for heap ZIP archive!";
-	}
+		// No import restores this file, so the archive is complete without it
+		log_warn("Teleporter archive is created without %s", ZIPNAME_FTLDB);
 
 	// Get the heap data so we can send it to the requesting client
 	if(!mz_zip_writer_finalize_heap_archive(zip, ptr, size))
@@ -341,7 +343,8 @@ const char *generate_teleporter_zip(mz_zip_archive *zip, char filename[128], voi
 	return NULL;
 }
 
-static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * const hint)
+static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * const hint,
+                                              struct teleporter_result *result)
 {
 	// Check if the file is empty
 	if(size == 0)
@@ -367,7 +370,20 @@ static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * co
 	// Check if the file contains a valid configuration for Pi-hole by parsing it into
 	// a temporary config struct (teleporter_config)
 	struct config teleporter_config = { 0 };
+	// Serialize this restore with --config from the initial merge through
+	// installing the files derived from the new TOML.
+	const char *error = NULL;
+	bool saved = false, restart = false;
 	lock_config();
+	int fd;
+	if(!lock_config_install(&fd, NULL, &restart))
+	{
+		error = "The Pi-hole configuration is read-only (misc.readOnly = true)";
+		if(result != NULL)
+			result->write_error = true;
+		goto done;
+	}
+
 	duplicate_config(&teleporter_config, &config);
 	// readFTLtoml() holds every value in the archive to the validator its config
 	// item declares. An import is not a lesser path than PATCH /api/config: it
@@ -376,52 +392,59 @@ static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * co
 	char valerr[VALIDATOR_ERRBUF_LEN] = { 0 };
 	if(!readFTLtoml(NULL, &teleporter_config, toml.toptab, true, NULL, 0, true, valerr))
 	{
-		report_teleporter_skipped(false);
 		free_config(&teleporter_config, false);
-		unlock_config();
-		toml_free(toml);
-
-		// The buffer names the offending item when a value was refused, and
-		// stays empty when the file could not be read at all
 		if(valerr[0] == '\0')
-			return "File etc/pihole/pihole.toml in ZIP archive contains invalid TOML configuration";
-
-		log_err("Teleporter: %s", valerr);
-		set_hint(hint, valerr);
-		return "File etc/pihole/pihole.toml in ZIP archive contains an invalid value";
+			error = "File etc/pihole/pihole.toml in ZIP archive contains invalid TOML configuration";
+		else
+		{
+			log_err("Teleporter: %s", valerr);
+			set_hint(hint, valerr);
+			error = "File etc/pihole/pihole.toml in ZIP archive contains an invalid value";
+		}
+		goto done;
 	}
 
-	// Test dnsmasq config in the imported configuration
-	// The dnsmasq configuration will be overwritten if the test succeeds
-	if(!write_dnsmasq_config(&teleporter_config, DNSMASQ_TEST_INSTALL, hint))
+	if(!write_dnsmasq_config(&teleporter_config, DNSMASQ_TEST_ONLY, hint))
 	{
-		report_teleporter_skipped(false);
 		free_config(&teleporter_config, false);
-		unlock_config();
-		toml_free(toml);
-		return "File etc/pihole/pihole.toml in ZIP archive contains invalid dnsmasq configuration";
+		error = "File etc/pihole/pihole.toml in ZIP archive contains invalid dnsmasq configuration";
+		goto done;
 	}
 
-	// When we reach this point, we know that the file is a valid TOML file and contains
-	// a valid configuration for Pi-hole. We can now safely overwrite the current
-	// configuration with the one from the ZIP archive
+	// Drop the success message from dnsmasq before reporting write errors.
+	hint[0] = '\0';
 
-	// Install new configuration (takes ownership of teleporter_config)
-	replace_config(&teleporter_config);
+	revoke_mcp_token_on_new_password(&teleporter_config);
 
-	// Only now is there an import the skipped settings belong to
-	report_teleporter_skipped(true);
-
-	// Write new pihole.toml to disk, the dnsmaq config was already written above
-	// Also write the custom list to disk. Stamped only once the file holds it
-	rotate_files(GLOBALTOMLPATH, NULL);
-	if(config_write())
+	// The writer rotates a changed file once and takes ownership of the
+	// candidate. The running config changes only after the save succeeds.
+	saved = save_locked_config(&teleporter_config, true);
+	if(!saved)
+		error = "Could not save the restored pihole.toml";
+	else
+	{
 		config_stamp_local_change();
-	write_custom_list();
-	unlock_config();
+		// The candidate passed the syntax check above. Leave the proxy's
+		// current loopback addresses in place until the requested restart.
+		if(!write_dnsmasq_config(&config, DNSMASQ_VALIDATED, hint))
+			error = "Saved pihole.toml but could not update dnsmasq.conf";
+		else if(!write_custom_list())
+			error = "Saved pihole.toml but could not update custom.list";
+	}
 
+	if(error != NULL && result != NULL)
+		result->write_error = true;
+
+done:
+	// Parsing a candidate also set its debug flags.
+	set_debug_flags(&config);
+	report_teleporter_skipped(saved);
+	release_install_lock(&fd);
+	unlock_config();
 	toml_free(toml);
-	return NULL;
+	if(result != NULL)
+		result->restart = saved || restart;
+	return error;
 }
 
 // Check one token of a lease record: not empty, not longer than dnsmasq reads
@@ -568,10 +591,16 @@ static const char *import_dhcp_leases(const void *ptr, size_t size, char * const
 	rotate_files(DHCPLEASESFILE, NULL);
 
 	// Write new dhcp.leases file to disk
-	FILE *fp = fopen(DHCPLEASESFILE, "w");
+	// Keep the inode a running dnsmasq has open, but do not follow a symlink
+	int fd = open(DHCPLEASESFILE, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+	if(fd < 0 && (errno == ELOOP || errno == ENOENT))
+		fd = create_new_file(DHCPLEASESFILE, 0644);
+	FILE *fp = fd < 0 ? NULL : fdopen(fd, "w");
 	if(fp == NULL)
 	{
 		set_hint(hint, strerror(errno));
+		if(fd >= 0)
+			close(fd);
 		return "Failed to open dhcp.leases file for writing";
 	}
 	if(fwrite(ptr, 1, size, fp) != size)
@@ -581,6 +610,10 @@ static const char *import_dhcp_leases(const void *ptr, size_t size, char * const
 		return "Failed to write to dhcp.leases file";
 	}
 	fclose(fp);
+
+	// FTL has to be able to write a file created by root
+	if(geteuid() == 0)
+		chown_pihole(DHCPLEASESFILE, NULL);
 
 	return NULL;
 }
@@ -668,6 +701,11 @@ static const char *test_and_import_database(void *ptr, size_t size, const char *
 		sqlite3_close(database);
 		return "Failed to open temporary SQLite3 database";
 	}
+
+	// Wait for other readers and writers of the database attached below
+	if(sqlite3_busy_handler(database, sqliteBusyCallback, NULL) != SQLITE_OK)
+		log_warn("Failed to set busy timeout during Teleporter import: %s", sqlite3_errmsg(database));
+
 	if(sqlite3_deserialize(database, "main", ptr, size, size, SQLITE_DESERIALIZE_READONLY) != SQLITE_OK)
 	{
 		set_hint(hint, sqlite3_errmsg(database));
@@ -821,7 +859,7 @@ static const char *test_and_import_database(void *ptr, size_t size, const char *
 	return NULL;
 }
 
-const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, const unsigned int max_entries, char * const hint, cJSON *import, cJSON *imported_files)
+const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, const unsigned int max_entries, char * const hint, cJSON *import, cJSON *imported_files, struct teleporter_result *result)
 {
 	// Initialize ZIP archive
 	mz_zip_archive zip = { 0 };
@@ -888,6 +926,16 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, const unsi
 				break;
 			}
 		}
+		// Up to v6.9 an archive stores the database under the path in
+		// files.gravity. The configuration in it is imported already
+		if(matched < 0)
+		{
+			lock_shm();
+			const char *path = config.files.gravity.v.s;
+			if(path[0] == '/' && strcmp(file_stat.m_filename, path + 1) == 0)
+				matched = 2;
+			unlock_shm();
+		}
 		if(matched < 0)
 		{
 			skipped++;
@@ -940,7 +988,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, const unsi
 
 			// Import Pi-hole configuration
 			memset(hint, 0, ERRBUF_SIZE);
-			const char *err = test_and_import_pihole_toml(ptr, file_stat.m_uncomp_size, hint);
+			const char *err = test_and_import_pihole_toml(ptr, file_stat.m_uncomp_size, hint, result);
 			if(err != NULL)
 			{
 				free(ptr);
@@ -1011,6 +1059,12 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, const unsi
 				}
 			}
 
+			if(num_tables == 0)
+			{
+				free(ptr);
+				continue;
+			}
+
 			// Import gravity database
 			memset(hint, 0, ERRBUF_SIZE);
 			// Copied out: this runs on a thread that does not hold the
@@ -1030,6 +1084,8 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, const unsi
 				mz_zip_reader_end(&zip);
 				return err;
 			}
+			if(result != NULL)
+				result->lists = true;
 			log_debug(DEBUG_CONFIG, "Imported database: %s", file_stat.m_filename);
 
 			// Add filename of processed files to JSON array
@@ -1201,26 +1257,45 @@ bool read_teleporter_zip_from_disk(const char *filename)
 		free(ptr);
 		return false;
 	}
-	const char *error = read_teleporter_zip(ptr, size, 0, hint, NULL, imported_files);
 
-	if(error != NULL)
+	// The running FTL would not know about new lists and replace them by those
+	// of the other nodes
+	cJSON *import = NULL;
+	if(cluster_configured(&config))
 	{
-		log_err("Failed to read Teleporter ZIP file: %s", error);
-		log_err("Hint: %s", hint);
-		cJSON_Delete(imported_files);
-		free(ptr);
-		return false;
+		import = cJSON_CreateObject();
+		cJSON_AddTrueToObject(import, "config");
+		cJSON_AddTrueToObject(import, "dhcp_leases");
 	}
 
-	// Output imported files
+	struct teleporter_result result = { 0 };
+	const char *error = read_teleporter_zip(ptr, size, 0, hint, import, imported_files, &result);
+	free(ptr);
+
+	// Output imported files, a later one may have failed
 	for(cJSON *file = imported_files->child; file != NULL; file = file->next)
 	{
 		char *escaped = escape_control_chars(file->valuestring);
 		log_info("Imported %s", escaped != NULL ? escaped : "(unable to display)");
 		free(escaped);
 	}
+	cJSON_Delete(imported_files);
 
-	return true;
+	if(import != NULL)
+		log_warn("This node is part of a cluster. Import the lists through the web interface or the API");
+	cJSON_Delete(import);
+
+	if(error != NULL)
+	{
+		log_err("Failed to read Teleporter ZIP file: %s", error);
+		log_err("Hint: %s", hint);
+	}
+
+	// Only this process has imported the lists so far
+	if(result.lists)
+		reload_running_FTL();
+
+	return error == NULL;
 }
 
 // The list tables alone, for a cluster synchronizing them between its nodes.

@@ -34,12 +34,16 @@ uint32_t dotdoh_tuple_addr(int index);
 int dotdoh_tuple_port(int index);
 void dotdoh_tuple_ip(int index, char *buf, size_t buflen);
 
+// Use the tuple an installed dnsmasq.conf names for one slot. Only before
+// dotdoh_init() binds. Returns false if it is none dnsmasq.conf can have.
+bool dotdoh_tuple_adopt(int index, const char *ip, int port);
+
 // Draw a fresh random tuple for one slot (used by the config-generation retry).
 void dotdoh_tuple_redraw(int index);
 
 // Ensure slot `index` has a bindable tuple, redrawing on a collision up to 5
 // times so a chance clash does not needlessly disable an upstream. Test-binds
-// (no SO_REUSEADDR) and releases; the real bind is later in dotdoh_init().
+// and releases; the real bind is later in dotdoh_init().
 // Returns false only if all 5 tries were unbindable, which the forward gate then
 // keeps fail-closed.
 bool dotdoh_tuple_ensure_bindable(int index);
@@ -54,7 +58,7 @@ struct proxy_listener {
 
 // Atomically bind the UDP+TCP listener pair for slot `index` on its tuple. On
 // success fills *l and returns true; otherwise returns false with l inactive
-// (upstream left disabled). Never sets SO_REUSEADDR, so a squatter cannot co-bind.
+// (upstream left disabled). A squatter cannot co-bind either socket.
 bool proxy_listener_bind(int index, struct proxy_listener *l);
 
 // Close both sockets and mark the listener inactive.

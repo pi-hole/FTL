@@ -35,13 +35,14 @@ void interrupt_import(void);
 bool attach_database(sqlite3* db, const char **message, const char *path, const char *alias);
 bool detach_database(sqlite3* db, const char **message, const char *alias);
 void get_db_info(const bool disk, uint64_t *count, double *earliest_timestamp);
-void get_import_window(double *from, double *until);
+void get_import_window(double *from, double *until, bool *ignore_localhost);
 bool delete_old_queries_batch(sqlite3 *db, const double until, int64_t *deleted);
 void log_deleted_old_queries(const int64_t deleted, const bool complete);
 bool export_queries_to_disk(const bool final);
 bool delete_recent_queries_from_db(const double mintime);
 bool add_additional_info_column(sqlite3 *db);
 void DB_read_queries(void);
+void count_disk_queries(void);
 unsigned int get_export_index(void) __attribute__((pure));
 void clear_addinfo_id_cache(void);
 

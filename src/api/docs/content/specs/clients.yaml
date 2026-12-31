@@ -29,6 +29,8 @@ components:
                 examples:
                   clients:
                     $ref: 'clients.yaml#/components/examples/clients'
+          '500':
+            $ref: 'search.yaml#/components/responses/database_error'
           '401':
             description: Unauthorized
             content:
@@ -82,6 +84,8 @@ components:
                     $ref: 'clients.yaml#/components/examples/errors/bad_request/no_payload'
                   duplicate:
                     $ref: 'clients.yaml#/components/examples/errors/database_error/duplicate'
+          '500':
+            $ref: 'common.yaml#/components/responses/list_write_error'
           '401':
             description: Unauthorized
             content:
@@ -180,6 +184,8 @@ components:
                 examples:
                   clients:
                     $ref: 'clients.yaml#/components/examples/clients'
+          '500':
+            $ref: 'search.yaml#/components/responses/database_error'
           '401':
             description: Unauthorized
             content:
@@ -239,6 +245,8 @@ components:
                     $ref: 'clients.yaml#/components/examples/errors/bad_request/no_payload'
                   duplicate:
                     $ref: 'clients.yaml#/components/examples/errors/database_error/duplicate'
+          '500':
+            $ref: 'common.yaml#/components/responses/list_write_error'
           '401':
             description: Unauthorized
             content:
@@ -428,6 +436,8 @@ components:
           default: [0]
           items:
             type: integer
+            minimum: 0
+            maximum: 2147483647
     readonly:
       type: object
       properties:

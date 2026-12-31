@@ -30,9 +30,8 @@ static int search_table(struct ftl_conn *api, sqlite3 *db, const char *item,
 {
 	if(ids != NULL)
 	{
-		// Set item to NULL to indicate that we are searching for IDs
-		// instead of domains
-		item = NULL;
+		// In a partial search, item excludes the text matches
+		// already counted by the first regex query.
 		// Strip "[" and "]" from ids
 		ids[strlen(ids)-1] = '\0';
 		ids++;
@@ -73,7 +72,6 @@ static int search_table(struct ftl_conn *api, sqlite3 *db, const char *item,
 		if(listtype == GRAVITY_GRAVITY || listtype == GRAVITY_ANTIGRAVITY)
 		{
 			// Add gravity specific parameters
-			JSON_REF_STR_IN_OBJECT(row, "type", table.type);
 			JSON_ADD_NUMBER_TO_OBJECT(row, "date_updated", table.date_updated);
 			JSON_ADD_NUMBER_TO_OBJECT(row, "number", table.number);
 			JSON_ADD_NUMBER_TO_OBJECT(row, "invalid_domains", table.invalid_domains);
@@ -102,6 +100,9 @@ static int search_table(struct ftl_conn *api, sqlite3 *db, const char *item,
 		JSON_ADD_ITEM_TO_ARRAY(json, row);
 	}
 	gravityDB_readTableFinalize(stmt);
+	if(sql_msg != NULL)
+		return send_json_error(api, 500, "database_error",
+		                       "Could not finish searching the gravity database", sql_msg);
 
 	return 200;
 }
@@ -255,7 +256,23 @@ int api_search(struct ftl_conn *api)
 	cJSON *gravity = NULL;
 	cJSON *gravity_patterns = NULL;
 	cJSON *antigravity_patterns = NULL;
-	cJSON *regex_ids = NULL;
+	// Collect the compiled matches before acquiring a SQLite read lock.
+	// A list writer may hold the SHM lock while waiting for readers.
+	cJSON *regex_ids = JSON_NEW_OBJECT();
+	lock_shm();
+	check_all_regex(punycode, regex_ids);
+	unlock_shm();
+
+	// Keep the text, gravity and regex ID lookups on one snapshot. A
+	// concurrent edit could otherwise count a row twice or miss it.
+	// Closing our private read-only connection ends the transaction.
+	if(sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK)
+	{
+		ret = send_json_error(api, 500, "database_error",
+		                      "Could not start reading the gravity database", sqlite3_errmsg(db));
+		goto search_fail;
+	}
+
 	unsigned int Nexact = 0u;
 	ret = search_table(api, db, punycode, GRAVITY_DOMAINLIST_ALL_EXACT, NULL, limit, &Nexact, partial, domains);
 	if(ret != 200)
@@ -292,14 +309,7 @@ int api_search(struct ftl_conn *api)
 		goto search_fail;
 	}
 
-	// Search through all regex filters. The compiled regex live in this
-	// process and are freed and rebuilt under the SHM lock on every list
-	// reload, so the match runs under it as well (it is short, unlike the
-	// LIKE searches above)
-	regex_ids = JSON_NEW_OBJECT();
-	lock_shm();
-	check_all_regex(punycode, regex_ids);
-	unlock_shm();
+	// Resolve the IDs of matching regular expressions on the same snapshot.
 	cJSON *deny_ids = cJSON_GetObjectItem(regex_ids, "deny");
 	cJSON *allow_ids = cJSON_GetObjectItem(regex_ids, "allow");
 
@@ -307,7 +317,8 @@ int api_search(struct ftl_conn *api)
 	if(cJSON_GetArraySize(allow_ids) > 0)
 	{
 		char *allow_list = cJSON_PrintUnformatted(allow_ids);
-		ret = search_table(api, db, NULL, GRAVITY_DOMAINLIST_ALLOW_REGEX, allow_list, limit, &Nregex, false, domains);
+		ret = search_table(api, db, partial ? punycode : NULL, GRAVITY_DOMAINLIST_ALLOW_REGEX,
+		                   allow_list, limit, &Nregex, partial, domains);
 		free(allow_list);
 		if(ret != 200)
 		{
@@ -318,7 +329,8 @@ int api_search(struct ftl_conn *api)
 	if(cJSON_GetArraySize(deny_ids) > 0)
 	{
 		char *deny_list = cJSON_PrintUnformatted(deny_ids);
-		ret = search_table(api, db, NULL, GRAVITY_DOMAINLIST_DENY_REGEX, deny_list, limit, &Nregex, false, domains);
+		ret = search_table(api, db, partial ? punycode : NULL, GRAVITY_DOMAINLIST_DENY_REGEX,
+		                   deny_list, limit, &Nregex, partial, domains);
 		free(deny_list);
 		if(ret != 200)
 		{

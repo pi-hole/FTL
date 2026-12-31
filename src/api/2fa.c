@@ -206,6 +206,17 @@ static bool encode_uint8_t_array_to_base32(const uint8_t *in, const size_t in_le
 	return true;
 }
 
+// Whether a second factor is configured. replace_config() frees the secret
+// under the SHM lock
+bool totp_is_set(void)
+{
+	lock_shm();
+	const char *secret = config.webserver.api.totp_secret.v.s;
+	const bool set = secret != NULL && secret[0] != '\0';
+	unlock_shm();
+	return set;
+}
+
 // Copy the TOTP secret from the config to the provided buffer, ensuring thread
 // safety and validating the secret length. Returns true on success, false on
 // failure.
@@ -443,7 +454,9 @@ int generateTOTP(struct ftl_conn *api)
 	// Create JSON object
 	cJSON *tjson = cJSON_CreateObject();
 	JSON_REF_STR_IN_OBJECT(tjson, "type", "totp");
-	JSON_COPY_STR_TO_OBJECT(tjson, "account", config.webserver.domain.v.s);
+	char *account = copy_config_string(&config.webserver.domain);
+	cJSON_AddStringToObject(tjson, "account", account != NULL ? account : "");
+	free(account);
 	JSON_REF_STR_IN_OBJECT(tjson, "issuer", "Pi-hole%20API");
 	JSON_REF_STR_IN_OBJECT(tjson, "algorithm", "SHA1");
 	JSON_ADD_NUMBER_TO_OBJECT(tjson, "digits", RFC6238_DIGITS);

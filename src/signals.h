@@ -20,6 +20,7 @@
 #define SIGUSR6 (SIGRTMIN + 6)
 #define SIGUSR32 (SIGRTMIN + 32)
 
+void ignore_request_signals(void);
 void handle_signals(void);
 void start_crash_watchdog(void);
 void crash_watchdog_progress(void);

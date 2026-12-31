@@ -80,6 +80,7 @@ enum db_result in_allowlist(const char *domain, DNSCacheData *dns_cache, clients
 
 sqlite3 *gravityDB_open_RO(void);
 void gravityDB_close_RO(sqlite3 *db);
+char *gravityDB_exact_domain(const char *domain, int *error);
 bool gravityDB_readTable(sqlite3 *db, const enum gravity_list_type listtype, const char *filter,
                          const char **message, const bool exact, const char *ids,
                          sqlite3_stmt **stmt);

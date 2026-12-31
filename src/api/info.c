@@ -605,18 +605,8 @@ static int get_ftl_obj(struct ftl_conn *api, cJSON *ftl)
 	const int privacylevel = config.misc.privacylevel.v.privacy_level;
 	const double qps = get_qps();
 
-	// unique_clients: count only clients that have been active within the most recent 24 hours
-	int activeclients = 0;
-	for(unsigned int clientID=0; clientID < counters->clients; clientID++)
-	{
-		// Get client pointer
-		const clientsData *client = getClient(clientID, true);
-		if(client == NULL)
-			continue;
-
-		if(client->count > 0)
-			activeclients++;
-	}
+	// Count only clients that have been active within the most recent 24 hours
+	const unsigned int activeclients = get_active_clients();
 	unlock_shm();
 
 	JSON_ADD_NUMBER_TO_OBJECT(database, "gravity", db_gravity);
@@ -837,8 +827,10 @@ int get_version_obj(struct ftl_conn *api, cJSON *version)
 		if(read <= 1)
 			continue;
 
-		// Parse lines and skip those without values
-		if (!parse_line(line, &key, &value) || strlen(value) == 0)
+		// Parse lines and skip those without values and with "null",
+		// i.e., unknown to the update check. They are set to null below
+		if (!parse_line(line, &key, &value) || strlen(value) == 0 ||
+		    strcmp(value, "null") == 0)
 			continue;
 
 		if(strcmp(key, "CORE_BRANCH") == 0)
@@ -856,26 +848,11 @@ int get_version_obj(struct ftl_conn *api, cJSON *version)
 		//else if(strcmp(key, "FTL_VERSION") == 0)
 		//	JSON_COPY_STR_TO_OBJECT(ftl_local, "version", value);
 		else if(strcmp(key, "GITHUB_CORE_VERSION") == 0)
-		{
-			if(strcmp(value, "null") == 0)
-				JSON_ADD_NULL_TO_OBJECT(core_remote, "version");
-			else
-				JSON_COPY_STR_TO_OBJECT(core_remote, "version", value);
-		}
+			JSON_COPY_STR_TO_OBJECT(core_remote, "version", value);
 		else if(strcmp(key, "GITHUB_WEB_VERSION") == 0)
-		{
-			if(strcmp(value, "null") == 0)
-				JSON_ADD_NULL_TO_OBJECT(web_remote, "version");
-			else
-				JSON_COPY_STR_TO_OBJECT(web_remote, "version", value);
-		}
+			JSON_COPY_STR_TO_OBJECT(web_remote, "version", value);
 		else if(strcmp(key, "GITHUB_FTL_VERSION") == 0)
-		{
-			if(strcmp(value, "null") == 0)
-				JSON_ADD_NULL_TO_OBJECT(ftl_remote, "version");
-			else
-				JSON_COPY_STR_TO_OBJECT(ftl_remote, "version", value);
-		}
+			JSON_COPY_STR_TO_OBJECT(ftl_remote, "version", value);
 		else if(strcmp(key, "CORE_HASH") == 0)
 			JSON_COPY_STR_TO_OBJECT(core_local, "hash", value);
 		else if(strcmp(key, "WEB_HASH") == 0)

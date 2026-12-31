@@ -141,6 +141,23 @@ components:
                   allOf:
                     - $ref: 'action.yaml#/components/errors/forbidden'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '503':
+            description: The startup query import is still in progress. No logs were cleared. Retry after the import finishes.
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'common.yaml#/components/errors/service_unavailable'
+                    - $ref: 'common.yaml#/components/schemas/took'
+                examples:
+                  importing:
+                    summary: Log flush unavailable during startup
+                    value:
+                      error:
+                        key: service_unavailable
+                        message: Query import is still in progress
+                        hint: Retry after the import finishes
+                      took: 0.001
     flush_network:
       post:
         summary: Flush the network table
