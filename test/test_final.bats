@@ -79,6 +79,7 @@ teardown() {
   # pytest: 7x pihole.toml writes (MCP token set for four password changes, removed once, edited password + restore)
   # pytest: 4x pihole.toml writes (v5 Teleporter import of another password: migration, restart, hash upgrade on login, restore)
   # pytest: 2x pihole.toml writes (top_domains exclude filter set + reset)
+  # pytest: 2x pihole.toml writes (history/clients exclude filter set + reset)
   # pytest: 2x pihole.toml writes (excludeClients cleared + restored around the sorted query log tests)
   # pytest: 3x pihole.toml writes (v5 Teleporter import migration, restart + ZIP restore)
   # pytest: 3x pihole.toml writes (v5 Teleporter import of an oversized custom.list: migration, restart + ZIP restore)
@@ -116,7 +117,7 @@ teardown() {
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "50"
   else
-    [[ ${lines[0]} == "209" ]]
+    [[ ${lines[0]} == "211" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches

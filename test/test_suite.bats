@@ -1664,6 +1664,52 @@ except socket.timeout:
   assert_line --index 1 "::1"
 }
 
+@test "Pi-hole returns HTTPS RR for pi.hole" {
+  # IPv4: advertises both HTTPS ports bound on IPv4 (443 and 9443); 9444 is
+  # bound to a non-local test address and must not be advertised
+  run bash -c "dig HTTPS pi.hole @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+  refute_output --partial "port=9444"
+
+  # Authoritative answer, synthesized (consistent with A/AAAA replies for pi.hole)
+  run bash -c "dig HTTPS pi.hole @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "flags: qr aa rd ra;"
+  assert_output --partial "ANSWER: 2,"
+  assert_output --partial "EDE: 29"
+
+  # IPv6: 9443 is IPv4-only, so it must not be advertised to IPv6 queries
+  run bash -c "dig HTTPS pi.hole @::1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  refute_output --partial "port=9443"
+  refute_output --partial "port=9444"
+
+  # TCP gets the same address-scoped answer
+  run bash -c "dig +tcp HTTPS pi.hole @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+  refute_output --partial "port=9444"
+
+  # Case-insensitive and trailing-dot forms match
+  run bash -c "dig HTTPS PI.HOLE @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+  run bash -c "dig HTTPS pi.hole. @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+
+  # Local hostname is also answered
+  run bash -c "dig HTTPS $(hostname) @127.0.0.1 +short"
+  assert_line "1 . alpn=\"h2,h3\" port=443"
+  assert_line "1 . alpn=\"h2,h3\" port=9443"
+
+  # SVCB for pi.hole is not synthesized as an HTTPS answer
+  run bash -c "dig SVCB pi.hole @127.0.0.1 +short"
+  refute_output --partial "alpn="
+  refute_output --partial "port="
+}
+
 @test "Pi-hole uses dns.reply.host.IPv4/6 for pi.hole" {
   # Set the reply for pi.hole to custom IPv4 and IPv6 addresses
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
@@ -3136,10 +3182,13 @@ EOF
 }
 
 @test "Create, verify and re-import Teleporter file via CLI" {
-  run bash -c './pihole-FTL --teleporter'
+  # Without --password-stdin, a script exports unencrypted and stdin is not read
+  run bash -c './pihole-FTL --teleporter < /dev/null'
   assert_success
   # Get filename from last line printed by FTL
   filename="${lines[-1]}"
+  run stat -c %a "${filename}"
+  assert_output "600"
 #  run bash -c 'zipinfo ${filename}'
 #  printf "%s\n" "${lines[@]}"
 #  assert_success
@@ -3159,6 +3208,67 @@ EOF
 
   # The running FTL reloads the lists
   wait_for_list_reload "${before}"
+}
+
+@test "Create and re-import password-protected Teleporter file via CLI" {
+  run bash -c 'echo "secret pw" | ./pihole-FTL --teleporter --password-stdin'
+  assert_success
+  filename="${lines[-1]}"
+  [[ "${filename}" == *.zip.enc ]]
+  run stat -c %a "${filename}"
+  assert_output "600"
+  run bash -c "head -c 8 ${filename}"
+  assert_output "PIHOLETP"
+  run bash -c "echo wrong | ./pihole-FTL --teleporter --password-stdin ${filename}"
+  assert_failure
+  assert_line --index -1 --partial "Wrong password or corrupted archive"
+  run bash -c "./pihole-FTL --teleporter ${filename} < /dev/null"
+  assert_failure
+  assert_output --partial "pass the password with --password-stdin"
+  run bash -c "echo 'secret pw' | ./pihole-FTL --teleporter --password-stdin ${filename}"
+  assert_success
+  assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
+  run bash -c "rm ${filename}"
+}
+
+@test "Teleporter CLI waits for a slow password on stdin and refuses a missing one" {
+  run bash -c '(sleep 4; echo "secret pw") | ./pihole-FTL --teleporter --password-stdin'
+  assert_success
+  filename="${lines[-1]}"
+  [[ "${filename}" == *.zip.enc ]]
+  run bash -c "rm ${filename}"
+  run bash -c './pihole-FTL --teleporter --password-stdin < /dev/null'
+  assert_failure
+  assert_output --partial "Error: Empty password on stdin"
+}
+
+@test "Teleporter CLI warns when it ignores a password on stdin" {
+  run bash -c "echo 'secret pw' | ./pihole-FTL --teleporter"
+  assert_success
+  assert_output --partial "Warning: Ignoring stdin without --password-stdin, the archive is not encrypted"
+  filename="${lines[-1]}"
+  [[ "${filename}" == *.zip ]]
+  run bash -c "rm ${filename}"
+  echo 'secret pw' > /tmp/teleporter_pw
+  run bash -c './pihole-FTL --teleporter < /tmp/teleporter_pw'
+  rm /tmp/teleporter_pw
+  assert_success
+  assert_output --partial "Warning: Ignoring stdin"
+  run bash -c "rm ${lines[-1]}"
+  run bash -c './pihole-FTL --teleporter < /dev/null'
+  assert_success
+  refute_output --partial "Warning: Ignoring stdin"
+  run bash -c "rm ${lines[-1]}"
+}
+
+@test "Teleporter CLI refuses an unencrypted archive when given a password" {
+  run bash -c './pihole-FTL --teleporter < /dev/null'
+  assert_success
+  filename="${lines[-1]}"
+  run bash -c "echo 'secret pw' | ./pihole-FTL --teleporter --password-stdin ${filename}"
+  assert_failure
+  assert_line --index -1 --partial "This Teleporter archive is not password-protected"
+  run bash -c "rm ${filename}"
 }
 
 @test "Teleporter import via CLI is refused in read-only mode" {

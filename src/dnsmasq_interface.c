@@ -65,7 +65,8 @@
 #include "api/api.h"
 
 // RRTYPEs not defined in dnsmasq/dns-protocol.h
-#define T_SVCB 64
+#define T_SVCB  64
+#define T_HTTPS 65
 
 // Public prototypes (defined in this file, called from other translation units)
 void FTL_dump_cache_stats(void);
@@ -935,17 +936,17 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 	}
 
 	in_port_t https_ports[8];
-	const unsigned int n_https_ports = dotdoh_doh_enabled() ?
-		get_https_ports(https_ports, 8,
-		                have_local_v4 ? &local_dest_v4.addr4 : NULL,
-		                local_dest_v6,
-		                pihole_query_family) : 0;
+	const unsigned int n_https_ports = get_https_ports(https_ports, 8,
+	                have_local_v4 ? &local_dest_v4.addr4 : NULL,
+	                local_dest_v6,
+	                pihole_query_family);
+	const unsigned int n_doh_https_ports = dotdoh_doh_enabled() ? n_https_ports : 0;
 	const enum designated_resolver_mode dr_mode = counters->blocking.designatedResolver;
 	const bool is_resolver_arpa = dr_mode == DESIGNATED_RESOLVER_SYNTHESIZE &&
 	                              is_resolver_arpa_zone(name);
 	const bool is_ddr_name = strcasecmp(name, "_dns.resolver.arpa") == 0;
 	if(is_resolver_arpa && is_ddr_name && qtype == T_SVCB &&
-	   (n_https_ports > 0 || dotdoh_dot_running() || dotdoh_doq_running()))
+	   (n_doh_https_ports > 0 || dotdoh_dot_running() || dotdoh_doq_running()))
 	{
 		// Encode the configured webserver domain in DNS wire format
 		unsigned char target_enc[256];
@@ -989,7 +990,7 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 				rr_limit = (char*)p;
 
 			// DoH
-			for(unsigned int i = 0; i < n_https_ports; i++)
+			for(unsigned int i = 0; i < n_doh_https_ports; i++)
 			{
 				const in_port_t doh_port = https_ports[i];
 				unsigned char rdata[512];
@@ -1128,6 +1129,98 @@ size_t _FTL_make_answer(struct dns_header *header, char *limit, const size_t len
 				if(edns != NULL)
 					edns->ede = EDE_SYNTHESIZED;
 				log_query(flags & ~(F_NEG | F_NXDOMAIN | F_RCODE), name, NULL, (char*)"SVCB", 0);
+			}
+		}
+	}
+
+	// Synthesize HTTPS RR (RFC 9460) for pi.hole / <hostname> when the webserver
+	// is listening on HTTPS. This advertises the actual runtime HTTP/2 and HTTP/3
+	// listeners and their ports so clients can connect directly.
+	if(hostn && qtype == T_HTTPS && n_https_ports > 0)
+	{
+		// Reserve room for an OPT RR
+		char *rr_limit = limit - 160;
+		if(rr_limit < (char*)p)
+			rr_limit = (char*)p;
+
+		for(unsigned int i = 0; i < n_https_ports; i++)
+		{
+			const in_port_t https_port = https_ports[i];
+
+			unsigned char rdata[64];
+			size_t pos = 0;
+
+			// SvcPriority = 1 (ServiceMode, RFC 9460 §2.4.3)
+			rdata[pos++] = 0;
+			rdata[pos++] = 1;
+
+			// TargetName "." (self, RFC 9460 §2.5.2)
+			rdata[pos++] = 0;
+
+			// "alpn" SvcParamKey (key=1, RFC 9460 §7.1): advertise HTTP versions
+			// actually being served (runtime state). RFC 9460 §9 defines the
+			// default ALPN set as ["http/1.1"], so we do not emit "no-default-alpn"
+			// (key=2): http/1.1 is always available.
+			const bool have_h2 = webserver_http2_active();
+			const bool have_h3 = webserver_http3_active_on_port(https_port);
+			unsigned char alpn[6];
+			size_t alpn_len = 0;
+			if(have_h2)
+			{
+				alpn[alpn_len++] = 2;
+				alpn[alpn_len++] = 'h';
+				alpn[alpn_len++] = '2';
+			}
+			if(have_h3)
+			{
+				alpn[alpn_len++] = 2;
+				alpn[alpn_len++] = 'h';
+				alpn[alpn_len++] = '3';
+			}
+			if(alpn_len > 0)
+			{
+				rdata[pos++] = 0;
+				rdata[pos++] = 1;
+				rdata[pos++] = (alpn_len >> 8) & 0xff;
+				rdata[pos++] = alpn_len & 0xff;
+				memcpy(rdata + pos, alpn, alpn_len);
+				pos += alpn_len;
+			}
+
+			// "port" SvcParamKey (key=3, RFC 9460 §7.2)
+			rdata[pos++] = 0;
+			rdata[pos++] = 3;
+			rdata[pos++] = 0;
+			rdata[pos++] = 2;
+			rdata[pos++] = (https_port >> 8) & 0xff;
+			rdata[pos++] = https_port & 0xff;
+
+			// Debug logging
+			if(config.debug.queries.v.b)
+			{
+				char alpn_buf[16] = "";
+				size_t off = 0;
+				if(have_h2)
+					off += snprintf(alpn_buf + off, sizeof(alpn_buf) - off, "h2,");
+				if(have_h3)
+					off += snprintf(alpn_buf + off, sizeof(alpn_buf) - off, "h3,");
+				if(off > 0)
+					alpn_buf[off - 1] = '\0';
+				log_debug(DEBUG_QUERIES, "  Adding RR: \"%s HTTPS 1 . alpn=%s port=%u\"",
+				          name, off > 0 ? alpn_buf : "-", (unsigned int)https_port);
+			}
+
+			if(add_resource_record(header, rr_limit, &trunc, nameoffset,
+			                       &p, daemon->local_ttl, NULL,
+			                       T_HTTPS, C_IN, (char*)"t",
+			                       (int)pos, (char*)rdata))
+			{
+				header->ancount = htons(ntohs(header->ancount) + 1);
+				// Set the Authoritative Answer flag to be consistent with the
+				// A/AAAA replies for pi.hole / <hostname> (setup_reply() above
+				// cleared it, see rfc1035.c)
+				header->hb3 |= HB3_AA;
+				log_query(flags, name, NULL, (char*)blockingreason, 0);
 			}
 		}
 	}
@@ -1331,6 +1424,17 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 			            "interface-local IP address" :
 			            "NODATA due to missing iface address");
 
+			cacheStatus = QUERY_CACHE;
+			return true;
+		}
+		else if(querytype == TYPE_HTTPS)
+		{
+			// A direct pi.hole/<hostname> HTTPS query: capture connected-address
+			// hint for address-scoped port selection, then let FTL_make_answer()
+			// synthesize the HTTPS RR when HTTPS is actually active.
+			capture_pihole_dest(getEDNS(id), addr, id);
+			force_next_DNS_reply = REPLY_NODATA;
+			blockingreason = HOSTNAME;
 			cacheStatus = QUERY_CACHE;
 			return true;
 		}

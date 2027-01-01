@@ -61,7 +61,44 @@ int api_history(struct ftl_conn *api)
 	JSON_SEND_OBJECT(json);
 }
 
-static unsigned int build_client_temparray(int *temparray, const int slot)
+// Copy the IP address and name of the first N clients, one after another, so
+// that the exclude filters can be matched without holding the SHM lock
+static bool copy_client_strings(const unsigned int N, char **strings)
+{
+	size_t len = 0;
+	for(unsigned int clientID = 0; clientID < N; clientID++)
+	{
+		const clientsData *client = getClient(clientID, true);
+		if(client != NULL)
+			len += strlen(getstr(client->ippos)) + strlen(getstr(client->namepos));
+		len += 2;
+	}
+	if(len == 0)
+		return true;
+
+	*strings = malloc(len);
+	if(*strings == NULL)
+		return false;
+
+	char *p = *strings;
+	for(unsigned int clientID = 0; clientID < N; clientID++)
+	{
+		const clientsData *client = getClient(clientID, true);
+		const char *str[] = { client != NULL ? getstr(client->ippos) : "",
+		                      client != NULL ? getstr(client->namepos) : "" };
+		for(unsigned int j = 0; j < ArraySize(str); j++)
+		{
+			const size_t n = strlen(str[j]) + 1;
+			memcpy(p, str[j], n);
+			p += n;
+		}
+	}
+
+	return true;
+}
+
+static unsigned int build_client_temparray(int *temparray, const int slot, const bool *excluded,
+                                           const unsigned int N_excluded)
 {
 	// Clear temporary array
 	memset(temparray, 0, 2 * counters->clients * sizeof(int));
@@ -74,6 +111,11 @@ static unsigned int build_client_temparray(int *temparray, const int slot)
 
 		// Skip invalid (recycled) clients
 		if(client == NULL)
+			continue;
+
+		// Skip clients matching webserver.api.excludeClients, and those
+		// that arrived after the filters were matched
+		if(excluded != NULL && (clientID >= N_excluded || excluded[clientID]))
 			continue;
 
 		// If this client is managed by an alias-client, we substitute
@@ -118,6 +160,39 @@ int api_history_clients(struct ftl_conn *api)
 	unsigned int Nc = 0;
 	const bool requested = get_uint_var(api->request->query_string, "N", &Nc);
 
+	// Filter out the clients the user does not want to see, as Top Clients
+	// does. A bad regex is logged and filters nothing, as in get_top_clients()
+	regex_t *regex_clients = NULL;
+	unsigned int N_regex_clients = 0;
+	compile_filter_regex(api, &config.webserver.api.excludeClients,
+	                     &regex_clients, &N_regex_clients, NULL);
+
+	// Match the filters once, on copies of the client strings, as this must
+	// not be done while holding the SHM lock
+	char *strings = NULL;
+	bool *excluded = NULL;
+	unsigned int N_excluded = 0;
+	bool okay = true;
+	if(N_regex_clients > 0)
+	{
+		lock_shm();
+		N_excluded = counters->clients;
+		okay = copy_client_strings(N_excluded, &strings);
+		unlock_shm();
+
+		excluded = calloc(N_excluded, sizeof(bool));
+		okay = okay && excluded != NULL;
+		const char *p = strings;
+		for(unsigned int clientID = 0; okay && clientID < N_excluded; clientID++)
+		{
+			const char *ip = p, *name = ip + strlen(ip) + 1;
+			p = name + strlen(name) + 1;
+			excluded[clientID] = matches_exclude_filter(regex_clients, N_regex_clients, ip) ||
+			                     matches_exclude_filter(regex_clients, N_regex_clients, name);
+		}
+	}
+	free_filter_regex(regex_clients, N_regex_clients);
+
 	lock_shm();
 
 	// Resolve the limit against the same snapshot used for ranking. New
@@ -129,18 +204,38 @@ int api_history_clients(struct ftl_conn *api)
 
 	// Allocate memory for the temporary buffer for ranking our clients
 	int *temparray = calloc(counters->clients, 2 * sizeof(int));
-	if(temparray == NULL)
+	if(temparray == NULL || !okay)
 	{
 		unlock_shm();
+		if(temparray != NULL)
+			free(temparray);
+		if(excluded != NULL)
+			free(excluded);
+		if(strings != NULL)
+			free(strings);
 		return send_json_error(api, 500,
 		                       "internal_error",
 		                       "Failed to allocate memory for temporary array",
 		                       NULL);
 	}
 
+	// Leave out clients whose address or name changed after the filters were
+	// matched, as it is unknown whether they match now
+	const char *p = strings;
+	for(unsigned int clientID = 0; excluded != NULL && clientID < N_excluded && clientID < counters->clients; clientID++)
+	{
+		const char *ip = p, *name = ip + strlen(ip) + 1;
+		p = name + strlen(name) + 1;
+		const clientsData *client = getClient(clientID, true);
+		if(client != NULL && (strcmp(ip, getstr(client->ippos)) != 0 || strcmp(name, getstr(client->namepos)) != 0))
+			excluded[clientID] = true;
+	}
+	if(strings != NULL)
+		free(strings);
+
 	// Get MAX_CLIENTS clients with the highest number of queries
 	// Skip clients included in others (in alias-clients)
-	unsigned int num_clients = build_client_temparray(temparray, -1);
+	unsigned int num_clients = build_client_temparray(temparray, -1, excluded, N_excluded);
 
 	if(config.webserver.api.client_history_global_max.v.b)
 	{
@@ -176,7 +271,7 @@ int api_history_clients(struct ftl_conn *api)
 		if(!config.webserver.api.client_history_global_max.v.b)
 		{
 			// Collect global client data
-			num_clients = build_client_temparray(temparray, slot);
+			num_clients = build_client_temparray(temparray, slot, excluded, N_excluded);
 
 			// Sort temporary array. Even when the array itself has <counters.clients>
 			// elements, we only sort the first <clients> elements to avoid sorting
@@ -293,6 +388,8 @@ int api_history_clients(struct ftl_conn *api)
 
 	// Free memory
 	free(temparray);
+	if(excluded != NULL)
+		free(excluded);
 
 	cJSON *json = JSON_NEW_OBJECT();
 	JSON_ADD_ITEM_TO_OBJECT(json, "history", history);
@@ -309,6 +406,8 @@ oom_unlocked:
 	cJSON_Delete(history);
 	cJSON_Delete(clients);
 	free(temparray);
+	if(excluded != NULL)
+		free(excluded);
 	send_http_internal_error(api);
 	return 500;
 }
