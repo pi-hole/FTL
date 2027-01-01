@@ -14,6 +14,8 @@
 #include "dnsmasq_config.h"
 // logging routines
 #include "log.h"
+// set_event()
+#include "events.h"
 // get_blocking_mode_str()
 #include "datastructure.h"
 // struct config
@@ -27,7 +29,12 @@
 #include "dotdoh/registry.h"
 // directory_exists()
 #include "files.h"
+// gettid()
+#include "daemon.h"
 // trim_whitespace()
+// cluster_peer_ipv4(), cluster_peer_address()
+#include "cluster/cluster.h"
+
 #include "config/setupVars.h"
 // run_dnsmasq_main()
 #include "args.h"
@@ -37,8 +44,18 @@
 #include <sys/wait.h>
 // get_gateway_name()
 #include "tools/netlink.h"
+// getifaddrs()
+#include <ifaddrs.h>
+// INT_MAX
+#include <limits.h>
 
 #define HEADER_WIDTH 80
+
+// dnsmasq does not start with a smaller cache when DNSSEC is enabled (CACHESIZ)
+#define DNSSEC_MIN_CACHE_SIZE 150u
+
+// Starts the block of upstream servers in dnsmasq.conf
+#define UPSTREAMS_HEADER "# List of upstream DNS server"
 
 
 static bool test_dnsmasq_config(char errbuf[ERRBUF_SIZE])
@@ -74,32 +91,17 @@ static bool test_dnsmasq_config(char errbuf[ERRBUF_SIZE])
 		// Close the reading end of the pipe
 		close(pipefd[0]);
 
-		const char *argv[3];
-		argv[0] = "X";
-		argv[1] = "--conf-file="DNSMASQ_TEMP_CONF;
-		argv[2] = "--test";
-
-		// Disable logging
-		log_ctrl(false, false);
-
-		// Flush STDERR
-		fflush(stderr);
-
 		// Redirect STDERR into our pipe
 		dup2(pipefd[1], STDERR_FILENO);
 
-		// Call dnsmasq's option parser
-		test_dnsmasq_options(3, argv);
+		// Run the check in a new process image: dnsmasq skips config files it
+		// has read before, and another thread may have held a stdio lock
+		// during the fork, which exit() would wait for
+		execl("/proc/self/exe", "pihole-FTL", "dnsmasq-test-file", DNSMASQ_TEMP_CONF, (char*)NULL);
 
-		// We'll never actually reach this point as test_dnsmasq_options() will
-		// exit. We still close the fork nicely in case other stumble upon this
-		// code and want to use it in their projects
-
-		// Close the writing end of the pipe, thus sending EOF to the reader
-		close(pipefd[1]);
-
-		// Exit the fork
-		exit(EXIT_SUCCESS);
+		// Only reached if the binary cannot be executed
+		dprintf(STDERR_FILENO, "Cannot run dnsmasq test: %s\n", strerror(errno));
+		_exit(EXIT_FAILURE);
 	}
 	else
 	{
@@ -316,85 +318,221 @@ static const char *invalid_host_address(const struct in_addr addr, const uint32_
 	return NULL;
 }
 
+// dnsmasq writes the PCAP header itself and refuses an existing empty or
+// non-PCAP file, so mirror its checks without leaving an empty file behind
+static bool pcap_writeable(const char *path, const bool test_only)
+{
+	// Same access mode as dnsmasq, which also reads an existing file. On Linux,
+	// O_RDWR opens a named pipe without a reader, a socket fails with ENXIO
+	const int flags = O_RDWR | O_APPEND | O_NONBLOCK | O_NOCTTY;
+	bool link = false, created = false;
+	int fd = open(path, flags | O_NOFOLLOW);
+	if(fd < 0 && errno == ELOOP)
+	{
+		// Open through a symlink, but never create its target
+		link = true;
+		fd = open(path, flags);
+	}
+	else if(fd < 0 && errno == ENOENT)
+	{
+		// O_EXCL never follows a symlink created in the meantime
+		created = true;
+		fd = open(path, flags | O_CREAT | O_EXCL, 0644);
+	}
+	if(fd < 0)
+		return false;
+
+	bool ok = false;
+	struct stat st;
+	if(created)
+		ok = unlink(path) == 0;
+	else if(fstat(fd, &st) != 0)
+		ok = false;
+	else if(S_ISFIFO(st.st_mode))
+		ok = true;
+	else if(!S_ISREG(st.st_mode))
+		ok = false;
+	else if(st.st_size == 0)
+	{
+		// Testing a config must not change the filesystem it checks. An empty
+		// target behind a symlink is not ours to remove
+		if(link)
+			ok = false;
+		else
+			ok = test_only || unlink(path) == 0;
+	}
+	else
+	{
+		// dnsmasq reads the full header and checks the magic in host byte order
+		unsigned char hdr[24];
+		uint32_t magic;
+		if(pread(fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr))
+		{
+			memcpy(&magic, hdr, sizeof(magic));
+			ok = magic == 0xa1b2c3d4;
+		}
+	}
+	close(fd);
+	return ok;
+}
+
+// Can a DHCP server be run from this configuration at all? Asked before writing
+// the dnsmasq configuration, and asked by the cluster before it tells its peers
+// it could take DHCP over - a node that answers yes and then cannot write its
+// configuration leaves the network without a server
+bool __attribute__((nonnull(1,2))) dhcp_config_valid(struct config *conf, char errbuf[ERRBUF_SIZE])
+{
+	// Check if the addresses are valid
+	// The addresses should neither be 0.0.0.0 nor 255.255.255.255
+	if((ntohl(conf->dhcp.start.v.in_addr.s_addr) == 0) ||
+	   (ntohl(conf->dhcp.start.v.in_addr.s_addr) == 0xFFFFFFFF))
+	{
+		strncpy(errbuf, "DHCP start address is not valid", ERRBUF_SIZE);
+		return false;
+	}
+	if((ntohl(conf->dhcp.end.v.in_addr.s_addr) == 0) ||
+	   (ntohl(conf->dhcp.end.v.in_addr.s_addr) == 0xFFFFFFFF))
+	{
+		strncpy(errbuf, "DHCP end address is not valid", ERRBUF_SIZE);
+		return false;
+	}
+	if((ntohl(conf->dhcp.router.v.in_addr.s_addr) == 0) ||
+	   (ntohl(conf->dhcp.router.v.in_addr.s_addr) == 0xFFFFFFFF))
+	{
+		strncpy(errbuf, "DHCP router address is not valid", ERRBUF_SIZE);
+		return false;
+	}
+
+	// A netmask has to be a contiguous block of leading one-bits,
+	// anything else has neither a network nor a broadcast address
+	const uint32_t netmask = dhcp_netmask(conf);
+	const uint32_t hostmask = ~netmask;
+	if((hostmask & (hostmask + 1)) != 0)
+	{
+		strncpy(errbuf, "DHCP netmask is not valid", ERRBUF_SIZE);
+		return false;
+	}
+
+	// The addresses may be neither the network nor the broadcast address
+	// of the subnet they are used in
+	const char *reason = invalid_host_address(conf->dhcp.start.v.in_addr, netmask);
+	if(reason != NULL)
+	{
+		snprintf(errbuf, ERRBUF_SIZE, "DHCP start address is %s", reason);
+		return false;
+	}
+	reason = invalid_host_address(conf->dhcp.end.v.in_addr, netmask);
+	if(reason != NULL)
+	{
+		snprintf(errbuf, ERRBUF_SIZE, "DHCP end address is %s", reason);
+		return false;
+	}
+	reason = invalid_host_address(conf->dhcp.router.v.in_addr, netmask);
+	if(reason != NULL)
+	{
+		snprintf(errbuf, ERRBUF_SIZE, "DHCP router address is %s", reason);
+		return false;
+	}
+
+	// Check if the DHCP range is valid (start needs to be smaller than end)
+	if(ntohl(conf->dhcp.start.v.in_addr.s_addr) > ntohl(conf->dhcp.end.v.in_addr.s_addr))
+	{
+		strncpy(errbuf, "DHCP range start address is larger than the end address", ERRBUF_SIZE);
+		return false;
+	}
+
+	// Check if the router address is within the DHCP range
+	if(ntohl(conf->dhcp.router.v.in_addr.s_addr) >= ntohl(conf->dhcp.start.v.in_addr.s_addr) &&
+	   ntohl(conf->dhcp.router.v.in_addr.s_addr) <= ntohl(conf->dhcp.end.v.in_addr.s_addr))
+	{
+		strncpy(errbuf, "DHCP router address should not be within DHCP range", ERRBUF_SIZE);
+		return false;
+	}
+	return true;
+}
+
+// A reverse server and a local-only rule for the same DNS suffix
+// conflict even if only one spelling includes the final root dot.
+static bool same_dns_domain(const char *a, const char *b)
+{
+	size_t alen = strlen(a), blen = strlen(b);
+	if(alen > 0 && a[alen-1] == '.')
+		alen--;
+	if(blen > 0 && b[blen-1] == '.')
+		blen--;
+	return alen > 0 && alen == blen && strncasecmp(a, b, alen) == 0;
+}
+
+// The cache size dnsmasq gets. It reads the number as an int, a larger one
+// would switch off the cache
+static unsigned int dnsmasq_cache_size(const struct config *conf)
+{
+	const unsigned int size = conf->dns.cache.size.v.ui;
+	if(size > INT_MAX)
+		return conf->dns.cache.size.d.ui;
+	if(conf->dns.dnssec.v.b && size < DNSSEC_MIN_CACHE_SIZE)
+		return DNSSEC_MIN_CACHE_SIZE;
+	return size;
+}
+
+// With bind-interfaces, dnsmasq only starts if each interface of the
+// comma-separated list has an address. A '*' ends a name and matches any rest
+static bool interfaces_have_address(const char *list)
+{
+	struct ifaddrs *addrs = NULL;
+	if(getifaddrs(&addrs) != 0)
+	{
+		log_warn("Cannot get the interface addresses: %s", strerror(errno));
+		return true;
+	}
+
+	bool all_found = true;
+	while(*list != '\0' && all_found)
+	{
+		const size_t len = strcspn(list, ", ");
+		const size_t cmp = strcspn(list, "*, ");
+		bool found = len == 0;
+		for(const struct ifaddrs *ifa = addrs; ifa != NULL && !found; ifa = ifa->ifa_next)
+			found = ifa->ifa_addr != NULL &&
+			        (ifa->ifa_addr->sa_family == AF_INET || ifa->ifa_addr->sa_family == AF_INET6) &&
+			        strncmp(ifa->ifa_name, list, cmp) == 0 &&
+			        (cmp < len || ifa->ifa_name[cmp] == '\0');
+		all_found = found;
+		list += len + (list[len] != '\0' ? 1 : 0);
+	}
+	freeifaddrs(addrs);
+	return all_found;
+}
+
 bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enum dnsmasq_write_mode mode, char errbuf[ERRBUF_SIZE])
 {
 	// Early config checks
-	if(conf->dhcp.active.v.b)
+	if(conf->dhcp.active.v.b && !dhcp_config_valid(conf, errbuf))
 	{
-		// Check if the addresses are valid
-		// The addresses should neither be 0.0.0.0 nor 255.255.255.255
-		if((ntohl(conf->dhcp.start.v.in_addr.s_addr) == 0) ||
-		   (ntohl(conf->dhcp.start.v.in_addr.s_addr) == 0xFFFFFFFF))
-		{
-			strncpy(errbuf, "DHCP start address is not valid", ERRBUF_SIZE);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
-		if((ntohl(conf->dhcp.end.v.in_addr.s_addr) == 0) ||
-		   (ntohl(conf->dhcp.end.v.in_addr.s_addr) == 0xFFFFFFFF))
-		{
-			strncpy(errbuf, "DHCP end address is not valid", ERRBUF_SIZE);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
-		if((ntohl(conf->dhcp.router.v.in_addr.s_addr) == 0) ||
-		   (ntohl(conf->dhcp.router.v.in_addr.s_addr) == 0xFFFFFFFF))
-		{
-			strncpy(errbuf, "DHCP router address is not valid", ERRBUF_SIZE);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
-		// A netmask has to be a contiguous block of leading one-bits,
-		// anything else has neither a network nor a broadcast address
-		const uint32_t netmask = dhcp_netmask(conf);
-		const uint32_t hostmask = ~netmask;
-		if((hostmask & (hostmask + 1)) != 0)
-		{
-			strncpy(errbuf, "DHCP netmask is not valid", ERRBUF_SIZE);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
+		log_err("Unable to update dnsmasq configuration: %s", errbuf);
+		return false;
+	}
 
-		// The addresses may be neither the network nor the broadcast
-		// address of the subnet they are used in
-		const char *reason = invalid_host_address(conf->dhcp.start.v.in_addr, netmask);
-		if(reason != NULL)
-		{
-			snprintf(errbuf, ERRBUF_SIZE, "DHCP start address is %s", reason);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
-		reason = invalid_host_address(conf->dhcp.end.v.in_addr, netmask);
-		if(reason != NULL)
-		{
-			snprintf(errbuf, ERRBUF_SIZE, "DHCP end address is %s", reason);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
-		reason = invalid_host_address(conf->dhcp.router.v.in_addr, netmask);
-		if(reason != NULL)
-		{
-			snprintf(errbuf, ERRBUF_SIZE, "DHCP router address is %s", reason);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
+	// Check if an explicit interface is configured
+	char interface[MAXIFACESTRLEN];
+	strncpy(interface, conf->dns.interface.v.s, sizeof(interface) - 1);
+	interface[sizeof(interface) - 1] = '\0';
 
-		// Check if the DHCP range is valid (start needs to be smaller than end)
-		if(ntohl(conf->dhcp.start.v.in_addr.s_addr) > ntohl(conf->dhcp.end.v.in_addr.s_addr))
-		{
-			strncpy(errbuf, "DHCP range start address is larger than the end address", ERRBUF_SIZE);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
+	// If not, get the name of the current gateway
+	if(strlen(interface) < 1)
+		get_gateway_name(interface);
 
-		// Check if the router address is within the DHCP range
-		if(ntohl(conf->dhcp.router.v.in_addr.s_addr) >= ntohl(conf->dhcp.start.v.in_addr.s_addr) &&
-		   ntohl(conf->dhcp.router.v.in_addr.s_addr) <= ntohl(conf->dhcp.end.v.in_addr.s_addr))
-		{
-			strncpy(errbuf, "DHCP router address should not be within DHCP range", ERRBUF_SIZE);
-			log_err("Unable to update dnsmasq configuration: %s", errbuf);
-			return false;
-		}
+	// dnsmasq's own syntax test does not cover this
+	if((mode == DNSMASQ_TEST_ONLY || mode == DNSMASQ_TEST_INSTALL) &&
+	   conf->dns.listeningMode.v.listeningMode == LISTEN_BIND &&
+	   !interfaces_have_address(interface))
+	{
+		char *escaped = escape_control_chars(interface);
+		snprintf(errbuf, ERRBUF_SIZE, "dns.listeningMode is BIND, but interface \"%s\" does not exist or has no address",
+		         escaped != NULL ? escaped : "(unable to display)");
+		free(escaped);
+		log_warn("New dnsmasq configuration is not valid (%s), config remains unchanged", errbuf);
+		return false;
 	}
 
 	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_TEMP_CONF" for writing");
@@ -426,7 +564,7 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	fputs("\n", pihole_conf);
 	if(cJSON_GetArraySize(conf->dns.upstreams.v.json) > 0)
 	{
-		fputs("# List of upstream DNS server\n", pihole_conf);
+		fputs(UPSTREAMS_HEADER"\n", pihole_conf);
 
 		// Encrypted upstreams are not handed to dnsmasq directly: it forwards their
 		// plaintext to a loopback tuple the DoT/DoH proxy binds later, from the same
@@ -471,9 +609,22 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 		fputs("\n", pihole_conf);
 	}
 	fputs("# Set the size of dnsmasq's cache. The default is 150 names. Setting the cache\n", pihole_conf);
-	fputs("# size to zero disables caching. Note: huge cache size impacts performance\n", pihole_conf);
-	fprintf(pihole_conf, "cache-size=%u\n", conf->dns.cache.size.v.ui);
+	fputs("# size to zero disables caching, with DNSSEC the minimum is 150 names.\n", pihole_conf);
+	fputs("# Note: huge cache size impacts performance\n", pihole_conf);
+	const unsigned int cache_size = dnsmasq_cache_size(conf);
+	if(cache_size != conf->dns.cache.size.v.ui && mode == DNSMASQ_INSTALL)
+		log_warn("dns.cache.size = %u is too %s, using %u", conf->dns.cache.size.v.ui,
+		         cache_size > conf->dns.cache.size.v.ui ? "small for DNSSEC" : "large", cache_size);
+	fprintf(pihole_conf, "cache-size=%u\n", cache_size);
 	fputs("\n", pihole_conf);
+
+	// The default is passed on the command line, see set_default_tcp_limit()
+	if(conf->dns.tcpLimit.v.ui != conf->dns.tcpLimit.d.ui)
+	{
+		fputs("# Maximum number of concurrent TCP connections\n", pihole_conf);
+		fprintf(pihole_conf, "max-tcp-connections=%u\n", conf->dns.tcpLimit.v.ui);
+		fputs("\n", pihole_conf);
+	}
 
 	if(conf->dns.localise.v.b)
 	{
@@ -564,16 +715,6 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 		fputs("\n", pihole_conf);
 	}
 
-	// Check if an explicit interface is configured
-	char interface[MAXIFACESTRLEN];
-	strncpy(interface, conf->dns.interface.v.s, sizeof(interface) - 1);
-	interface[sizeof(interface) - 1] = '\0';
-
-	// If not, get the name of the current gateway (we need to free this
-	// memory later on)
-	if(strlen(interface) < 1)
-		get_gateway_name(interface);
-
 	switch(conf->dns.listeningMode.v.listeningMode)
 	{
 		case LISTEN_LOCAL:
@@ -662,16 +803,15 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 			fprintf(pihole_conf, "server=/%s/%s\n", domain, target);
 
 			// Check if the configured domain is the same as the main domain
-			if(strlen(conf->dns.domain.name.v.s) > 0 &&
-			   strcasecmp(domain, conf->dns.domain.name.v.s) == 0)
+			if(same_dns_domain(domain, conf->dns.domain.name.v.s))
 				revServer_domain = true;
 
 			// Flag if configured a server for queries for "home.arpa" TLD
-			if(strcmp(domain, "home.arpa") == 0)
+			if(same_dns_domain(domain, "home.arpa"))
 				revServer_homearpa = true;
 
 			// Flag if configured a server for queries for "internal" TLD
-			if(strcmp(domain, "internal") == 0)
+			if(same_dns_domain(domain, "internal"))
 				revServer_internal = true;
 		}
 
@@ -702,8 +842,7 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	//  - a reverse server has been configured for the "home.arpa" TLD, OR
 	//  - the configured DNS domain equals "home.arpa" and that domain is
 	//    explicitly marked non-local.
-	const bool domain_homearpa = strlen(conf->dns.domain.name.v.s) > 0 &&
-	                             strcasecmp(conf->dns.domain.name.v.s, "home.arpa") == 0;
+	const bool domain_homearpa = same_dns_domain(conf->dns.domain.name.v.s, "home.arpa");
 	if(revServer_homearpa)
 	{
 		fputs("# A reverse server is configured for \"home.arpa\".\n", pihole_conf);
@@ -729,8 +868,7 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	//  - a reverse server has been configured for the "internal" TLD, OR
 	//  - the configured DNS domain equals "internal" and that domain is
 	//    explicitly marked non-local.
-	const bool domain_internal = strlen(conf->dns.domain.name.v.s) > 0 &&
-	                             strcasecmp(conf->dns.domain.name.v.s, "internal") == 0;
+	const bool domain_internal = same_dns_domain(conf->dns.domain.name.v.s, "internal");
 	if(revServer_internal)
 	{
 		fputs("# A reverse server is configured for \"internal\".\n", pihole_conf);
@@ -818,15 +956,99 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 		if(conf->dhcp.rapidCommit.v.b)
 			fputs("dhcp-rapid-commit\n", pihole_conf);
 
-		if(conf->dhcp.multiDNS.v.b)
+		// In a cluster, the clients have to keep resolving when this
+		// node stops serving them, so they are told about more than
+		// just this machine. The address 0.0.0.0 below has the special
+		// meaning to take the address of the interface on which the
+		// DHCP request was received.
+		const bool cluster_dhcp = conf->cluster.enabled.v.b && conf->cluster.dhcp.failover.v.b;
+		// DHCPv4 can only carry an IPv4 address here. An IPv6 virtual IP
+		// address is advertised in the option6 block further down
+		struct in_addr vip4 = { 0 };
+		const bool cluster_vip4 = strlen(conf->cluster.vip.address.v.s) > 0 &&
+		                          inet_pton(AF_INET, conf->cluster.vip.address.v.s, &vip4) == 1;
+		if(cluster_dhcp && cluster_vip4)
 		{
-			// The address 0.0.0.0 has the special meaning to take
-			// the address of the interface on which the DHCP
-			// request was received. Similarly, :: has the special
-			// meaning to take the global address of the interface
-			// on which the DHCP request was received for IPv6,
-			// whilst [fd00::] is replaced with the ULA, if it
-			// exists, and [fe80::] with the link-local address.
+			fputs("# Cluster: the virtual IP address is the only address the\n", pihole_conf);
+			fputs("# clients need to know, it follows whichever node answers.\n", pihole_conf);
+			// Named more than once when dhcp.multiDNS asks for it, as
+			// the two branches below do: some clients add a resolver
+			// of their own unless several are advertised
+			if(conf->dhcp.multiDNS.v.b)
+				fprintf(pihole_conf, "dhcp-option=option:dns-server,%s,%s,%s\n",
+				        conf->cluster.vip.address.v.s,
+				        conf->cluster.vip.address.v.s,
+				        conf->cluster.vip.address.v.s);
+			else
+				fprintf(pihole_conf, "dhcp-option=option:dns-server,%s\n",
+				        conf->cluster.vip.address.v.s);
+		}
+		else if(cluster_dhcp)
+		{
+			// Without a virtual IP address, every node is advertised
+			// individually so a client can fall back on its own
+			char servers[512] = "0.0.0.0";
+			unsigned int unnamed = 0, ipv6 = 0;
+			cJSON *peers = conf->cluster.members.v.json;
+			for(cJSON *item = peers != NULL ? peers->child : NULL; item != NULL; item = item->next)
+			{
+				char address[INET6_ADDRSTRLEN] = "";
+				if(cJSON_IsString(item) &&
+				   cluster_peer_address(item->valuestring, AF_INET6, address, sizeof(address)))
+				{
+					// Advertised through DHCPv6 below, if at all
+					ipv6++;
+					continue;
+				}
+				if(!cJSON_IsString(item) || !cluster_peer_ipv4(item->valuestring, address, sizeof(address)))
+				{
+					// A DHCP option carries an address, so a
+					// member written as a name cannot go into
+					// one. Saying so matters: the clients would
+					// otherwise be handed this node alone, which
+					// is the outage failing over exists to avoid
+					unnamed++;
+					continue;
+				}
+
+				if(strlen(servers) + strlen(address) + 2 > sizeof(servers))
+					break;
+
+				strcat(servers, ",");
+				strcat(servers, address);
+			}
+			fputs("# Cluster: advertise every node so the clients keep\n", pihole_conf);
+			fputs("# resolving when this one stops serving them.\n", pihole_conf);
+
+			// The count includes this node's own entry, which the clients
+			// do learn about through the 0.0.0.0 above - so this says what
+			// cannot go into the option rather than how many resolvers are
+			// lost, which would be one too many
+			if(unnamed > 0)
+				log_warn("cluster: %u member%s written as %s and cannot go into a DHCP option - set cluster.vip.address, or write the member list with IP addresses",
+				         unnamed, unnamed == 1 ? " is" : "s are",
+				         unnamed == 1 ? "a name" : "names");
+			if(ipv6 > 0 && !conf->dhcp.ipv6.v.b)
+				log_warn("cluster: %u member%s not an IPv4 address and cannot go into the DHCPv4 option - set cluster.vip.address, or enable dhcp.ipv6 to advertise %s through DHCPv6",
+				         ipv6, ipv6 == 1 ? " is" : "s are", ipv6 == 1 ? "it" : "them");
+
+			// dhcp.multiDNS asks for the server to be named more than
+			// once, which some clients need before they stop adding
+			// one of their own. A cluster list is several servers but
+			// not several entries, so the repetition still applies
+			if(conf->dhcp.multiDNS.v.b && strlen(servers) * 3 + 3 < sizeof(servers) * 3)
+				fprintf(pihole_conf, "dhcp-option=option:dns-server,%s,%s,%s\n",
+				        servers, servers, servers);
+			else
+				fprintf(pihole_conf, "dhcp-option=option:dns-server,%s\n", servers);
+		}
+		else if(conf->dhcp.multiDNS.v.b)
+		{
+			// The address :: has the special meaning to take the
+			// global address of the interface on which the DHCP
+			// request was received for IPv6, whilst [fd00::] is
+			// replaced with the ULA, if it exists, and [fe80::]
+			// with the link-local address.
 			fputs("# Advertise the DNS server multiple times to work around\n", pihole_conf);
 			fputs("# issues with some clients adding their own servers if only\n", pihole_conf);
 			fputs("# one DNS server is advertised by the DHCP server.\n", pihole_conf);
@@ -835,8 +1057,47 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 
 		if(conf->dhcp.ipv6.v.b)
 		{
+			struct in6_addr vip6 = { 0 };
+			const bool cluster_vip6 = strlen(conf->cluster.vip.address.v.s) > 0 &&
+			                          inet_pton(AF_INET6, conf->cluster.vip.address.v.s, &vip6) == 1;
+
+			// Every node written as an IPv6 address, as for IPv4 above. Without
+			// any, the defaults below stay
+			char servers[512] = "[::]";
+			if(cluster_dhcp && !cluster_vip4 && !cluster_vip6)
+			{
+				cJSON *peers = conf->cluster.members.v.json;
+				for(cJSON *item = peers != NULL ? peers->child : NULL; item != NULL; item = item->next)
+				{
+					char address[INET6_ADDRSTRLEN] = "";
+					if(!cJSON_IsString(item) ||
+					   !cluster_peer_address(item->valuestring, AF_INET6, address, sizeof(address)) ||
+					   strlen(servers) + strlen(address) + 4 > sizeof(servers))
+						continue;
+
+					strcat(servers, ",[");
+					strcat(servers, address);
+					strcat(servers, "]");
+				}
+			}
+
 			// Add dns-server option only if not already done above (dhcp.multiDNS)
-			if(conf->dhcp.multiDNS.v.b)
+			if(cluster_dhcp && cluster_vip6 && conf->dhcp.multiDNS.v.b)
+				fprintf(pihole_conf, "dhcp-option=option6:dns-server,[%s],[%s],[%s]\n",
+				        conf->cluster.vip.address.v.s, conf->cluster.vip.address.v.s,
+				        conf->cluster.vip.address.v.s);
+			else if(cluster_dhcp && cluster_vip6)
+				fprintf(pihole_conf, "dhcp-option=option6:dns-server,[%s]\n",
+				        conf->cluster.vip.address.v.s);
+			else if(strcmp(servers, "[::]") != 0)
+			{
+				if(conf->dhcp.multiDNS.v.b)
+					fprintf(pihole_conf, "dhcp-option=option6:dns-server,%s,%s,%s\n",
+					        servers, servers, servers);
+				else
+					fprintf(pihole_conf, "dhcp-option=option6:dns-server,%s\n", servers);
+			}
+			else if(conf->dhcp.multiDNS.v.b)
 				fputs("dhcp-option=option6:dns-server,[::],[::],[fd00::],[fd00::],[fe80::],[fe80::]\n", pihole_conf);
 			else
 				fputs("dhcp-option=option6:dns-server,[::]\n", pihole_conf);
@@ -956,7 +1217,7 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 	// Add option for PCAP file recording
 	if(strlen(conf->files.pcap.v.s) > 0)
 	{
-		if(file_writeable(conf->files.pcap.v.s))
+		if(pcap_writeable(conf->files.pcap.v.s, mode == DNSMASQ_TEST_ONLY))
 		{
 			fputs("# PCAP network traffic recording\n", pihole_conf);
 			fprintf(pihole_conf, "dumpmask=0xFFFF\n");
@@ -1046,7 +1307,7 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 		chown_pihole(DNSMASQ_TEMP_CONF, NULL);
 
 	log_debug(DEBUG_CONFIG, "Testing "DNSMASQ_TEMP_CONF);
-	if(mode != DNSMASQ_INSTALL && !test_dnsmasq_config(errbuf))
+	if((mode == DNSMASQ_TEST_ONLY || mode == DNSMASQ_TEST_INSTALL) && !test_dnsmasq_config(errbuf))
 	{
 		log_warn("New dnsmasq configuration is not valid (%s), config remains unchanged", errbuf);
 
@@ -1114,6 +1375,60 @@ bool __attribute__((nonnull(1,3))) write_dnsmasq_config(struct config *conf, enu
 		}
 	}
 	return true;
+}
+
+// dnsmasq keeps using the installed dnsmasq.conf when no new one could be
+// written at start. Have the proxy listen where that file sends the queries for
+// the encrypted upstreams, provided it lists the same servers as conf
+void adopt_installed_upstreams(const struct config *conf)
+{
+	FILE *fp = fopen(DNSMASQ_PH_CONFIG, "r");
+	if(fp == NULL)
+		return;
+
+	char *line = NULL;
+	size_t size = 0;
+	bool found = false;
+	while(!found && getline(&line, &size, fp) > 0)
+		found = strncmp(line, UPSTREAMS_HEADER, strlen(UPSTREAMS_HEADER)) == 0;
+
+	struct { char ip[INET_ADDRSTRLEN]; int port; } tuples[DOTDOH_MAX_UPSTREAMS];
+	int enc = 0;
+	const cJSON *server = NULL;
+	cJSON_ArrayForEach(server, conf->dns.upstreams.v.json)
+	{
+		if(!found)
+			break;
+		if(!cJSON_IsString(server))
+			continue;
+
+		struct upstream_uri u;
+		const bool encrypted = parse_upstream_uri(server->valuestring, &u) && u.type != UST_PLAIN;
+		if(encrypted && enc >= DOTDOH_MAX_UPSTREAMS)
+			continue;
+
+		found = getline(&line, &size, fp) > 0;
+		if(!found)
+			break;
+		line[strcspn(line, "\n")] = '\0';
+		if(encrypted)
+		{
+			found = sscanf(line, "server=%15[0-9.]#%d", tuples[enc].ip, &tuples[enc].port) == 2;
+			enc++;
+		}
+		else
+			found = strncmp(line, "server=", 7) == 0 && strcmp(line + 7, server->valuestring) == 0;
+	}
+
+	// The block ends with an empty line
+	if(found && enc > 0 && getline(&line, &size, fp) > 0 && line[0] == '\n')
+	{
+		log_info("Keeping the addresses "DNSMASQ_PH_CONFIG" has for the encrypted upstreams");
+		for(int i = 0; i < enc; i++)
+			dotdoh_tuple_adopt(i, tuples[i].ip, tuples[i].port);
+	}
+	free(line);
+	fclose(fp);
 }
 
 bool read_legacy_dhcp_static_config(struct config *conf)
@@ -1328,20 +1643,25 @@ bool write_custom_list(void)
 		}
 	}
 
-	log_debug(DEBUG_CONFIG, "Opening "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing");
-	const int list_fd = create_new_file(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", 0666);
+	// pihole-FTL --config and the running FTL may write at the same time, a
+	// file per thread keeps each from installing or removing the other's
+	char tmpfile[sizeof(DNSMASQ_CUSTOM_LIST_LEGACY".tmp.") + 12];
+	snprintf(tmpfile, sizeof(tmpfile), DNSMASQ_CUSTOM_LIST_LEGACY".tmp.%d", (int)gettid());
+
+	log_debug(DEBUG_CONFIG, "Opening %s for writing", tmpfile);
+	const int list_fd = create_new_file(tmpfile, 0666);
 	FILE *custom_list = list_fd >= 0 ? fdopen(list_fd, "w") : NULL;
 	// Return early if opening failed
 	if(!custom_list)
 	{
-		log_err("Cannot open "DNSMASQ_CUSTOM_LIST_LEGACY".tmp for writing, unable to update custom.list: %s", strerror(errno));
+		log_err("Cannot open %s for writing, unable to update custom.list: %s", tmpfile, strerror(errno));
 		if(list_fd >= 0)
 			close(list_fd);
 		return false;
 	}
 
 	// Lock file, may block if the file is currently opened
-	const bool locked = lock_file(custom_list, DNSMASQ_CUSTOM_LIST_LEGACY".tmp");
+	const bool locked = lock_file(custom_list, tmpfile);
 
 	write_config_header(custom_list, "Custom DNS entries (HOSTS file)");
 	fputc('\n', custom_list);
@@ -1375,7 +1695,7 @@ bool write_custom_list(void)
 
 	// Unlock file
 	if(locked)
-		unlock_file(custom_list, DNSMASQ_CUSTOM_LIST_LEGACY".tmp");
+		unlock_file(custom_list, tmpfile);
 
 	// Close file
 	if(fclose(custom_list) != 0)
@@ -1387,7 +1707,7 @@ bool write_custom_list(void)
 	// Leave the half-written temporary file behind rather than installing it
 	if(write_failed)
 	{
-		if(remove(DNSMASQ_CUSTOM_LIST_LEGACY".tmp") != 0)
+		if(remove(tmpfile) != 0)
 			log_err("Cannot remove incomplete custom.list: %s", strerror(errno));
 
 		return false;
@@ -1395,20 +1715,21 @@ bool write_custom_list(void)
 
 	// Check if the new config file is different from the old one
 	// Skip the first 24 lines as they contain the header
-	if(files_different(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", DNSMASQ_CUSTOM_LIST, 24))
+	if(files_different(tmpfile, DNSMASQ_CUSTOM_LIST, 24))
 	{
-		if(rename(DNSMASQ_CUSTOM_LIST_LEGACY".tmp", DNSMASQ_CUSTOM_LIST) != 0)
+		if(rename(tmpfile, DNSMASQ_CUSTOM_LIST) != 0)
 		{
 			log_err("Cannot install custom.list: %s", strerror(errno));
 			return false;
 		}
 		log_debug(DEBUG_CONFIG, "HOSTS file written to "DNSMASQ_CUSTOM_LIST);
+		set_event(RESOLVE_LOCAL_HOSTNAMES);
 	}
 	else
 	{
 		log_debug(DEBUG_CONFIG, "custom.list unchanged");
 		// Remove temporary config file
-		if(remove(DNSMASQ_CUSTOM_LIST_LEGACY".tmp") != 0)
+		if(remove(tmpfile) != 0)
 		{
 			log_err("Cannot remove temporary custom.list: %s", strerror(errno));
 			return false;

@@ -12,7 +12,7 @@ components:
           Query parameters may be used to limit the number of results.
 
           By default, this API callback returns the most recent 100 queries.
-          This can be changed using the parameter `length`.
+          Set `length` to change the page size. Nonpositive values and values above 10,000 request the maximum of 10,000 rows.
 
           This callback allows for fine-grained filtering by various parameters.
           All query parameters are all optional and can be combined in any way:
@@ -21,35 +21,44 @@ components:
           - Only show queries *until* a given timestamp: Use parameter `until`
           - Only show queries sent to a specific upstream destination (may also be `cache`, `blocklist`, or `permitted`): Use parameter `upstream`
           - Only show queries for specific domains: Use parameter `domain`
-          - Only show queries for specific clients: Use parameter `client`
+          - Only show queries for specific clients: Use `client_ip` or `client_name`
 
-          By default, the returned queries always start at the most recent query.
-          This can be changed by supplying the parameter `cursor`.
-          Each result of this API callback contains a `cursor` pointing the beginning of the next `length` queries chunk.
-          This provides a very fast and lightweight server-side pagination implementation.
+          The first response returns the highest query ID in the selected log as its
+          `cursor`, or `null` if the log is empty. For the next page, send that same
+          `cursor` and increase `start` by `length`. This excludes queries with newer IDs.
+          Equal sort keys are ordered by query ID in the same direction as the sort.
 
-          If wildcards are supported for a parameter, you may specify `*` at any position in the parameter to match any number of characters.
+          During startup, the in-memory log reads the import window from disk
+          until the import finishes. Its rows and total exclude localhost when
+          `dns.ignoreLocalhost` was enabled at startup. With `disk=true`, the log
+          includes all stored queries, including previously saved localhost queries.
+
+          If wildcards are supported for a parameter, you may specify `*` at any position in the parameter to match any number of characters. All other characters are matched literally.
+
+          Each time bound is optional. Supply a decimal Unix timestamp, including
+          fractional seconds if needed. Empty values and date strings return HTTP 400.
 
           A filter value longer than its `maxLength` in bytes (509 for the column searches `columns[3][search][value]` and `columns[4][search][value]`) is answered with `400 Bad Request`.
         parameters:
           - in: query
             name: from
-            description: Get queries from...
+            description: Inclusive lower bound in Unix seconds. Omit for no lower bound.
             required: false
             schema:
               type: number
           - in: query
             name: until
-            description: Get queries until...
+            description: Exclusive upper bound in Unix seconds. Omit for no upper bound.
             required: false
             schema:
               type: number
           - in: query
             name: length
-            description: Number of results to return
+            description: Number of results to return, capped at 10,000 rows per page
             required: false
             schema:
               type: integer
+              default: 100
           - in: query
             name: start
             description: Offset from first record
@@ -65,14 +74,14 @@ components:
               type: integer
           - in: query
             name: domain
-            description: Filter by specific domain (wildcards supported)
+            description: Filter by domain. Case and a final dot are ignored. Supports wildcards.
             required: false
             schema:
               type: string
               maxLength: 511
           - in: query
             name: client_ip
-            description: Filter by specific client IP address (wildcards supported)
+            description: Filter by client IP. Equivalent IPv6 spellings match. Wildcards apply to the stored spelling. The address of an alias-client (`aliasclient-<id>`) selects the queries of all clients it manages.
             required: false
             schema:
               type: string
@@ -90,7 +99,7 @@ components:
             required: false
             schema:
               type: string
-              maxLength: 255
+              maxLength: 511
           - in: query
             name: type
             description: Filter by specific query type (A, AAAA, ..., OTHER for all types without a name of their own, or TYPEnnn for one of them)
@@ -162,7 +171,20 @@ components:
           - Metrics
         operationId: "get_suggestions"
         description: |
-          This endpoint provides suggestions for filters suitable to be used with /queries
+          Return filter suggestions for `/queries`. Rank IP addresses and available client names
+          independently. Duplicate names are removed after ranking.
+        parameters:
+          - in: query
+            name: count
+            description: |
+              Maximum number of client IPs, named clients and domains per category.
+              Permitted and blocked domain suggestions are combined. Zero omits
+              domain and client suggestions while keeping other filters.
+            required: false
+            schema:
+              type: integer
+              minimum: 0
+              default: 30
         responses:
           '200':
             description: OK
@@ -223,7 +245,10 @@ components:
                     nullable: true
               dnssec:
                 type: string
-                description: DNSSEC status
+                description: >-
+                  DNSSEC status. For an internal DS or DNSKEY lookup retried over TCP,
+                  the truncated UDP attempt has status `TRUNCATED` and reply type `NONE`.
+                  The TCP retry is logged separately.
                 nullable: true
               reply:
                 type: object
@@ -237,7 +262,11 @@ components:
                     description: Time until the response was received (seconds, 0 if not available)
               list_id:
                 type: integer
-                description: ID of corresponding database table (adlist for anti-/gravity, else domainlist) (`NULL` if N/A)
+                description: >-
+                  ID of the list entry that decided on the query (`null` if N/A).
+                  Zero and above is the ID of a domain rule. A negative value stands
+                  for the subscribed list with the ID `-list_id - 2`, e.g., `-3` for
+                  the list with the ID 1.
                 nullable: true
               upstream:
                 type: string
@@ -298,11 +327,11 @@ components:
           example: 175881
         recordsTotal:
           type: integer
-          description: Total number of available queries
+          description: Total queries before filters, including queries newer than the cursor. Disk mode counts stored rows, including rows without a matching domain or client. Such rows cannot appear on a page.
           example: 1234
         recordsFiltered:
           type: integer
-          description: Number of available queries after filtering
+          description: Number of queries after filtering, up to and including the cursor, before applying start and length. With no other filters, disk mode retains the same stored-row counting convention as recordsTotal.
           example: 1234
         draw:
           type: integer
@@ -340,7 +369,7 @@ components:
                 type: string
             upstream:
               type: array
-              description: Array of suggested upstreams
+              description: Upstream suggestions include the IP address or configured encrypted URI followed by `#port`, and the special filters.
               items:
                 type: string
             type:

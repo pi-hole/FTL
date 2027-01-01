@@ -10,7 +10,7 @@
 #ifndef TIMERS_H
 #define TIMERS_H
 
-#include "enums.h"
+#include "shmem.h"
 
 #include <stdbool.h>
 
@@ -20,10 +20,14 @@ void timer_start(const enum timers i);
 double timer_elapsed_msec(const enum timers i);
 double time_diff(struct timespec start, struct timespec end) __attribute__((const));
 void sleepms(const int milliseconds);
-int get_temp_blockingstatus(void);
-double get_temp_blockingstatus_timer(void);
-void set_temp_blockingstatus(const bool status, const double delay);
-void clear_temp_blockingstatus(void);
+// Blocking overrides and their cached client decisions share the SHM lock.
+double blocking_now(void);
+bool domain_allowed(unsigned int clientID, unsigned int domainID) __attribute__ ((pure));
+bool has_address_override(unsigned int clientID, bool include_domains) __attribute__ ((pure));
+void update_blocking_exemption(clientsData *client);
+void refresh_blocking(void);
+bool set_blocking_override(enum blocking_scope scope, int32_t id, int32_t domain_id, int64_t added, enum blocking_status status, double delay);
+void expire_blocking_overrides(double now, bool reload);
 void *timer(void *val);
 
 #endif //TIMERS_H

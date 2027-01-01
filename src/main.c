@@ -77,6 +77,32 @@ static void raise_open_file_limit(void)
 	         (uintmax_t)was, (uintmax_t)lim.rlim_max);
 }
 
+// dnsmasq accepts this option only once in its config files, but lets them
+// override the command line. This way, a limit set in misc.dnsmasq_lines or
+// /etc/dnsmasq.d takes precedence over our default
+static void set_default_tcp_limit(void)
+{
+	static char arg[sizeof("--max-tcp-connections=") + 10];
+
+	if(config.dns.tcpLimit.v.ui != config.dns.tcpLimit.d.ui)
+		return;
+
+	for(int i = 1; i < argc_dnsmasq; i++)
+		if(strncmp(argv_dnsmasq[i], "--max-tcp-connections", strlen("--max-tcp-connections")) == 0)
+			return;
+
+	const char **args = realloc(argv_dnsmasq, (argc_dnsmasq + 1) * sizeof(*args));
+	if(args == NULL)
+	{
+		log_err("Cannot set the default TCP connection limit: %s", strerror(errno));
+		return;
+	}
+
+	snprintf(arg, sizeof(arg), "--max-tcp-connections=%u", config.dns.tcpLimit.d.ui);
+	argv_dnsmasq = args;
+	argv_dnsmasq[argc_dnsmasq++] = arg;
+}
+
 int main (int argc, char *argv[])
 {
 	// Initialize locale (needed for libidn)
@@ -128,6 +154,8 @@ int main (int argc, char *argv[])
 	// settings are present and have a valid value
 	if(readFTLconf(&config, true))
 		log_info("Parsed config file "GLOBALTOMLPATH" successfully");
+
+	set_default_tcp_limit();
 
 	// Set process priority
 	set_nice();
@@ -230,10 +258,12 @@ int main (int argc, char *argv[])
 			sleepms(5);
 		}
 
-	// Save new queries to database. There is nothing to export before the
-	// initial import is done, terminate_threads() aborts it
-	if(db_import_done)
+	// Save new queries to database, including those answered during an import
+	// this aborts
+	if(forked)
 	{
+		interrupt_import();
+
 		// The database thread has seen killed by now but may still be
 		// inside its periodic export or the daily cleanup, which locks the
 		// disk file. Let it return before the final export. A periodic
@@ -242,11 +272,13 @@ int main (int argc, char *argv[])
 		const bool joined = join_db_thread(DB_THREAD_JOIN_TIMEOUT);
 		crash_watchdog_progress();
 		if(!joined)
-			log_warn("Database thread still busy after %d seconds, exporting anyway",
-			         DB_THREAD_JOIN_TIMEOUT);
+			log_warn("Database thread still busy after %d seconds, %s",
+			         DB_THREAD_JOIN_TIMEOUT, db_import_done ? "exporting anyway" : "not exporting");
 
 		// Store what the periodic runs have not
-		if(export_queries_to_disk(true))
+		if(!joined && !db_import_done)
+			log_err("Final database update skipped");
+		else if(export_queries_to_disk(true))
 			log_info("Finished final database update");
 		else
 			log_err("Final database update failed");
@@ -268,6 +300,7 @@ int main (int argc, char *argv[])
 		// A pending alarm survives execvp(), and SIGALRM terminates the
 		// new image until dnsmasq installs its handler
 		alarm(0);
+		ignore_request_signals();
 		execvp(argv[0], argv);
 	}
 #endif

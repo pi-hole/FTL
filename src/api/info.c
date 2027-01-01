@@ -14,8 +14,6 @@
 #include "api/api.h"
 // sysinfo(), get_nprocs_conf()
 #include <sys/sysinfo.h>
-// get_blockingstatus()
-#include "config/setupVars.h"
 // counters
 #include "shmem.h"
 // get_FTL_db_stats()
@@ -384,7 +382,19 @@ static int read_hwmon_sensors(struct ftl_conn *api,
 	return 0;
 }
 
-static int get_hwmon_sensors(struct ftl_conn *api, cJSON *sensors)
+static bool is_cpu_sensor(const char *name)
+{
+	// 1. AMD CPU temperature sensor
+	// 2. Intel CPU temperature sensor
+	// 3. General CPU temperature sensor
+	// 4. General SoC temperature sensor (https://discourse.pi-hole.net/t/temperature-value-not-shown/66883)
+	return strcmp(name, "k10temp") == 0 ||
+	       strcmp(name, "coretemp") == 0 ||
+	       strcmp(name, "cpu_thermal") == 0 ||
+	       strcmp(name, "soc_thermal") == 0;
+}
+
+static int get_hwmon_sensors(struct ftl_conn *api, cJSON *sensors, const bool cpu_only)
 {
 	int ret;
 	// Source available temperatures, we try to read temperature sensors from
@@ -446,6 +456,11 @@ static int get_hwmon_sensors(struct ftl_conn *api, cJSON *sensors)
 		// the directory name copied into name above, which is what that
 		// fallback is for. Breaking out here instead dropped this sensor
 		// and every one after it
+
+		// Reading other devices can be slow, e.g., tens of milliseconds
+		// for an NVMe drive
+		if(cpu_only && !is_cpu_sensor(name))
+			continue;
 
 		// Create sensor array item
 		cJSON *hwmon = JSON_NEW_OBJECT();
@@ -590,18 +605,8 @@ static int get_ftl_obj(struct ftl_conn *api, cJSON *ftl)
 	const int privacylevel = config.misc.privacylevel.v.privacy_level;
 	const double qps = get_qps();
 
-	// unique_clients: count only clients that have been active within the most recent 24 hours
-	int activeclients = 0;
-	for(unsigned int clientID=0; clientID < counters->clients; clientID++)
-	{
-		// Get client pointer
-		const clientsData *client = getClient(clientID, true);
-		if(client == NULL)
-			continue;
-
-		if(client->count > 0)
-			activeclients++;
-	}
+	// Count only clients that have been active within the most recent 24 hours
+	const unsigned int activeclients = get_active_clients();
 	unlock_shm();
 
 	JSON_ADD_NUMBER_TO_OBJECT(database, "gravity", db_gravity);
@@ -709,7 +714,7 @@ int get_sensors_obj(struct ftl_conn *api, cJSON *sensors, const bool add_list)
 {
 	// Get sensors array
 	cJSON *list = JSON_NEW_ARRAY();
-	int ret = get_hwmon_sensors(api, list);
+	int ret = get_hwmon_sensors(api, list, !add_list);
 	if (ret != 0)
 		return ret;
 	if(add_list)
@@ -729,14 +734,7 @@ int get_sensors_obj(struct ftl_conn *api, cJSON *sensors, const bool add_list)
 		if(!cJSON_IsString(name) || name->valuestring == NULL)
 			continue;
 
-		// 1. AMD CPU temperature sensor
-		// 2. Intel CPU temperature sensor
-		// 3. General CPU temperature sensor
-		// 4. General SoC temperature sensor (https://discourse.pi-hole.net/t/temperature-value-not-shown/66883)
-		if(strcmp(name->valuestring, "k10temp") == 0 ||
-		   strcmp(name->valuestring, "coretemp") == 0 ||
-		   strcmp(name->valuestring, "cpu_thermal") == 0 ||
-		   strcmp(name->valuestring, "soc_thermal") == 0)
+		if(is_cpu_sensor(name->valuestring))
 		{
 			cpu_temp_sensor = i;
 			break;
@@ -829,8 +827,10 @@ int get_version_obj(struct ftl_conn *api, cJSON *version)
 		if(read <= 1)
 			continue;
 
-		// Parse lines and skip those without values
-		if (!parse_line(line, &key, &value) || strlen(value) == 0)
+		// Parse lines and skip those without values and with "null",
+		// i.e., unknown to the update check. They are set to null below
+		if (!parse_line(line, &key, &value) || strlen(value) == 0 ||
+		    strcmp(value, "null") == 0)
 			continue;
 
 		if(strcmp(key, "CORE_BRANCH") == 0)
@@ -848,26 +848,11 @@ int get_version_obj(struct ftl_conn *api, cJSON *version)
 		//else if(strcmp(key, "FTL_VERSION") == 0)
 		//	JSON_COPY_STR_TO_OBJECT(ftl_local, "version", value);
 		else if(strcmp(key, "GITHUB_CORE_VERSION") == 0)
-		{
-			if(strcmp(value, "null") == 0)
-				JSON_ADD_NULL_TO_OBJECT(core_remote, "version");
-			else
-				JSON_COPY_STR_TO_OBJECT(core_remote, "version", value);
-		}
+			JSON_COPY_STR_TO_OBJECT(core_remote, "version", value);
 		else if(strcmp(key, "GITHUB_WEB_VERSION") == 0)
-		{
-			if(strcmp(value, "null") == 0)
-				JSON_ADD_NULL_TO_OBJECT(web_remote, "version");
-			else
-				JSON_COPY_STR_TO_OBJECT(web_remote, "version", value);
-		}
+			JSON_COPY_STR_TO_OBJECT(web_remote, "version", value);
 		else if(strcmp(key, "GITHUB_FTL_VERSION") == 0)
-		{
-			if(strcmp(value, "null") == 0)
-				JSON_ADD_NULL_TO_OBJECT(ftl_remote, "version");
-			else
-				JSON_COPY_STR_TO_OBJECT(ftl_remote, "version", value);
-		}
+			JSON_COPY_STR_TO_OBJECT(ftl_remote, "version", value);
 		else if(strcmp(key, "CORE_HASH") == 0)
 			JSON_COPY_STR_TO_OBJECT(core_local, "hash", value);
 		else if(strcmp(key, "WEB_HASH") == 0)
@@ -1169,7 +1154,7 @@ int api_info_login(struct ftl_conn *api)
 {
 	cJSON *json = JSON_NEW_OBJECT();
 
-	const bool dns = get_blockingstatus() != DNS_FAILED;
+	const bool dns = !dnsmasq_failed;
 	JSON_ADD_BOOL_TO_OBJECT(json, "dns", dns);
 
 	JSON_ADD_NUMBER_TO_OBJECT(json, "https_port", get_https_port());

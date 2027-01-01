@@ -27,14 +27,14 @@
 	{ \
 		string_item = cJSON_CreateNull(); \
 	} \
-	if(string_item == NULL) \
+	if(string_item == NULL || !cJSON_AddItemToObject(object, key, string_item)) \
 	{ \
+		cJSON_Delete(string_item); \
 		cJSON_Delete(object); \
 		send_http_internal_error(api); \
 		log_err("JSON_COPY_STR_TO_OBJECT FAILED (key: \"%s\", string: \"%s\")!", key, string); \
 		return 500; \
 	} \
-	cJSON_AddItemToObject(object, key, string_item); \
 })
 
 #define JSON_REF_STR_IN_OBJECT(object, key, string)({ \
@@ -47,37 +47,14 @@
 	{ \
 		string_item = cJSON_CreateNull(); \
 	} \
-	if(string_item == NULL) \
+	if(string_item == NULL || !cJSON_AddItemToObject(object, key, string_item)) \
 	{ \
+		cJSON_Delete(string_item); \
 		cJSON_Delete(object); \
 		send_http_internal_error(api); \
 		log_err("JSON_REF_STR_IN_OBJECT FAILED (key: \"%s\", string: \"%s\")!", key, string); \
 		return 500; \
 	} \
-	cJSON_AddItemToObject(object, key, string_item); \
-})
-
-// Hand over allocated string to cJSON - it will thereafter take care of freeing
-// it when the cJSON object is deleted
-#define JSON_GIVE_STR_TO_OBJECT(object, key, string)({ \
-	cJSON *string_item = NULL; \
-	if(string != NULL) \
-	{ \
-		string_item = cJSON_CreateStringReference((const char*)(string)); \
-		string_item->type &= ~cJSON_IsReference; \
-	} \
-	else \
-	{ \
-		string_item = cJSON_CreateNull(); \
-	} \
-	if(string_item == NULL) \
-	{ \
-		cJSON_Delete(object); \
-		send_http_internal_error(api); \
-		log_err("JSON_GIVE_STR_TO_OBJECT FAILED (key: \"%s\", string: \"%s\")!", key, string); \
-		return 500; \
-	} \
-	cJSON_AddItemToObject(object, key, string_item); \
 })
 
 #define JSON_ADD_NUMBER_TO_OBJECT(object, key, num)({ \
@@ -93,27 +70,27 @@
 
 #define JSON_ADD_NULL_TO_OBJECT(object, key)({\
 	cJSON *null_item = cJSON_CreateNull(); \
-	if(null_item == NULL) \
+	if(null_item == NULL || !cJSON_AddItemToObject(object, key, null_item)) \
 	{ \
+		cJSON_Delete(null_item); \
 		cJSON_Delete(object); \
 		send_http_internal_error(api); \
 		log_err("JSON_ADD_NULL_TO_OBJECT FAILED!"); \
 		return 500; \
 	} \
-	cJSON_AddItemToObject(object, key, null_item); \
 })
 
 #define JSON_ADD_BOOL_TO_OBJECT(object, key, val)({\
 	const cJSON_bool var_val = val; \
 	cJSON *bool_item = cJSON_CreateBool(var_val); \
-	if(bool_item == NULL) \
+	if(bool_item == NULL || !cJSON_AddItemToObject(object, key, bool_item)) \
 	{ \
+		cJSON_Delete(bool_item); \
 		cJSON_Delete(object); \
 		send_http_internal_error(api); \
 		log_err("JSON_ADD_BOOL_TO_OBJECT FAILED!"); \
 		return 500; \
 	} \
-	cJSON_AddItemToObject(object, key, bool_item); \
 })
 
 #define JSON_ADD_NUMBER_TO_ARRAY(object, num)({ \
@@ -189,6 +166,8 @@
 #define JSON_DELETE(object) cJSON_Delete(object)
 
 #define JSON_SEND_OBJECT(object)({ \
+	if(api->capture != NULL) \
+		return capture_json(api, object, 200); \
 	cJSON_AddNumberToObject(object, "took", double_time() - api->now);\
 	char *json_string = json_formatter(object); \
 	if(json_string == NULL) \
@@ -205,6 +184,8 @@
 })
 
 #define JSON_SEND_OBJECT_CODE(object, code)({ \
+	if(api->capture != NULL) \
+		return capture_json(api, object, code); \
 	if((code) < 200 || (code) == 204 || (code) == 304) \
 	{ \
 		/* HTTP codes 1xx, 204 and 304 must not have a body */ \

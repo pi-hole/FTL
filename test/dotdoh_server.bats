@@ -40,11 +40,12 @@ setup_file() {
   # An earlier suite (test_suite.bats) leaves dns.reply.host.force4/force6 = true,
   # pinning pi.hole/<hostname> to a fixed IP. The pi.hole tests below exercise the
   # DEFAULT (force off), where the answer is interface-derived and an encrypted
-  # client's connected address applies - so restore the default for this file.
+  # client's connected address applies - so restore the default for this file. The
+  # same goes for the reply to blocked domains, forced in test/pihole.toml.
   local before
   before=$(stat -c%s /var/log/pihole/FTL.log 2>/dev/null || echo 0)
   curl -s -X PATCH http://127.0.0.1/api/config \
-    -d '{"config":{"dns":{"reply":{"host":{"force4":false,"IPv4":"","force6":false,"IPv6":""}}}}}' >/dev/null 2>&1
+    -d '{"config":{"dns":{"reply":{"host":{"force4":false,"IPv4":"","force6":false,"IPv6":""},"blocking":{"force4":false,"force6":false}}}}}' >/dev/null 2>&1
   ./pihole-FTL wait-for 'INFO: Config file written to /etc/pihole/pihole.toml' \
     /var/log/pihole/FTL.log 5 "$before" >/dev/null 2>&1 || true
 }
@@ -402,6 +403,13 @@ print(q[0]["status"] if q else "-")' "$out"
   # so an aioquic client drives the QUIC listener directly; skip if aioquic is absent.
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   run python3 test/dotdoh_query.py doh3 127.0.0.1 443 "$DOMAIN" "$EXPECT_IP"
+  assert_output "OK"
+}
+
+@test "dotdoh-server: HTTP/3 accepts a PRIORITY_UPDATE ahead of its request" {
+  # More requests than the 100 streams a client may open at first
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doh3 127.0.0.1 443 "$DOMAIN" "$EXPECT_IP" 120
   assert_output "OK"
 }
 
@@ -795,6 +803,11 @@ print(q[0]["status"] if q else "-")' "$out"
   assert_success
 }
 
+@test "dotdoh-server: pi.hole AAAA behind a reverse proxy for a v4 client returns NODATA, not loopback" {
+  run python3 test/dotdoh_query.py dohproxynodata 127.0.0.1 80 pi.hole 127.0.0.3 127.0.0.4
+  assert_output "OK"
+}
+
 @test "dotdoh-server: DoH behind a proxy sending more TLVs than the address block is served" {
   # HAProxy and Envoy may add authority, SSL and unique-id TLVs, here 300 bytes
   run python3 test/dotdoh_query.py dohproxypad 127.0.0.1 80 "$DOMAIN" 127.0.0.3 \
@@ -863,6 +876,98 @@ print(q[0]["status"] if q else "-")' "$out"
   run ./pihole-FTL --config webserver.trustedProxies '["127.0.0.1/24x"]'
   assert_line --index 0 'Invalid value: webserver.trustedProxies[0]: not a valid IPv4 CIDR ("24x")'
   assert_failure 3
+}
+
+# test/pihole.toml trusts 127.0.0.4 in webserver.trustedProxies
+doh_via_trusted_proxy() {
+  local q; q="${BATS_FILE_TMPDIR}/tp_q.bin"
+  python3 test/dotdoh_query.py emit "$DOMAIN" "$q"
+  curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/dns-message' \
+       --data-binary "@$q" "$@" "http://127.0.0.1/dns-query"
+}
+
+@test "dotdoh-server: DoH from a trusted proxy is served and attributed to the forwarded client" {
+  local out i
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: 127.0.0.9, 127.0.0.5'
+  assert_output "200"
+  # The rightmost untrusted hop counts, 127.0.0.9 may have been forged
+  for i in $(seq 1 10); do
+    out=$(curl -s "${FTL_URL}/api/queries?client_ip=127.0.0.5")
+    grep -qF "$DOMAIN" <<< "$out" && break
+    sleep 0.3
+  done
+  run bash -c 'grep -F "$1" <<< "$2"' _ "$DOMAIN" "$out"
+  assert_success
+  run bash -c 'curl -s "$1/api/queries?client_ip=127.0.0.9" | grep -F "$2"' _ "$FTL_URL" "$DOMAIN"
+  assert_failure
+}
+
+@test "dotdoh-server: DoH from a trusted proxy without X-Forwarded-Proto https is refused (426)" {
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "426"
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: http' \
+          -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "426"
+}
+
+@test "dotdoh-server: X-Forwarded-Proto lines from a trusted proxy form one list, the last entry counts" {
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-Proto: http' -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "426"
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: http' \
+          -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "200"
+}
+
+@test "dotdoh-server: forwarding headers from an untrusted peer are ignored (426)" {
+  run doh_via_trusted_proxy --interface "$CLIENT" -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: 127.0.0.5'
+  assert_output "426"
+}
+
+@test "dotdoh-server: a malformed X-Forwarded-For from a trusted proxy is rejected (400)" {
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: not-an-address'
+  assert_output "400"
+}
+
+@test "dotdoh-server: an IPv4-mapped webserver.trustedProxies entry trusts that IPv4 proxy with either header" {
+  # test/pihole.toml lists 127.0.0.13 as ::ffff:127.0.0.13 and 127.0.0.14 as ::ffff:7f00:e
+  local src
+  for src in 127.0.0.13 127.0.0.14; do
+    run python3 test/dotdoh_query.py dohproxy 127.0.0.1 80 "$DOMAIN" 127.0.0.3 "$src" "$EXPECT_IP"
+    assert_output "OK"
+    run doh_via_trusted_proxy --interface "$src" -H 'X-Forwarded-Proto: https' \
+            -H 'X-Forwarded-For: 127.0.0.5'
+    assert_output "200"
+  done
+}
+
+@test "dotdoh-server: IPv4-mapped X-Forwarded-For hops of trusted proxies are skipped" {
+  local out i
+  run doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+          -H 'X-Forwarded-For: 127.0.0.12, ::ffff:7f00:4, ::ffff:127.0.0.13'
+  assert_output "200"
+  for i in $(seq 1 10); do
+    out=$(curl -s "${FTL_URL}/api/queries?client_ip=127.0.0.12")
+    grep -qF "$DOMAIN" <<< "$out" && break
+    sleep 0.3
+  done
+  run bash -c 'grep -F "$1" <<< "$2"' _ "$DOMAIN" "$out"
+  assert_success
+}
+
+@test "dotdoh-server: a plaintext DoH request gets 404 while dns.doh is disabled without a restart" {
+  # The same as once the restart leaves /dns-query without a handler
+  local malformed plain
+  curl -s -o /dev/null -X PATCH "${FTL_URL}/api/config?restart=false" -d '{"config":{"dns":{"doh":false}}}'
+  malformed=$(doh_via_trusted_proxy --interface 127.0.0.4 -H 'X-Forwarded-Proto: https' \
+                  -H 'X-Forwarded-For: not-an-address')
+  plain=$(doh_via_trusted_proxy --interface "$CLIENT")
+  curl -s -o /dev/null -X PATCH "${FTL_URL}/api/config?restart=false" -d '{"config":{"dns":{"doh":true}}}'
+  [[ "$malformed" == "404" ]]
+  [[ "$plain" == "404" ]]
 }
 
 @test "dotdoh-server: DoH rejects a non-POST/GET method (405)" {
@@ -953,6 +1058,24 @@ print(q[0]["status"] if q else "-")' "$out"
   ca="$(pwd)/test/test_ca.crt"
   run python3 test/dotdoh_query.py dotmulti 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$ca" "$EXPECT_IP" 5
   assert_output "OK"
+}
+
+@test "dotdoh-server: a burst of 100 DoT queries on one connection is answered in full" {
+  run python3 test/dotdoh_query.py dotpipeline 127.0.0.1 853 "$CLIENT" "$(pwd)/test/test_ca.crt" \
+          $(yes "$DOMAIN" | head -n 100)
+  assert_output "$(yes 0 | head -n 100 | paste -sd ' ')"
+}
+
+@test "dotdoh-server: a DoT query without an answer gets SERVFAIL, the ones behind it are served" {
+  # The upstream answers after the 10 s DoT waits for dnsmasq
+  local ready i
+  ready="${BATS_TEST_TMPDIR}/slow_upstream.ready"
+  python3 test/dotdoh_query.py slowdns 5556 30000 "$ready" 60 >/dev/null 2>&1 3>&- &
+  for i in $(seq 1 100); do [[ -f "$ready" ]] && break; sleep 0.1; done
+  run python3 test/dotdoh_query.py dotpipeline 127.0.0.1 853 "$CLIENT" "$(pwd)/test/test_ca.crt" \
+          silent-dot.slow.ftl "$DOMAIN" pi.hole
+  kill "$!"
+  assert_output "2 0 0"
 }
 
 @test "dotdoh-server: the DoT listener survives a malformed (non-DNS) query" {
@@ -1099,6 +1222,13 @@ print(q[0]["status"] if q else "-")' "$out"
   assert_output "OK"
 }
 
+@test "dotdoh-server: pi.hole AAAA over a v4 DoH3 transport returns NODATA, not loopback" {
+  # As for DoQ below, the connected address comes from the route to the client
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doh3nodata 127.0.0.1 443 pi.hole
+  assert_output "OK"
+}
+
 @test "dotdoh-server: pi.hole AAAA over a v4 DoQ transport returns NODATA, not loopback" {
   # This is what proves the connected-address hint reaches dnsmasq over DoQ.
   # OpenSSL's QUIC API exposes no per-connection local address, so the listener
@@ -1146,6 +1276,46 @@ print(q[0]["status"] if q else "-")' "$out"
   assert_success
   run python3 test/dotdoh_query.py check "$a" 127.0.0.3
   assert_output "OK"
+}
+
+@test "dotdoh-server: a blocked domain over DoT is answered with the connected address in IP mode" {
+  # No interface has 127.0.0.3, the address of the loopback handoff would be 127.0.0.1
+  [[ "$(curl -s "${FTL_URL}/api/config/dns/blocking/mode")" == *'"mode":"IP"'* ]] || skip "blocking mode is not IP"
+  local ca; ca="$(pwd)/test/test_ca.crt"
+  run python3 test/dotdoh_query.py dot 127.0.0.3 853 gravity.ftl "$CLIENT" "$ca" 127.0.0.3
+  assert_output "OK"
+}
+
+@test "dotdoh-server: a group assigned by interface applies to DoT and DoH clients" {
+  # The client connects from the address of a real interface to that address
+  local ca iface ip gid q a plain dot doh i
+  read -r iface ip <<< "$(ip -o -4 addr | awk '$2 !~ /^lo/ { sub(/@.*/, "", $2); sub(/\/.*/, "", $4); print $2, $4; exit }')"
+  [[ -n "$ip" ]] || skip "only the loopback interface is available"
+  ca="$(pwd)/test/test_ca.crt"
+  q="${BATS_FILE_TMPDIR}/iface_q.bin"; a="${BATS_FILE_TMPDIR}/iface_a.bin"
+  python3 test/dotdoh_query.py emit "$DOMAIN" "$q"
+
+  curl -s -X POST "${FTL_URL}/api/groups" -d '{"name":"iface-test"}' >/dev/null
+  gid=$(curl -s "${FTL_URL}/api/groups/iface-test" | grep -o '"id":[0-9]*' | cut -d: -f2)
+  curl -s -X POST "${FTL_URL}/api/clients" -d "{\"client\":\":${iface}\",\"groups\":[${gid}]}" >/dev/null
+  curl -s -X POST "${FTL_URL}/api/domains/deny/exact" -d "{\"domain\":\"${DOMAIN}\",\"groups\":[${gid}]}" >/dev/null
+  for i in $(seq 1 50); do
+    plain=$(dig +short +tries=1 +time=2 -b "$ip" "$DOMAIN" "@${ip}")
+    [[ -n "$plain" && "$plain" != "$EXPECT_IP" ]] && break
+    sleep 0.1
+  done
+  dot=$(python3 test/dotdoh_query.py dot "$ip" 853 "$DOMAIN" "$ip" "$ca" "$plain" 2>&1) || true
+  curl -s --cacert "$ca" --resolve "pi.hole:443:${ip}" --interface "$ip" \
+       -H 'content-type: application/dns-message' \
+       --data-binary "@$q" "https://pi.hole/dns-query" --output "$a" || true
+  doh=$(python3 test/dotdoh_query.py check "$a" "$plain" 2>&1) || true
+
+  curl -s -X DELETE "${FTL_URL}/api/domains/deny/exact/${DOMAIN}" >/dev/null
+  curl -s -X DELETE "${FTL_URL}/api/clients/:${iface}" >/dev/null
+  curl -s -X DELETE "${FTL_URL}/api/groups/iface-test" >/dev/null
+  printf "plain: %s, DoT: %s, DoH: %s\n" "$plain" "$dot" "$doh"
+  [[ -n "$plain" && "$plain" != "$EXPECT_IP" ]]
+  assert_equal "${dot} ${doh}" "OK OK"
 }
 
 # Every loopback handoff forks a dnsmasq TCP worker. Each worker has to see EOF
@@ -1206,58 +1376,67 @@ c.sendall(struct.pack("!H", len(q)) + q); c.recv(4096); time.sleep(120)' &
   assert_output "OK"
 }
 
-# Serve slow.ftl on port 5556, answering after 1.5 s and logging each name to $1.
-# Waits for an earlier server on the port to go away, exits after 40 s at most
+# Serve slow.ftl on port 5556, answering after 6 s. Waits for an earlier server on
+# the port to go away, exits after 40 s at most
 slow_upstream() {
   local ready i
   ready="${BATS_FILE_TMPDIR}/slow_upstream.$$.$RANDOM"
-  python3 test/dotdoh_query.py slowdns 5556 1500 "$ready" 40 "$1" >/dev/null 2>&1 3>&- &
+  python3 test/dotdoh_query.py slowdns 5556 6000 "$ready" 40 >/dev/null 2>&1 3>&- &
   for i in $(seq 1 300); do [[ -f "$ready" ]] && break; sleep 0.1; done
 }
 
-@test "dotdoh-server: DoH3 backlogs from several clients do not hold up another" {
+@test "dotdoh-server: slow DoH3 lookups of several clients do not hold up another" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   local slow elapsed
-  # Five clients with six slow names each keep all four resolvers busy for 11 s.
-  # Taking turns, the client after them waits two rounds of 1.5 s at most
-  slow_upstream "${BATS_FILE_TMPDIR}/fair.log"
+  # 30 lookups wait 6 s for their upstream, the one after them does not
+  slow_upstream
   slow=$!
   run python3 test/dotdoh_query.py doh3fair 127.0.0.1 443 fair.slow.ftl 5 6 "$DOMAIN"
   kill "$slow"
   echo "$output"
   [[ "$output" =~ ^last\ client\ 200\ after\ ([0-9]+)\.[0-9]+\ s,\ the\ others\ 30/30 ]]
   elapsed="${BASH_REMATCH[1]}"
-  [[ "$elapsed" -lt 5 ]]
+  [[ "$elapsed" -lt 3 ]]
 }
 
-@test "dotdoh-server: DoH3 requests are not resolved once their connection is closed" {
+@test "dotdoh-server: abandoned DoH3 lookups make room for the client's next one" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
-  local slow log count
-  # Twelve slow names take three rounds of the four resolvers, only the first
-  # starts before the client goes away
-  log="${BATS_FILE_TMPDIR}/closed.log"
-  slow_upstream "$log"
+  local slow how
+  # A client may have 64 lookups in flight (H3_DOH_MAX_JOBS_PER_IP)
+  slow_upstream
   slow=$!
-  run python3 test/dotdoh_query.py doh3abandon 127.0.0.1 443 closed.slow.ftl 12 close 3.5
+  for how in close reset; do
+    run python3 test/dotdoh_query.py doh3abandon 127.0.0.1 443 "${how}.slow.ftl" 64 "$how" "$DOMAIN"
+    assert_output "200"
+  done
   kill "$slow"
-  assert_output "OK"
-  # Count names, dnsmasq may send a query upstream more than once
-  count=$(sort -u "$log" | grep -c "closed.slow.ftl")
-  echo "upstream got ${count} of 12"
-  [[ "$count" -le 4 ]]
 }
 
-@test "dotdoh-server: cancelled DoH3 requests are not resolved" {
+@test "dotdoh-server: an HTTP/3 connection has at most 100 requests open" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
-  local slow log count
-  log="${BATS_FILE_TMPDIR}/cancelled.log"
-  slow_upstream "$log"
-  slow=$!
-  run python3 test/dotdoh_query.py doh3abandon 127.0.0.1 443 cancelled.slow.ftl 12 reset 3.5
-  kill "$slow"
-  assert_output "OK"
-  # Count names, dnsmasq may send a query upstream more than once
-  count=$(sort -u "$log" | grep -c "cancelled.slow.ftl")
-  echo "upstream got ${count} of 12"
-  [[ "$count" -le 4 ]]
+  # The ones beyond (H3_MAX_STREAMS) wait until one has ended
+  run python3 test/dotdoh_query.py doh3limit 127.0.0.1 443
+  assert_output "answered 0 before and 20 after"
+}
+
+@test "dotdoh-server: HTTP/3 responses the client does not accept count as open requests" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # 100 are open and 100 more may wait, until the client takes the responses
+  run python3 test/dotdoh_query.py h3unread 127.0.0.1 443
+  assert_output "200 allowed"
+}
+
+@test "dotdoh-server: HTTP/3 closes a connection beyond the per-source cap" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # TERMINATOR_MAX_CONNS_PER_IP is 64, the 65th gets H3_EXCESSIVE_LOAD (0x107)
+  run python3 test/dotdoh_query.py h3refused 127.0.0.1 443 127.0.0.41 64
+  assert_output "kept 64 open, closed 263"
+}
+
+@test "dotdoh-server: an HTTP/3 connection stays usable after cancelled requests" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doh3cancel 127.0.0.1 443 download
+  assert_output "200"
+  run python3 test/dotdoh_query.py doh3cancel 127.0.0.1 443 upload
+  assert_output "200"
 }

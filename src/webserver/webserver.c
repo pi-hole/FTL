@@ -20,6 +20,8 @@
 #include "log.h"
 // get_nprocs()
 #include <sys/sysinfo.h>
+// stat()
+#include <sys/stat.h>
 // file_readable()
 #include "files.h"
 // generate_certificate()
@@ -40,8 +42,12 @@
 #include "config/password.h"
 // thread_names
 #include "signals.h"
+// lock_shm(), guarding the live config
+#include "shmem.h"
 // inet_pton()
 #include <arpa/inet.h>
+// getaddrinfo()
+#include <netdb.h>
 // opendir(), readdir(), dirfd()
 #include <dirent.h>
 // isxdigit()
@@ -202,9 +208,11 @@ static int redirect_root_handler(struct mg_connection *conn, void *input)
 	// IP blocking mode where the browser connects using the blocked hostname.
 	// Use an exact-length comparison to prevent a prefix-match false positive
 	// (e.g. host "pi" incorrectly matching domain "pi.hole").
-	const size_t domain_len = strlen(config.webserver.domain.v.s);
-	if(host != NULL && host_len == domain_len &&
-	   strncasecmp(host, config.webserver.domain.v.s, host_len) == 0)
+	char *domain = copy_config_string(&config.webserver.domain);
+	const bool is_domain = host != NULL && domain != NULL && host_len == strlen(domain) &&
+	                       strncasecmp(host, domain, host_len) == 0;
+	free(domain);
+	if(is_domain)
 	{
 		// 308 Permanent Redirect from http://pi.hole -> http://pi.hole/admin/
 		if(strcmp(uri, "/") == 0 || strcmp(uri, config.webserver.paths.prefix.v.s) == 0)
@@ -219,8 +227,8 @@ static int redirect_root_handler(struct mg_connection *conn, void *input)
 	// Host did not match webserver.domain — not redirecting. When deployed
 	// behind a reverse proxy, ensure webserver.domain matches the Host header
 	// the proxy forwards (configure via WEBSERVER_DOMAIN in pihole.toml).
-	log_web_debug(DEBUG_API, "Not redirecting %s (Host: \"%.*s\" != domain: \"%s\")",
-	          uri, (int)host_len, host ? host : "", config.webserver.domain.v.s);
+	log_web_debug(DEBUG_API, "Not redirecting %s (Host \"%.*s\" is not webserver.domain)",
+	          uri, (int)host_len, host ? host : "");
 
 	// Serve "/" under the same rules as every other path (webserver.serve_all)
 	return request_handler(conn, input);
@@ -243,6 +251,11 @@ static int redirect_admin_handler(struct mg_connection *conn, void *input)
 	return 1;
 }
 
+// TLS terminator bookkeeping: the public TLS port it owns and the ephemeral
+// loopback backend port CivetWeb serves it on. Both 0 when TLS is off.
+static int terminator_port = 0;
+static int backend_port = 0;
+
 // Plaintext entries of webserver.port in terminator mode. CivetWeb has no TLS
 // listener a redirect ("...r") entry could point to, so these entries reach it
 // without the 'r' and begin_request_handler() redirects them to the terminator.
@@ -257,7 +270,62 @@ static struct plain_port
 static unsigned int n_plain_ports = 0;
 
 #ifdef HAVE_TLS
-// Parse a plaintext entry ("80", "+80", "1.2.3.4:80", "[::1]:80", plus flags)
+// Port and flags of a webserver.port entry of length len: what follows the last
+// colon, as the address or host name before it may contain an 's' or 'r', too
+static const char *entry_port(const char *ent, const size_t len)
+{
+	const char *colon = memrchr(ent, ':', len);
+	return colon != NULL ? colon + 1 : ent;
+}
+
+// Whether any entry of the comma-separated list carries the 's' flag
+static bool __attribute__((pure)) has_tls_entry(const char *list)
+{
+	for(const char *p = list; *p != '\0'; )
+	{
+		const size_t len = strcspn(p, ",");
+		const char *port = entry_port(p, len);
+		if(memchr(port, 's', len - (size_t)(port - p)) != NULL)
+			return true;
+		p += len + (p[len] == ',' ? 1 : 0);
+	}
+	return false;
+}
+
+// Resolve the host name of a webserver.port entry like CivetWeb does: the last
+// IPv4 address, or IPv6 if there is none. Digits and dots are no host name.
+static bool resolve_port_host(const char *host, const size_t len, char out[INET6_ADDRSTRLEN])
+{
+	char name[256];
+	if(len >= sizeof(name) || strspn(host, "0123456789.") >= len)
+		return false;
+	memcpy(name, host, len);
+	name[len] = '\0';
+
+	static const int families[2] = { AF_INET, AF_INET6 };
+	for(unsigned int i = 0; i < 2; i++)
+	{
+		const struct addrinfo hints = { .ai_family = families[i], .ai_socktype = SOCK_STREAM };
+		struct addrinfo *res = NULL;
+		if(getaddrinfo(name, NULL, &hints, &res) != 0)
+			continue;
+		const struct addrinfo *ai = res;
+		while(ai->ai_next != NULL)
+			ai = ai->ai_next;
+		struct sockaddr_storage ss = { 0 };
+		memcpy(&ss, ai->ai_addr, ai->ai_addrlen);
+		freeaddrinfo(res);
+		const void *addr = families[i] == AF_INET ?
+			(const void *)&((const struct sockaddr_in *)&ss)->sin_addr :
+			(const void *)&((const struct sockaddr_in6 *)&ss)->sin6_addr;
+		const bool ok = inet_ntop(families[i], addr, out, INET6_ADDRSTRLEN) != NULL;
+		if(ok)
+			return true;
+	}
+	return false;
+}
+
+// Parse a plaintext entry ("80", "+80", "1.2.3.4:80", "host:80", "[::1]:80", plus flags)
 // the way CivetWeb binds it
 static bool parse_plain_port(const char *ent, struct plain_port *pp)
 {
@@ -282,9 +350,13 @@ static bool parse_plain_port(const char *ent, struct plain_port *pp)
 	else if(strchr(p, ':') != NULL)
 	{
 		const char *end = strchr(p, ':');
-		if((size_t)(end - p) >= sizeof(a))
+		const size_t alen = (size_t)(end - p);
+		if(resolve_port_host(p, alen, a))
+			pp->af = strchr(a, ':') != NULL ? AF_INET6 : AF_INET;
+		else if(alen < sizeof(a))
+			memcpy(a, p, alen);
+		else
 			return false;
-		memcpy(a, p, (size_t)(end - p));
 		p = end + 1;
 	}
 	if(a[0] != '\0' && inet_pton(pp->af, a, pp->addr) != 1)
@@ -378,10 +450,12 @@ static int redirect_to_terminator(struct mg_connection *conn, const struct mg_re
 		snprintf(portstr, sizeof(portstr), ":%u", (unsigned int)port);
 
 	const char *query = ri->query_string;
+	char *domain = copy_config_string(&config.webserver.domain);
 	const int code = ftl_http_redirect(conn, 308, "https://%s%s%s%s%s",
-	                                   config.webserver.domain.v.s, portstr, enc,
+	                                   domain != NULL ? domain : "pi.hole", portstr, enc,
 	                                   query != NULL ? "?" : "",
 	                                   query != NULL ? query : "");
+	free(domain);
 	free(enc);
 	return code > 0 ? code : 500;
 }
@@ -402,6 +476,20 @@ static int acl_match_net(const char *ptr, const size_t len, const struct sockadd
 {
 	int n = 0;
 	unsigned int a = 0, b = 0, c = 0, d = 0, slash = 0;
+
+	// A dual-stack socket or a PROXY header reports IPv4 clients as
+	// ::ffff:a.b.c.d, match them as the IPv4 clients they are
+	struct sockaddr_storage v4;
+	const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+	if(sa->ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr))
+	{
+		struct sockaddr_in *s4 = (struct sockaddr_in *)&v4;
+		memset(&v4, 0, sizeof(v4));
+		s4->sin_family = AF_INET;
+		s4->sin_port = s6->sin6_port;
+		memcpy(&s4->sin_addr, s6->sin6_addr.s6_addr + 12, 4);
+		sa = &v4;
+	}
 
 	// Like CivetWeb, sscanf() may read past len, up to the end of the list
 	if(sscanf(ptr, "%u.%u.%u.%u/%u%n", &a, &b, &c, &d, &slash, &n) != 5)
@@ -508,31 +596,12 @@ static int acl_match_net(const char *ptr, const size_t len, const struct sockadd
 	return -1;
 }
 
-// Evaluate webserver.acl for sa the way CivetWeb's check_acl() does: deny by
-// default, the last matching entry wins, and a malformed entry denies
-bool webserver_acl_allows(const struct sockaddr_storage *sa)
+// Evaluate an access control list for sa the way CivetWeb's check_acl() does:
+// deny by default and the last matching entry wins. Returns 1 if sa is allowed,
+// 0 if not and -1 if an entry is malformed
+static int check_acl(const char *list, const struct sockaddr_storage *sa)
 {
-	if(!acl_configured)
-		return true;
-	if(web_acl == NULL)
-		return false;
-
-	// A dual-stack socket or a PROXY header reports IPv4 clients as
-	// ::ffff:a.b.c.d, match them as the IPv4 clients they are
-	struct sockaddr_storage v4;
-	const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
-	if(sa->ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr))
-	{
-		struct sockaddr_in *s4 = (struct sockaddr_in *)&v4;
-		memset(&v4, 0, sizeof(v4));
-		s4->sin_family = AF_INET;
-		s4->sin_port = s6->sin6_port;
-		memcpy(&s4->sin_addr, s6->sin6_addr.s6_addr + 12, 4);
-		sa = &v4;
-	}
-
 	int allowed = '-';
-	const char *list = web_acl;
 	while(*list != '\0')
 	{
 		// Split off the next comma-separated entry, trimming spaces and tabs
@@ -549,15 +618,52 @@ bool webserver_acl_allows(const struct sockaddr_storage *sa)
 
 		const int flag = ptr[0];
 		if(flag != '+' && flag != '-')
-			return false;
+			return -1;
 		const int matched = acl_match_net(ptr + 1, len - 1, sa);
 		if(matched < 0)
-			return false;
+			return -1;
 		if(matched)
 			allowed = flag;
 	}
 
-	return allowed == '+';
+	return allowed == '+' ? 1 : 0;
+}
+
+bool webserver_acl_allows(const struct sockaddr_storage *sa)
+{
+	if(!acl_configured)
+		return true;
+
+	return web_acl != NULL && check_acl(web_acl, sa) == 1;
+}
+
+// Whether CivetWeb starts with this access control list
+bool webserver_acl_valid(const char *acl)
+{
+	const struct sockaddr_storage any = { .ss_family = AF_INET6 };
+	return check_acl(acl, &any) >= 0;
+}
+
+// Parse the numeric address remote_addr into ss for acl_match_net(). ss stays
+// AF_UNSPEC, which no entry matches, if the address does not parse
+static void parse_client_addr(const char *remote_addr, struct sockaddr_storage *ss)
+{
+	memset(ss, 0, sizeof(*ss));
+
+	// Drop a zone index ("fe80::1%eth0"), the ACL never matches on it
+	char addr[INET6_ADDRSTRLEN];
+	const size_t alen = strcspn(remote_addr, "%");
+	if(alen >= sizeof(addr))
+		return;
+	memcpy(addr, remote_addr, alen);
+	addr[alen] = '\0';
+
+	struct sockaddr_in *sin = (struct sockaddr_in *)ss;
+	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ss;
+	if(inet_pton(AF_INET, addr, &sin->sin_addr) == 1)
+		sin->sin_family = AF_INET;
+	else if(inet_pton(AF_INET6, addr, &sin6->sin6_addr) == 1)
+		sin6->sin6_family = AF_INET6;
 }
 
 // Apply webserver.acl to the client CivetWeb reports for this request (the
@@ -565,23 +671,7 @@ bool webserver_acl_allows(const struct sockaddr_storage *sa)
 static bool request_acl_allows(const char *remote_addr)
 {
 	struct sockaddr_storage ss;
-	memset(&ss, 0, sizeof(ss));
-
-	// Drop a zone index ("fe80::1%eth0"), the ACL never matches on it
-	char addr[INET6_ADDRSTRLEN];
-	const size_t alen = strcspn(remote_addr, "%");
-	if(alen >= sizeof(addr))
-		return webserver_acl_allows(&ss);
-	memcpy(addr, remote_addr, alen);
-	addr[alen] = '\0';
-
-	struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
-	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
-	if(inet_pton(AF_INET, addr, &sin->sin_addr) == 1)
-		sin->sin_family = AF_INET;
-	else if(inet_pton(AF_INET6, addr, &sin6->sin6_addr) == 1)
-		sin6->sin6_family = AF_INET6;
-
+	parse_client_addr(remote_addr, &ss);
 	return webserver_acl_allows(&ss);
 }
 
@@ -629,11 +719,10 @@ static int begin_request_handler(struct mg_connection *conn)
 	return 0;
 }
 
-// Serve one DoH request (RFC 8484) forwarded by a trusted reverse proxy. Only
-// reached for a connection whose PROXY v2 header came from a proxy in
-// webserver.trustedProxies, so ri->remote_addr is the client address the proxy
-// announced rather than the proxy itself, and the query is attributed correctly.
-static int dns_query_plain(struct mg_connection *conn, const struct mg_request_info *ri)
+// Serve one DoH request (RFC 8484) forwarded by a trusted reverse proxy on
+// behalf of client, the address the proxy announced rather than the proxy itself
+static int dns_query_plain(struct mg_connection *conn, const struct mg_request_info *ri,
+                           const char *client)
 {
 	// Per-thread heap buffers: a CivetWeb worker stack cannot carry two 64 KiB
 	// buffers, and as static TLS they would be taken from every thread's stack
@@ -653,7 +742,7 @@ static int dns_query_plain(struct mg_connection *conn, const struct mg_request_i
 		return 405;
 	}
 
-	if(!dotdoh_source_allowed(ri->remote_addr))
+	if(!dotdoh_source_allowed(client))
 	{
 		mg_send_http_error(conn, 403, "%s", "source not allowed");
 		return 403;
@@ -712,7 +801,12 @@ static int dns_query_plain(struct mg_connection *conn, const struct mg_request_i
 		return 400;
 	}
 
-	const ssize_t alen = dotdoh_server_resolve(ri->remote_addr, NULL, query,
+	// The client only connected to the proxy, so pi.hole is answered with the
+	// address it reaches this machine on
+	char dest[INET6_ADDRSTRLEN];
+	dotdoh_local_ip(client, dest, sizeof(dest));
+
+	const ssize_t alen = dotdoh_server_resolve(client, dest[0] != '\0' ? dest : NULL, query,
 	                                           (size_t)qlen, answer, DNS_MSG_MAX);
 	if(alen <= 0)
 	{
@@ -734,24 +828,129 @@ static int dns_query_plain(struct mg_connection *conn, const struct mg_request_i
 	return 200;
 }
 
+// Whether ip is in webserver.trustedProxies, matched like CivetWeb matches a
+// PROXY v2 peer against them. The caller holds lock_shm().
+static bool trusted_proxy(const char *ip)
+{
+	struct sockaddr_storage ss;
+	parse_client_addr(ip, &ss);
+	const cJSON *list = config.webserver.trustedProxies.v.json;
+	for(const cJSON *e = list != NULL ? list->child : NULL; e != NULL; e = e->next)
+		if(cJSON_IsString(e) && acl_match_net(e->valuestring, strlen(e->valuestring), &ss) == 1)
+			return true;
+	return false;
+}
+
+// Client of a trusted proxy: the rightmost untrusted X-Forwarded-For hop, as
+// anything left of it may be forged. Returns 0, 400 (malformed header) or 426
+// (untrusted peer, or no HTTPS). The caller holds lock_shm().
+static int forwarded_client(const struct mg_request_info *ri, char client[INET6_ADDRSTRLEN])
+{
+	if(!trusted_proxy(ri->remote_addr))
+		return 426;
+
+	// The last hop appends to the list, so its entry is the one that counts
+	const char *proto = NULL;
+	for(int i = 0; i < ri->num_headers; i++)
+		if(strcasecmp(ri->http_headers[i].name, "X-Forwarded-Proto") == 0)
+			proto = ri->http_headers[i].value;
+	if(proto == NULL)
+		return 426;
+	const char *last = strrchr(proto, ',');
+	last = last != NULL ? last + 1 : proto;
+	while(*last == ' ' || *last == '\t')
+		last++;
+	if(strncasecmp(last, "https", 5) != 0 || strspn(last + 5, " \t") != strlen(last + 5))
+		return 426;
+
+	// Several header lines form one list, in order (RFC 9110 5.3)
+	char chain[1024] = "";
+	size_t len = 0;
+	for(int i = 0; i < ri->num_headers; i++)
+	{
+		if(strcasecmp(ri->http_headers[i].name, "X-Forwarded-For") != 0)
+			continue;
+		const int n = snprintf(chain + len, sizeof(chain) - len, "%s%s",
+		                       len > 0 ? "," : "", ri->http_headers[i].value);
+		if(n < 0 || (size_t)n >= sizeof(chain) - len)
+			return 400;
+		len += (size_t)n;
+	}
+
+	const size_t rlen = strcspn(ri->remote_addr, "%");
+	if(rlen >= INET6_ADDRSTRLEN)
+		return 400;
+	memcpy(client, ri->remote_addr, rlen);
+	client[rlen] = '\0';
+	for(char *end = chain + len; end > chain; )
+	{
+		char *start = end;
+		while(start > chain && start[-1] != ',')
+			start--;
+		char *tok = start;
+		while(tok < end && (*tok == ' ' || *tok == '\t'))
+			tok++;
+		char *tend = end;
+		while(tend > tok && (tend[-1] == ' ' || tend[-1] == '\t'))
+			tend--;
+		const size_t tl = (size_t)(tend - tok);
+		unsigned char tmp[16];
+		if(tl == 0 || tl >= INET6_ADDRSTRLEN)
+			return 400;
+		memcpy(client, tok, tl);
+		client[tl] = '\0';
+		if(inet_pton(AF_INET, client, tmp) != 1 && inet_pton(AF_INET6, client, tmp) != 1)
+			return 400;
+		if(!trusted_proxy(client))
+			break;
+		end = start > chain ? start - 1 : chain;
+	}
+	return 0;
+}
+
 // Guard on the CivetWeb /dns-query path. Inbound DoH is normally served natively
 // by the front terminator over TLS (HTTP/1.1, HTTP/2, HTTP/3), so a /dns-query
-// reaching CivetWeb arrived over a plaintext hop.
+// reaching CivetWeb arrived over a plaintext hop. The exception is an HTTP/1.1
+// connection the terminator handed over for an earlier request that was not DoH:
+// it comes in on the loopback backend with `is_ssl` set.
 //
-// `is_ssl` is set here only when a PROXY v2 header from a proxy in
-// webserver.trustedProxies announced that the client spoke TLS to it (civetweb
-// rewrites the peer address and TLS status from that header). That is the
-// reverse-proxy deployment dns.dohReverseProxy exists for, and because only a
-// listed proxy is believed the announced client address is trustworthy - an
-// unauthenticated X-Forwarded-For never is, which is why it is not consulted.
+// With dns.dohReverseProxy, a proxy in webserver.trustedProxies is believed that
+// the client used TLS if its PROXY v2 header says so (civetweb then sets `is_ssl`
+// and the announced client), or if it says so in X-Forwarded-Proto.
 //
 // Anything else is a genuinely cleartext request: refuse it with 426, or the
 // client's "encrypted" queries would leak on the wire.
 static int dns_query_guard(struct mg_connection *conn, void *cbdata)
 {
 	(void)cbdata;
+	// Registered only with dns.doh enabled, so answer a disabled dns.doh like the
+	// missing handler after the restart, whatever the request
+	if(!dotdoh_doh_enabled())
+	{
+		mg_send_http_error(conn, 404, "%s", "DoH is disabled");
+		return 404;
+	}
+
 	const struct mg_request_info *ri = mg_get_request_info(conn);
-	if(ri == NULL || !ri->is_ssl || !config.dns.dohReverseProxy.v.b)
+	char client[INET6_ADDRSTRLEN] = "";
+	int st = 426;
+	const bool terminated = ri != NULL && ri->is_ssl && backend_port > 0 &&
+	                        ri->server_port == backend_port;
+	if(terminated || (ri != NULL && config.dns.dohReverseProxy.v.b))
+	{
+		if(ri->is_ssl)
+		{
+			strncpy(client, ri->remote_addr, sizeof(client) - 1);
+			st = 0;
+		}
+		else
+		{
+			lock_shm();
+			st = forwarded_client(ri, client);
+			unlock_shm();
+		}
+	}
+	if(st == 426)
 	{
 		// A 426 must name the required protocol (RFC 9110 15.5.22, RFC 2817 4.2)
 		static const char msg[] = "DoH requires HTTPS\n";
@@ -766,12 +965,19 @@ static int dns_query_guard(struct mg_connection *conn, void *cbdata)
 		mg_write(conn, msg, sizeof(msg) - 1);
 		return 426;
 	}
-	if(!dotdoh_doh_enabled())
+	// The ACL needs the client the header names
+	if(st != 0)
 	{
-		mg_send_http_error(conn, 404, "%s", "DoH is disabled");
-		return 404;
+		mg_send_http_error(conn, st, "%s", "malformed X-Forwarded-For");
+		return st;
 	}
-	return dns_query_plain(conn, ri);
+	if(!ri->is_ssl && acl_per_request && !request_acl_allows(client))
+	{
+		log_web_debug(DEBUG_WEBSERVER, "Rejecting request from %s (webserver.acl)", client);
+		mg_send_http_error(conn, 403, "Forbidden");
+		return 403;
+	}
+	return dns_query_plain(conn, ri, client);
 }
 
 static int redirect_lp_handler(struct mg_connection *conn, void *input)
@@ -955,10 +1161,6 @@ static struct serverports
 	int protocol; // 1 = IPv4, 3 = IPv6
 } server_ports[MAXPORTS] = { 0 };
 static in_port_t https_port = 0;
-// TLS terminator bookkeeping: the public TLS port it owns and the ephemeral
-// loopback backend port CivetWeb serves it on. Both 0 when TLS is off.
-static int terminator_port = 0;
-static int backend_port = 0;
 // The bind address the operator scoped the secure port to ("" = all interfaces),
 // so the terminator honours it instead of always binding every interface.
 static char terminator_addr[64] = "";
@@ -1308,6 +1510,131 @@ in_port_t __attribute__((pure)) get_https_port(void)
 	return https_port;
 }
 
+// The first encrypted port that is actually listening. https_port is the
+// configured one, which an optional port that failed to bind is still part of -
+// telling somebody else to connect there would send them nowhere
+in_port_t __attribute__((pure)) get_bound_https_port(void)
+{
+	for(unsigned int i = 0; i < MAXPORTS; i++)
+		if(server_ports[i].port != 0 && server_ports[i].is_secure &&
+		   server_ports[i].is_bound && !server_ports[i].is_redirect)
+			return server_ports[i].port;
+
+	return 0;
+}
+
+unsigned int get_https_ports(in_port_t *ports, const unsigned int max_ports,
+                             const struct in_addr *local_addr_v4,
+                             const struct in6_addr *local_addr_v6,
+                             sa_family_t query_family)
+{
+	// Determine the query's destination address family
+	sa_family_t family = AF_UNSPEC;
+	if(local_addr_v4 != NULL)
+		family = AF_INET;
+	else if(local_addr_v6 != NULL)
+		family = AF_INET6;
+	else
+		family = query_family;
+
+	unsigned int count = 0;
+	for(unsigned int i = 0; i < MAXPORTS && count < max_ports; i++)
+	{
+		if(server_ports[i].port == 0 || server_ports[i].is_redirect ||
+		   !server_ports[i].is_secure || !server_ports[i].is_bound)
+			continue;
+
+		// Advertise ports bound on a wildcard address for the query's
+		// family, or on the specific address the query came in on.
+		bool advertise = false;
+		const bool is_v6 = server_ports[i].protocol == 3;
+		const char *addr = server_ports[i].addr;
+
+		if(!is_v6)
+		{
+			if(family != AF_INET)
+				continue;
+			if(strcmp(addr, "0.0.0.0") == 0 || addr[0] == '\0')
+				advertise = true;
+			else if(local_addr_v4 != NULL)
+			{
+				struct in_addr bound = { 0 };
+				if(inet_pton(AF_INET, addr, &bound) == 1 &&
+				   memcmp(&bound, local_addr_v4, sizeof(bound)) == 0)
+					advertise = true;
+			}
+		}
+		else
+		{
+			if(family != AF_INET6)
+				continue;
+			if(strcmp(addr, "::") == 0 || strcmp(addr, "[::]") == 0 || addr[0] == '\0')
+				advertise = true;
+			else if(local_addr_v6 != NULL)
+			{
+				struct in6_addr bound = { 0 };
+				const char *a = addr;
+				char tmp[INET6_ADDRSTRLEN + 1] = "";
+				if(a[0] == '[')
+				{
+					strncpy(tmp, a + 1, sizeof(tmp) - 1);
+					char *end = strchr(tmp, ']');
+					if(end != NULL)
+						*end = '\0';
+					a = tmp;
+				}
+				if(inet_pton(AF_INET6, a, &bound) == 1 &&
+				   memcmp(&bound, local_addr_v6, sizeof(bound)) == 0)
+					advertise = true;
+			}
+		}
+
+		if(!advertise)
+			continue;
+
+		// Avoid advertising the same port more than once (e.g. IPv4/IPv6)
+		bool duplicate = false;
+		for(unsigned int j = 0; j < count; j++)
+		{
+			if(ports[j] == (in_port_t)server_ports[i].port)
+			{
+				duplicate = true;
+				break;
+			}
+		}
+		if(!duplicate)
+			ports[count++] = (in_port_t)server_ports[i].port;
+	}
+	return count;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=pure"
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
+#endif
+bool webserver_http2_active(void)
+{
+#ifdef HAVE_HTTP2
+	return terminator_bound;
+#else
+	return false;
+#endif
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+bool webserver_http3_active(void)
+{
+	return terminator_h3_running();
+}
+
+bool webserver_http3_active_on_port(const in_port_t port)
+{
+	return terminator_h3_running_on_port(port);
+}
+
 #define MAX_URL_LEN 255
 unsigned short get_api_string(char **buf, int *bufflen, const bool domain)
 {
@@ -1486,8 +1813,8 @@ static void str_append(char *dst, size_t dstsz, const char *src)
 }
 
 // Parse one secure webserver.port entry with CivetWeb's syntax, as these never
-// reach CivetWeb's own check: "[ipv6]:", "ipv4:" or "+" (none of them for a
-// bare port), a port 1-65535, then only the flags 'o', 'r' and 's', each at
+// reach CivetWeb's own check: "[ipv6]:", "ipv4:", "host:" or "+" (none of them
+// for a bare port), a port 1-65535, then only the flags 'o', 'r' and 's', each at
 // most once, 's' required and 'r' not with it. addr receives the address
 // without brackets, "0.0.0.0" for a bare port (IPv4 only, as CivetWeb binds
 // it) or "" for "+port" (one dual-stack socket), optional the 'o' flag.
@@ -1503,13 +1830,16 @@ static bool parse_tls_entry(const char *ent, char addr[64], int *port, bool *opt
 			return false;
 		const char *astart = v6 ? p + 1 : p;
 		const size_t alen = (size_t)(end - astart);
-		if(alen == 0 || alen >= 64)
-			return false;
-		memcpy(addr, astart, alen);
-		addr[alen] = '\0';
-		unsigned char tmp[sizeof(struct in6_addr)];
-		if(inet_pton(v6 ? AF_INET6 : AF_INET, addr, tmp) != 1)
-			return false;
+		if(v6 || !resolve_port_host(astart, alen, addr))
+		{
+			if(alen == 0 || alen >= 64)
+				return false;
+			memcpy(addr, astart, alen);
+			addr[alen] = '\0';
+			unsigned char tmp[sizeof(struct in6_addr)];
+			if(inet_pton(v6 ? AF_INET6 : AF_INET, addr, tmp) != 1)
+				return false;
+		}
 		p = end + (v6 ? 2 : 1);
 	}
 	else if(*p == '+')
@@ -1569,7 +1899,8 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 			continue;
 
 		// A secure entry (carries the 's' flag) is owned by the terminator
-		if(strchr(ent, 's') != NULL)
+		const char *flags = entry_port(ent, strlen(ent));
+		if(strchr(flags, 's') != NULL)
 		{
 			// Secure entries never reach CivetWeb, so a malformed one ("44s3",
 			// "443xs") must be rejected here rather than read as a port
@@ -1649,7 +1980,7 @@ static unsigned split_terminator_ports(const char *cfg, char *backend, size_t ba
 			plain_ports[n_plain_ports++] = pp;
 			size_t j = 0;
 			for(const char *c = ent; *c != '\0'; c++)
-				if(*c != 'r')
+				if(c < flags || *c != 'r')
 					plain[j++] = *c;
 			plain[j] = '\0';
 			ent = plain;
@@ -1801,7 +2132,7 @@ void http_init(void)
 	const char *listening_ports = config.webserver.port.v.s;
 #ifdef HAVE_TLS
 	const bool tls_used = config.webserver.port.v.s != NULL &&
-	                      strchr(config.webserver.port.v.s, 's') != NULL;
+	                      has_tls_entry(config.webserver.port.v.s);
 	char backend_ports[256];
 	terminator_port = 0;
 	backend_port = 0;
@@ -2019,6 +2350,14 @@ void http_init(void)
 		if(!webserver_option_known(key))
 		{
 			log_web(LOG_WARNING, "Ignoring unknown webserver.advancedOpts option \"%s\"", key);
+			free(key);
+			continue;
+		}
+
+		// CivetWeb still lists its TLS options, but the terminator owns TLS
+		if(strncmp(key, "ssl_", 4) == 0)
+		{
+			log_web(LOG_WARNING, "Ignoring webserver.advancedOpts option \"%s\", see webserver.tls for the supported TLS settings", key);
 			free(key);
 			continue;
 		}
@@ -2311,17 +2650,6 @@ void http_terminate(void)
 		free(login_uri);
 }
 
-#ifdef HAVE_TLS
-static void restart_http(void)
-{
-	// Stop the server
-	http_terminate();
-
-	// Reinitialize the webserver
-	http_init();
-}
-#endif /* HAVE_TLS */
-
 /**
  * @brief Prints all supported TLS cipher suites by OpenSSL.
  *
@@ -2375,6 +2703,12 @@ static bool tls_cert_in_use(const char *cert)
 	       ((config.dns.dot.v.b || config.dns.doq.v.b) && file_readable(cert));
 }
 
+static void cert_remember(struct stat *base, bool *known, const struct stat *st)
+{
+	*base = *st;
+	*known = true;
+}
+
 void *webserver_thread(void *val)
 {
 	(void)val;
@@ -2384,62 +2718,132 @@ void *webserver_thread(void *val)
 	// Initialize FTL HTTP server
 	http_init();
 
+	struct stat cert_base = { 0 };
+	bool cert_base_known = false;
+	char *cert_init = tls_cert_path();
+	if(cert_init != NULL)
+	{
+		struct stat cert_st = { 0 };
+		if(stat(cert_init, &cert_st) == 0)
+			cert_remember(&cert_base, &cert_base_known, &cert_st);
+		free(cert_init);
+	}
+
 	// Initial delay until we check the certificate for the first time
 	thread_sleepms(WEBSERVER, 2000);
 
+	// Count loop iterations (minutes) so the daily expiry check is not
+	// disturbed by wall-clock jumps.
+	unsigned int minutes_since_expiry_check = 24 * 60;
 	while(!killed)
 	{
-		// Check if the certificate is about to expire soon
+		// Check if the certificate changed on disk (e.g. renewed by certbot).
+		// DoT and DoQ watch the file themselves; the web terminator needs a
+		// reload to pick up the new certificate.
 		char *cert = tls_cert_path();
-		const enum cert_check status = !tls_cert_in_use(cert) ?
-			CERT_NOT_IN_USE :
-			cert_currently_valid(cert, 2);
-
-		if(status == CERT_EXPIRES_SOON &&
-		   config.webserver.tls.validity.v.ui > 0)
+		struct stat cert_st = { 0 };
+		const bool cert_exists = cert != NULL && stat(cert, &cert_st) == 0;
+		bool replaced = false;
+		bool stamp_changed = false;
+		if(cert_exists && !cert_base_known)
+			cert_remember(&cert_base, &cert_base_known, &cert_st);
+		else if(cert_exists)
 		{
-			if(is_pihole_certificate(cert))
-			{
-				log_web(LOG_INFO, "TLS certificate at %s is about to expire soon, generating new one",
-				         cert);
-				if(generate_certificate(cert, false,
-				             config.webserver.domain.v.s,
-				             config.webserver.tls.validity.v.ui))
-				{
-					// Only the terminator needs a restart to serve the new
-					// certificate, DoT and DoQ reload the file on their own
-					if(terminator_port > 0)
-					{
-						log_web(LOG_INFO, "Restarting HTTP server");
-						restart_http();
-					}
+			replaced = cert_st.st_dev != cert_base.st_dev || cert_st.st_ino != cert_base.st_ino;
+			stamp_changed = cert_st.st_size != cert_base.st_size ||
+			                cert_st.st_mtim.tv_sec != cert_base.st_mtim.tv_sec ||
+			                cert_st.st_mtim.tv_nsec != cert_base.st_mtim.tv_nsec ||
+			                cert_st.st_ctim.tv_sec != cert_base.st_ctim.tv_sec ||
+			                cert_st.st_ctim.tv_nsec != cert_base.st_ctim.tv_nsec;
+		}
+		const bool cert_changed = cert_exists && cert_base_known && (replaced || stamp_changed);
 
-					log_web(LOG_INFO, "Done. The new certificate is valid for %u days",
-					         config.webserver.tls.validity.v.ui);
+		if(cert_changed && terminator_port > 0)
+		{
+			if(terminator_is_running())
+			{
+				log_web(LOG_INFO, "TLS certificate %s changed on disk, reloading TLS terminator",
+				         cert);
+				if(terminator_reload_cert(cert))
+					log_web(LOG_INFO, "Reloaded TLS certificate");
+				else
+					log_err("Failed to reload TLS certificate %s, keeping the existing one",
+					        cert);
+			}
+			// Remember the stamp even on failure so we retry only when the
+			// file changes again.
+			cert_remember(&cert_base, &cert_base_known, &cert_st);
+		}
+
+		// Expiry check is expensive/noisy (reads and parses the cert), so run
+		// it on the daily schedule only. File change detection above runs every
+		// minute.
+		if(minutes_since_expiry_check >= 24 * 60)
+		{
+			minutes_since_expiry_check = 0;
+			const enum cert_check status = !tls_cert_in_use(cert) ?
+				CERT_NOT_IN_USE :
+				cert_currently_valid(cert, 2);
+
+			if(status == CERT_EXPIRES_SOON &&
+			   config.webserver.tls.validity.v.ui > 0)
+			{
+				if(is_pihole_certificate(cert))
+				{
+					log_web(LOG_INFO, "TLS certificate at %s is about to expire soon, generating new one",
+					         cert);
+					char *domain = copy_config_string(&config.webserver.domain);
+					const bool renewed = domain != NULL &&
+					                     generate_certificate(cert, false, domain,
+					                                          config.webserver.tls.validity.v.ui);
+					free(domain);
+					if(renewed)
+					{
+						// Only the terminator needs a reload to serve the new
+						// certificate, DoT and DoQ reload the file on their own
+						if(terminator_port > 0 && terminator_is_running())
+						{
+							log_web(LOG_INFO, "Reloading TLS certificate");
+							if(!terminator_reload_cert(cert))
+								log_err("Failed to reload renewed TLS certificate %s, keeping the existing one",
+								        cert);
+						}
+
+						log_web(LOG_INFO, "Done. The new certificate is valid for %u days",
+						         config.webserver.tls.validity.v.ui);
+
+						// Remember the generated file so change detection does
+						// not reload it again on the next iteration.
+						struct stat cert_st_after = { 0 };
+						if(stat(cert, &cert_st_after) == 0)
+							cert_remember(&cert_base, &cert_base_known, &cert_st_after);
+					}
+					else
+					{
+						// Certificate generation failed. Thanks to the atomic
+						// write in write_to_file() the existing certificate file
+						// is untouched, so keep serving with it instead of
+						// restarting into a broken/missing certificate.
+						log_err("Failed to renew TLS certificate at %s, keeping the existing one",
+						        cert);
+					}
 				}
 				else
 				{
-					// Certificate generation failed. Thanks to the atomic
-					// write in write_to_file() the existing certificate file
-					// is untouched, so keep serving with it instead of
-					// restarting into a broken/missing certificate.
-					log_err("Failed to renew TLS certificate at %s, keeping the existing one",
+					log_err("TLS certificate at %s is about to expire soon, but it is not a Pi-hole certificate. Please renew it manually!",
 					        cert);
 				}
 			}
-			else
-			{
-				log_err("TLS certificate at %s is about to expire soon, but it is not a Pi-hole certificate. Please renew it manually!",
-				        cert);
-			}
 		}
+
 		if(cert != NULL)
 			free(cert);
 
-		// Idle for 1 day (24 hours), sleeping in 1-hour intervals
-		// so the thread is not permanently marked as idle (#2818)
-		for(int h = 0; h < 24 && !killed; h++)
-			thread_sleepms(WEBSERVER, 3600000);
+		// Sleep one minute before checking again so externally renewed
+		// certificates are picked up promptly. The short interval also
+		// avoids the thread being permanently marked as idle (#2818).
+		thread_sleepms(WEBSERVER, 60000);
+		minutes_since_expiry_check++;
 	}
 
 	log_web(LOG_INFO, "Terminating webserver thread");

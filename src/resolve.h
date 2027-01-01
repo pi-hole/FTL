@@ -10,6 +10,11 @@
 #ifndef RESOLVE_H
 #define RESOLVE_H
 
+// in_port_t
+#include <netinet/in.h>
+
+extern _Atomic in_port_t resolver_port;
+
 void *DNSclient_thread(void *val);
 int create_socket(bool tcp);
 bool resolveHostname(const int sock, const bool tcp,

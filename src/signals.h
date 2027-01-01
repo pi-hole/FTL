@@ -20,6 +20,7 @@
 #define SIGUSR6 (SIGRTMIN + 6)
 #define SIGUSR32 (SIGRTMIN + 32)
 
+void ignore_request_signals(void);
 void handle_signals(void);
 void start_crash_watchdog(void);
 void crash_watchdog_progress(void);
@@ -37,6 +38,7 @@ int sigrtmin(void);
 void restart_ftl(const char *reason);
 void request_restart(const char *reason);
 void check_pending_restart(void);
+bool restart_pending(void);
 int decide_exit_code(void);
 void pass_on_late_stop(void);
 const char *get_term_source(void);

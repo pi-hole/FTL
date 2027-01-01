@@ -15,10 +15,13 @@ components:
           - $ref: 'search.yaml#/components/parameters/debug'
         description: |
           Search for domains in Pi-hole's list. The specified domain is automatically converted to lowercase.
-          The optional parameters `N` and `partial` limit the maximum number of returned records and whether partial matches should be returned, respectively.
-          There is a hard upper limit of `N` defined in FTL (currently set to 10,000) to ensure that the response is not too large.
+          With `partial=true` the search also includes substring matches.
+          `N` limits each of the four categories separately (exact, regex, gravity and antigravity).
+          The counts under `results` include all matches, even with `N=0`.
           ABP-style entries (`||domain^`) are matched against every parent domain of the search term, for partial and exact searches alike.
-          International domains names (IDNs) are internally converted to punycode before matching.
+          In partial searches, `_` matches any single character and `%` any sequence of characters. Use `\_`, `\%` and `\\` to search for these characters and the backslash themselves.
+          A regex found both by its text and by a matching rule is counted once, including when the page is limited.
+          International domain names (IDNs) are internally converted to punycode before matching.
         responses:
           '200':
             description: OK
@@ -28,6 +31,10 @@ components:
                   allOf:
                     - $ref: 'search.yaml#/components/schemas/search'
                     - $ref: 'common.yaml#/components/schemas/took'
+          '400':
+            $ref: 'common.yaml#/components/responses/bad_request'
+          '500':
+            $ref: 'search.yaml#/components/responses/database_error'
           '401':
             description: Unauthorized
             content:
@@ -36,6 +43,21 @@ components:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
                     - $ref: 'common.yaml#/components/schemas/took'
+  responses:
+    database_error:
+      description: Reading the gravity database failed. No partial result is returned.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: 'cluster.yaml#/components/errors/internal_error'
+              - $ref: 'common.yaml#/components/schemas/took'
+          example:
+            error:
+              key: "database_error"
+              message: "Could not finish searching the gravity database"
+              hint: "interrupted"
+            took: 0.003
   schemas:
     search:
       type: object
@@ -227,10 +249,12 @@ components:
     N:
       name: N
       in: query
-      description: Maximum number of results to be returned
+      description: Maximum number of entries per category. Zero returns counts only.
       required: false
       schema:
         type: integer
+        minimum: 0
+        maximum: 10000
         default: 20
         example: 20
     debug:

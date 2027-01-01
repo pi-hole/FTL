@@ -123,7 +123,7 @@ teardown_file() {
     kill "$(cat "${BATS_FILE_TMPDIR}/holder.pid")" 2>/dev/null || true
   fi
   set_ports_cert "$(cat "${BATS_FILE_TMPDIR}/ports")" "$(cat "${BATS_FILE_TMPDIR}/cert")" "$(cat "${BATS_FILE_TMPDIR}/dot")" "TLS terminator listening"
-  rm -f /etc/pihole/renew.pem /etc/pihole/renew.crt /etc/pihole/renew_ca.crt
+  rm -f /etc/pihole/renew.pem /etc/pihole/renew.crt /etc/pihole/renew_ca.crt /etc/pihole/reload.pem
 }
 
 @test "webserver.tls: minVersion and groups apply to HTTPS, DoT, HTTP/3 and DoQ" {
@@ -222,7 +222,15 @@ PY
 }
 
 @test "webserver.port: every secure entry is served, not only the first" {
+  # An HTTP/3 connection open during the restart is closed with H3_NO_ERROR (0x100)
+  local ready="${BATS_TEST_TMPDIR}/h3closed.ready" i
+  python3 test/dotdoh_query.py h3closed 127.0.0.1 443 "$ready" 25 > "${BATS_TEST_TMPDIR}/h3closed" 2>&1 3>&- &
+  local client=$!
+  for i in $(seq 1 300); do [[ -f "$ready" ]] && break; sleep 0.1; done
   set_ports "$PORTS,4443s,127.0.0.2:9443s"
+  wait "$client" || true
+  run cat "${BATS_TEST_TMPDIR}/h3closed"
+  assert_output "closed 256"
   for proto in --http1.1 --http2; do
     run status_at 127.0.0.1 443 "$proto"
     assert_output "200"
@@ -290,12 +298,17 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
 }
 
 @test "webserver.port: IPv4 and IPv6 entries on one port, and an IPv4 entry before a wildcard" {
-  set_ports "80o,[::]:80o,8081r,0.0.0.0:4443s,[::]:4443s,127.0.0.1:9443s,9443s"
+  set_ports "80o,[::]:80o,8081r,0.0.0.0:4443s,[::]:4443s,127.0.0.1:9443s,9443s,localhost:9445s"
   run status_at 127.0.0.1 4443 --http2
   assert_output "200"
   # The rows mirroring the optional plaintext ports keep 4443 mandatory
   run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -E ':4443 \(HTTPS[^)]*optional'"
   refute_output
+  # A host name is resolved
+  run status_at 127.0.0.1 9445 --http2
+  assert_output "200"
+  run status_at 127.0.0.2 9445 --http2
+  assert_output "000"
   # The bare 9443 covers 127.0.0.1:9443 and every other IPv4 address
   run status_at 127.0.0.2 9443 --http2
   assert_output "200"
@@ -391,9 +404,10 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   assert_success
   run openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
   assert_success
-  # The TLS entry is configured, so the web server restarts to serve it
-  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting HTTP server'"
-  assert_success
+  # The TLS entry is configured but the terminator is not running, so there
+  # is no in-memory context to reload; the renewed file is picked up on start.
+  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep -E 'Reloaded TLS certificate|Reloading TLS certificate|reloading TLS terminator'"
+  refute_output
   kill "$(cat "${BATS_FILE_TMPDIR}/holder.pid")" 2>/dev/null || true
   rm -f "${BATS_FILE_TMPDIR}/holder.pid"
 
@@ -407,7 +421,7 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   run openssl x509 -in /etc/pihole/renew.pem -noout -checkend 172800
   assert_success
   # DoT and DoQ reload the file themselves, the web server does not use it
-  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep 'Restarting HTTP server'"
+  run bash -c "tail -c +$((web_offset + 1)) /var/log/pihole/webserver.log | grep -E 'Reloaded TLS certificate|Reloading TLS certificate|reloading TLS terminator'"
   refute_output
 
   set_ports_cert "$(cat "${BATS_FILE_TMPDIR}/ports")" "$(cat "${BATS_FILE_TMPDIR}/cert")" "$(cat "${BATS_FILE_TMPDIR}/dot")" "TLS terminator listening"
@@ -438,14 +452,116 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
 
 @test "webserver.port: TLS entries that are all malformed leave the plaintext ports up" {
   # No TLS entry is usable, so the terminator does not start
-  set_ports "80o,[::]:80o,8081r,192.168.1.256:443s,44s3" "Web server ports:"
+  set_ports "80o,[::]:80o,8081r,192.168.1.256:443s,44s3,localhost:8082" "Web server ports:"
   run curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1/api/auth
   assert_output "200"
   if ipv6_loopback_available; then
     run curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://[::1]/api/auth"
     assert_output "200"
   fi
+  # The 's' in a host name is not the TLS flag
+  run curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8082/api/auth
+  assert_output "200"
   # The redirect entry has no TLS port to send clients to
   run curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8081/admin/
   assert_output "503"
+}
+
+@test "webserver: a replaced certificate file is reloaded automatically" {
+  # Create two distinct certificates
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+          -subj "/CN=pi.hole/O=Pi-hole/C=DE" -addext "subjectAltName=DNS:pi.hole" \
+          -keyout "${BATS_FILE_TMPDIR}/reload_a.key" -out "${BATS_FILE_TMPDIR}/reload_a.crt" 2> /dev/null
+  cat "${BATS_FILE_TMPDIR}/reload_a.key" "${BATS_FILE_TMPDIR}/reload_a.crt" > "${BATS_FILE_TMPDIR}/reload_a.pem"
+  install -o pihole -g pihole -m 0644 "${BATS_FILE_TMPDIR}/reload_a.pem" /etc/pihole/reload.pem
+
+  # B is RSA, so the reload also changes the key type
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+          -subj "/CN=pi.hole/O=Pi-hole/C=DE" -addext "subjectAltName=DNS:pi.hole" \
+          -keyout "${BATS_FILE_TMPDIR}/reload_b.key" -out "${BATS_FILE_TMPDIR}/reload_b.crt" 2> /dev/null
+  cat "${BATS_FILE_TMPDIR}/reload_b.key" "${BATS_FILE_TMPDIR}/reload_b.crt" > "${BATS_FILE_TMPDIR}/reload_b.pem"
+
+  # Start serving certificate A
+  set_ports_cert "80o,[::]:80o,8081r,443s" "/etc/pihole/reload.pem" false "TLS terminator listening"
+  wait_h3 "HTTP/3 (QUIC) listening on 0.0.0.0#443"
+
+  run bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername pi.hole 2>/dev/null | openssl x509 -noout -sha256 -fingerprint'
+  assert_success
+  local fp_a="$output"
+  run bash -c "openssl x509 -in ${BATS_FILE_TMPDIR}/reload_b.pem -noout -sha256 -fingerprint"
+  assert_success
+  local fp_b="$output"
+  [ "$fp_a" != "$fp_b" ]
+
+  # Replace with certificate B while FTL is running
+  local web_offset
+  web_offset=$(stat -c%s /var/log/pihole/webserver.log)
+  install -o pihole -g pihole -m 0644 "${BATS_FILE_TMPDIR}/reload_b.pem" /etc/pihole/reload.pem
+
+  run ./pihole-FTL wait-for "Reloaded TLS certificate" /var/log/pihole/webserver.log 90 "$web_offset"
+  assert_success
+
+  run bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername pi.hole 2>/dev/null | openssl x509 -noout -sha256 -fingerprint'
+  assert_success
+  assert_output "$fp_b"
+  run bash -c 'timeout 6 openssl s_client -quic -alpn h3 -connect 127.0.0.1:443 -servername pi.hole -groups X25519 < /dev/null 2>/dev/null | openssl x509 -noout -sha256 -fingerprint'
+  assert_success
+  assert_output "$fp_b"
+}
+
+@test "webserver: a broken certificate replacement keeps the old certificate serving" {
+  # Create two valid certificates and one broken file (certificate without key)
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+          -subj "/CN=pi.hole/O=Pi-hole/C=DE" -addext "subjectAltName=DNS:pi.hole" \
+          -keyout "${BATS_FILE_TMPDIR}/reload_a.key" -out "${BATS_FILE_TMPDIR}/reload_a.crt" 2> /dev/null
+  cat "${BATS_FILE_TMPDIR}/reload_a.key" "${BATS_FILE_TMPDIR}/reload_a.crt" > "${BATS_FILE_TMPDIR}/reload_a.pem"
+
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+          -subj "/CN=pi.hole/O=Pi-hole/C=DE" -addext "subjectAltName=DNS:pi.hole" \
+          -keyout "${BATS_FILE_TMPDIR}/reload_b.key" -out "${BATS_FILE_TMPDIR}/reload_b.crt" 2> /dev/null
+  cat "${BATS_FILE_TMPDIR}/reload_b.key" "${BATS_FILE_TMPDIR}/reload_b.crt" > "${BATS_FILE_TMPDIR}/reload_b.pem"
+
+  run bash -c "openssl x509 -in ${BATS_FILE_TMPDIR}/reload_a.pem -noout -sha256 -fingerprint"
+  assert_success
+  local fp_a="$output"
+  run bash -c "openssl x509 -in ${BATS_FILE_TMPDIR}/reload_b.pem -noout -sha256 -fingerprint"
+  assert_success
+  local fp_b="$output"
+  [ "$fp_a" != "$fp_b" ]
+
+  # The previous test left FTL serving reload_b on /etc/pihole/reload.pem.
+  # Install certificate A and wait for the watcher to reload it.
+  local web_offset
+  web_offset=$(stat -c%s /var/log/pihole/webserver.log)
+  install -o pihole -g pihole -m 0644 "${BATS_FILE_TMPDIR}/reload_a.pem" /etc/pihole/reload.pem
+  run ./pihole-FTL wait-for "Reloaded TLS certificate" /var/log/pihole/webserver.log 90 "$web_offset"
+  assert_success
+
+  run bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername pi.hole 2>/dev/null | openssl x509 -noout -sha256 -fingerprint'
+  assert_success
+  assert_output "$fp_a"
+
+  # Replace with a broken certificate (no private key). The old certificate
+  # must keep serving and the bad file must not be retried until it changes.
+  local ftl_offset
+  ftl_offset=$(stat -c%s /var/log/pihole/FTL.log)
+  install -o pihole -g pihole -m 0644 "${BATS_FILE_TMPDIR}/reload_b.crt" /etc/pihole/reload.pem
+
+  run ./pihole-FTL wait-for "Failed to reload TLS certificate /etc/pihole/reload.pem, keeping the existing one" /var/log/pihole/FTL.log 90 "$ftl_offset"
+  assert_success
+
+  run bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername pi.hole 2>/dev/null | openssl x509 -noout -sha256 -fingerprint'
+  assert_success
+  assert_output "$fp_a"
+
+  # A good replacement is picked up on the next change.
+  web_offset=$(stat -c%s /var/log/pihole/webserver.log)
+  install -o pihole -g pihole -m 0644 "${BATS_FILE_TMPDIR}/reload_b.pem" /etc/pihole/reload.pem
+
+  run ./pihole-FTL wait-for "Reloaded TLS certificate" /var/log/pihole/webserver.log 90 "$web_offset"
+  assert_success
+
+  run bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername pi.hole 2>/dev/null | openssl x509 -noout -sha256 -fingerprint'
+  assert_success
+  assert_output "$fp_b"
 }

@@ -14,6 +14,8 @@ Usage:
 """
 
 import json
+import socket
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -107,6 +109,24 @@ class TestConcurrentConfigMutations:
             f"Entries returned after their DELETE was acked: {resurrected}"
         assert sorted(after) == sorted(before), \
             f"Config changed: {sorted(before)} -> {sorted(after)}"
+
+    def test_cli_change_survives_the_next_request(self, api_session):
+        """An API change takes in what the CLI just wrote to pihole.toml."""
+        config = f"{FTL_URL}/api/config"
+        days = api_session.get(f"{config}/database/maxDBdays", timeout=10).json()["config"]["database"]["maxDBdays"]
+        before = self._entries(api_session)
+        subprocess.run(["./pihole-FTL", "--config", "database.maxDBdays", str(days + 1)],
+                       check=True, capture_output=True, timeout=30)
+        try:
+            r = api_session.put(f"{self.BASE}/pytest-cli.test", timeout=20)
+            assert r.status_code == 201, r.text
+            assert "pytest-cli.test" in self._entries(api_session)
+            r = api_session.get(f"{config}/database/maxDBdays", timeout=10)
+            assert r.json()["config"]["database"]["maxDBdays"] == days + 1
+        finally:
+            r = api_session.patch(config, timeout=20, json={"config": {
+                "database": {"maxDBdays": days}, "webserver": {"api": {"excludeDomains": before}}}})
+            assert r.status_code == 200, r.text
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +345,6 @@ class TestDeleteLists:
                 created.remove(kind)
             assert _gravity_sql(counts) == "1 0 1 0"
         finally:
-            # A DELETE reloads even if nothing was left to delete
             for kind in created:
                 api_session.delete(f"{url}?type={kind}", timeout=10)
             _wait_for_lists(api_session, lists)
@@ -434,6 +453,28 @@ class TestConfigStringEscaping:
 # DELETE network devices (404 only -- deleting real devices would break
 # other tests)
 # ---------------------------------------------------------------------------
+
+class TestFilterRegexValidation:
+
+    @pytest.mark.parametrize("key", ["excludeDomains", "excludeClients"])
+    @pytest.mark.parametrize("regex,reason", [
+        ("(a|a)*\\1", "back-references are not supported"),
+        ("ads{~1}", "approximate matching is not supported"),
+        ("ads{1,2#1}", "approximate matching is not supported"),
+        ("(?#[)a{~1}", "approximate matching is not supported"),
+        ("(?#[)(a|a)*\\1", "back-references are not supported"),
+        ("\\Q[\\Ea{~1}", "approximate matching is not supported"),
+        ("\\Q[\\E(a|a)*\\1", "back-references are not supported"),
+        ("[[:alpha:][]a{~1}]", "approximate matching is not supported"),
+    ])
+    def test_unsupported_filter_regex_is_rejected(self, api_session, key, regex, reason):
+        """Filters are matched under the SHM lock, a pattern that can make the
+        matcher work exponentially long is refused when it is set."""
+        payload = {"config": {"webserver": {"api": {key: [regex]}}}}
+        r = api_session.patch(f"{FTL_URL}/api/config?restart=false", json=payload, timeout=10)
+        assert r.status_code == 400, f"{regex!r}: {r.status_code} {r.text}"
+        assert reason in r.text, r.text
+
 
 class TestDeleteNetworkDevice:
 
@@ -656,6 +697,38 @@ class TestPutDomains:
         r = api_session.delete(dst, timeout=10)
         assert r.status_code == 204
 
+    @pytest.mark.parametrize("name,stored", [
+        ("MiXeD.pytest-move.example", "mixed.pytest-move.example"),
+        ("Bücher.pytest-move.example", "xn--bcher-kva.pytest-move.example"),
+    ])
+    def test_put_changes_domain_kind(self, api_session, name, stored):
+        """Exact and regex keys keep their own spellings when moving a row."""
+        base = f"{FTL_URL}/api/domains"
+        exact, regex = f"{base}/deny/exact", f"{base}/allow/regex"
+        key = {"item": name}
+        # Queries never contain the Unicode spelling
+        pattern = name if name.isascii() else stored
+        try:
+            r = api_session.put(exact, params=key, json={"groups": []}, timeout=10)
+            assert r.status_code == 200
+            original = _j(r)["domains"][0]
+            for src, dst, kind, list_type, expected in (
+                (exact, regex, "exact", "deny", pattern),
+                (regex, exact, "regex", "allow", stored),
+            ):
+                r = api_session.put(dst, params=key, json={"kind": kind, "type": list_type}, timeout=10)
+                assert r.status_code == 200
+                row = _j(r)["domains"][0]
+                assert row["domain"] == expected
+                assert row["id"] == original["id"]
+                assert row["date_added"] == original["date_added"]
+                assert row["groups"] == []
+                assert _j(api_session.get(src, params=key, timeout=5))["domains"] == []
+                key = {"item": expected}
+        finally:
+            for endpoint in (exact, regex):
+                api_session.delete(endpoint, params=key, timeout=10)
+
     def test_put_domain_with_absent_source_uses_uri_type(self, api_session):
         """A body type/kind without a matching row does not divert the insert."""
         domain = "_pytest-nosrc.example.com"
@@ -677,6 +750,71 @@ class TestPutDomains:
         # Clean up
         r = api_session.delete(url, timeout=10)
         assert r.status_code == 204
+
+    def test_exact_domain_original_spelling(self, api_session):
+        """Read and delete exact names with the same spelling used on creation."""
+        base = f"{FTL_URL}/api/domains"
+        route = f"{base}/deny/exact"
+        names = [("Bücher.pytest-key.example", "xn--bcher-kva.pytest-key.example"),
+                 ("MiXeD.pytest-key.example", "mixed.pytest-key.example")]
+        try:
+            for original, stored in names:
+                r = api_session.put(route, params={"item": original},
+                                    json={"groups": [0]}, timeout=10)
+                assert r.status_code == 200 and _j(r)["domains"][0]["domain"] == stored
+                r = api_session.get(route, params={"item": original}, timeout=5)
+                assert [row["domain"] for row in _j(r)["domains"]] == [stored]
+            r = api_session.post(f"{base}:batchDelete",
+                                 json=[{"item": original, "type": "deny", "kind": "exact"}
+                                       for original, _ in names], timeout=10)
+            assert r.status_code == 204
+            for _, stored in names:
+                r = api_session.get(f"{route}/{stored}", timeout=5)
+                assert _j(r)["domains"] == []
+        finally:
+            for _, stored in names:
+                api_session.delete(f"{route}/{stored}", timeout=10)
+
+    def test_exact_domain_foreign_spelling(self, api_session):
+        """Rows another tool wrote in their own spelling stay reachable, their twin untouched."""
+        base = f"{FTL_URL}/api/domains"
+        route = f"{base}/deny/exact"
+        names = ["LeGaCy.pytest-key.example", "-Ü-.pytest-key.example"]
+        try:
+            for name in names:
+                _gravity_sql(f"INSERT INTO domainlist (type, domain) VALUES (1, '{name}')")
+            r = api_session.put(f"{route}/legacy.pytest-key.example", json={}, timeout=10)
+            assert r.status_code == 200
+            for name in names:
+                r = api_session.get(route, params={"item": name}, timeout=5)
+                assert name in [row["domain"] for row in _j(r)["domains"]]
+                r = api_session.post(f"{base}:batchDelete",
+                                     json=[{"item": name, "type": "deny", "kind": "exact"}], timeout=10)
+                assert r.status_code == 204
+            r = api_session.get(route, params={"item": names[0]}, timeout=5)
+            assert [row["domain"] for row in _j(r)["domains"]] == ["legacy.pytest-key.example"]
+        finally:
+            for name in names * 2:
+                api_session.delete(route, params={"item": name}, timeout=10)
+
+    @pytest.mark.parametrize("name", ["(x)y.example", "a b.example"])
+    def test_rejected_domain_is_named(self, api_session, name):
+        """The error for an invalid domain names it."""
+        r = api_session.put(f"{FTL_URL}/api/domains/deny/exact", params={"item": name}, json={}, timeout=10)
+        assert r.status_code == 400
+        assert _j(r)["error"]["hint"] == name
+
+    def test_trailing_dot_is_removed(self, api_session):
+        """Queries are matched without the dot of the DNS root"""
+        url = f"{FTL_URL}/api/domains/deny/exact"
+        r = api_session.post(url, json={"domain": "_pytest-dot.example.com."}, timeout=10)
+        assert r.status_code == 201, r.text
+        assert [d["domain"] for d in r.json()["domains"]] == ["_pytest-dot.example.com"]
+        r = api_session.delete(f"{url}/_pytest-dot.example.com", timeout=10)
+        assert r.status_code == 204, r.text
+
+        r = api_session.post(url, json={"domain": "_pytest-dot.example.com.."}, timeout=10)
+        assert r.status_code == 400, r.text
 
     def test_put_punycode_domain(self, api_session):
         """Punycode domains with IDNA2008-disallowed chars must be accepted.
@@ -756,6 +894,30 @@ class TestPutClients:
 # ---------------------------------------------------------------------------
 
 class TestPutLists:
+
+    def test_location_identifies_one_list_type(self, api_session):
+        """One address can identify an allowlist and a blocklist at once."""
+        address = "https://pytest-location.example.com/ads?one=1&two=2"
+        url = f"{FTL_URL}/api/lists"
+        item = quote(address, safe="")
+        locations = {}
+        try:
+            block = api_session.post(f"{url}?type=block", json={"address": address}, timeout=10)
+            assert block.status_code == 201, block.text
+            locations["block"] = block.headers["Location"]
+            allow = api_session.put(f"{url}?item={item}&type=allow", json={"groups": [0]}, timeout=10)
+            assert allow.status_code == 200, allow.text
+            locations["allow"] = allow.headers["Location"]
+            for kind, location in locations.items():
+                r = api_session.get(FTL_URL + location, timeout=5)
+                assert r.status_code == 200, r.text
+                assert [(row["address"], row["type"]) for row in _j(r)["lists"]] == [(address, kind)]
+            for location in locations.values():
+                r = api_session.delete(FTL_URL + location, timeout=10)
+                assert r.status_code == 204, r.text
+        finally:
+            for kind in ("allow", "block"):
+                api_session.delete(f"{url}?item={item}&type={kind}", timeout=10)
 
     def test_put_creates_list(self, api_session):
         address = "https://pytest-put.example.com/block.txt"
@@ -1120,6 +1282,42 @@ class TestDNSBlockingToggle:
         data = _j(api_session.get(f"{FTL_URL}/api/dns/blocking", timeout=5))
         assert data["blocking"] == "enabled"
 
+    def test_open_tcp_connection_follows_blocking_status(self, api_session):
+        """A TCP connection opened during a pause of blocking does not outlast it."""
+        url = f"{FTL_URL}/api/dns/blocking"
+
+        def a_record(conn, name):
+            labels = b"".join(bytes([len(p)]) + p.encode() for p in name.split("."))
+            query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + b"\x00\x00\x01\x00\x01"
+            conn.sendall(len(query).to_bytes(2, "big") + query)
+            size = int.from_bytes(conn.recv(2, socket.MSG_WAITALL), "big")
+            reply = conn.recv(size, socket.MSG_WAITALL)
+            # The one answer record ends with its address
+            assert reply[6:8] == b"\x00\x01", reply
+            return socket.inet_ntoa(reply[-4:])
+
+        # The temporary status writes no pihole.toml
+        r = api_session.post(url, json={"blocking": False, "timer": 300}, timeout=10)
+        assert r.status_code == 200, r.text
+        try:
+            with socket.create_connection((FTL_URL.split("//")[1], 53), timeout=20) as conn:
+                upstream = a_record(conn, "gravity.ftl")
+                # No list was consulted
+                query = api_session.get(f"{FTL_URL}/api/queries?domain=gravity.ftl&length=1",
+                                        timeout=10).json()["queries"][0]
+                assert query["list_id"] is None
+                r = api_session.post(url, json={"blocking": True}, timeout=10)
+                assert _j(r)["blocking"] == "enabled"
+                blocked = a_record(conn, "gravity.ftl")
+                assert blocked != upstream
+        finally:
+            api_session.post(url, json={"blocking": True}, timeout=10)
+
+        # The connection left no verdict of the pause behind
+        r = subprocess.run(["dig", "+short", "gravity.ftl", "@127.0.0.1"],
+                           capture_output=True, text=True, timeout=30)
+        assert r.stdout.strip() == blocked
+
     def test_timer_expiry_while_polling(self, api_session):
         """A blocking timer expiring while the status is polled does not hang FTL."""
         headers = dict(api_session.headers)
@@ -1150,6 +1348,32 @@ class TestDNSBlockingToggle:
         assert data["blocking"] == "enabled"
         assert data["timer"] is None
 
+    @pytest.mark.parametrize("request_line", [
+        "GET /api/dns/blocking",
+        "DELETE /api/groups/no_such_group",
+    ])
+    def test_slow_reader_does_not_stop_dns(self, api_session, request_line):
+        """A client that does not read its replies does not hold up DNS."""
+        host = FTL_URL.split("//")[1]
+        sid = api_session.headers.get("X-FTL-SID", "")
+        request = (f"{request_line} HTTP/1.1\r\nHost: {host}\r\n"
+                   f"X-FTL-SID: {sid}\r\n\r\n").encode()
+        # pi.hole A
+        query = (b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+                 b"\x02pi\x04hole\x00\x00\x01\x00\x01")
+        with socket.socket() as slow, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+            slow.settimeout(2)
+            slow.connect((host, 80))
+            # Pipeline requests until the replies fill all buffers
+            with pytest.raises(socket.timeout):
+                while True:
+                    slow.sendall(request * 100)
+            dns.settimeout(5)
+            dns.sendto(query, (host, 53))
+            assert dns.recv(4096)[:2] == b"\x12\x34"
+
 
 # ===========================================================================
 # Config PATCH round-trip
@@ -1159,58 +1383,115 @@ class TestDNSBlockingToggle:
 class TestConfigPatchRoundTrip:
 
     def test_patch_bool_config_round_trip(self, api_session):
-        """PATCH a boolean config value, verify, then restore."""
-        url = f"{FTL_URL}/api/config/dns/CNAMEdeepInspect"
+        """PATCH a boolean config value, verify, then restore.
+
+        A special domain is switched, which has to reach a client that asked
+        for it before.
+        """
+        url = f"{FTL_URL}/api/config/dns/specialDomains/mozillaCanary"
+
+        def wait_for_special(expected):
+            deadline = time.monotonic() + 20
+            while True:
+                subprocess.run(["dig", "use-application-dns.net", "@127.0.0.1"],
+                               capture_output=True, timeout=30)
+                query = api_session.get(f"{FTL_URL}/api/queries?domain=use-application-dns.net&length=1",
+                                        timeout=10).json()["queries"][0]
+                if (query["status"] == "SPECIAL_DOMAIN") == expected:
+                    return
+                assert time.monotonic() < deadline, query
+                time.sleep(0.5)
+
+        def patch(value):
+            r = api_session.patch(url,
+                                  json={"config": {"dns": {"specialDomains": {"mozillaCanary": value}}}},
+                                  timeout=20)
+            assert r.status_code == 200, f"PATCH failed: {r.status_code} {r.text}"
+            assert _j(r)["config"]["dns"]["specialDomains"]["mozillaCanary"] == value
 
         # Read original
         original = _j(api_session.get(url, timeout=5))
-        orig_val = original["config"]["dns"]["CNAMEdeepInspect"]
+        assert original["config"]["dns"]["specialDomains"]["mozillaCanary"] is True
+        wait_for_special(True)
 
         # Change to opposite
-        new_val = not orig_val
-        r = api_session.patch(url,
-                              json={"config": {"dns": {"CNAMEdeepInspect": new_val}}},
-                              timeout=20)
-        assert r.status_code == 200, f"PATCH failed: {r.status_code} {r.text}"
-        assert _j(r)["config"]["dns"]["CNAMEdeepInspect"] == new_val
+        patch(False)
+        try:
+            # Verify via GET
+            data = _j(api_session.get(url, timeout=5))
+            assert data["config"]["dns"]["specialDomains"]["mozillaCanary"] is False
+            wait_for_special(False)
+        finally:
+            # Restore
+            patch(True)
+        wait_for_special(True)
 
-        # Verify via GET
-        data = _j(api_session.get(url, timeout=5))
-        assert data["config"]["dns"]["CNAMEdeepInspect"] == new_val
+    def test_config_etag_scope(self, api_session):
+        """Conditional edits are limited to the exact view that was read."""
+        url = f"{FTL_URL}/api/config/dns/blockTTL"
+        tagged = api_session.get(url, timeout=5)
+        tag = tagged.headers["ETag"]
+        assert tag.startswith('"') and tag.endswith('"')
+        assert api_session.get(url, timeout=5).headers["ETag"] == tag
 
-        # Restore
-        r = api_session.patch(url,
-                              json={"config": {"dns": {"CNAMEdeepInspect": orig_val}}},
-                              timeout=20)
-        assert r.status_code == 200
-        assert _j(r)["config"]["dns"]["CNAMEdeepInspect"] == orig_val
+        payload = {"config": {"dns": {"blockTTL": 5}}}
+        for target, match in [(url, '"other"'), (url, tag[:-2] + '"'), (url + "?detailed=true", tag),
+                              (f"{FTL_URL}/api/config", tag)]:
+            r = api_session.patch(target, headers={"If-Match": match}, json=payload, timeout=5)
+            assert r.status_code == 412
+
+        # Proxies that compress the answer change the tag on the way
+        current = {"config": {"dns": {"blockTTL": tagged.json()["config"]["dns"]["blockTTL"]}}}
+        for match in ["W/" + tag, tag[:-1] + '-gzip"', '"other", ' + tag, "*"]:
+            r = api_session.patch(url, headers={"If-Match": match}, json=current, timeout=5)
+            assert r.status_code == 200, match
+
+        payload["config"]["dns"]["upstreams"] = []
+        r = api_session.patch(url, headers={"If-Match": tag}, json=payload, timeout=5)
+        assert r.status_code == 400
 
     def test_patch_integer_config_round_trip(self, api_session):
-        """PATCH an integer config value, verify, then restore."""
+        """The second writer cannot undo the first writer's change using a stale tag."""
         url = f"{FTL_URL}/api/config/dns/blockTTL"
+        original = api_session.get(url, timeout=5)
+        tag = original.headers["ETag"]
+        orig_val = original.json()["config"]["dns"]["blockTTL"]
 
-        # Read original
-        original = _j(api_session.get(url, timeout=5))
-        orig_val = original["config"]["dns"]["blockTTL"]
-
-        # Change
         new_val = orig_val + 10
-        r = api_session.patch(url,
+        r = api_session.patch(url, headers={"If-Match": tag},
                               json={"config": {"dns": {"blockTTL": new_val}}},
                               timeout=20)
         assert r.status_code == 200, f"PATCH failed: {r.status_code} {r.text}"
         assert _j(r)["config"]["dns"]["blockTTL"] == new_val
+        assert r.headers["ETag"] != tag
 
-        # Verify via GET
-        data = _j(api_session.get(url, timeout=5))
-        assert data["config"]["dns"]["blockTTL"] == new_val
+        restore = {"config": {"dns": {"blockTTL": orig_val}}}
+        stale = api_session.patch(url, headers={"If-Match": tag}, json=restore, timeout=5)
+        assert stale.status_code == 412
+        assert stale.json()["error"]["key"] == "precondition_failed"
+        assert api_session.get(url, timeout=5).json()["config"]["dns"]["blockTTL"] == new_val
 
-        # Restore
-        r = api_session.patch(url,
-                              json={"config": {"dns": {"blockTTL": orig_val}}},
-                              timeout=20)
+        # A client that omits If-Match can still save unconditionally.
+        r = api_session.patch(url, json=restore, timeout=20)
         assert r.status_code == 200
         assert _j(r)["config"]["dns"]["blockTTL"] == orig_val
+        assert r.headers["ETag"] == tag
+
+    def test_padd_ignores_disabled_reverse_servers(self, api_session):
+        """A disabled dns.revServers entry is no conditional forwarding."""
+        url = f"{FTL_URL}/api/config"
+        before = _j(api_session.get(f"{url}/dns/revServers", timeout=5))["config"]["dns"]["revServers"]
+        rule = "false,192.168.0.0/24,192.168.0.1,lan"
+        try:
+            r = api_session.patch(f"{url}?restart=false", timeout=20,
+                                  json={"config": {"dns": {"revServers": [rule]}}})
+            assert r.status_code == 200, f"PATCH failed: {r.status_code} {r.text}"
+            padd = _j(api_session.get(f"{FTL_URL}/api/padd", timeout=5))
+            assert padd["config"]["dns_revServer_active"] is False
+        finally:
+            r = api_session.patch(f"{url}?restart=false", timeout=20,
+                                  json={"config": {"dns": {"revServers": before}}})
+        assert r.status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -1218,6 +1499,48 @@ class TestConfigPatchRoundTrip:
 # ---------------------------------------------------------------------------
 
 class TestBatchAddDomains:
+
+    def test_last_duplicate_is_not_the_created_domain(self, api_session):
+        url = f"{FTL_URL}/api/domains/deny/exact"
+        new = "_pytest-batch-new.example.com"
+        existing = "_pytest-batch-existing.example.com"
+        try:
+            r = api_session.put(f"{url}/{existing}", json={"groups": [0]}, timeout=10)
+            assert r.status_code == 200, r.text
+            r = api_session.post(url, json={"domain": [new, existing]}, timeout=10)
+            assert r.status_code == 201, r.text
+            assert _j(r)["processed"]["errors"][0]["item"] == existing
+            assert _j(r)["domains"][0]["domain"] == new
+            assert r.headers["Location"] == f"/api/domains/deny/exact/{new}"
+        finally:
+            for domain in (new, existing):
+                api_session.delete(f"{url}/{domain}", timeout=10)
+
+    def test_lost_transaction_stores_nothing(self, api_session):
+        """No item is stored once SQLite has rolled the transaction back."""
+        url = f"{FTL_URL}/api/domains/deny/exact"
+        sync = f"{FTL_URL}/api/lists?item=pytest-rollback&type=block"
+        lists = int(_gravity_sql("SELECT count(*) FROM adlist WHERE enabled != 0;"))
+        domains = [f"{i}.pytest-rollback.example.com" for i in ("first", "fail", "last")]
+        try:
+            # The trigger is only created once FTL is done reloading
+            r = api_session.put(sync, json={"groups": [0]}, timeout=10)
+            assert r.status_code == 200, r.text
+            _wait_for_lists(api_session, lists + 1)
+            _gravity_sql("CREATE TRIGGER pytest_rollback BEFORE INSERT ON domainlist"
+                         f" WHEN NEW.domain = '{domains[1]}'"
+                         " BEGIN SELECT RAISE(ROLLBACK, 'pytest'); END;")
+            r = api_session.post(url, json={"domain": domains}, timeout=10)
+            assert r.status_code == 500, r.text
+            assert _j(r)["error"]["hint"] == "pytest"
+            assert _gravity_sql("SELECT count(*) FROM domainlist"
+                                " WHERE domain LIKE '%.pytest-rollback.example.com';") == "0"
+        finally:
+            _gravity_sql("DROP TRIGGER IF EXISTS pytest_rollback;")
+            for domain in domains:
+                api_session.delete(f"{url}/{domain}", timeout=10)
+            api_session.delete(sync, timeout=10)
+            _wait_for_lists(api_session, lists)
 
     def test_post_multiple_domains(self, api_session):
         """All items of a batch add land in one transaction and all survive."""
@@ -1293,7 +1616,8 @@ class TestGroupAssignmentErrors:
         r = api_session.delete(url, timeout=10)
         assert r.status_code == 204
 
-    @pytest.mark.parametrize("groups", [None, ["0"], 0, {"id": 0}])
+    @pytest.mark.parametrize("groups", [None, ["0"], 0, {"id": 0}, [-1], [-0.5],
+                                        [0.5], [1.8], [2147483648]])
     def test_groups_must_be_array_of_ids(self, api_session, groups):
         """Anything but an array of group IDs is rejected before writing."""
         domain = "_pytest-badgroup-type.example.com"
@@ -1378,6 +1702,42 @@ class TestRegexArrayValidation:
         r = api_session.get(f"{FTL_URL}/api/domains/deny/regex", timeout=5)
         assert r.status_code == 200, \
             f"FTL did not answer after a rejected regex array: {r.status_code}"
+
+
+# ---------------------------------------------------------------------------
+# Regexes TRE would need too much memory for are refused before compiling
+# ---------------------------------------------------------------------------
+
+class TestRegexTooComplex:
+    """Repetitions expanding too much are answered with a 400 in time."""
+
+    PATTERNS = ["(((){255}){255}){255}", "(x?{127}){127}",
+                "x?{5}{5}{5}{5}{5}{5}{5}{5}"]
+    HINT = "Repetitions expand too much"
+
+    @pytest.mark.parametrize("pattern", PATTERNS)
+    def test_domain_regex_returns_400(self, api_session, pattern):
+        r = api_session.post(f"{FTL_URL}/api/domains/deny/regex",
+                             json={"domain": pattern}, timeout=5)
+        assert r.status_code == 400, f"Expected 400, got {r.status_code} {r.text}"
+        error = _j(r)["error"]
+        assert error["key"] == "regex_error"
+        assert error["hint"] == self.HINT
+
+        r = api_session.get(f"{FTL_URL}/api/domains/deny/regex", timeout=5)
+        assert r.status_code == 200, f"FTL did not answer: {r.status_code}"
+
+    @pytest.mark.parametrize("pattern", PATTERNS)
+    def test_filter_regex_returns_400(self, api_session, pattern):
+        base = f"{FTL_URL}/api/config/webserver/api/excludeDomains"
+        before = _j(api_session.get(base, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+
+        r = api_session.put(f"{base}/{quote(pattern, safe='')}?restart=false", timeout=5)
+        assert r.status_code == 400, f"Expected 400, got {r.status_code} {r.text}"
+        assert self.HINT in (_j(r)["error"].get("hint") or "")
+
+        after = _j(api_session.get(base, timeout=5))["config"]["webserver"]["api"]["excludeDomains"]
+        assert after == before
 
 
 # ---------------------------------------------------------------------------

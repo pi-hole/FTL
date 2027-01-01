@@ -30,6 +30,10 @@
 #include "gc.h"
 // open(), O_WRONLY, O_CREAT, O_APPEND, O_CLOEXEC
 #include <fcntl.h>
+// _Atomic
+#include <stdatomic.h>
+// mmap()
+#include <sys/mman.h>
 
 static bool print_log = true, print_stdout = true;
 bool debug_flags[DEBUG_MAX] = { false };
@@ -49,6 +53,66 @@ static struct log_fd dnsmasq_log = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER
 static bool dnsmasq_log_syslog = false;
 static int dnsmasq_syslog_fd = -1;
 
+// pihole.log is written by a thread of its own, as a write can block on the
+// file system (e.g., while the journal commits) and must not stall DNS. Lines
+// are appended to one buffer while the thread writes out the other
+#define LOG_QUEUE_SIZE (512u*1024u)
+// Warnings and errors per buffer, relayed to syslog if the buffer cannot be
+// written. Each line has a 15-byte timestamp and a newline, so every line of a
+// full buffer gets a slot. Slots are only backed by memory once used
+#define LOG_QUEUE_WARN (LOG_QUEUE_SIZE/16u)
+struct log_batch {
+	char *buf;
+	size_t used;
+	// Lines from here on were queued after a SIGUSR2, SIZE_MAX if none
+	size_t reopen_at;
+	unsigned int nwarn;
+	struct {
+		size_t off;
+		size_t len;
+		int prio;
+	} warn[LOG_QUEUE_WARN];
+};
+static struct log_batch log_batches[2];
+static struct {
+	pthread_mutex_t lock;
+	pthread_cond_t wake;
+	pthread_cond_t space;
+	struct log_batch *cur;
+	unsigned long queued;
+	unsigned long fork_wait;
+	bool fork_waiting;
+	bool hurry;
+	bool running;
+} log_queue = { .lock = PTHREAD_MUTEX_INITIALIZER, .space = PTHREAD_COND_INITIALIZER, .cur = &log_batches[0] };
+// Bytes written or dropped by the writer thread. Shared with forked TCP
+// workers, which wait for the lines the parent queued before the fork
+static _Atomic unsigned long *log_done = NULL;
+// Held by the writer thread while it writes a batch and by a flush while it
+// truncates, so a batch taken before a flush is never written after it.
+// dnsmasq_log.lock is held only briefly, so fork() never waits for disk I/O
+static pthread_mutex_t log_write_lock = PTHREAD_MUTEX_INITIALIZER;
+// Advanced by a log flush, so lines taken before it are not written after it
+static _Atomic unsigned int log_queue_generation = 0;
+// Lines are queued only once pihole.log was written successfully. Otherwise,
+// they are written directly so the caller can relay warnings to syslog
+static _Atomic bool dnsmasq_log_ok = false;
+// errno of a failing pihole.log, 0 again after the next successful write
+static _Atomic int dnsmasq_log_error = 0;
+// errno of a failure not stored as a diagnosis message yet
+static _Atomic int dnsmasq_log_unreported = 0;
+
+// Only the first error of a failure is kept, a later one may have found no
+// open fd and carry a stale errno
+static void dnsmasq_log_failed(const int err)
+{
+	if(dnsmasq_log.path == NULL)
+		return;
+	int expected = 0;
+	if(atomic_compare_exchange_strong(&dnsmasq_log_error, &expected, err))
+		atomic_store(&dnsmasq_log_unreported, err);
+}
+
 // dnsmasq forks per TCP query while FTL threads may be mid-write; without
 // atfork handling the child would inherit a locked log mutex and hang on the
 // first my_syslog() there.  Lock/unlock all log mutexes around fork().
@@ -57,18 +121,35 @@ static void log_atfork_prepare(void)
 	pthread_mutex_lock(&ftl_log.lock);
 	pthread_mutex_lock(&webserver_log.lock);
 	pthread_mutex_lock(&dnsmasq_log.lock);
+	pthread_mutex_lock(&log_queue.lock);
 }
 static void log_atfork_parent(void)
 {
 	pthread_mutex_unlock(&ftl_log.lock);
 	pthread_mutex_unlock(&webserver_log.lock);
 	pthread_mutex_unlock(&dnsmasq_log.lock);
+	// The child waits for the queued lines, so write them out without delay
+	if(log_queue.running && log_queue.cur->used > 0)
+	{
+		log_queue.hurry = true;
+		pthread_cond_signal(&log_queue.wake);
+	}
+	pthread_mutex_unlock(&log_queue.lock);
 }
 static void log_atfork_child(void)
 {
 	pthread_mutex_unlock(&ftl_log.lock);
 	pthread_mutex_unlock(&webserver_log.lock);
 	pthread_mutex_unlock(&dnsmasq_log.lock);
+	// Only the parent runs the writer thread and writes what is queued, the
+	// child writes its own lines directly once the parent's are written
+	log_queue.running = false;
+	log_queue.cur->used = 0;
+	log_queue.cur->reopen_at = SIZE_MAX;
+	log_queue.cur->nwarn = 0;
+	log_queue.fork_wait = log_queue.queued;
+	log_queue.fork_waiting = log_done != NULL;
+	pthread_mutex_unlock(&log_queue.lock);
 }
 
 // Return 1 if this fd is associated with any logfile to avoid
@@ -77,6 +158,14 @@ int __attribute__((pure)) is_log_fd(const int fd)
 {
 	return fd == ftl_log.fd || fd == webserver_log.fd || fd == dnsmasq_log.fd ||
 	       fd == dnsmasq_syslog_fd;
+}
+
+// The log directory belongs to the pihole user, so root does not follow a
+// symbolic link in it
+static int open_log(const char *path)
+{
+	const int nofollow = geteuid() == 0 ? O_NOFOLLOW : 0;
+	return open(path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|nofollow, S_IRUSR|S_IWUSR|S_IRGRP);
 }
 
 // Reopen the log if requested.  Must be called with log->lock held.
@@ -92,7 +181,7 @@ static void reopen_log_fd(struct log_fd *log)
 	if(log->fd != -1)
 		close(log->fd);
 	if(log->path != NULL)
-		log->fd = open(log->path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+		log->fd = open_log(log->path);
 	else
 		log->fd = -1;
 }
@@ -111,6 +200,39 @@ void log_ftl_raw(const char *msg, const size_t len)
 	(void)ret;
 }
 
+static bool write_all(const int fd, const char *line, size_t len)
+{
+	ssize_t written = 0;
+	while(written < (ssize_t)len)
+	{
+		ssize_t rc = write(fd, line + written, len - written);
+		if(rc == -1)
+		{
+			if(errno == EINTR)
+				continue;
+			return false;
+		}
+		written += rc;
+	}
+
+	return true;
+}
+
+// Write to a log whose lock the caller holds
+static bool write_log_locked(struct log_fd *log, const char *line, size_t len)
+{
+	// Reopen the log if requested.  This must be tested before the fd == -1
+	// check so that SIGUSR2 can revive a log whose initial open failed (missing
+	// directory, transient EACCES, ...).
+	reopen_log_fd(log);
+
+	// No usable descriptor: let the caller fall back to another channel
+	if(log->fd == -1)
+		return false;
+
+	return write_all(log->fd, line, len);
+}
+
 // Writer-preferenced per-file lock: only the fd for this specific log is
 // held, so writes to different files never contend.  The reopen flag is
 // per-file so SIGUSR2 only touches the fd that actually needs it.
@@ -120,38 +242,18 @@ static bool write_log_line(struct log_fd *log, const char *line, size_t len)
 	if(log->path == NULL)
 		return false;
 
+	// write() is a cancellation point, and a thread cancelled in it would
+	// leave the lock held for every later log line, cleanup()'s included
+	int cancelstate = PTHREAD_CANCEL_ENABLE;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+
 	// log->fd and log->reopen_needed are only accessed under the lock so a
 	// reopen (e.g. from flush_dnsmasq_log()) can never race a concurrent write
 	pthread_mutex_lock(&log->lock);
-
-	// Reopen the log if requested.  This must be tested before the fd == -1
-	// check so that SIGUSR2 can revive a log whose initial open failed (missing
-	// directory, transient EACCES, ...).
-	reopen_log_fd(log);
-
-	// No usable descriptor: let the caller fall back to another channel
-	if(log->fd == -1)
-	{
-		pthread_mutex_unlock(&log->lock);
-		return false;
-	}
-
-	ssize_t written = 0;
-	while(written < (ssize_t)len)
-	{
-		ssize_t rc = write(log->fd, line + written, len - written);
-		if(rc == -1)
-		{
-			if(errno == EINTR)
-				continue;
-			pthread_mutex_unlock(&log->lock);
-			return false;
-		}
-		written += rc;
-	}
-
+	const bool written = write_log_locked(log, line, len);
 	pthread_mutex_unlock(&log->lock);
-	return true;
+	pthread_setcancelstate(cancelstate, NULL);
+	return written;
 }
 
 void clear_debug_flags(void)
@@ -179,10 +281,10 @@ static void set_log_path(struct log_fd *log, const char *path)
 }
 
 // Without pihole.log, send a dnsmasq line to syslog in the format dnsmasq
-// itself sends: at daemon facility, tagged dnsmasq[pid], dnsmasq-dhcp[pid], ...
+// itself sends: at the given facility, tagged dnsmasq[pid], dnsmasq-dhcp[pid], ...
 // The socket is non-blocking, so a line is dropped rather than waited for when
 // syslog cannot keep up. Returns false if pihole.log is used
-bool FTL_syslog_dnsmasq(const int priority, const char *func, const char *message)
+bool FTL_syslog_dnsmasq(const int facility, const int priority, const char *func, const char *message)
 {
 	if(!dnsmasq_log_syslog)
 		return false;
@@ -198,7 +300,7 @@ bool FTL_syslog_dnsmasq(const int priority, const char *func, const char *messag
 
 	// Cut at the length dnsmasq uses for its own syslog lines
 	char line[1024];
-	int len = snprintf(line, sizeof(line), "<%d>%.15s dnsmasq%s[%d]: %s", LOG_DAEMON | priority,
+	int len = snprintf(line, sizeof(line), "<%d>%.15s dnsmasq%s[%d]: %s", facility | priority,
 	                   ctime_str + 4, func ? func : "", getpid(), message ? message : "");
 	if(len < 0)
 	{
@@ -253,7 +355,7 @@ void open_log_fds(bool ftl)
 		if(config.files.log.ftl.v.s != NULL)
 		{
 			set_log_path(&ftl_log, config.files.log.ftl.v.s);
-			ftl_log.fd = open(ftl_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+			ftl_log.fd = open_log(ftl_log.path);
 			if(ftl_log.fd == -1)
 			{
 				printf("ERROR: Opening of FTL log (%s) failed: %s\nUsing syslog instead!\n",
@@ -270,7 +372,7 @@ void open_log_fds(bool ftl)
 		set_log_path(&webserver_log, config.files.log.webserver.v.s);
 		if(webserver_log.fd >= 0)
 			close(webserver_log.fd);
-		webserver_log.fd = open(webserver_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+		webserver_log.fd = open_log(webserver_log.path);
 		if(webserver_log.fd == -1)
 		{
 			log_warn("webserver.log is unavailable (%s); warnings are still relayed to the FTL log",
@@ -288,9 +390,10 @@ void open_log_fds(bool ftl)
 		set_log_path(&dnsmasq_log, no_file ? NULL : config.files.log.dnsmasq.v.s);
 		if(dnsmasq_log.fd >= 0)
 			close(dnsmasq_log.fd);
-		dnsmasq_log.fd = no_file ? -1 : open(dnsmasq_log.path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW, S_IRUSR|S_IWUSR|S_IRGRP);
+		dnsmasq_log.fd = no_file ? -1 : open_log(dnsmasq_log.path);
 		if(dnsmasq_log.fd == -1 && !no_file)
 		{
+			dnsmasq_log_failed(errno);
 			// misc.hide_dnsmasq_warn hides dnsmasq warnings from FTL.log and
 			// the web diagnosis, not from pihole.log or syslog
 			log_warn("pihole.log is unavailable (%s); dnsmasq warnings are relayed to syslog",
@@ -507,11 +610,74 @@ const char *debugstr(const enum debug_flag flag)
 			return "DEBUG_PERFORMANCE";
 		case DEBUG_DOTDOH:
 			return "DEBUG_DOTDOH";
+		case DEBUG_CLUSTER:
+			return "DEBUG_CLUSTER";
 		case DEBUG_MAX:
 			return "DEBUG_MAX";
 		case DEBUG_NONE: // fall through
 		default:
 			return "DEBUG_ANY";
+	}
+}
+
+// Hand a line to the writer thread, waiting while the queue is full. The
+// message starts at msg_off. Returns false if the thread is not running
+static bool queue_dnsmasq_log(const char *line, const size_t len, const size_t msg_off, const int priority)
+{
+	const bool warn = priority <= LOG_WARNING;
+
+	pthread_mutex_lock(&log_queue.lock);
+	while(log_queue.running && log_queue.cur->used + len > LOG_QUEUE_SIZE)
+	{
+		// Do not let the writer thread wait for more lines
+		pthread_cond_signal(&log_queue.wake);
+		pthread_cond_wait(&log_queue.space, &log_queue.lock);
+	}
+
+	if(!log_queue.running)
+	{
+		pthread_mutex_unlock(&log_queue.lock);
+		return false;
+	}
+
+	struct log_batch *cur = log_queue.cur;
+	// The first line after logrotate's SIGUSR2 starts the new file
+	if(dnsmasq_log.reopen_needed && cur->reopen_at == SIZE_MAX)
+		cur->reopen_at = cur->used;
+	if(warn && cur->nwarn < LOG_QUEUE_WARN)
+	{
+		cur->warn[cur->nwarn].off = cur->used + msg_off;
+		cur->warn[cur->nwarn].len = len > msg_off + 1 ? len - msg_off - 1 : 0;
+		cur->warn[cur->nwarn].prio = priority;
+		cur->nwarn++;
+	}
+	memcpy(cur->buf + cur->used, line, len);
+	const bool was_empty = cur->used == 0;
+	cur->used += len;
+	log_queue.queued += len;
+	pthread_mutex_unlock(&log_queue.lock);
+
+	// The writer thread sleeps only while the queue is empty
+	if(was_empty)
+		pthread_cond_signal(&log_queue.wake);
+
+	return true;
+}
+
+// In a forked TCP worker, wait (up to 200 ms) until the lines the parent
+// queued before the fork are written, so they precede the worker's own lines
+static void wait_for_parent_log(void)
+{
+	if(!log_queue.fork_waiting)
+		return;
+	log_queue.fork_waiting = false;
+
+	const struct timespec ms = { 0, 1000000L };
+	for(unsigned int i = 0; i < 200; i++)
+	{
+		if((long)(atomic_load(log_done) - log_queue.fork_wait) >= 0)
+			break;
+		nanosleep(&ms, NULL);
 	}
 }
 
@@ -521,7 +687,7 @@ const char *debugstr(const enum debug_flag flag)
 //   "Jan  1 12:00:00 dnsmasq-dhcp[12345]: <message>\n"
 // where the func suffix (e.g. "-dhcp", "-tftp") comes from the priority
 // bits extracted in my_syslog().
-bool FTL_write_dnsmasq_log(const char *message, const char *func)
+bool FTL_write_dnsmasq_log(const char *message, const char *func, const int priority)
 {
 	// The prefix changes at most once a second, so format it only then:
 	// ctime_r() costs more than everything else on this path together.
@@ -553,6 +719,7 @@ bool FTL_write_dnsmasq_log(const char *message, const char *func)
 	char line[2048];
 	size_t off = prefix_len;
 	memcpy(line, prefix, off);
+	const size_t msg_off = off;
 
 	// Truncate so that the newline below still fits
 	const char *msg = message ? message : "";
@@ -563,7 +730,197 @@ bool FTL_write_dnsmasq_log(const char *message, const char *func)
 	if(off > 0 && line[off - 1] != '\n')
 		line[off++] = '\n';
 
-	return write_log_line(&dnsmasq_log, line, off);
+	if(atomic_load(&dnsmasq_log_ok) && queue_dnsmasq_log(line, off, msg_off, priority))
+		return true;
+
+	wait_for_parent_log();
+	const bool written = write_log_line(&dnsmasq_log, line, off);
+	if(written)
+	{
+		atomic_store(&dnsmasq_log_ok, true);
+		atomic_store(&dnsmasq_log_error, 0);
+	}
+	else
+		dnsmasq_log_failed(errno);
+	return written;
+}
+
+// Store a failed pihole.log write as a diagnosis message, also when the log
+// is writable again by now. Called every second, stores at most once a minute
+void report_dnsmasq_log_error(void)
+{
+	static time_t last_try = 0;
+	int err = atomic_load(&dnsmasq_log_unreported);
+	if(err == 0)
+		return;
+
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if(last_try != 0 && now.tv_sec - last_try < 60)
+		return;
+	last_try = now.tv_sec;
+
+	// Retried if the database cannot be written either, e.g., on a full disk
+	if(log_logfile_error(dnsmasq_log.path, strerror(err)))
+		atomic_compare_exchange_strong(&dnsmasq_log_unreported, &err, 0);
+}
+
+// Wait until the writer thread is woken up, but at most ms milliseconds
+static void log_queue_wait(const long ms)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	ts.tv_sec += ms / 1000;
+	ts.tv_nsec += (ms % 1000) * 1000000L;
+	if(ts.tv_nsec >= 1000000000L)
+	{
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	pthread_cond_timedwait(&log_queue.wake, &log_queue.lock, &ts);
+}
+
+// Write to pihole.log through a duplicate of its fd, so the log lock is not
+// held during the write and a reopen cannot close the fd meanwhile
+static bool write_log_part(const char *buf, const size_t len, const bool reopen)
+{
+	if(len == 0)
+		return true;
+
+	pthread_mutex_lock(&dnsmasq_log.lock);
+	if(reopen || dnsmasq_log.fd == -1)
+		reopen_log_fd(&dnsmasq_log);
+	const int fd = dnsmasq_log.fd == -1 ? -1 : fcntl(dnsmasq_log.fd, F_DUPFD_CLOEXEC, 0);
+	pthread_mutex_unlock(&dnsmasq_log.lock);
+	if(fd == -1)
+		return false;
+
+	const bool written = write_all(fd, buf, len);
+	close(fd);
+	return written;
+}
+
+// Lines queued before logrotate's SIGUSR2 still go to the rotated file
+static bool write_log_batch(const struct log_batch *batch)
+{
+	const size_t split = batch->reopen_at < batch->used ? batch->reopen_at : batch->used;
+	const bool before = write_log_part(batch->buf, split, false);
+	const bool after = write_log_part(batch->buf + split, batch->used - split, true);
+	return before && after;
+}
+
+// Write out the lines queued for pihole.log until FTL shuts down, also those
+// queued during the shutdown
+void *dnsmasq_log_thread(void *val)
+{
+	(void)val; // Mark parameter as unused
+
+	// Set thread name
+	prctl(PR_SET_NAME, thread_names[LOG_WRITER], 0, 0, 0);
+
+	// Cancelling the thread while it waits would leave the queue locked
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+
+	char *front = malloc(LOG_QUEUE_SIZE);
+	char *back = malloc(LOG_QUEUE_SIZE);
+	if(front == NULL || back == NULL)
+	{
+		log_err("Cannot allocate memory for the pihole.log queue, writing it directly");
+		free(front);
+		free(back);
+		return NULL;
+	}
+
+	// Without it, forked TCP workers do not wait for the queued lines
+	_Atomic unsigned long *done = mmap(NULL, sizeof(*done), PROT_READ|PROT_WRITE,
+	                                   MAP_SHARED|MAP_ANONYMOUS, -1, 0);
+	if(done == MAP_FAILED)
+	{
+		log_warn("Cannot share the pihole.log queue state: %s", strerror(errno));
+		done = NULL;
+	}
+
+	// Wait on a clock that is not affected by setting the system time
+	pthread_condattr_t attr;
+	pthread_condattr_init(&attr);
+	pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&log_queue.wake, &attr);
+	pthread_condattr_destroy(&attr);
+
+	pthread_mutex_lock(&log_queue.lock);
+	if(done != NULL)
+		atomic_store(done, log_queue.queued);
+	log_done = done;
+	log_batches[0].buf = front;
+	log_batches[1].buf = back;
+	log_queue.cur = &log_batches[0];
+	log_queue.cur->used = 0;
+	log_queue.cur->reopen_at = SIZE_MAX;
+	log_queue.cur->nwarn = 0;
+	log_queue.running = true;
+	while(true)
+	{
+		// Wake up regularly to notice a shutdown
+		while(log_queue.cur->used == 0 && !killed)
+			log_queue_wait(500);
+
+		// Shutting down and everything is written
+		if(log_queue.cur->used == 0)
+			break;
+
+		// Collect lines for a moment, so the DNS thread wakes this thread up
+		// only once per batch
+		if(!killed && !log_queue.hurry)
+			log_queue_wait(10);
+
+		// Lines flushed meanwhile
+		if(log_queue.cur->used == 0)
+			continue;
+
+		// Swap buffers so new lines can be queued while these are written
+		struct log_batch *batch = log_queue.cur;
+		const unsigned int generation = log_queue_generation;
+		log_queue.cur = batch == &log_batches[0] ? &log_batches[1] : &log_batches[0];
+		log_queue.cur->used = 0;
+		log_queue.cur->reopen_at = SIZE_MAX;
+		log_queue.cur->nwarn = 0;
+		log_queue.hurry = false;
+		pthread_cond_broadcast(&log_queue.space);
+		pthread_mutex_unlock(&log_queue.lock);
+
+		// Drop the lines if pihole.log was flushed after they were taken
+		bool failed = false;
+		pthread_mutex_lock(&log_write_lock);
+		if(generation == log_queue_generation && !write_log_batch(batch))
+		{
+			dnsmasq_log_failed(errno);
+			atomic_store(&dnsmasq_log_ok, false);
+			failed = true;
+		}
+		pthread_mutex_unlock(&log_write_lock);
+
+		// Relay the warnings and errors that did not make it to pihole.log
+		if(failed)
+			for(unsigned int i = 0; i < batch->nwarn; i++)
+				syslog(batch->warn[i].prio, "%.*s", (int)batch->warn[i].len,
+				       batch->buf + batch->warn[i].off);
+
+		if(log_done != NULL)
+			atomic_fetch_add(log_done, batch->used);
+
+		pthread_mutex_lock(&log_queue.lock);
+	}
+
+	// Lines are written directly from now on
+	log_queue.running = false;
+	log_batches[0].buf = NULL;
+	log_batches[1].buf = NULL;
+	pthread_cond_broadcast(&log_queue.space);
+	pthread_mutex_unlock(&log_queue.lock);
+
+	free(front);
+	free(back);
+	return NULL;
 }
 
 void __attribute__ ((format (printf, 3, 4))) _FTL_log(const int priority, const enum debug_flag flag, const char *format, ...)
@@ -1186,11 +1543,27 @@ bool flush_dnsmasq_log(void)
 	const double mintime = double_time();
 	int trunc_err = 0;
 
+	// Wait for a pending write before taking the SHM lock, so a stuck writer
+	// cannot hold up DNS. Lock order is write lock, SHM, per-file lock
+	pthread_mutex_lock(&log_write_lock);
+
 	// Lock shared memory
 	lock_shm();
 
+	// Drop the lines not written yet, including those the writer thread has
+	// already taken from the queue
+	pthread_mutex_lock(&log_queue.lock);
+	if(log_done != NULL)
+		atomic_fetch_add(log_done, log_queue.cur->used);
+	log_queue.cur->used = 0;
+	log_queue.cur->reopen_at = SIZE_MAX;
+	log_queue.cur->nwarn = 0;
+	log_queue_generation++;
+	pthread_cond_broadcast(&log_queue.space);
+	pthread_mutex_unlock(&log_queue.lock);
+
 	// Truncate pihole.log via its cached fd; O_APPEND appends future writes
-	// to the empty file.  Lock order stays SHM first, then the per-file lock.
+	// to the empty file.
 	pthread_mutex_lock(&dnsmasq_log.lock);
 
 	// Reopen first if logrotate's SIGUSR2 fired since the last write, so the
@@ -1201,15 +1574,26 @@ bool flush_dnsmasq_log(void)
 	if(dnsmasq_log.path == NULL)
 		trunc_err = 0;           // files.log.dnsmasq is empty, no pihole.log
 	else if(dnsmasq_log.fd == -1)
+	{
+		dnsmasq_log_failed(errno);
 		trunc_err = -1;          // no log file open
-	else if(ftruncate(dnsmasq_log.fd, 0) == -1)
+	}
+	// EINVAL: not a regular file, e.g., /dev/null, there is nothing to truncate
+	else if(ftruncate(dnsmasq_log.fd, 0) == -1 && errno != EINVAL)
 		trunc_err = errno;       // the fd stays usable for future writes
 	pthread_mutex_unlock(&dnsmasq_log.lock);
+	pthread_mutex_unlock(&log_write_lock);
 
 	// Flush the FIFO, in-memory datastructure and database even if the
 	// truncation above failed; the log file is then just left non-empty
 	if(fifo_log)
+	{
+		// Keep counting, clients ask for the messages after the last ID
+		// they have seen
+		const unsigned int next_id = fifo_log->logs[FIFO_DNSMASQ].next_id;
 		memset(&fifo_log->logs[FIFO_DNSMASQ], 0, sizeof(fifo_log->logs[FIFO_DNSMASQ]));
+		fifo_log->logs[FIFO_DNSMASQ].next_id = next_id;
+	}
 
 	// Clean internal datastructure
 	runGC(time(NULL), NULL, true);

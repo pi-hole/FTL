@@ -145,6 +145,7 @@ pdnsutil rrset add ftl. noerror.ftl. NS ns1.ftl.
 # Blocked Cisco Umbrella IP (https://support.opendns.com/hc/en-us/articles/227986927-What-are-the-Cisco-Umbrella-Block-Page-IP-Addresses)
 pdnsutil rrset add ftl. umbrella.ftl. A 146.112.61.104
 pdnsutil rrset add ftl. umbrella.ftl. AAAA ::ffff:9270:3d68 #::ffff:146.112.61.104
+pdnsutil rrset add ftl. umbrella-cd.ftl. A 146.112.61.104
 
 # Special record which consists of both blocked and non-blocked IP
 pdnsutil rrset add ftl. umbrella-multi.ftl. A 1.2.3.4
@@ -170,6 +171,9 @@ pdnsutil rrset add apple-dns.net. mask.apple-dns.net. A 172.224.181.14
 # Create valid internal DNSSEC zone
 pdnsutil zone create dnssec ns1.ftl
 pdnsutil rrset add dnssec. a.dnssec. A 192.168.4.1
+# Fits into a 1232-byte UDP reply only without its signature
+mapfile -t addresses < <(printf '192.168.4.%d\n' {1..72})
+pdnsutil rrset add dnssec. big.dnssec. A "${addresses[@]}"
 pdnsutil rrset add dnssec. aaaa.dnssec. AAAA fe80::4c01
 pdnsutil zone secure dnssec
 # Export zone DS records and convert to dnsmasq trust-anchor format

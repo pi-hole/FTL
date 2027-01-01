@@ -29,6 +29,8 @@
 #include "version.h"
 // sanitize_dns_hosts()
 #include "config/validator.h"
+// cluster_dhcp_held_back()
+#include "cluster/dhcp.h"
 // request_restart()
 #include "signals.h"
 
@@ -87,10 +89,14 @@ static int open_install_lock(void)
 	// flock() needs no write access on a local file system, which is what
 	// lets members of the pihole group take the lock. NFS emulates it and
 	// wants a writable descriptor for an exclusive lock
-	int fd = open(GLOBALTOMLPATH".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
-	              S_IRUSR | S_IWUSR | S_IRGRP);
-	if(fd < 0 && errno == EACCES)
-		fd = open(GLOBALTOMLPATH".lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	int fd;
+	do
+	{
+		fd = open(GLOBALTOMLPATH".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+		          S_IRUSR | S_IWUSR | S_IRGRP);
+		if(fd < 0 && errno == EACCES)
+			fd = open(GLOBALTOMLPATH".lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	} while(fd < 0 && errno == EINTR);
 	const int open_errno = errno;
 	install_lock_fd = fd;
 
@@ -105,7 +111,7 @@ static int open_install_lock(void)
 }
 
 // Release the lock that serialises writing and installing pihole.toml
-static void release_install_lock(int *fd)
+void release_install_lock(int *fd)
 {
 	if(*fd < 0)
 		return;
@@ -119,55 +125,42 @@ static void release_install_lock(int *fd)
 	*fd = -1;
 }
 
-static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
+// The lock must sit on a path nothing renames. Locking pihole.toml or
+// its temporary file would leave the next writer locking a different inode.
+// Some network file systems cannot lock at all, the config is written there
+// nevertheless
+static int acquire_install_lock(void)
 {
-	// Read-only mode keeps an existing file as it is. A missing one is still
-	// written, pihole-FTL --config and the Teleporter need it
-	if(config.misc.readOnly.v.b && file_exists(GLOBALTOMLPATH))
+	int fd = open_install_lock();
+	if(fd < 0)
 	{
-		log_debug(DEBUG_CONFIG, "Config file is read-only, not writing");
-
-		// An edit of the file must still reach the running config
-		if(fp == NULL)
-			*restart = merge_config_file();
-		return true;
+		log_warn("Cannot open %s (%s), writing the config unserialised",
+		         GLOBALTOMLPATH".lock", strerror(errno));
+		return -1;
 	}
 
-	// Serialise the whole write-and-install against another writer. The lock
-	// has to sit on a path nothing ever renames: locking the temporary file
-	// or pihole.toml itself would leave the next writer holding a lock on a
-	// different inode the moment one of them renames, which serialises
-	// nothing. Held until this function returns
-	int install_lock = -1;
+	if(geteuid() == 0)
+		chown_pihole(GLOBALTOMLPATH".lock", NULL);
+
+	while(flock(fd, LOCK_EX) != 0)
+	{
+		if(errno == EINTR)
+			continue;
+
+		log_warn("Cannot lock %s (%s), writing the config unserialised",
+		         GLOBALTOMLPATH".lock", strerror(errno));
+		release_install_lock(&fd);
+		break;
+	}
+
+	return fd;
+}
+
+// With no caller-provided stream the caller holds the install lock and
+// has already merged any concurrent edits.
+static bool write_config_contents(const bool verbose, FILE *fp, struct config *candidate)
+{
 	const bool opened = fp == NULL;
-	if(opened)
-	{
-		install_lock = open_install_lock();
-		if(install_lock >= 0 && geteuid() == 0)
-			chown_pihole(GLOBALTOMLPATH".lock", NULL);
-		if(install_lock < 0)
-			log_warn("Cannot open %s (%s), writing the config unserialised",
-			         GLOBALTOMLPATH".lock", strerror(errno));
-		else if(flock(install_lock, LOCK_EX) != 0)
-		{
-			log_warn("Cannot lock %s (%s), writing the config unserialised",
-			         GLOBALTOMLPATH".lock", strerror(errno));
-			release_install_lock(&install_lock);
-		}
-	}
-
-	// Never overwrite a change another process made since we last read or
-	// wrote the file. Under the install lock, nobody can make another one
-	if(opened)
-	{
-		*restart = merge_config_file();
-		if(config.misc.readOnly.v.b && file_exists(GLOBALTOMLPATH))
-		{
-			release_install_lock(&install_lock);
-			return true;
-		}
-	}
-
 	// open temporary config file for writing *unless* we are provided with
 	// a file pointer to an already opened file
 	bool locked = false;
@@ -176,10 +169,7 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 		// Try to open a temporary config file for writing
 		fp = openFTLtoml("w", 0, &locked);
 		if(fp == NULL)
-		{
-			release_install_lock(&install_lock);
 			return false;
-		}
 	}
 
 	// Write header
@@ -194,6 +184,12 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 	fputs(timestring, fp);
 	fputs("\n\n", fp);
 
+	// A candidate is saved before set_debug_flags() updates the running
+	// flags. A stale debug.all would undo individual edits on the next read.
+	if(candidate != NULL)
+		candidate->debug.all.v.b = all_debug_enabled(candidate);
+
+	struct config *conf = candidate != NULL ? candidate : &config;
 	// Iterate over configuration and store it into the file
 	char *last_path = (char*)"";
 	unsigned int modified = 0;
@@ -201,7 +197,7 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 	{
 		// Get pointer to memory location of this conf_item
-		struct conf_item *conf_item = get_conf_item(&config, i);
+		struct conf_item *conf_item = get_conf_item(conf, i);
 
 		// Skip write-only items
 		if(conf_item->f & FLAG_PSEUDO_ITEM)
@@ -237,12 +233,18 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 		fprintf(fp, "%s = ", conf_item->p[level-1]);
 
 		// Sanitize dns.hosts entries before writing them to TOML
-		if(conf_item == &config.dns.hosts)
+		if(conf_item == &conf->dns.hosts)
 		{
 			sanitize_dns_hosts(&conf_item->v);
 		}
 
-		writeTOMLvalue(fp, level-1, conf_item->t, &conf_item->v);
+		// DHCP held back for the cluster is off in the running configuration
+		// only, the file keeps what was set
+		union conf_value value = conf_item->v;
+		if(conf_item == &conf->dhcp.active && cluster_dhcp_held_back())
+			value.b = true;
+
+		writeTOMLvalue(fp, level-1, conf_item->t, &value);
 
 		// Compare with default value and add a comment on difference
 		bool changed = false;
@@ -251,7 +253,7 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 		else if(conf_item->t == CONF_JSON_STRING_ARRAY)
 			changed = !cJSON_Compare(conf_item->v.json, conf_item->d.json, true);
 		else
-			changed = memcmp(&conf_item->v, &conf_item->d, sizeof(conf_item->v)) != 0;
+			changed = memcmp(&value, &conf_item->d, sizeof(value)) != 0;
 
 		if(changed)
 		{
@@ -293,7 +295,7 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 		fputc('\n', fp);
 
 	// Log some statistics in verbose mode
-	if(verbose || config.debug.config.v.b)
+	if(verbose || debug_flags[DEBUG_CONFIG])
 	{
 		log_info("Wrote config file:");
 		log_info(" - %zu total entries", CONFIG_ELEMENTS);
@@ -322,7 +324,6 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 			log_err("Not replacing "GLOBALTOMLPATH", the new config could not be written");
 			if(unlink(GLOBALTOMLPATH".tmp") != 0)
 				log_warn("Cannot remove temporary config file: %s", strerror(errno));
-			release_install_lock(&install_lock);
 			return false;
 		}
 	}
@@ -346,7 +347,6 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 			log_warn("Cannot move temporary config file to final location (%s), content not updated", strerror(errno));
 			// Restart watching for changes in the config file
 			watch_config(true);
-			release_install_lock(&install_lock);
 			return false;
 		}
 
@@ -355,7 +355,7 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 
 		// Log that we have written the config file if either in verbose or
 		// debug mode
-		if(verbose || config.debug.config.v.b)
+		if(verbose || debug_flags[DEBUG_CONFIG])
 			log_info("Config file written to %s", GLOBALTOMLPATH);
 	}
 	else
@@ -364,7 +364,6 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 		if(unlink(GLOBALTOMLPATH".tmp") != 0)
 		{
 			log_warn("Cannot remove temporary config file (%s), content not updated", strerror(errno));
-			release_install_lock(&install_lock);
 			return false;
 		}
 
@@ -374,10 +373,67 @@ static bool write_config_file(const bool verbose, FILE *fp, bool *restart)
 
 	if(!sha256sum(GLOBALTOMLPATH, last_checksum, false))
 		log_err("Unable to create checksum of %s", GLOBALTOMLPATH);
+	if(candidate != NULL)
+		replace_config(candidate);
 	remember_config(&config);
 
-	release_install_lock(&install_lock);
 	return true;
+}
+
+// Keep the lock across the merge, testing and installing dnsmasq.conf,
+// the TOML commit and any derived files. CLI edits and restores prepare
+// their candidate after the merge. A pending API edit needs it merged too.
+bool lock_config_install(int *fd, struct config *candidate, bool *restart)
+{
+	*fd = acquire_install_lock();
+	const bool changed = merge_config_file(candidate);
+	if(restart != NULL)
+		*restart = changed;
+	if(config.misc.readOnly.v.b)
+	{
+		log_err("Config is in read-only mode, changes are not allowed");
+		release_install_lock(fd);
+		return false;
+	}
+
+	return true;
+}
+
+// Takes ownership of candidate. The caller holds lock_config_install().
+bool save_locked_config(struct config *candidate, const bool verbose)
+{
+	if(write_config_contents(verbose, NULL, candidate))
+		return true;
+
+	free_config(candidate, false);
+	return false;
+}
+
+static bool write_config_file(const bool verbose, FILE *fp, bool *restart, struct config *candidate)
+{
+	// Read-only mode keeps an existing file as it is. A missing one is still
+	// written, pihole-FTL --config and the Teleporter need it
+	if(config.misc.readOnly.v.b && file_exists(GLOBALTOMLPATH))
+	{
+		log_debug(DEBUG_CONFIG, "Config file is read-only, not writing");
+
+		// An edit of the file must still reach the running config
+		if(fp == NULL)
+			*restart = merge_config_file(NULL);
+		return candidate == NULL;
+	}
+
+	if(fp != NULL)
+		return write_config_contents(verbose, fp, candidate);
+
+	int fd = acquire_install_lock();
+
+	// Never overwrite another writer's changes since the last read.
+	*restart = merge_config_file(candidate);
+	const bool read_only = config.misc.readOnly.v.b && file_exists(GLOBALTOMLPATH);
+	const bool ok = read_only ? candidate == NULL : write_config_contents(verbose, NULL, candidate);
+	release_install_lock(&fd);
+	return ok;
 }
 
 bool writeFTLtoml(const bool verbose, FILE *fp)
@@ -385,7 +441,20 @@ bool writeFTLtoml(const bool verbose, FILE *fp)
 	// Restart only once the change at hand is written and the lock is released.
 	// The file may be written setting by setting, so collect these like API changes
 	bool restart = false;
-	const bool ok = write_config_file(verbose, fp, &restart);
+	const bool ok = write_config_file(verbose, fp, &restart, NULL);
+	if(restart)
+		request_restart("pihole.toml change");
+	return ok;
+}
+
+// Write the candidate to pihole.toml and only then make it the running config.
+// Takes ownership of the candidate, the caller holds lock_config()
+bool save_config(struct config *candidate)
+{
+	bool restart = false;
+	const bool ok = write_config_file(true, NULL, &restart, candidate);
+	if(!ok)
+		free_config(candidate, false);
 	if(restart)
 		request_restart("pihole.toml change");
 	return ok;

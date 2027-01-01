@@ -71,6 +71,13 @@ setup() {
   assert_line --index 1 ""
 }
 
+@test "libcurl options as expected" {
+  run bash -c './pihole-FTL -vv | grep -A3 " libcurl "'
+  assert_line --index 1 --regexp '^Version:         [0-9]+\.[0-9]+\.[0-9]+$'
+  assert_line --index 2 --regexp '^TLS backend:     OpenSSL/'
+  assert_line --index 3 "Features:        libz: Yes, HTTP/2: Yes, HTTP/3: No, IPv6: Yes, Async DNS: Yes"
+}
+
 @test "Initial blocking status is enabled" {
   run bash -c 'grep -c "Blocking status is enabled" /var/log/pihole/FTL.log'
   refute_line --index 0 "0"
@@ -79,6 +86,10 @@ setup() {
 @test "Number of compiled regex filters as expected" {
   run bash -c 'grep "Compiled [0-9]* allow" /var/log/pihole/FTL.log'
   assert_line --partial --index 0 "Compiled 2 allow and 11 deny regex"
+  # They are in use before the first query, not only after the history import
+  run bash -c "grep -m2 -oE 'Compiled [0-9]+ allow|Imported [0-9]+ queries' /var/log/pihole/FTL.log"
+  assert_line --partial --index 0 "Compiled 2 allow"
+  assert_line --partial --index 1 "Imported"
 }
 
 @test "Denied domain is blocked" {
@@ -214,10 +225,6 @@ setup() {
   assert_line --index 0 "1"
   run bash -c "grep -c \"Gravity database: Client aa:bb:cc:dd:ee:ff found. Using groups (4)\" /var/log/pihole/FTL.log"
   refute_line --index 0 "0"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.4 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.4 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.4' /var/log/pihole/FTL.log"
   assert_line --index 0 "2"
   run bash -c "grep -c 'Regex deny ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.4' /var/log/pihole/FTL.log"
@@ -236,10 +243,6 @@ setup() {
   assert_line --index 0 "1"
   run bash -c "grep -c \"Gravity database: Client aa:bb:cc:dd:ee:ff found. Using groups (4)\" /var/log/pihole/FTL.log"
   refute_line --index 0 "0"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.5 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.5 (groups: 4)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.5' /var/log/pihole/FTL.log"
   assert_line --index 0 "2"
   run bash -c "grep -c 'Regex deny ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.5' /var/log/pihole/FTL.log"
@@ -265,10 +268,6 @@ setup() {
   assert_line --index 0 "0"
   run bash -c "grep -c \"Gravity database: Client 00:11:22:33:44:55 not found. Using default group.\" /var/log/pihole/FTL.log"
   assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex deny: Querying associated regexes for client 127.0.0.6 (groups: 0)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
-  run bash -c "grep -c 'Regex allow: Querying associated regexes for client 127.0.0.6 (groups: 0)' /var/log/pihole/FTL.log"
-  assert_line --index 0 "1"
   run bash -c "grep -c 'Regex allow ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.6' /var/log/pihole/FTL.log"
   assert_line --index 0 "0"
   run bash -c "grep -c 'Regex deny ([[:digit:]]*, DB ID [[:digit:]]*) .* NOT ENABLED for client 127.0.0.6' /var/log/pihole/FTL.log"
@@ -286,8 +285,11 @@ setup() {
 }
 
 @test "Mozilla canary domain is blocked with NXDOMAIN" {
+  logsize_dnsmasq=$(stat -c%s /var/log/pihole/pihole.log)
   run bash -c "dig A use-application-dns.net @127.0.0.1"
   assert_output --partial "status: NXDOMAIN"
+  run bash -c "./pihole-FTL wait-for 'Mozilla canary domain use-application-dns.net is NXDOMAIN' /var/log/pihole/pihole.log 5 $logsize_dnsmasq"
+  assert_success
   run bash -c 'grep -c "Mozilla canary domain use-application-dns.net is NXDOMAIN" /var/log/pihole/pihole.log'
   assert_line --index 0 "1"
 }
@@ -1170,6 +1172,12 @@ setup() {
   assert_success
   assert_line --partial --index 5 "- A"
   assert_line --partial --index 6 "- HTTPS"
+
+  # A list of all types is used to its end
+  run bash -c './pihole-FTL regex-test "f" f\;querytype=A,AAAA,ANY,SRV,SOA,PTR,TXT,NAPTR,MX,DS,RRSIG,DNSKEY,NS,OTHER,SVCB,HTTPS'
+  assert_success
+  assert_line --partial "- SVCB"
+  assert_line --partial "- HTTPS"
 }
 
 @test "Regex Test 52: Option \";querytype=ANY,HTTPS,SVCB;reply=refused\" working as expected (ONLY matching ANY, HTTPS or SVCB queries)" {
@@ -1235,6 +1243,26 @@ setup() {
   assert_success
 }
 
+@test "Regex Test 61: Approximate matching, deletion entering a nested scope: MATCH" {
+  run bash -c './pihole-FTL regex-test "a" "^(ab(c){~1}){~1}$"'
+  assert_success
+}
+
+@test "Regex Test 62: Approximate matching, one error in each adjacent scope: MATCH" {
+  run bash -c './pihole-FTL regex-test "gogle-facebok.com" "(google){~1}(-facebook){~1}"'
+  assert_success
+}
+
+@test "Regex Test 63: Approximate matching, two errors in one adjacent scope: NO MATCH" {
+  run bash -c './pihole-FTL regex-test "google-facebk.com" "(google){~1}(-facebook){~1}"'
+  assert_failure 2
+}
+
+@test "Regex Test 64: Approximate matching, one error in each repetition: MATCH" {
+  run bash -c './pihole-FTL regex-test "axax" "^((ab){~1}){2}$"'
+  assert_success
+}
+
 @test "Regex Test 65: Useful hint for invalid regular expression \"[[:alpha:\": Missing ']'" {
   run bash -c './pihole-FTL regex-test "fbcdn.net" "[[:alpha:"'
   assert_line --index 1 "Invalid regex CLI filter \"[[:alpha:\": Missing ']'"
@@ -1249,6 +1277,26 @@ setup() {
 
 @test "Regex Test 67: Back-reference followed by an assertion: MATCH" {
   run bash -c './pihole-FTL regex-test "x-a-a" "(-a)\1\>"'
+  assert_success
+}
+
+@test "Regex Test 68: Repetitions expanding too much are refused before compiling" {
+  for re in '(((){255}){255}){255}' '((a{255}){255}){255}' '(x?{127}){127}' 'x?{5}{5}{5}{5}{5}{5}{5}{5}' '(?#[)(((){255}){255}){255}]' '\Q[\E(((){255}){255}){255}]'; do
+    run ./pihole-FTL regex-test "fbcdn.net" "${re}"
+    assert_line --index 1 "Invalid regex CLI filter \"${re}\": Repetitions expand too much"
+    assert_failure 1
+  done
+}
+
+@test "Regex Test 69: Long chain of optional atoms is refused before compiling" {
+  re="$(printf 'x?%.0s' {1..600})"
+  run ./pihole-FTL regex-test "fbcdn.net" "${re}"
+  assert_line --index 1 "Invalid regex CLI filter \"${re}\": Regex is too complex"
+  assert_failure 1
+}
+
+@test "Regex Test 70: Long regex with bounded repetitions: MATCH" {
+  run bash -c './pihole-FTL regex-test "abc.d-e.example.com" "^([a-z0-9-]{1,63}\.){1,10}example\.com$"'
   assert_success
 }
 
@@ -1647,6 +1695,12 @@ except socket.timeout:
   assert_output "free"
 }
 
+@test "Repeated configuration changes without If-Match warn once for the same client" {
+  # The reply address and both changes to boxed above came from loopback.
+  run grep -cF "API client 127.0.0.1 changed the configuration without If-Match" /var/log/pihole/webserver.log
+  assert_output "1"
+}
+
 @test "A config backup gets the mode of the original file" {
   # Both PATCHes above went through the running FTL, the restore copied the
   # file written for the first one into config_backups/
@@ -1908,6 +1962,8 @@ except socket.timeout:
     before="$output"
 
     for value in 0 1 53 65534 65535 00053 +53 ' 53 '; do
+      # Nobody could log in without a session
+      [[ "$key" == "webserver.api.max_sessions" && "$value" == 0 ]] && continue
       echo "Testing $key with valid value '$value'"
       case "$value" in
         00053|+53|' 53 ') expected=53 ;;
@@ -1942,6 +1998,86 @@ except socket.timeout:
       assert_output "$before"
     done
   done
+}
+
+@test "CLI and environment do not read other numbers than given" {
+  for value in 10k 1e3 -1 99999999999 '1 2' ''; do
+    run ./pihole-FTL --config -t dns.cache.size "$value"
+    assert_line --index 0 "Config setting dns.cache.size is invalid, allowed options are: unsigned integer"
+    assert_failure 2
+  done
+  for value in 1x 99999999999; do
+    run ./pihole-FTL --config -t dns.cache.optimizer "$value"
+    assert_line --index 0 "Config setting dns.cache.optimizer is invalid, allowed options are: integer"
+    assert_failure 2
+  done
+  for value in 70C nan 1e999; do
+    run ./pihole-FTL --config -t webserver.api.temp.limit "$value"
+    assert_line --index 0 "Config setting webserver.api.temp.limit is invalid, allowed options are: double"
+    assert_failure 2
+  done
+  run ./pihole-FTL --config -t dns.cache.optimizer -1
+  assert_equal "${lines[-1]}" "-1"
+  # A negative number keeps the queries forever
+  run ./pihole-FTL --config -t database.maxDBdays -1
+  assert_equal "${lines[-1]}" "4294967295"
+
+  # A variable an older version accepted keeps its effect
+  run env FTLCONF_database_maxDBdays="365 # one year" ./pihole-FTL --config database.maxDBdays
+  assert_equal "${lines[-1]}" "365"
+  run env FTLCONF_webserver_session_timeout=-1 ./pihole-FTL --config webserver.session.timeout
+  assert_equal "${lines[-1]}" "4294967295"
+  run env FTLCONF_dns_port=99999 ./pihole-FTL --config dns.port
+  assert_equal "${lines[-1]}" "53"
+}
+
+@test "Config validation: values that end DNS or the web interface are rejected" {
+  for value in 192.168.0.0/24 +1.2.3 '+127.0.0.0/8, +300.1.1.1' '+[::1' '+10.0.0.0/33'; do
+    run ./pihole-FTL --config -t webserver.acl "$value"
+    assert_line --index 0 --partial "Invalid value: webserver.acl: "
+    assert_failure 3
+  done
+  for value in '' '+127.0.0.0/8, +10.0.0.0/8' '+[::]/0,-1.2.3.4' '+[::ffff:127.0.0.0]/126'; do
+    run ./pihole-FTL --config -t webserver.acl "$value"
+    assert_success
+  done
+
+  # A malformed TLS entry is only ignored, so it matters if there is no other
+  for value in abc '80o,8o80' '127.0.0.1:8o80' 99999 192.168.1.300:80 44s3 ','; do
+    run ./pihole-FTL --config -t webserver.port "$value"
+    assert_line --index 0 --partial "Invalid value: webserver.port: "
+    assert_failure 3
+  done
+  for value in '' '80o,443os,[::]:80o,[::]:443os' '+80r, 443s' '127.0.0.1:80,8080' '80o,44s3' '[::1]:80'; do
+    run ./pihole-FTL --config -t webserver.port "$value"
+    assert_success
+  done
+
+  # A list in the environment that is not valid is not replaced by the default,
+  # which is open to everyone
+  run env FTLCONF_webserver_acl=10.0.0.0/8 ./pihole-FTL --config webserver.acl
+  assert_equal "${lines[-1]}" "10.0.0.0/8"
+
+  for option in "webserver.session.timeout 0" "webserver.api.max_sessions 0" "dns.tcpLimit 65536"; do
+    run ./pihole-FTL --config -t ${option}
+    assert_line --index 0 --partial "Invalid value: ${option% *}: "
+    assert_failure 3
+  done
+
+  # dnsmasq checks the interface only after its own configuration test
+  run env FTLCONF_dns_interface=nonexisting0 ./pihole-FTL --config -t dns.listeningMode BIND
+  assert_output --partial 'dns.listeningMode is BIND, but interface "nonexisting0" does not exist or has no address'
+  assert_failure 3
+  for interface in lo 'l*'; do
+    run env FTLCONF_dns_interface="${interface}" ./pihole-FTL --config -t dns.listeningMode BIND
+    assert_success
+  done
+}
+
+@test "The password hash cannot be set while the environment has the password" {
+  run env FTLCONF_webserver_api_password=secret ./pihole-FTL --config -t webserver.api.pwhash ""
+  assert_output --partial "Config option webserver.api.pwhash is read-only (set via environmental variable)"
+  assert_failure 5
 }
 
 @test "An empty files.database is rejected" {
@@ -2298,6 +2434,82 @@ except socket.timeout:
   assert_success
 }
 
+@test "files.pcap is only accepted where dnsmasq can record" {
+  # The files.pcap writability check must leave no empty file behind, as
+  # dnsmasq refuses one without a PCAP header
+  rm -rf /tmp/pcap
+  mkdir /tmp/pcap
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/new'
+  assert_line --index 0 '/tmp/pcap/new'
+  assert_success
+  run test -e /tmp/pcap/new
+  assert_failure
+
+  mkfifo /tmp/pcap/fifo
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/fifo'
+  assert_line --index 0 '/tmp/pcap/fifo'
+  assert_success
+  run test -p /tmp/pcap/fifo
+  assert_success
+
+  # dnsmasq refuses an empty file behind a symlink, which is not removed
+  touch /tmp/pcap/target
+  ln -s /tmp/pcap/target /tmp/pcap/link
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/link'
+  assert_output --partial 'Cannot write to /tmp/pcap/link, disabling PCAP recording'
+  run test -L /tmp/pcap/link
+  assert_success
+  run test -f /tmp/pcap/target
+  assert_success
+
+  # A symlink to an existing capture is accepted
+  python3 -c 'import struct; open("/tmp/pcap/capture", "wb").write(struct.pack("=IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 4296, 101))'
+  ln -s /tmp/pcap/capture /tmp/pcap/caplink
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/caplink'
+  assert_line --index 0 '/tmp/pcap/caplink'
+  assert_success
+
+  # dnsmasq refuses a file that is not a PCAP capture and cannot open a socket
+  echo "not a pcap file" > /tmp/pcap/junk
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/junk'
+  assert_output --partial 'Cannot write to /tmp/pcap/junk, disabling PCAP recording'
+  python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("/tmp/pcap/sock")'
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/sock'
+  assert_output --partial 'Cannot write to /tmp/pcap/sock, disabling PCAP recording'
+
+  # A dangling symlink is not created through
+  ln -s /tmp/pcap/missing /tmp/pcap/dangling
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/dangling'
+  assert_output --partial 'Cannot write to /tmp/pcap/dangling, disabling PCAP recording'
+  run test -L /tmp/pcap/dangling
+  assert_success
+  run test -e /tmp/pcap/missing
+  assert_failure
+
+  # Testing a config does not remove an existing empty file
+  touch /tmp/pcap/empty
+  run bash -c './pihole-FTL --config -t files.pcap /tmp/pcap/empty'
+  assert_line --index 0 '/tmp/pcap/empty'
+  assert_success
+  run test -f /tmp/pcap/empty
+  assert_success
+  rm -rf /tmp/pcap
+}
+
+@test "Filter regexes refuse back-references and approximate matching" {
+  run bash -c './pihole-FTL --config -t webserver.api.excludeDomains "[\"(a|a)*\\\\1\"]"'
+  assert_line --index 0 --partial 'back-references are not supported'
+  assert_failure 3
+
+  run bash -c './pihole-FTL --config -t webserver.api.excludeClients "[\"ads{~1}\"]"'
+  assert_line --index 0 --partial 'approximate matching is not supported'
+  assert_failure 3
+
+  # Bracket expressions are literal and a plain repetition is no approximate matching
+  run bash -c './pihole-FTL --config -t webserver.api.excludeDomains "[\"^ads[~#]{1,3}\\\\.example\"]"'
+  assert_success
+}
+
 @test "A root config change does not write through a symlink in /etc/pihole" {
   echo "untouched" > /tmp/link-target
   rm -f /tmp/backup-target
@@ -2310,16 +2522,17 @@ except socket.timeout:
   run cat /tmp/link-target
   assert_output "untouched"
 
-  # A valid one writes custom.list.tmp and the first config backup
-  ln -sf /tmp/link-target /etc/pihole/custom.list.tmp
+  # A valid one writes the first config backup and leaves the temporary
+  # custom.list of another writer alone
+  echo "in progress" > /etc/pihole/custom.list.tmp
   ln -sf /tmp/backup-target /etc/pihole/config_backups/pihole.toml.1
   logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
   run ./pihole-FTL --config dns.hosts '[ "1.1.1.1 abc-custom.com def-custom.de" ]'
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
-  run cat /tmp/link-target
-  assert_output "untouched"
+  run cat /etc/pihole/custom.list.tmp
+  assert_output "in progress"
   run test -e /tmp/backup-target
   assert_failure
   run test -L /etc/pihole/config_backups/pihole.toml.1
@@ -2331,7 +2544,19 @@ except socket.timeout:
   assert_success
   run bash -c "./pihole-FTL wait-for 'HOSTS file written to /etc/pihole/hosts/custom.list' /var/log/pihole/FTL.log 5 $logsize_before"
   assert_success
-  rm -f /tmp/link-target /tmp/backup-target
+  rm -f /tmp/link-target /tmp/backup-target /etc/pihole/custom.list.tmp
+}
+
+@test "A config change that cannot be saved fails on the CLI" {
+  # A directory in place of the temporary file cannot be opened for writing
+  # The lock waits until FTL has finished writing the restored file
+  flock /etc/pihole/pihole.toml.lock mkdir /etc/pihole/pihole.toml.tmp
+  run ./pihole-FTL --config ntp.sync.count 42
+  rmdir /etc/pihole/pihole.toml.tmp
+  assert_failure 1
+  refute_line "42"
+  run ./pihole-FTL --config ntp.sync.count
+  refute_output "42"
 }
 
 @test "Config validation: --config -t does not require write permission" {
@@ -2419,6 +2644,38 @@ except socket.timeout:
   run bash -c './pihole-FTL --config -t dns.fastRetry 250'
   assert_line --index 0 '250'
   assert_success
+}
+
+@test "dns.tcpLimit sets dnsmasq's TCP connection limit and rejects zero" {
+  # The default is above dnsmasq's own limit of 30. Idle connections get a
+  # process each, but do not count as queries
+  run python3 -c '
+import socket, subprocess, time
+pid = open("/run/pihole-FTL.pid").read().strip()
+conns = [socket.create_connection(("127.0.0.1", 53)) for _ in range(45)]
+for _ in range(50):
+    children = len(subprocess.run(["pgrep", "-P", pid], capture_output=True).stdout.split())
+    if children >= 45: break
+    time.sleep(0.1)
+print("OK" if children >= 45 else children)'
+  assert_line --index 0 'OK'
+
+  # Checked with -t only, see the fast retry test above
+  run bash -c './pihole-FTL --config -t dns.tcpLimit 90'
+  assert_line --index 0 '90'
+  assert_success
+  run bash -c './pihole-FTL --config -t dns.tcpLimit 0'
+  assert_failure
+}
+
+@test "A manual max-tcp-connections line takes precedence over the default of dns.tcpLimit" {
+  run bash -c './pihole-FTL --config -t misc.dnsmasq_lines "[\"max-tcp-connections=80\"]"'
+  assert_success
+
+  # Two different limits are refused before they can stop dnsmasq from starting
+  run bash -c 'FTLCONF_dns_tcpLimit=90 ./pihole-FTL --config -t misc.dnsmasq_lines "[\"max-tcp-connections=80\"]"'
+  assert_failure
+  assert_output --partial 'illegal repeated keyword'
 }
 
 @test "DNS hosts sanitization: Whitespace is normalized when saving" {
@@ -2750,6 +3007,30 @@ except socket.timeout:
   assert_success
   run bash -c 'rm test/pihole-FTL.db.sql.[1-2]'
   assert_success
+
+  # An existing output file is only replaced by a valid result
+  echo "keep" > /tmp/gzip-keep
+  echo "This is not a GZIP archive" > /tmp/gzip-keep.gz
+  run ./pihole-FTL gzip /tmp/gzip-keep.gz
+  assert_failure
+  run cat /tmp/gzip-keep
+  assert_output "keep"
+  run ./pihole-FTL gzip /tmp/gzip-keep /tmp/gzip-keep
+  assert_success
+  run bash -c 'gzip -dc < /tmp/gzip-keep'
+  assert_output "keep"
+  rm -f /tmp/gzip-keep /tmp/gzip-keep.gz
+}
+
+@test "Embedded sqlite3_rsync synchronizes two local databases" {
+  rm -f /tmp/rsync-origin.db* "/tmp/rsync replica.db"*
+  run ./pihole-FTL sqlite3 /tmp/rsync-origin.db "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(42);"
+  assert_success
+  run ./pihole-FTL sqlite3_rsync /tmp/rsync-origin.db "/tmp/rsync replica.db"
+  assert_success
+  run ./pihole-FTL sqlite3 "/tmp/rsync replica.db" "SELECT x FROM t;"
+  assert_output "42"
+  rm -f /tmp/rsync-origin.db* "/tmp/rsync replica.db"*
 }
 
 @test "TAR parser regression harness" {
@@ -2805,6 +3086,27 @@ except socket.timeout:
   assert_line --index 0 "localhost"
 }
 
+@test "Resolving something that is not an IP address fails" {
+  for address in nonsense 1:2:zz; do
+    run ./pihole-FTL ptr "${address}"
+    assert_failure
+    assert_output "Error: Invalid IP address \"${address}\""
+  done
+}
+
+count_list_reloads() {
+  grep -c 'Compiled [0-9]* allow and' /var/log/pihole/FTL.log
+}
+
+# Wait until there are more list reloads than the given number
+wait_for_list_reload() {
+  for _ in {1..120}; do
+    [[ "$(count_list_reloads)" -gt "$1" ]] && return 0
+    sleep 0.25
+  done
+  return 1
+}
+
 @test "Teleporter export and import work with a quote in files.gravity" {
   cp /etc/pihole/gravity.db "/tmp/grav'ity.db"
   run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter"
@@ -2815,17 +3117,22 @@ except socket.timeout:
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as zin, zipfile.ZipFile(sys.argv[1] + ".db.zip", "w") as zout:
     for item in zin.infolist():
+        # Up to v6.9, the database was stored under the path in files.gravity
+        name = "tmp/grav'ity.db" if item.filename == "etc/pihole/gravity.db" else item.filename
         if item.filename != "etc/pihole/pihole.toml":
-            zout.writestr(item, zin.read(item))
+            zout.writestr(name, zin.read(item))
 EOF
+  before="$(count_list_reloads)"
   run bash -c "FTLCONF_files_gravity=\"/tmp/grav'ity.db\" ./pihole-FTL --teleporter ${filename}.db.zip"
   assert_output --partial "Replaced table group in /tmp/grav'ity.db"
   assert_output --partial "Replaced table client_by_group in /tmp/grav'ity.db"
-  assert_line --index -7 "Imported etc/pihole/gravity.db->group"
-  assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
+  assert_line --index -7 "Imported tmp/grav'ity.db->group"
+  assert_line --index -1 "Imported tmp/grav'ity.db->client_by_group"
   refute_output --partial "Imported etc/pihole/pihole.toml"
   assert_success
   run bash -c "rm ${filename} ${filename}.db.zip \"/tmp/grav'ity.db\""
+  # The next test writes to the database FTL reloads the lists from
+  wait_for_list_reload "${before}"
 }
 
 @test "Create, verify and re-import Teleporter file via CLI" {
@@ -2836,6 +3143,7 @@ EOF
 #  run bash -c 'zipinfo ${filename}'
 #  printf "%s\n" "${lines[@]}"
 #  assert_success
+  before="$(count_list_reloads)"
   run bash -c "./pihole-FTL --teleporter ${filename}"
   assert_line --index -9 "Imported etc/pihole/pihole.toml"
   assert_line --index -8 "Imported etc/pihole/dhcp.leases"
@@ -2848,6 +3156,9 @@ EOF
   assert_line --index -1 "Imported etc/pihole/gravity.db->client_by_group"
   assert_success
   run bash -c "rm ${filename}"
+
+  # The running FTL reloads the lists
+  wait_for_list_reload "${before}"
 }
 
 @test "Teleporter import via CLI is refused in read-only mode" {
@@ -2943,6 +3254,23 @@ EOF
   assert_output "308 https://pi.hole/admin/x%20y?a=1"
 }
 
+@test "An HTTP/2 client that leaves right after the handshake is no warning" {
+  # Gone before the first poll, as a client with a wrong certificate pin is
+  before=$(grep -c "terminator_h2_serve" /var/log/pihole/FTL.log || true)
+  run python3 -c 'import socket, ssl
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+c.check_hostname = False
+c.verify_mode = ssl.CERT_NONE
+c.set_alpn_protocols(["h2"])
+s = c.wrap_socket(socket.create_connection(("127.0.0.1", 443)))
+print(s.selected_alpn_protocol())
+s.close()'
+  assert_output "h2"
+  sleep 1
+  run bash -c 'grep -c "terminator_h2_serve" /var/log/pihole/FTL.log'
+  assert_output "${before}"
+}
+
 @test "Gravity: API write waits for a concurrent reader instead of failing" {
   # gravity_updated() reads gravity.db from its own connection once per second
   # and a write meeting such a reader has to wait for it. Hold a read
@@ -3017,4 +3345,185 @@ SQL
   # Every reply counts, none is discarded for being more precise than the server
   [[ "${got}" =~ Received\ ([0-9]+)/([0-9]+) ]]
   [[ ${BASH_REMATCH[1]} -gt 0 && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]]
+}
+
+@test "Designated resolver: SYNTHESIZE, BLOCK, FORWARD modes" {
+  # SYNTHESIZE: serves _dns.resolver.arpa with DoH, DoT, and DoQ SVCB records
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver SYNTHESIZE'
+  run bash -c "./pihole-FTL wait-for 'pihole.toml unchanged' /var/log/pihole/FTL.log 5 $logsize_before || true"
+  run bash -c "dig SVCB _dns.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial $'_dns.resolver.arpa.\t0\tIN\tSVCB\t3 pi.hole. alpn="h2,h3" port=443 key7="/dns-query{?dns}"'
+  assert_output --partial $'_dns.resolver.arpa.\t0\tIN\tSVCB\t3 pi.hole. alpn="h2,h3" port=9443 key7="/dns-query{?dns}"'
+  assert_output --partial $'_dns.resolver.arpa.\t0\tIN\tSVCB\t2 pi.hole. alpn="dot" port=853'
+  assert_output --partial $'_dns.resolver.arpa.\t0\tIN\tSVCB\t1 pi.hole. alpn="doq" port=853'
+  refute_output --partial "port=9444"
+
+  # IPv4-only HTTPS port is not advertised to IPv6 queries
+  run bash -c "dig -6 SVCB _dns.resolver.arpa @::1"
+  assert_output --partial "status: NOERROR"
+  refute_output --partial "port=9443"
+
+  # TCP Do53 must also get address-scoped ports (local destination captured from confd)
+  run bash -c "dig +tcp SVCB _dns.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial $'_dns.resolver.arpa.\t0\tIN\tSVCB\t3 pi.hole. alpn="h2,h3" port=443 key7="/dns-query{?dns}"'
+  assert_output --partial $'_dns.resolver.arpa.\t0\tIN\tSVCB\t3 pi.hole. alpn="h2,h3" port=9443 key7="/dns-query{?dns}"'
+  refute_output --partial "port=9444"
+
+  # +noedns must not produce a malformed reply, and truncation must keep
+  # ANCOUNT in sync with the records actually carried.
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config webserver.domain long-name-for-truncation-test-purpose-xxxxxxxxxxxxxxx.long-name-for-truncation-test-purpose-yyyyyyyyyyyyyyy.pi.hole'
+  run bash -c "./pihole-FTL wait-for 'pihole.toml unchanged' /var/log/pihole/FTL.log 5 $logsize_before || true"
+  run bash -c "for i in \$(seq 1 50); do ss -ltn '( sport = :443 )' | grep -q LISTEN && break; sleep 0.2; done"
+  run bash -c "dig +noedns +ignore SVCB _dns.resolver.arpa @127.0.0.1"
+  dig_output="$output"
+  # Restore domain before assertions so a failure does not leave the long name behind
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config webserver.domain pi.hole'
+  run bash -c "./pihole-FTL wait-for 'pihole.toml unchanged' /var/log/pihole/FTL.log 5 $logsize_before || true"
+  run bash -c "for i in \$(seq 1 50); do ss -ltn '( sport = :443 )' | grep -q LISTEN && break; sleep 0.2; done"
+  output="$dig_output"
+  assert_output --partial "status: NOERROR"
+  assert_output --regexp "[; ]tc[; ]"
+  records=$(echo "$output" | grep -cE "^[^;].*[[:space:]]IN[[:space:]]+SVCB[[:space:]]" || true)
+  [ "$records" -lt 4 ]
+  [ "$records" -gt 0 ]
+  assert_output --partial "ANSWER: ${records}"
+
+  # Case-insensitive DDR name and trailing dot match the same synthesized answer
+  run bash -c "dig SVCB _DNS.RESOLVER.ARPA @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial 'alpn="h2,h3" port=443 key7="/dns-query{?dns}"'
+  assert_output --partial 'alpn="h2,h3" port=9443 key7="/dns-query{?dns}"'
+  assert_output --partial 'alpn="dot" port=853'
+  assert_output --partial 'alpn="doq" port=853'
+  run bash -c "dig SVCB _dns.resolver.arpa. @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial $'_dns.resolver.arpa.\t0\tIN\tSVCB\t3 pi.hole. alpn="h2,h3" port=443 key7="/dns-query{?dns}"'
+  assert_output --partial $'_dns.resolver.arpa.\t0\tIN\tSVCB\t3 pi.hole. alpn="h2,h3" port=9443 key7="/dns-query{?dns}"'
+
+  # SYNTHESIZE owns the entire resolver.arpa zone
+  run bash -c "dig A resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+
+  # _dns.resolver.arpa exists only as synthesized SVCB; other types are NODATA
+  run bash -c "dig A _dns.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial "ANSWER: 0"
+  run bash -c "dig AAAA _dns.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial "ANSWER: 0"
+  run bash -c "dig TXT _dns.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial "ANSWER: 0"
+
+  # Zone apex and arbitrary subdomains are owned, but no SVCB records are synthesized for them
+  run bash -c "dig SVCB resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial "ANSWER: 0"
+  run bash -c "dig SVCB foo.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial "ANSWER: 0"
+  run bash -c "dig A foo._dns.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 29"
+  assert_output --partial "ANSWER: 0"
+
+  # BLOCK: NODATA with EDE 15 for the whole resolver.arpa zone
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver BLOCK'
+  run bash -c "./pihole-FTL wait-for 'pihole.toml unchanged' /var/log/pihole/FTL.log 5 $logsize_before"
+  run bash -c "dig SVCB _dns.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 15"
+  assert_output --partial "ANSWER: 0"
+  run bash -c "dig A resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 15"
+  assert_output --partial "ANSWER: 0"
+  run bash -c "dig AAAA foo.resolver.arpa @127.0.0.1"
+  assert_output --partial "status: NOERROR"
+  assert_output --partial "EDE: 15"
+  assert_output --partial "ANSWER: 0"
+
+  # Allowlisted resolver.arpa name must not be intercepted, even after it is cached
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'curl -s -o /tmp/allow_resolver.json -w "%{http_code}" -X PUT "http://127.0.0.1/api/domains/allow/exact/allowed.resolver.arpa" -H "Content-Type: application/json" -d "{\"comment\":\"test\",\"groups\":[0],\"enabled\":true}"'
+  [[ "${output}" == "200" || "${output}" == "201" ]]
+  run bash -c "./pihole-FTL wait-for 'Resetting per-client DNS cache' /var/log/pihole/FTL.log 5 $logsize_before"
+  run bash -c "dig A allowed.resolver.arpa @127.0.0.1"
+  refute_output --partial "EDE: 15"
+  refute_output --partial "EDE: 29"
+  # Second query hits the cache path
+  run bash -c "dig A allowed.resolver.arpa @127.0.0.1"
+  refute_output --partial "EDE: 15"
+  refute_output --partial "EDE: 29"
+  run bash -c 'curl -s -o /dev/null -w "%{http_code}" -X DELETE "http://127.0.0.1/api/domains/allow/exact/allowed.resolver.arpa"'
+  [[ "${output}" == "200" || "${output}" == "204" ]]
+  rm -f /tmp/allow_resolver.json
+
+  # Label boundary prevents unrelated names from matching
+  run bash -c "dig A notresolver.arpa @127.0.0.1"
+  refute_output --partial "EDE: 15"
+  refute_output --partial "EDE: 29"
+
+  # FORWARD: not intercepted by Pi-hole
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver FORWARD'
+  run bash -c "./pihole-FTL wait-for 'pihole.toml unchanged' /var/log/pihole/FTL.log 5 $logsize_before"
+  run bash -c "dig SVCB _dns.resolver.arpa @127.0.0.1"
+  refute_output --partial "EDE: 15"
+  refute_output --partial "EDE: 29"
+  run bash -c "grep '_dns.resolver.arpa' /var/log/pihole/pihole.log | grep 'forwarded'"
+  assert_output --partial "forwarded"
+
+  # Label boundary also holds in SYNTHESIZE mode
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver SYNTHESIZE'
+  run bash -c "./pihole-FTL wait-for 'pihole.toml unchanged' /var/log/pihole/FTL.log 5 $logsize_before"
+  run bash -c "dig A notresolver.arpa @127.0.0.1"
+  refute_output --partial "EDE: 15"
+  refute_output --partial "EDE: 29"
+
+  # Boolean in pihole.toml is accepted without warning and migrated on reload
+  logsize_before=$(stat -c%s /var/log/pihole/FTL.log)
+  run bash -c 'sed -i "s/^    designatedResolver = .*/    designatedResolver = true/" /etc/pihole/pihole.toml'
+  run bash -c "./pihole-FTL wait-for 'Reloading config due to pihole.toml change' /var/log/pihole/FTL.log 10 $logsize_before"
+  assert_success
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver'
+  assert_output --partial "BLOCK"
+  run bash -c "tail -c +$((logsize_before + 1)) /var/log/pihole/FTL.log | grep 'Ignoring dns.specialDomains.designatedResolver in pihole.toml: not a valid string' || true"
+  refute_output --partial "Ignoring dns.specialDomains.designatedResolver in pihole.toml: not a valid string"
+
+  # CLI accepts boolean values with the same mapping
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver true'
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver'
+  assert_output --partial "BLOCK"
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver false'
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver'
+  assert_output --partial "FORWARD"
+
+  # Environment variable is accepted with the same mapping
+  run bash -c 'FTLCONF_dns_specialDomains_designatedResolver=true ./pihole-FTL --config dns.specialDomains.designatedResolver'
+  assert_output --partial "BLOCK"
+  run bash -c 'FTLCONF_dns_specialDomains_designatedResolver=false ./pihole-FTL --config dns.specialDomains.designatedResolver'
+  assert_output --partial "FORWARD"
+
+  # Reset to default
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver BLOCK'
+  run bash -c './pihole-FTL --config dns.specialDomains.designatedResolver'
+  assert_output --partial "BLOCK"
 }

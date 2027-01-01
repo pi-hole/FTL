@@ -172,7 +172,8 @@ static int g_nlisten = 0;
 // The server context, rebuilt when the certificate on disk changes. The loop is
 // single-threaded, so swapping it needs no lock.
 static SSL_CTX *g_ctx = NULL;
-static time_t g_cert_mtime = 0;
+// The version of the certificate file last tried
+static struct stat g_cert_seen;
 
 // Stream state machine. The order is the lifecycle of one query.
 enum doq_state {
@@ -372,7 +373,7 @@ fail:
 // Create a bound, non-blocking UDP socket for the given family, or -1. The v6
 // socket is v6-only so v4 and v6 can share port 853 and v4 clients arrive as
 // AF_INET rather than v4-mapped.
-static int doq_bind_socket(int family)
+static int doq_bind_socket(int family, const bool report)
 {
 	const int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if(fd < 0)
@@ -409,8 +410,8 @@ static int doq_bind_socket(int family)
 	}
 	if(bind(fd, (struct sockaddr *)&ss, slen) != 0)
 	{
-		log_debug(DEBUG_TLS, "dotdoh: DoQ %s bind on UDP port %d failed: %s",
-		          family == AF_INET ? "IPv4" : "IPv6", DOQ_PORT, strerror(errno));
+		if(report)
+			dotdoh_log_bind_error("DoQ", "dns.doq", family, DOQ_PORT);
 		close(fd);
 		return -1;
 	}
@@ -564,13 +565,14 @@ static void listeners_close(void)
 	g_nlisten = 0;
 }
 
-// Bind IPv4 and IPv6 listeners. Returns the number that came up.
-static int listeners_open(void)
+// Bind IPv4 and IPv6 listeners. Returns the number that came up. Failures are
+// logged with report set only, a failed rebind is repeated every second.
+static int listeners_open(const bool report)
 {
 	const int families[2] = { AF_INET, AF_INET6 };
 	for(int i = 0; i < 2; i++)
 	{
-		const int fd = doq_bind_socket(families[i]);
+		const int fd = doq_bind_socket(families[i], report);
 		if(fd < 0)
 			continue;
 		SSL *l = doq_make_listener(fd);
@@ -598,8 +600,7 @@ static void doq_reload_cert_if_changed(void)
 	char *cert = dotdoh_cert_path();
 	if(cert == NULL)
 		return;
-	struct stat st;
-	if(stat(cert, &st) != 0 || st.st_mtime == g_cert_mtime)
+	if(!dotdoh_cert_changed(cert, &g_cert_seen))
 	{
 		free(cert);
 		return;
@@ -614,7 +615,6 @@ static void doq_reload_cert_if_changed(void)
 
 	SSL_CTX *octx = g_ctx;
 	g_ctx = nctx;
-	g_cert_mtime = st.st_mtime;
 
 	for(int i = 0; i < DOQ_MAX_STREAMS; i++)
 		if(g_streams[i].used)
@@ -630,7 +630,7 @@ static void doq_reload_cert_if_changed(void)
 	if(octx != NULL)
 		SSL_CTX_free(octx);
 
-	if(listeners_open() == 0)
+	if(listeners_open(true) == 0)
 		log_err("dotdoh: DoQ could not rebind after a certificate change");
 	else
 		log_info("dotdoh: reloaded DoQ certificate from %s", cert);
@@ -753,65 +753,6 @@ static bool conn_peer_ip(SSL *ssl, char *out, size_t outlen)
 	const bool ok = SSL_get_peer_addr(ssl, ba) == 1 && doq_addr_ntop(ba, out, outlen);
 	BIO_ADDR_free(ba);
 	return ok;
-}
-
-// The local address this peer reached us on. OpenSSL's QUIC API exposes the peer
-// address but no per-connection local address, and the listener is bound to the
-// wildcard, so ask the kernel which source address it would use to reach that
-// peer - the very address it would put on a reply datagram, and therefore the one
-// a plain-DNS answer would be built from. Without it pi.hole/<hostname> would be
-// answered from the loopback forward (127.0.0.1), which is useless to a LAN
-// client. Leaves out[0] = '\0' when it cannot be determined, exactly like the DoT
-// listener does when getsockname() fails.
-static void conn_local_ip(const char *peer, char *out, size_t outlen)
-{
-	out[0] = '\0';
-	struct sockaddr_storage ss;
-	memset(&ss, 0, sizeof(ss));
-	socklen_t slen;
-	int family;
-	if(inet_pton(AF_INET, peer, &((struct sockaddr_in *)(void *)&ss)->sin_addr) == 1)
-	{
-		struct sockaddr_in *sa = (struct sockaddr_in *)(void *)&ss;
-		sa->sin_family = family = AF_INET;
-		sa->sin_port = htons(DOQ_PORT);
-		slen = sizeof(*sa);
-	}
-	else if(inet_pton(AF_INET6, peer, &((struct sockaddr_in6 *)(void *)&ss)->sin6_addr) == 1)
-	{
-		struct sockaddr_in6 *sa = (struct sockaddr_in6 *)(void *)&ss;
-		sa->sin6_family = family = AF_INET6;
-		sa->sin6_port = htons(DOQ_PORT);
-		slen = sizeof(*sa);
-	}
-	else
-		return;
-
-	// connect() on a UDP socket only fixes the route, it sends nothing.
-	const int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-	if(fd < 0)
-		return;
-	struct sockaddr_storage local;
-	socklen_t llen = sizeof(local);
-	if(connect(fd, (struct sockaddr *)&ss, slen) == 0 &&
-	   getsockname(fd, (struct sockaddr *)&local, &llen) == 0)
-	{
-		if(local.ss_family == AF_INET6)
-		{
-			struct sockaddr_in6 *sa = (struct sockaddr_in6 *)(void *)&local;
-			if(!IN6_IS_ADDR_UNSPECIFIED(&sa->sin6_addr))
-				inet_ntop(AF_INET6, &sa->sin6_addr, out, (socklen_t)outlen);
-		}
-		else if(local.ss_family == AF_INET)
-		{
-			struct sockaddr_in *sa = (struct sockaddr_in *)(void *)&local;
-			// The unspecified address is FTL's internal-traffic marker, never a
-			// reachable answer for pi.hole - convey nothing rather than 0.0.0.0.
-			if(sa->sin_addr.s_addr != htonl(INADDR_ANY))
-				inet_ntop(AF_INET, &sa->sin_addr, out, (socklen_t)outlen);
-		}
-	}
-	close(fd);
 }
 
 // Connections refused by conn_new(), kept until their close has gone out.
@@ -949,7 +890,7 @@ static struct doq_conn *conn_new(SSL *ssl)
 	c->hard_deadline = doq_now() + DOQ_CONN_MAX_LIFETIME_S;
 	c->idle_deadline = doq_now() + DOQ_CONN_IDLE_TIMEOUT_S;
 	snprintf(c->client, sizeof(c->client), "%s", client);
-	conn_local_ip(client, c->dest, sizeof(c->dest));
+	dotdoh_local_ip(client, c->dest, sizeof(c->dest));
 
 	SSL_set_blocking_mode(ssl, 0);
 	// We accept and drive streams by hand; do not auto-create a default stream.
@@ -1121,7 +1062,7 @@ static int drive_read(struct doq_stream *s)
 
 	// Remember whether it asked for padding (before we attribute it), then build
 	// the client-attributed, framed query straight into wbuf, conveying the local
-	// address the client reached us on (conn_local_ip) so pi.hole/<hostname> is
+	// address the client reached us on (dotdoh_local_ip) so pi.hole/<hostname> is
 	// answered with that address rather than the loopback forward's.
 	s->client_padded = edns_has_padding_option(s->rbuf + off, (size_t)qlen);
 	const ssize_t flen = dotdoh_prepare_query(s->rbuf + off, (size_t)qlen,
@@ -1701,6 +1642,13 @@ static void doq_reap(void)
 	}
 }
 
+static bool doq_running = false;
+
+bool __attribute__((pure)) dotdoh_doq_running(void)
+{
+	return doq_running;
+}
+
 void *dotdoh_doq_thread(void *val)
 {
 	(void)val;
@@ -1724,18 +1672,12 @@ void *dotdoh_doq_thread(void *val)
 	for(;;)
 	{
 		char *cert = dotdoh_cert_path();
-		if(cert != NULL && access(cert, R_OK) == 0)
-		{
+		// Each version of the file is tried once
+		if(cert != NULL && access(cert, R_OK) == 0 && dotdoh_cert_changed(cert, &g_cert_seen))
 			g_ctx = doq_build_ctx(cert);
-			if(g_ctx != NULL)
-			{
-				struct stat st;
-				g_cert_mtime = stat(cert, &st) == 0 ? st.st_mtime : 0;
-				free(cert);
-				break;
-			}
-		}
 		free(cert);
+		if(g_ctx != NULL)
+			break;
 		if(killed)
 			return NULL;
 		if(!waited)
@@ -1748,7 +1690,7 @@ void *dotdoh_doq_thread(void *val)
 			return NULL;
 	}
 
-	if(listeners_open() == 0)
+	if(listeners_open(true) == 0)
 	{
 		log_err("dotdoh: DoQ listener could not bind any socket on UDP port %d", DOQ_PORT);
 		SSL_CTX_free(g_ctx);
@@ -1756,6 +1698,7 @@ void *dotdoh_doq_thread(void *val)
 		return NULL;
 	}
 	log_info("dotdoh: DoQ server listening on UDP port %d", DOQ_PORT);
+	doq_running = true;
 
 	time_t last_cert_check = doq_now();
 	while(!killed)
@@ -1775,7 +1718,7 @@ void *dotdoh_doq_thread(void *val)
 			wait_for_shutdown(1000);
 			if(killed)
 				break;
-			listeners_open();
+			listeners_open(false);
 			continue;
 		}
 
@@ -1905,6 +1848,7 @@ void *dotdoh_doq_thread(void *val)
 		// Streams that waited for a slot freed above
 		conns_accept_streams();
 	}
+	doq_running = false;
 
 	for(int i = 0; i < DOQ_MAX_STREAMS; i++)
 		if(g_streams[i].used)
@@ -1946,6 +1890,11 @@ void *dotdoh_doq_thread(void *val)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsuggest-attribute=const"
 #endif
+bool dotdoh_doq_running(void)
+{
+	return false;
+}
+
 void *dotdoh_doq_thread(void *val)
 {
 	(void)val;

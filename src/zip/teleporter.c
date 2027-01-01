@@ -27,6 +27,8 @@
 #include "files.h"
 // DIR, dirent, opendir(), readdir(), closedir()
 #include <dirent.h>
+// PATH_MAX
+#include <limits.h>
 // sqlite3
 #include "database/sqlite3.h"
 // toml_parse()
@@ -39,8 +41,6 @@
 #include "config/dnsmasq_config.h"
 // lock_shm(), unlock_shm()
 #include "shmem.h"
-// rotate_file()
-#include "files.h"
 // cJSON
 #include "webserver/cJSON/cJSON.h"
 // set_event()
@@ -51,6 +51,12 @@
 #include "signals.h"
 // sqliteBusyCallback()
 #include "database/common.h"
+// cluster_configured()
+#include "cluster/cluster.h"
+// reload_running_FTL()
+#include "procps.h"
+// open()
+#include <fcntl.h>
 
 #define ZIPNAME_TOML "etc/pihole/pihole.toml"
 #define ZIPNAME_DHCPLEASES "etc/pihole/dhcp.leases"
@@ -128,6 +134,20 @@ static bool create_teleporter_database(const char *filename, const char **tables
 		return false;
 	}
 
+	// One read transaction over all of them, not one per table. The tables
+	// reference each other - a domain and the groups it belongs to live in
+	// two of them - and every writer here spans several statements of its
+	// own, so seven separate reads can catch an edit half way through and
+	// produce an archive whose halves disagree. The cluster hands this
+	// archive to its peers unattended, which is how such a copy would spread
+	if(sqlite3_exec(db, "BEGIN DEFERRED;", NULL, NULL, &err) != SQLITE_OK)
+	{
+		log_warn("Failed to start the export transaction: %s", err);
+		sqlite3_free(err);
+		sqlite3_close(db);
+		return false;
+	}
+
 	// Loop over the tables and copy them to the in-memory database
 	for(unsigned int i = 0; i < num_tables; i++)
 	{
@@ -139,9 +159,19 @@ static bool create_teleporter_database(const char *filename, const char **tables
 		{
 			log_warn("Failed to create %s in in-memory database: %s", tables[i], err);
 			sqlite3_free(err);
+			sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
 			sqlite3_close(db);
 			return false;
 		}
+	}
+
+	if(sqlite3_exec(db, "COMMIT;", NULL, NULL, &err) != SQLITE_OK)
+	{
+		log_warn("Failed to finish the export transaction: %s", err);
+		sqlite3_free(err);
+		sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+		sqlite3_close(db);
+		return false;
 	}
 
 	// Detach the FTL database from the in-memory database
@@ -285,10 +315,8 @@ const char *generate_teleporter_zip(mz_zip_archive *zip, char filename[128], voi
 		sqlite3_free(dbbuf);
 	}
 	else
-	{
-		mz_zip_writer_end(zip);
-		return "Failed to create FTL database for heap ZIP archive!";
-	}
+		// No import restores this file, so the archive is complete without it
+		log_warn("Teleporter archive is created without %s", ZIPNAME_FTLDB);
 
 	// Get the heap data so we can send it to the requesting client
 	if(!mz_zip_writer_finalize_heap_archive(zip, ptr, size))
@@ -315,7 +343,8 @@ const char *generate_teleporter_zip(mz_zip_archive *zip, char filename[128], voi
 	return NULL;
 }
 
-static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * const hint)
+static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * const hint,
+                                              struct teleporter_result *result)
 {
 	// Check if the file is empty
 	if(size == 0)
@@ -341,7 +370,20 @@ static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * co
 	// Check if the file contains a valid configuration for Pi-hole by parsing it into
 	// a temporary config struct (teleporter_config)
 	struct config teleporter_config = { 0 };
+	// Serialize this restore with --config from the initial merge through
+	// installing the files derived from the new TOML.
+	const char *error = NULL;
+	bool saved = false, restart = false;
 	lock_config();
+	int fd;
+	if(!lock_config_install(&fd, NULL, &restart))
+	{
+		error = "The Pi-hole configuration is read-only (misc.readOnly = true)";
+		if(result != NULL)
+			result->write_error = true;
+		goto done;
+	}
+
 	duplicate_config(&teleporter_config, &config);
 	// readFTLtoml() holds every value in the archive to the validator its config
 	// item declares. An import is not a lesser path than PATCH /api/config: it
@@ -350,51 +392,59 @@ static const char *test_and_import_pihole_toml(void *ptr, size_t size, char * co
 	char valerr[VALIDATOR_ERRBUF_LEN] = { 0 };
 	if(!readFTLtoml(NULL, &teleporter_config, toml.toptab, true, NULL, 0, true, valerr))
 	{
-		report_teleporter_skipped(false);
 		free_config(&teleporter_config, false);
-		unlock_config();
-		toml_free(toml);
-
-		// The buffer names the offending item when a value was refused, and
-		// stays empty when the file could not be read at all
 		if(valerr[0] == '\0')
-			return "File etc/pihole/pihole.toml in ZIP archive contains invalid TOML configuration";
-
-		log_err("Teleporter: %s", valerr);
-		set_hint(hint, valerr);
-		return "File etc/pihole/pihole.toml in ZIP archive contains an invalid value";
+			error = "File etc/pihole/pihole.toml in ZIP archive contains invalid TOML configuration";
+		else
+		{
+			log_err("Teleporter: %s", valerr);
+			set_hint(hint, valerr);
+			error = "File etc/pihole/pihole.toml in ZIP archive contains an invalid value";
+		}
+		goto done;
 	}
 
-	// Test dnsmasq config in the imported configuration
-	// The dnsmasq configuration will be overwritten if the test succeeds
-	if(!write_dnsmasq_config(&teleporter_config, DNSMASQ_TEST_INSTALL, hint))
+	if(!write_dnsmasq_config(&teleporter_config, DNSMASQ_TEST_ONLY, hint))
 	{
-		report_teleporter_skipped(false);
 		free_config(&teleporter_config, false);
-		unlock_config();
-		toml_free(toml);
-		return "File etc/pihole/pihole.toml in ZIP archive contains invalid dnsmasq configuration";
+		error = "File etc/pihole/pihole.toml in ZIP archive contains invalid dnsmasq configuration";
+		goto done;
 	}
 
-	// When we reach this point, we know that the file is a valid TOML file and contains
-	// a valid configuration for Pi-hole. We can now safely overwrite the current
-	// configuration with the one from the ZIP archive
+	// Drop the success message from dnsmasq before reporting write errors.
+	hint[0] = '\0';
 
-	// Install new configuration (takes ownership of teleporter_config)
-	replace_config(&teleporter_config);
+	revoke_mcp_token_on_new_password(&teleporter_config);
 
-	// Only now is there an import the skipped settings belong to
-	report_teleporter_skipped(true);
+	// The writer rotates a changed file once and takes ownership of the
+	// candidate. The running config changes only after the save succeeds.
+	saved = save_locked_config(&teleporter_config, true);
+	if(!saved)
+		error = "Could not save the restored pihole.toml";
+	else
+	{
+		config_stamp_local_change();
+		// The candidate passed the syntax check above. Leave the proxy's
+		// current loopback addresses in place until the requested restart.
+		if(!write_dnsmasq_config(&config, DNSMASQ_VALIDATED, hint))
+			error = "Saved pihole.toml but could not update dnsmasq.conf";
+		else if(!write_custom_list())
+			error = "Saved pihole.toml but could not update custom.list";
+	}
 
-	// Write new pihole.toml to disk, the dnsmaq config was already written above
-	// Also write the custom list to disk
-	rotate_files(GLOBALTOMLPATH, NULL);
-	writeFTLtoml(true, NULL);
-	write_custom_list();
+	if(error != NULL && result != NULL)
+		result->write_error = true;
+
+done:
+	// Parsing a candidate also set its debug flags.
+	set_debug_flags(&config);
+	report_teleporter_skipped(saved);
+	release_install_lock(&fd);
 	unlock_config();
-
 	toml_free(toml);
-	return NULL;
+	if(result != NULL)
+		result->restart = saved || restart;
+	return error;
 }
 
 // Check one token of a lease record: not empty, not longer than dnsmasq reads
@@ -541,10 +591,16 @@ static const char *import_dhcp_leases(const void *ptr, size_t size, char * const
 	rotate_files(DHCPLEASESFILE, NULL);
 
 	// Write new dhcp.leases file to disk
-	FILE *fp = fopen(DHCPLEASESFILE, "w");
+	// Keep the inode a running dnsmasq has open, but do not follow a symlink
+	int fd = open(DHCPLEASESFILE, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+	if(fd < 0 && (errno == ELOOP || errno == ENOENT))
+		fd = create_new_file(DHCPLEASESFILE, 0644);
+	FILE *fp = fd < 0 ? NULL : fdopen(fd, "w");
 	if(fp == NULL)
 	{
 		set_hint(hint, strerror(errno));
+		if(fd >= 0)
+			close(fd);
 		return "Failed to open dhcp.leases file for writing";
 	}
 	if(fwrite(ptr, 1, size, fp) != size)
@@ -555,7 +611,59 @@ static const char *import_dhcp_leases(const void *ptr, size_t size, char * const
 	}
 	fclose(fp);
 
+	// FTL has to be able to write a file created by root
+	if(geteuid() == 0)
+		chown_pihole(DHCPLEASESFILE, NULL);
+
 	return NULL;
+}
+
+// The columns a table has in both databases, quoted and comma-separated. False
+// when the two share none, or the list does not fit.
+//
+// The archive can come from a Pi-hole that is not on this version, and a column
+// added, dropped or reordered between the two lines the values up against the
+// wrong columns whenever the counts still happen to match. Naming what both
+// sides hold leaves anything only this node knows at its default, and drops
+// anything only the archive carries
+static bool shared_columns(sqlite3 *db, const char *table, char *out, const size_t outlen)
+{
+	sqlite3_stmt *stmt = NULL;
+	const char *query = "SELECT s.name FROM pragma_table_info(?1, 'main') AS s "
+	                    "JOIN pragma_table_info(?1, 'disk') AS d ON d.name = s.name "
+	                    "ORDER BY s.cid;";
+
+	if(sqlite3_prepare_v2(db, query, -1, &stmt, NULL) != SQLITE_OK)
+		return false;
+
+	sqlite3_bind_text(stmt, 1, table, -1, SQLITE_STATIC);
+
+	size_t used = 0;
+	bool ok = true;
+	out[0] = '\0';
+	while(sqlite3_step(stmt) == SQLITE_ROW)
+	{
+		const char *name = (const char *)sqlite3_column_text(stmt, 0);
+		// Nothing in a gravity database has a quote in its name, and
+		// one that did could not be written into this list safely
+		if(name == NULL || strchr(name, '"') != NULL)
+		{
+			ok = false;
+			break;
+		}
+
+		if(used + strlen(name) + 4 >= outlen)
+		{
+			ok = false;
+			break;
+		}
+
+		used += (size_t)snprintf(out + used, outlen - used, "%s\"%s\"",
+		                         used > 0 ? "," : "", name);
+	}
+	sqlite3_finalize(stmt);
+
+	return ok && used > 0;
 }
 
 static const char *test_and_import_database(void *ptr, size_t size, const char *destination,
@@ -593,6 +701,11 @@ static const char *test_and_import_database(void *ptr, size_t size, const char *
 		sqlite3_close(database);
 		return "Failed to open temporary SQLite3 database";
 	}
+
+	// Wait for other readers and writers of the database attached below
+	if(sqlite3_busy_handler(database, sqliteBusyCallback, NULL) != SQLITE_OK)
+		log_warn("Failed to set busy timeout during Teleporter import: %s", sqlite3_errmsg(database));
+
 	if(sqlite3_deserialize(database, "main", ptr, size, size, SQLITE_DESERIALIZE_READONLY) != SQLITE_OK)
 	{
 		set_hint(hint, sqlite3_errmsg(database));
@@ -679,8 +792,36 @@ static const char *test_and_import_database(void *ptr, size_t size, const char *
 		// has several triggers, e.g., immediately recreating the default group
 		// on (accidental) deletion. This would cause the import to fail due to
 		// a unique constraint violation.
-		snprintf(stmt, sizeof(stmt), "INSERT OR REPLACE INTO disk.\"%s\" SELECT * FROM \"%s\";", tables[i], tables[i]);
-		if(sqlite3_exec(database, stmt, NULL, NULL, &err) != SQLITE_OK)
+		//
+		// The source is named with its database. Unqualified, SQLite looks in
+		// main and then in the attached one - so an archive that does not carry
+		// this table would read it back out of the destination, which the line
+		// above has just emptied, and the table would be silently wiped rather
+		// than the import failing. That archive arrives from another node
+		// without anybody looking at it
+		//
+		// The columns are named rather than taken as they come: the two
+		// databases can be of different Pi-hole versions, and SELECT *
+		// lines the values up by position
+		char columns[1024] = "";
+		if(!shared_columns(database, tables[i], columns, sizeof(columns)))
+		{
+			set_hint(hint, "no columns in common with this Pi-hole");
+			sqlite3_close(database);
+			return "Failed to insert into disk database table";
+		}
+
+		char *insert = sqlite3_mprintf("INSERT OR REPLACE INTO disk.\"%w\" (%s) SELECT %s FROM main.\"%w\";",
+		                               tables[i], columns, columns, tables[i]);
+		if(insert == NULL)
+		{
+			sqlite3_close(database);
+			return "Failed to insert into disk database table";
+		}
+
+		const int rc = sqlite3_exec(database, insert, NULL, NULL, &err);
+		sqlite3_free(insert);
+		if(rc != SQLITE_OK)
 		{
 			set_hint(hint, err);
 			sqlite3_free(err);
@@ -718,7 +859,7 @@ static const char *test_and_import_database(void *ptr, size_t size, const char *
 	return NULL;
 }
 
-const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * const hint, cJSON *import, cJSON *imported_files)
+const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, const unsigned int max_entries, char * const hint, cJSON *import, cJSON *imported_files, struct teleporter_result *result)
 {
 	// Initialize ZIP archive
 	mz_zip_archive zip = { 0 };
@@ -733,8 +874,24 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 		return "Failed to parse received ZIP archive";
 	}
 
+	// An archive can be built to hold a hundred thousand entries, and each one
+	// that does not belong used to write a line with a name from it into the
+	// log. The caller says how many are plausible for the archive it is
+	// handing over - a cluster peer's holds one, an export from a Pi-hole with
+	// a large /etc/dnsmasq.d rather more
+	const mz_uint entries = mz_zip_reader_get_num_files(&zip);
+	if(max_entries > 0 && entries > max_entries)
+	{
+		mz_zip_reader_end(&zip);
+		set_hint(hint, "the archive holds more files than one of this kind can");
+		return "Received ZIP archive holds too many files";
+	}
+
+	// Counted rather than named one by one, for the same reason
+	unsigned int skipped = 0;
+
 	// Loop over all files in the ZIP archive
-	for(mz_uint i = 0; i < mz_zip_reader_get_num_files(&zip); i++)
+	for(mz_uint i = 0; i < entries; i++)
 	{
 		// Get file information
 		mz_zip_archive_file_stat file_stat;
@@ -753,18 +910,35 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 		};
 
 		// Check if this file is one of the files we want to extract and process
-		bool extract = false;
+		// Which of the wanted files is this? Matched by name as well as
+		// by path - the sender's files.gravity may sit somewhere else
+		// than ours - and the answer is remembered, because the dispatch
+		// below has to agree with it or the file is read and dropped
+		int matched = -1;
 		for(size_t j = 0; j < ArraySize(extract_files); j++)
 		{
-			if(strcmp(file_stat.m_filename, extract_files[j]) == 0)
+			const char *have = strrchr(file_stat.m_filename, '/');
+			const char *want = strrchr(extract_files[j], '/');
+			if(strcmp(file_stat.m_filename, extract_files[j]) == 0 ||
+			   (have != NULL && want != NULL && strcmp(have, want) == 0))
 			{
-				extract = true;
+				matched = (int)j;
 				break;
 			}
 		}
-		if(!extract)
+		// Up to v6.9 an archive stores the database under the path in
+		// files.gravity. The configuration in it is imported already
+		if(matched < 0)
 		{
-			log_info("Skipping file %s in Teleporter archive", file_stat.m_filename);
+			lock_shm();
+			const char *path = config.files.gravity.v.s;
+			if(path[0] == '/' && strcmp(file_stat.m_filename, path + 1) == 0)
+				matched = 2;
+			unlock_shm();
+		}
+		if(matched < 0)
+		{
+			skipped++;
 			continue;
 		}
 
@@ -802,7 +976,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 		const char *import_tables[ArraySize(gravity_tables)] = { NULL };
 		size_t num_tables = 0u;
 		// Is this "etc/pihole/pihole.toml" ?
-		if(strcmp(file_stat.m_filename, extract_files[0]) == 0)
+		if(matched == 0)
 		{
 			// Check whether we should import this file
 			if(import != NULL && !JSON_KEY_TRUE(import, "config"))
@@ -814,7 +988,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 
 			// Import Pi-hole configuration
 			memset(hint, 0, ERRBUF_SIZE);
-			const char *err = test_and_import_pihole_toml(ptr, file_stat.m_uncomp_size, hint);
+			const char *err = test_and_import_pihole_toml(ptr, file_stat.m_uncomp_size, hint, result);
 			if(err != NULL)
 			{
 				free(ptr);
@@ -824,7 +998,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 			log_debug(DEBUG_CONFIG, "Imported Pi-hole configuration: %s", file_stat.m_filename);
 		}
 		// Is this "etc/pihole/dhcp.leases"?
-		else if(strcmp(file_stat.m_filename, extract_files[1]) == 0)
+		else if(matched == 1)
 		{
 			// Check whether we should import this file
 			if(import != NULL && !JSON_KEY_TRUE(import, "dhcp_leases"))
@@ -846,7 +1020,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 			log_debug(DEBUG_CONFIG, "Imported DHCP leases: %s", file_stat.m_filename);
 		}
 		// Is this "etc/pihole/gravity.db"?
-		else if(strcmp(file_stat.m_filename, extract_files[2]) == 0)
+		else if(matched == 2)
 		{
 			// Check whether we should import this file
 			if(import != NULL && !cJSON_HasObjectItem(import, "gravity"))
@@ -885,9 +1059,24 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 				}
 			}
 
+			if(num_tables == 0)
+			{
+				free(ptr);
+				continue;
+			}
+
 			// Import gravity database
 			memset(hint, 0, ERRBUF_SIZE);
-			const char *err = test_and_import_database(ptr, file_stat.m_uncomp_size, config.files.gravity.v.s,
+			// Copied out: this runs on a thread that does not hold the
+			// configuration lock, and another one replaces the string
+			// while the import is still using it
+			char gravitydb[PATH_MAX] = "";
+			lock_shm();
+			strncpy(gravitydb, config.files.gravity.v.s, sizeof(gravitydb) - 1);
+			unlock_shm();
+			gravitydb[sizeof(gravitydb) - 1] = '\0';
+
+			const char *err = test_and_import_database(ptr, file_stat.m_uncomp_size, gravitydb,
 			                                           import_tables, num_tables, hint);
 			if(err != NULL)
 			{
@@ -895,6 +1084,8 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 				mz_zip_reader_end(&zip);
 				return err;
 			}
+			if(result != NULL)
+				result->lists = true;
 			log_debug(DEBUG_CONFIG, "Imported database: %s", file_stat.m_filename);
 
 			// Add filename of processed files to JSON array
@@ -904,8 +1095,10 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 				char *tablename = calloc(len, sizeof(char));
 				if(tablename == NULL)
 				{
+					// Only this name is missing. The buffer this loop
+					// runs inside is freed once, below it - freeing it
+					// here as well would free it twice
 					log_err("Failed to allocate memory for table name");
-					free(ptr);
 					continue;
 				}
 
@@ -925,7 +1118,7 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 		}
 		else
 		{
-			log_warn("Ignoring file %s in Teleporter archive", file_stat.m_filename);
+			skipped++;
 
 			// Free allocated memory and skip to next file
 			free(ptr);
@@ -939,6 +1132,15 @@ const char *read_teleporter_zip(uint8_t *buffer, const size_t buflen, char * con
 		// Free allocated memory
 		free(ptr);
 	}
+
+	// One line rather than one per file: the names come out of an archive
+	// somebody else built, and there can be a great many of them. Not that
+	// they do not belong there - Pi-hole's own export writes /etc/hosts, the
+	// query database and every /etc/dnsmasq.d file into the archive, and the
+	// import restores none of them
+	if(skipped > 0)
+		log_info("Skipped %u file%s in Teleporter archive that Pi-hole does not restore",
+		         skipped, skipped == 1 ? "" : "s");
 
 	// Close ZIP archive
 	mz_zip_reader_end(&zip);
@@ -1055,24 +1257,92 @@ bool read_teleporter_zip_from_disk(const char *filename)
 		free(ptr);
 		return false;
 	}
-	const char *error = read_teleporter_zip(ptr, size, hint, NULL, imported_files);
 
-	if(error != NULL)
+	// The running FTL would not know about new lists and replace them by those
+	// of the other nodes
+	cJSON *import = NULL;
+	if(cluster_configured(&config))
 	{
-		log_err("Failed to read Teleporter ZIP file: %s", error);
-		log_err("Hint: %s", hint);
-		cJSON_Delete(imported_files);
-		free(ptr);
-		return false;
+		import = cJSON_CreateObject();
+		cJSON_AddTrueToObject(import, "config");
+		cJSON_AddTrueToObject(import, "dhcp_leases");
 	}
 
-	// Output imported files
+	struct teleporter_result result = { 0 };
+	const char *error = read_teleporter_zip(ptr, size, 0, hint, import, imported_files, &result);
+	free(ptr);
+
+	// Output imported files, a later one may have failed
 	for(cJSON *file = imported_files->child; file != NULL; file = file->next)
 	{
 		char *escaped = escape_control_chars(file->valuestring);
 		log_info("Imported %s", escaped != NULL ? escaped : "(unable to display)");
 		free(escaped);
 	}
+	cJSON_Delete(imported_files);
 
-	return true;
+	if(import != NULL)
+		log_warn("This node is part of a cluster. Import the lists through the web interface or the API");
+	cJSON_Delete(import);
+
+	if(error != NULL)
+	{
+		log_err("Failed to read Teleporter ZIP file: %s", error);
+		log_err("Hint: %s", hint);
+	}
+
+	// Only this process has imported the lists so far
+	if(result.lists)
+		reload_running_FTL();
+
+	return error == NULL;
+}
+
+// The list tables alone, for a cluster synchronizing them between its nodes.
+// Deliberately not the full Teleporter archive: that one carries pihole.toml
+// with the password hashes and the TOTP secret in it, which a peer has no
+// business reading
+const char *generate_cluster_zip(mz_zip_archive *zip, void **ptr, size_t *size)
+{
+	memset(zip, 0, sizeof(*zip));
+
+	if(!mz_zip_writer_init_heap(zip, 0, 64*1024))
+		return "Failed creating heap ZIP archive";
+
+	// Copied out rather than pointed at: this runs on a webserver thread
+	// answering a peer, and another thread replaces the configuration - and
+	// frees this string - while the archive is being built
+	char gravitydb[PATH_MAX] = "";
+	lock_shm();
+	strncpy(gravitydb, config.files.gravity.v.s, sizeof(gravitydb) - 1);
+	unlock_shm();
+	gravitydb[sizeof(gravitydb) - 1] = '\0';
+
+	void *dbbuf = NULL;
+	size_t dbsize = 0u;
+	if(!create_teleporter_database(gravitydb, gravity_tables,
+	                               ArraySize(gravity_tables), &dbbuf, &dbsize))
+	{
+		mz_zip_writer_end(zip);
+		return "Failed to create gravity database for heap ZIP archive!";
+	}
+
+	// Under the name every receiver looks for, wherever files.gravity is here
+	const char *file_comment = "Pi-hole's gravity database";
+	if(!mz_zip_writer_add_mem_ex(zip, ZIPNAME_GRAVITY, dbbuf, dbsize, file_comment,
+	                             (uint16_t)strlen(file_comment), MZ_BEST_COMPRESSION, 0, 0))
+	{
+		sqlite3_free(dbbuf);
+		mz_zip_writer_end(zip);
+		return "Failed to add gravity database to heap ZIP archive!";
+	}
+	sqlite3_free(dbbuf);
+
+	if(!mz_zip_writer_finalize_heap_archive(zip, ptr, size))
+	{
+		mz_zip_writer_end(zip);
+		return "Failed to finalize heap ZIP archive!";
+	}
+
+	return NULL;
 }

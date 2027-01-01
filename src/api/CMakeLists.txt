@@ -15,9 +15,11 @@ set(sources
         api.c
         auth.c
         auth.h
+        cluster.c
         config.c
         dhcp.c
         dns.c
+        mcp.c
         network.c
         padd.c
         history.c

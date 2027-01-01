@@ -39,7 +39,9 @@ extern bool only_testing;
 void clear_debug_flags(void);
 void open_log_fds(bool ftl);
 void mark_log_reopen(void);
-bool FTL_write_dnsmasq_log(const char *message, const char *func);
+bool FTL_write_dnsmasq_log(const char *message, const char *func, const int priority);
+void *dnsmasq_log_thread(void *val);
+void report_dnsmasq_log_error(void);
 void log_counter_info(void);
 void format_memory_size(char prefix[2], const off_t bytes, double * const formatted);
 void format_time(char buffer[42], unsigned long seconds, double milliseconds);
@@ -99,7 +101,7 @@ const char *short_path(const char *full_path) __attribute__ ((pure));
 void add_to_fifo_buffer(const enum fifo_logs which, const char *payload, const char *prio, const size_t length);
 
 bool flush_dnsmasq_log(void);
-bool FTL_syslog_dnsmasq(const int priority, const char *func, const char *message);
+bool FTL_syslog_dnsmasq(const int facility, const int priority, const char *func, const char *message);
 int is_log_fd(const int fd);
 void log_ftl_raw(const char *msg, const size_t len);
 

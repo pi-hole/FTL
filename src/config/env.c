@@ -186,6 +186,17 @@ static struct env_item *__attribute__((pure)) getFTLenv(const char *key)
 	return NULL;
 }
 
+// True if the environment provides the value of this item. FLAG_ENV_VAR is
+// also set for invalid variables, which only leave the default in place
+bool __attribute__((pure)) has_env_value(const struct conf_item *conf_item)
+{
+	if(!(conf_item->f & FLAG_ENV_VAR))
+		return false;
+
+	const struct env_item *item = getFTLenv(conf_item->e);
+	return item != NULL && item->valid;
+}
+
 void freeEnvVars(void)
 {
 	// Free all environment variables
@@ -232,6 +243,20 @@ static void invalid_enum_item(const char *envvar, struct conf_item *conf_item, s
 	free(escaped_value);
 	free(allowed_values);
 	cJSON_Delete(allowed_items);
+}
+
+// Older versions took such values without a word. Keep a container running with
+// what it got from them, but say what it is
+static void warn_inexact_number(const struct conf_item *conf_item, const char *envvar)
+{
+	const double used = conf_item->t == CONF_INT ? conf_item->v.i :
+	                    conf_item->t == CONF_UINT ? conf_item->v.ui :
+	                    conf_item->t == CONF_UINT16 ? conf_item->v.u16 :
+	                    conf_item->t == CONF_LONG ? conf_item->v.l : conf_item->v.d;
+	char *escaped = escape_control_chars(envvar);
+	log_warn("%s = \"%s\" is not a valid number, using %.15g", conf_item->e,
+	         escaped != NULL ? escaped : "(unable to display)", used);
+	free(escaped);
 }
 
 bool __attribute__((nonnull(1,2,3))) readEnvValue(struct conf_item *conf_item, struct config *newconf, cJSON *forced_vars, bool *reset)
@@ -339,78 +364,25 @@ bool __attribute__((nonnull(1,2,3))) readEnvValue(struct conf_item *conf_item, s
 			break;
 		}
 		case CONF_INT:
-		{
-			int val = 0;
-			if(sscanf(envvar, "%i", &val) == 1)
-			{
-				conf_item->v.i = val;
-				item->valid = true;
-			}
-			else
-			{
-				item->error = (char *)"is not an integer";
-				item->valid = false;
-			}
-			break;
-		}
 		case CONF_UINT:
-		{
-			unsigned int val = 0;
-			if(sscanf(envvar, "%u", &val) == 1)
-			{
-				conf_item->v.ui = val;
-				item->valid = true;
-			}
-			else
-			{
-				item->error = (char *)"is not an unsigned integer";
-				item->valid = false;
-			}
-			break;
-		}
 		case CONF_UINT16:
-		{
-			unsigned int val = 0;
-			if(sscanf(envvar, "%u", &val) == 1 && val <= UINT16_MAX)
-			{
-				conf_item->v.u16 = val;
-				item->valid = true;
-			}
-			else
-			{
-				item->error = (char *)"is not an unsigned integer (16 bit)";
-				item->valid = false;
-			}
-			break;
-		}
 		case CONF_LONG:
-		{
-			long val = 0;
-			if(sscanf(envvar, "%li", &val) == 1)
-			{
-				conf_item->v.l = val;
-				item->valid = true;
-			}
-			else
-			{
-				item->error = (char *)"is not a long integer";
-				item->valid = false;
-			}
-			break;
-		}
 		case CONF_DOUBLE:
 		{
-			double val = 0;
-			if(sscanf(envvar, "%lf", &val) == 1)
+			const enum number_result result = parse_conf_number(conf_item, envvar);
+			item->valid = result != NUMBER_INVALID &&
+			              (conf_item->t != CONF_UINT16 || result != NUMBER_OUT_OF_RANGE);
+			if(!item->valid)
 			{
-				conf_item->v.d = val;
-				item->valid = true;
+				item->error = (char *)(conf_item->t == CONF_INT ? "is not an integer" :
+				                       conf_item->t == CONF_UINT ? "is not an unsigned integer" :
+				                       conf_item->t == CONF_UINT16 ? "is not an unsigned integer (16 bit)" :
+				                       conf_item->t == CONF_LONG ? "is not a long integer" : "is not a double");
+				// Drop a clamped value again
+				conf_item->v = old_v;
 			}
-			else
-			{
-				item->error = (char *)"is not a double";
-				item->valid = false;
-			}
+			else if(result != NUMBER_OKAY)
+				warn_inexact_number(conf_item, envvar);
 			break;
 		}
 		case CONF_STRING:
@@ -463,6 +435,20 @@ bool __attribute__((nonnull(1,2,3))) readEnvValue(struct conf_item *conf_item, s
 			else
 			{
 
+				invalid_enum_item(envvar, conf_item, item);
+			}
+			break;
+		}
+		case CONF_ENUM_DESIGNATED_RESOLVER:
+		{
+			const int mode = get_designated_resolver_mode_val(envvar);
+			if(mode != -1)
+			{
+				conf_item->v.designated_resolver_mode = mode;
+				item->valid = true;
+			}
+			else
+			{
 				invalid_enum_item(envvar, conf_item, item);
 			}
 			break;
@@ -659,7 +645,8 @@ bool __attribute__((nonnull(1,2,3))) readEnvValue(struct conf_item *conf_item, s
 	// Validate enum value if it is valid and validation function is defined
 	char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
 	const bool array_too_large = config_array_too_large(conf_item, errbuf);
-	if(array_too_large || (conf_item->c != NULL && !conf_item->c(&conf_item->v, conf_item->k, errbuf)))
+	if(array_too_large || (conf_item->c != NULL && !keep_invalid_value(conf_item) &&
+	                       !conf_item->c(&conf_item->v, conf_item->k, errbuf)))
 	{
 		log_debug(DEBUG_CONFIG, "Config item validation failed for %s: %s", conf_item->k, errbuf);
 

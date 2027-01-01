@@ -35,6 +35,8 @@
 #include "config/config.h"
 // upstream list iteration
 #include "webserver/cJSON/cJSON.h"
+// lock_shm(), unlock_shm()
+#include "shmem.h"
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -183,24 +185,16 @@ static void set_nonblock(int fd)
 static void *worker_main(void *val);
 
 // Arm one loopback listener pair per encrypted upstream, build its pool, and
-// start the shared workers. Runs once per process, after dnsmasq startup so the
-// fresh listener fds cannot collide with dnsmasq's.
-void dotdoh_init(void)
+// start the shared workers.
+static void arm_upstreams(const cJSON *ups, const char *upstream_ca)
 {
-	// Arm exactly once per process (upstreams are RESTART_FTL, so the set
-	// cannot change without a full restart).
-	if(g_armed)
-		return;
-	g_armed = true;
-
-	cJSON *ups = config.dns.upstreams.v.json;
 	if(ups == NULL || cJSON_GetArraySize(ups) <= 0)
 		return;
 
 	// Count encrypted upstreams first: the TLS stack is only brought up if at
 	// least one exists, and the count feeds the RAM guard in compute_scale().
 	int n_encrypted = 0;
-	cJSON *it = NULL;
+	const cJSON *it = NULL;
 	cJSON_ArrayForEach(it, ups)
 		if(it != NULL && cJSON_IsString(it) && it->valuestring != NULL &&
 		   (strncmp(it->valuestring, "tls://", 6) == 0 ||
@@ -212,14 +206,14 @@ void dotdoh_init(void)
 	if(n_encrypted == 0)
 		return; // fail-closed: nothing to arm, no plaintext fallback
 
-	const bool tls_ok = tls_client_global_init(config.dns.upstreamCA.v.s);
+	const bool tls_ok = tls_client_global_init(upstream_ca);
 	if(!tls_ok)
 		log_err("dotdoh: TLS init failed - encrypted upstreams are disabled");
 
 	// Bring up the QUIC context for h3:// and doq:// (separate OpenSSL ctx, same
 	// trust store). Failure fails closed: the QUIC pools stay un-armed, DoT/DoH
 	// keep working. No-op stub in a build without QUIC.
-	quic_client_global_init(config.dns.upstreamCA.v.s);
+	quic_client_global_init(upstream_ca);
 
 	compute_scale(n_encrypted);
 
@@ -334,6 +328,31 @@ void dotdoh_init(void)
 
 	log_info("dotdoh: %d encrypted upstream(s) armed, %d worker(s), up to %d conn(s) each",
 	         g_nactive, g_nworkers, g_pool_k);
+}
+
+// Runs once per process, after dnsmasq startup so the fresh listener fds cannot
+// collide with dnsmasq's.
+void dotdoh_init(void)
+{
+	// Arm exactly once per process (upstreams are RESTART_FTL, so the set
+	// cannot change without a full restart).
+	if(g_armed)
+		return;
+	g_armed = true;
+
+	// replace_config() frees the config values under the SHM lock, so work on
+	// copies taken under the same lock
+	lock_shm();
+	cJSON *ups = cJSON_Duplicate(config.dns.upstreams.v.json, true);
+	const char *ca = config.dns.upstreamCA.v.s;
+	char *upstream_ca = ca != NULL ? strdup(ca) : NULL;
+	unlock_shm();
+
+	arm_upstreams(ups, upstream_ca);
+
+	cJSON_Delete(ups);
+	if(upstream_ca != NULL)
+		free(upstream_ca);
 }
 
 int dotdoh_count(void)
@@ -510,9 +529,13 @@ static void handle_udp(struct proxy_up *up)
 	// ciphertext size no longer leaks the query. Only this encrypted leg is
 	// padded; the plaintext dnsmasq spoke to us over loopback is left untouched.
 	const size_t qlen = edns_pad_query(query, (size_t)n, DNS_MSG_MAX);
-	const ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX);
+	ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX);
 	if(a < 0)
 		return; // drop -> dnsmasq times out and fails over
+
+	// Padding is for the encrypted leg only (RFC 7830 Sec. 6). The inbound
+	// servers pad their answers themselves
+	a = (ssize_t)edns_remove_option(answer, (size_t)a, EDNS_OPT_PAD);
 
 	if((size_t)a > max_reply)
 	{
@@ -694,9 +717,10 @@ static void handle_tcp(struct proxy_up *up)
 
 		// Pad before encrypting (see handle_udp()); the loopback leg stays plain.
 		const size_t plen = edns_pad_query(query, qlen, DNS_MSG_MAX);
-		const ssize_t a = up_exchange(up, query, plen, answer, DNS_MSG_MAX);
+		ssize_t a = up_exchange(up, query, plen, answer, DNS_MSG_MAX);
 		if(a < 0)
 			break; // drop: closing the connection makes dnsmasq retry/fail over
+		a = (ssize_t)edns_remove_option(answer, (size_t)a, EDNS_OPT_PAD);
 
 		out[0] = (uint8_t)(((size_t)a >> 8) & 0xff);
 		out[1] = (uint8_t)((size_t)a & 0xff);

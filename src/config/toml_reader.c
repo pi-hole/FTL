@@ -18,6 +18,12 @@
 #include "args.h"
 // INT_MAX
 #include <limits.h>
+// isalpha()
+#include <ctype.h>
+// fstat()
+#include <sys/stat.h>
+// BACKUP_DIR
+#include "files.h"
 #include "datastructure.h"
 // openFTLtoml()
 #include "config/toml_helper.h"
@@ -27,6 +33,10 @@
 #include "config/env.h"
 // log_teleporter_skipped()
 #include "database/message-table.h"
+// startup
+#include "main.h"
+// cluster_configured()
+#include "cluster/cluster.h"
 
 // Private prototypes
 static bool parseTOML(toml_result_t *toml, const unsigned int version);
@@ -172,17 +182,45 @@ static bool migrate_files_log_dnsmasq(struct config *newconf)
 	{
 		log_warn("files.log.dnsmasq = \"-\" (log to stderr) is no longer supported, using %s instead (see https://github.com/pi-hole/FTL/pull/2960)",
 		         newconf->files.log.dnsmasq.d.s);
+		// The environment names it again on every read, FTL logs to the
+		// default path already
+		restart = !(newconf->files.log.dnsmasq.f & FLAG_ENV_VAR);
 		if(newconf->files.log.dnsmasq.t == CONF_STRING_ALLOCATED)
 			free(newconf->files.log.dnsmasq.v.s);
 		newconf->files.log.dnsmasq.v.s = newconf->files.log.dnsmasq.d.s;
 		newconf->files.log.dnsmasq.t = CONF_STRING;
 		log_debug(DEBUG_CONFIG, "Config setting files.log.dnsmasq MIGRATED to %s", newconf->files.log.dnsmasq.d.s);
-		restart = true;
 	}
 
 	return restart;
 }
 
+
+// Migrate dns.specialDomains.designatedResolver from boolean to enum
+static void migrate_dns_specialDomains_designatedResolver(toml_datum_t toml, struct config *newconf)
+{
+	// Do not override a value forced through an environment variable
+	if(newconf->dns.specialDomains.designatedResolver.f & FLAG_ENV_VAR)
+		return;
+
+	toml_datum_t dns = toml_table_find(toml, "dns");
+	if(dns.type == TOML_TABLE)
+	{
+		toml_datum_t sd = toml_table_find(dns, "specialDomains");
+		if(sd.type == TOML_TABLE)
+		{
+			toml_datum_t dr = toml_table_find(sd, "designatedResolver");
+			if(dr.type == TOML_BOOLEAN)
+			{
+				newconf->dns.specialDomains.designatedResolver.v.designated_resolver_mode =
+					dr.u.boolean ? DESIGNATED_RESOLVER_BLOCK : DESIGNATED_RESOLVER_FORWARD;
+				log_info("Config setting dns.specialDomains.designatedResolver MIGRATED from boolean to enum: %s -> %s",
+				         dr.u.boolean ? "true" : "false",
+				         get_designated_resolver_mode_str(newconf->dns.specialDomains.designatedResolver.v.designated_resolver_mode));
+			}
+		}
+	}
+}
 
 // Migrate config from old to new, returns true if a restart is required to
 // apply the changes
@@ -198,12 +236,14 @@ static bool migrate_config(toml_datum_t toml, struct config *newconf)
 	restart |= migrate_webserver_csp(newconf);
 	// Migrate files.log.dnsmasq = "-" to the default path
 	restart |= migrate_files_log_dnsmasq(newconf);
+	// Migrate dns.specialDomains.designatedResolver bool -> enum; no restart needed
+	migrate_dns_specialDomains_designatedResolver(toml, newconf);
 
 	return restart;
 }
 
 // Settings the last Teleporter import left alone, see readFTLtoml()
-static const char *teleporter_skipped[16] = { NULL };
+static const char *teleporter_skipped[32] = { NULL };
 static unsigned int n_teleporter_skipped = 0;
 
 // Tell the user about them once the import went through, forget them otherwise
@@ -249,6 +289,9 @@ bool readFTLtoml(struct config *oldconf, struct config *newconf,
 			readTOMLvalue(&newconf->debug.config, "config", conf_debug, newconf);
 	}
 	set_debug_flags(newconf);
+
+	// Asked before the archive's values replace the ones of this node
+	const bool keep_cluster = teleporter && cluster_configured(newconf);
 
 	log_debug(DEBUG_CONFIG, "Reading %s TOML config file",
 	          teleporter ? "teleporter" : version == 0 ? "default" : "backup");
@@ -326,8 +369,12 @@ bool readFTLtoml(struct config *oldconf, struct config *newconf,
 		// the environment wins over pihole.toml on every start, so the
 		// archive's value would only hold until the restart the import
 		// itself triggers, and PATCH /api/config refuses it too.
+		//
+		// The cluster settings of a member are kept as well, they would
+		// reach the other nodes, too.
 		if(teleporter && ((!cli_mode && new_conf_item->f & (FLAG_API_READ_ONLY | FLAG_API_CLI_READ_ONLY)) ||
-		                  new_conf_item->f & FLAG_ENV_VAR))
+		                  new_conf_item->f & FLAG_ENV_VAR ||
+		                  (keep_cluster && strcmp(new_conf_item->p[0], "cluster") == 0)))
 		{
 			// Parse into a scratch copy so the archive's value can be looked
 			// at without replacing the one we keep. Only a real difference is
@@ -358,6 +405,12 @@ bool readFTLtoml(struct config *oldconf, struct config *newconf,
 		// Try to parse config item
 		readTOMLvalue(new_conf_item, new_conf_item->p[level-1], table[level-2], newconf);
 
+		// A setting the file does not have yet, e.g., after an update. Only when
+		// FTL starts, later it uses the ports itself
+		if(startup && verbose && !teleporter &&
+		   toml_table_find(table[level-2], new_conf_item->p[level-1]).type == TOML_UNKNOWN)
+			yield_used_port(newconf, new_conf_item);
+
 		// Check if we need to restart FTL
 		if(old_conf_item != NULL &&
 		   !compare_config_item(new_conf_item->t, &old_conf_item->v, &new_conf_item->v))
@@ -374,6 +427,16 @@ bool readFTLtoml(struct config *oldconf, struct config *newconf,
 			if(new_conf_item->f & FLAG_INVALIDATE_SESSIONS)
 				delete_all_sessions();
 		}
+	}
+
+	// At start, a password from the environment is new if pihole.toml does not
+	// hold its hash yet. Checked here as the token is read after the password
+	if(!teleporter && newconf == &config)
+	{
+		const toml_datum_t pwhash = toml_seek(toml, "webserver.api.pwhash");
+		if(pwhash.type == TOML_STRING &&
+		   strcmp(pwhash.u.s, newconf->webserver.api.pwhash.v.s) != 0)
+			revoke_mcp_token(newconf);
 	}
 
 	// Migrate config from old to new
@@ -412,6 +475,26 @@ bool readFTLtoml(struct config *oldconf, struct config *newconf,
 		newconf->webserver.api.maxHistory.v.ui = MAXLOGAGE*3600;
 	}
 
+	// v6.9.1 and older accepted these as well
+	if(newconf->webserver.tls.validity.v.ui > MAX_CERT_VALIDITY)
+	{
+		log_warn("Reducing webserver.tls.validity from %u to %u days",
+		         newconf->webserver.tls.validity.v.ui, MAX_CERT_VALIDITY);
+		newconf->webserver.tls.validity.v.ui = MAX_CERT_VALIDITY;
+	}
+	if(newconf->webserver.session.timeout.v.ui == 0)
+	{
+		newconf->webserver.session.timeout.v.ui = newconf->webserver.session.timeout.d.ui;
+		log_warn("Nobody can log in with webserver.session.timeout = 0, using %u seconds",
+		         newconf->webserver.session.timeout.v.ui);
+	}
+	if(newconf->webserver.api.max_sessions.v.u16 == 0)
+	{
+		newconf->webserver.api.max_sessions.v.u16 = newconf->webserver.api.max_sessions.d.u16;
+		log_warn("Nobody can log in with webserver.api.max_sessions = 0, using %u",
+		         newconf->webserver.api.max_sessions.v.u16);
+	}
+
 	const bool valid = validate_config(newconf, !teleporter, err);
 
 	// Free memory allocated by the TOML parser and return
@@ -419,6 +502,75 @@ bool readFTLtoml(struct config *oldconf, struct config *newconf,
 		toml_free(result);
 	cJSON_Delete(env_vars);
 	return valid;
+}
+
+// The parser refuses an array with more than CONF_ARRAY_MAX entries and reports
+// the line of the first surplus one. Cut these entries out of buffer. This only
+// covers arrays with their strings on lines of their own, as FTL writes them
+static bool cut_large_array(char *buffer, const char *errmsg)
+{
+	unsigned int lineno = 0;
+	if(strstr(errmsg, "array too large") == NULL || sscanf(errmsg, "(line %u)", &lineno) != 1)
+		return false;
+
+	// Find the line and the setting it belongs to
+	char *start = buffer;
+	const char *section = "", *key = "";
+	for(unsigned int i = 1; i < lineno; i++)
+	{
+		const char *text = start + strspn(start, " \t");
+		if(*text == '[')
+			section = text + 1;
+		else if(isalpha((unsigned char)*text))
+			key = text;
+		start = strchr(start, '\n');
+		if(start == NULL)
+			return false;
+		start++;
+	}
+
+	// Find the closing bracket, there may only be strings and comments before
+	unsigned int dropped = 0;
+	char *end = start;
+	while(true)
+	{
+		end += strspn(end, " \t");
+		if(*end == ']')
+			break;
+		if(*end == '"' || *end == '\'')
+			dropped++;
+		else if(*end != '#' && *end != '\r' && *end != '\n')
+			return false;
+		end = strchr(end, '\n');
+		if(end == NULL)
+			return false;
+		end++;
+	}
+
+	log_err("Too many entries in %.*s.%.*s: Ignoring the last %u, the limit is %d. A copy of the complete file is kept in "BACKUP_DIR,
+	        (int)strcspn(section, "]\n"), section, (int)strcspn(key, " \t="), key, dropped, CONF_ARRAY_MAX);
+	memmove(start, end, strlen(end) + 1);
+	return dropped > 0;
+}
+
+// Parse the file once more without what cut_large_array() removes
+static toml_result_t parse_without_surplus(FILE *fp, toml_result_t toml)
+{
+	struct stat st = { 0 };
+	if(strstr(toml.errmsg, "array too large") == NULL || fstat(fileno(fp), &st) != 0)
+		return toml;
+
+	char *buffer = calloc(st.st_size + 1, sizeof(char));
+	if(buffer == NULL)
+		return toml;
+
+	rewind(fp);
+	const size_t size = fread(buffer, 1, st.st_size, fp);
+	if(size == (size_t)st.st_size && strlen(buffer) == size)
+		while(!toml.ok && cut_large_array(buffer, toml.errmsg))
+			toml = toml_parse(buffer, strlen(buffer));
+	free(buffer);
+	return toml;
 }
 
 // Parse TOML config file
@@ -432,6 +584,8 @@ static bool parseTOML(toml_result_t *toml, const unsigned int version)
 
 	// Parse lines in the config file
 	*toml = toml_parse_file(fp);
+	if(!toml->ok)
+		*toml = parse_without_surplus(fp, *toml);
 
 	// Close file and release exclusive lock
 	closeFTLtoml(fp, locked);

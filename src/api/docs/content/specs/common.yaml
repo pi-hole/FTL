@@ -15,6 +15,40 @@ components:
           type: string
           description: Key indicating the status of the request
           example: "success"
+  responses:
+    bad_request:
+      description: Bad request
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: 'common.yaml#/components/errors/bad_request'
+              - $ref: 'common.yaml#/components/schemas/took'
+    unauthorized:
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: 'common.yaml#/components/errors/unauthorized'
+              - $ref: 'common.yaml#/components/schemas/took'
+    list_write_error:
+      description: |
+        The server could not complete the request. A failed transaction
+        rolls back all items. If reading the result fails after commit,
+        check the current list before retrying.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: 'cluster.yaml#/components/errors/internal_error'
+              - $ref: 'common.yaml#/components/schemas/took'
+          example:
+            error:
+              key: "database_error"
+              message: "Could not commit to gravity database"
+              hint: "database is locked"
+            took: 0.003
   errors:
     bad_request:
       type: object
@@ -73,6 +107,26 @@ components:
               nullable: true
               description: "Further details"
               example: "The current CLI session is not allowed to modify Pi-hole config settings"
+    not_found:
+      type: object
+      description: Not found
+      properties:
+        error:
+          type: object
+          properties:
+            key:
+              type: string
+              description: "Machine-readable error type"
+              example: "not_found"
+            message:
+              type: string
+              description: "Human-readable error message"
+              example: "Not found"
+            hint:
+              type: string
+              nullable: true
+              description: "Further details"
+              example: null
     too_many_requests:
       type: object
       description: "Too many requests (rate limiting)"
@@ -123,18 +177,18 @@ components:
     database:
       from:
         in: query
-        description: Unix timestamp from when the data should be requested
+        description: Inclusive start of the range in Unix seconds, fractions are supported
         name: from
         schema:
-          type: integer
+          type: number
         required: true
         example: 1672580025
       until:
         in: query
-        description: Unix timestamp from when the data should be requested
+        description: Inclusive end of the range in Unix seconds, fractions are supported
         name: until
         schema:
-          type: integer
+          type: number
         required: true
         example: 1672666425
       blocked:

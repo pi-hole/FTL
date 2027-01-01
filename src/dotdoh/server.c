@@ -34,7 +34,9 @@ unsigned int dnsmasq_max_tcp_children(void) __attribute__ ((pure));
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <poll.h>
 #include <fcntl.h>
 // dotdoh_source_allowed_mode()
@@ -47,6 +49,8 @@ unsigned int dnsmasq_max_tcp_children(void) __attribute__ ((pure));
 #include "config/password.h"
 // lock_shm(), unlock_shm()
 #include "shmem.h"
+// killed, shutdown_event_fd
+#include "signals.h"
 #include "FTL.h"
 
 
@@ -80,6 +84,30 @@ char *dotdoh_cert_path(void)
 	char *copy = cert != NULL && cert[0] != '\0' ? strdup(cert) : NULL;
 	unlock_shm();
 	return copy;
+}
+
+bool dotdoh_cert_changed(const char *cert, struct stat *seen)
+{
+	struct stat st;
+	if(stat(cert, &st) != 0)
+		return false;
+	// The change time also covers a chmod and, unlike the modification time
+	// in seconds, a second write within the same second
+	if(st.st_dev == seen->st_dev && st.st_ino == seen->st_ino && st.st_size == seen->st_size &&
+	   st.st_ctim.tv_sec == seen->st_ctim.tv_sec && st.st_ctim.tv_nsec == seen->st_ctim.tv_nsec)
+		return false;
+	*seen = st;
+	return true;
+}
+
+void dotdoh_log_bind_error(const char *proto, const char *key, const int family, const int port)
+{
+	const char *ip = family == AF_INET ? "IPv4" : "IPv6";
+	if(errno == EADDRINUSE)
+		log_warn("dotdoh: Another program uses port %d on %s, %s is not available there. "
+		         "Set %s to false if FTL should not serve it", port, ip, proto, key);
+	else
+		log_debug(DEBUG_TLS, "dotdoh: %s %s bind on port %d failed: %s", proto, ip, port, strerror(errno));
 }
 
 bool dotdoh_source_allowed(const char *client_ip)
@@ -139,6 +167,57 @@ ssize_t dotdoh_prepare_query(const uint8_t *query, size_t qlen,
 	return (ssize_t)(2 + blen);
 }
 
+void dotdoh_local_ip(const char *peer, char *out, size_t outlen)
+{
+	out[0] = '\0';
+	struct sockaddr_storage ss;
+	memset(&ss, 0, sizeof(ss));
+	socklen_t slen;
+	int family;
+	if(inet_pton(AF_INET, peer, &((struct sockaddr_in *)(void *)&ss)->sin_addr) == 1)
+	{
+		struct sockaddr_in *sa = (struct sockaddr_in *)(void *)&ss;
+		sa->sin_family = family = AF_INET;
+		sa->sin_port = htons(DOQ_PORT);
+		slen = sizeof(*sa);
+	}
+	else if(inet_pton(AF_INET6, peer, &((struct sockaddr_in6 *)(void *)&ss)->sin6_addr) == 1)
+	{
+		struct sockaddr_in6 *sa = (struct sockaddr_in6 *)(void *)&ss;
+		sa->sin6_family = family = AF_INET6;
+		sa->sin6_port = htons(DOQ_PORT);
+		slen = sizeof(*sa);
+	}
+	else
+		return;
+
+	// connect() on a UDP socket only fixes the route, it sends nothing.
+	const int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if(fd < 0)
+		return;
+	struct sockaddr_storage local;
+	socklen_t llen = sizeof(local);
+	if(connect(fd, (struct sockaddr *)&ss, slen) == 0 &&
+	   getsockname(fd, (struct sockaddr *)&local, &llen) == 0)
+	{
+		if(local.ss_family == AF_INET6)
+		{
+			struct sockaddr_in6 *sa = (struct sockaddr_in6 *)(void *)&local;
+			if(!IN6_IS_ADDR_UNSPECIFIED(&sa->sin6_addr))
+				inet_ntop(AF_INET6, &sa->sin6_addr, out, (socklen_t)outlen);
+		}
+		else if(local.ss_family == AF_INET)
+		{
+			struct sockaddr_in *sa = (struct sockaddr_in *)(void *)&local;
+			// The unspecified address is FTL's internal-traffic marker, never a
+			// reachable answer for pi.hole - convey nothing rather than 0.0.0.0.
+			if(sa->sin_addr.s_addr != htonl(INADDR_ANY))
+				inet_ntop(AF_INET, &sa->sin_addr, out, (socklen_t)outlen);
+		}
+	}
+	close(fd);
+}
+
 // Bitmap of the tracked sockets, indexed by fd. It is updated from several
 // threads, so every access is atomic; fds beyond its range are not tracked.
 #define TRACKED_FD_MAX 65536
@@ -184,6 +263,34 @@ void dotdoh_fd_close_inherited(const int keep_fd)
 	}
 }
 
+static int64_t monotonic_msec(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// Wait until fd is readable (or has failed). False once end has passed, FTL
+// terminates, or poll() failed
+static bool loopback_wait(const int fd, const int64_t end)
+{
+	while(!killed)
+	{
+		const int64_t now = monotonic_msec();
+		if(now >= end)
+			return false;
+		struct pollfd pfd[2] = {
+			{ .fd = fd, .events = POLLIN },
+			{ .fd = shutdown_event_fd, .events = POLLIN }
+		};
+		if(poll(pfd, 2, (int)(end - now)) < 0 && errno != EINTR)
+			return false;
+		if(pfd[0].revents != 0)
+			return true;
+	}
+	return false;
+}
+
 // True for an error that means the peer has closed the connection
 static bool peer_closed(const int err)
 {
@@ -216,6 +323,13 @@ static ssize_t loopback_exchange(int fd, const uint8_t *framed, size_t flen,
 			return -1;
 		}
 		off += (size_t)w;
+	}
+
+	// dnsmasq answers nothing any more once FTL terminates
+	if(!loopback_wait(fd, monotonic_msec() + LOOPBACK_IO_TIMEOUT_S * 1000))
+	{
+		log_debug(DEBUG_RESOLVER, "dotdoh: no answer from loopback DNS");
+		return -1;
 	}
 
 	// Read the response length prefix
@@ -505,8 +619,8 @@ uint8_t *dotdoh_thread_buf(uint8_t **slot, const size_t size)
 
 // The UDP loopback fd is thread-local. It is closed on a thread-exit destructor
 // so it does not outlive its owning thread: native DoH is served from the
-// terminator's per-connection detached handler threads (and from restartable h3
-// workers), neither of which lives for the whole life of the process.
+// terminator's per-connection detached handler threads, which do not live for the
+// whole life of the process.
 static _Thread_local int udp_fd = -1;
 static pthread_key_t udp_fd_key;
 static pthread_once_t udp_fd_once = PTHREAD_ONCE_INIT;
@@ -564,13 +678,6 @@ static bool answers_query(const uint8_t *query, const size_t qlen,
 	return memcmp(query + name_end, reply + name_end, 4) == 0;
 }
 
-static int64_t monotonic_msec(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 static bool loopback_udp_send(const int fd, const uint8_t *query, const size_t qlen)
 {
 	ssize_t sent;
@@ -611,7 +718,7 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 	const int64_t end = start + LOOPBACK_IO_TIMEOUT_S * 1000;
 	bool resent = false;
 	int64_t now;
-	while((now = monotonic_msec()) < end)
+	while(!killed && (now = monotonic_msec()) < end)
 	{
 		if(!resent && now >= resend)
 		{
@@ -619,8 +726,12 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 			resent = true;
 			loopback_udp_send(udp_fd, query, qlen);
 		}
-		struct pollfd pfd = { .fd = udp_fd, .events = POLLIN };
-		const int ready = poll(&pfd, 1, (int)((resent ? end : resend) - now));
+		// Shutdown wakes the poll, too
+		struct pollfd pfd[2] = {
+			{ .fd = udp_fd, .events = POLLIN },
+			{ .fd = shutdown_event_fd, .events = POLLIN }
+		};
+		const int ready = poll(pfd, 2, (int)((resent ? end : resend) - now));
 		if(ready == 0)
 			continue;
 		if(ready < 0)
@@ -631,6 +742,8 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 			udp_fd_close(NULL);
 			return 0;
 		}
+		if(pfd[0].revents == 0)
+			continue;
 
 		const ssize_t rlen = recv_nowarn(udp_fd, answer, answer_sz, MSG_DONTWAIT);
 		if(rlen < 0)
@@ -652,9 +765,9 @@ static ssize_t loopback_udp_exchange(const uint8_t *query, const size_t qlen,
 	return -1;
 }
 
-// UDP sockets of the DoT, DoQ and HTTP/2 handlers. Each carries one query at a time, so
-// an answer on it belongs to the exchange holding it. A reactor keeps its idle
-// sockets, and one goes back only once the answer to its query has arrived
+// UDP sockets of the DoT, DoQ, HTTP/2 and HTTP/3 handlers. Each carries one query
+// at a time, so an answer on it belongs to the exchange holding it. A reactor keeps
+// its idle sockets, and one goes back only once the answer to its query has arrived
 #define UDP_IDLE_MAX 16
 static _Thread_local int udp_idle[UDP_IDLE_MAX];
 static _Thread_local unsigned int udp_nidle = 0;
@@ -792,7 +905,7 @@ ssize_t dotdoh_tcp_exchange(const uint8_t *framed, size_t flen, uint8_t *answer,
 	// an idle period. Only that case is retried, once, on a fresh connection: a
 	// timeout or any other failure is not, as the query may already be on its
 	// way upstream.
-	for(int attempt = 0; attempt < 2; attempt++)
+	for(int attempt = 0; attempt < 2 && !killed; attempt++)
 	{
 		bool pooled = true;
 		int fd = dotdoh_loopback_take();

@@ -20,6 +20,7 @@
 // Table row record, not all fields are used by all tables
 typedef struct {
 	bool enabled;
+	bool keep_comment;
 	int type_int;
 	int number;
 	int invalid_domains;
@@ -42,6 +43,7 @@ typedef struct {
 } tablerow;
 
 bool gravityDB_reopen(void);
+int gravityDB_blocking_target(enum blocking_scope scope, const char *name, int32_t id, char **label, int64_t *added);
 void gravityDB_forked(void);
 void gravityDB_reload_groups(clientsData *client);
 bool gravityDB_prepare_client_statements(clientsData *client);
@@ -49,6 +51,7 @@ void gravityDB_ensure_client_groups(clientsData *client);
 void gravityDB_close(void);
 bool gravityDB_getTable(unsigned char list);
 const char* gravityDB_getDomain(int *rowid);
+const char *gravityDB_getGroups(void);
 char* get_client_names_from_ids(const char *group_ids) __attribute__ ((malloc));
 void gravityDB_finalizeTable(void);
 int gravityDB_count(const enum gravity_tables list, const bool total);
@@ -74,11 +77,10 @@ enum db_result in_gravity(const char *domain, struct abp_patterns *abp, clientsD
 enum db_result in_denylist(const char *domain, DNSCacheData *dns_cache, clientsData *client);
 enum db_result in_allowlist(const char *domain, DNSCacheData *dns_cache, clientsData *client);
 
-bool gravityDB_get_regex_client_groups(clientsData *client, const unsigned int numregex, const regexData *regex,
-                                       const unsigned char type, const char* table, sqlite3 *ftl_db);
 
 sqlite3 *gravityDB_open_RO(void);
 void gravityDB_close_RO(sqlite3 *db);
+char *gravityDB_exact_domain(const char *domain, int *error);
 bool gravityDB_readTable(sqlite3 *db, const enum gravity_list_type listtype, const char *filter,
                          const char **message, const bool exact, const char *ids,
                          sqlite3_stmt **stmt);
@@ -86,7 +88,9 @@ bool gravityDB_readTableGetRow(const enum gravity_list_type listtype, tablerow *
                                sqlite3_stmt *stmt);
 void gravityDB_readTableFinalize(sqlite3_stmt *stmt);
 sqlite3 *gravityDB_write_open(const char **message);
+bool gravityDB_write_begin(sqlite3 *db);
 void gravityDB_write_close(sqlite3 *db);
+char *strip_url_userinfo(const char *url) __attribute__((malloc));
 bool gravityDB_addToTable(sqlite3 *db, const enum gravity_list_type listtype, tablerow *row,
                           const char **message, const enum http_method method);
 bool gravityDB_delFromTable(const enum gravity_list_type listtype, const cJSON* array, unsigned int *deleted, const char **message);

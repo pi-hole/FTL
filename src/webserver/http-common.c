@@ -17,9 +17,13 @@
 #include "api/api.h"
 // password_is_set()
 #include "config/password.h"
+// cluster_response_signature()
+#include "cluster/auth.h"
+// cluster_node_id()
+#include "cluster/sync.h"
 // UINT_MAX
 #include <limits.h>
-// HUGE_VAL
+// isfinite()
 #include <math.h>
 
 // Thread-local to prevent races between concurrent civetweb worker threads.
@@ -57,13 +61,49 @@ char *json_formatter(const cJSON *object)
 int send_http(struct ftl_conn *api, const char *mime_type,
               const char *msg)
 {
-	mg_send_http_ok(api->conn, mime_type, strlen(msg));
-	return mg_write(api->conn, msg, strlen(msg));
+	const size_t len = strlen(msg);
+	send_http_ok_signed(api, mime_type, msg, len);
+	return mg_write(api->conn, msg, len);
+}
+
+// The header block of a successful answer. An answer to a peer of our cluster
+// carries a signature over what it says: the peers decide who runs DHCP and
+// whose lists to take from these answers, so being able to make one up would be
+// enough to move the DHCP server or to hand a node somebody else's blocklists
+void send_http_ok_signed(struct ftl_conn *api, const char *mime_type,
+                         const char *body, const size_t len)
+{
+	char sig[CLUSTER_SIGLEN] = "";
+	if(!cluster_response_signature(api, body, len, sig))
+	{
+		mg_send_http_ok(api->conn, mime_type, (long long)len);
+		return;
+	}
+
+	char lenstr[32] = "";
+	snprintf(lenstr, sizeof(lenstr), "%zu", len);
+
+	mg_response_header_start(api->conn, 200);
+	if(mime_type != NULL)
+		mg_response_header_add(api->conn, "Content-Type", mime_type, -1);
+	mg_response_header_add(api->conn, "Content-Length", lenstr, -1);
+	mg_response_header_add(api->conn, CLUSTER_HDR_SIG, sig, -1);
+	mg_response_header_add(api->conn, CLUSTER_HDR_BY, cluster_node_id(), -1);
+	mg_response_header_send(api->conn);
 }
 
 int send_http_code(struct ftl_conn *api, const char *mime_type,
                    int code, const char *msg)
 {
+	if(api->held.active)
+	{
+		// Without memory for the copy, an internal error is sent
+		api->held.msg = strdup(msg);
+		api->held.code = api->held.msg != NULL ? code : 500;
+		api->held.mime_type = mime_type;
+		return 0;
+	}
+
 	// Payload will be sent with text/plain encoding due to
 	// the first line being "Error <code>" by definition
 	//return mg_send_http_error(conn, code, "%s", msg);
@@ -165,7 +205,35 @@ int send_json_success(struct ftl_conn *api)
 
 int send_http_internal_error(struct ftl_conn *api)
 {
+	if(api->capture != NULL)
+		return 500;
+	if(api->held.active)
+	{
+		api->held.code = 500;
+		return 500;
+	}
 	return mg_send_http_error(api->conn, 500, "Internal server error");
+}
+
+// A client that does not read blocks the thread sending to it. Code that has to
+// hold a lock across functions sending replies keeps the reply until the lock
+// is released. Not for functions using JSON_SEND_OBJECT() or send_http()
+void hold_reply(struct ftl_conn *api)
+{
+	api->held.active = true;
+}
+
+void send_held_reply(struct ftl_conn *api)
+{
+	api->held.active = false;
+	if(api->held.msg != NULL)
+	{
+		send_http_code(api, api->held.mime_type, api->held.code, api->held.msg);
+		free(api->held.msg);
+		api->held.msg = NULL;
+	}
+	else if(api->held.code == 500)
+		send_http_internal_error(api);
 }
 
 bool get_bool_var(const char *source, const char *var, bool *boolean)
@@ -389,13 +457,14 @@ bool get_double_var_msg(const char *source, const char *var, double *num, const 
 		return false;
 	}
 
-	if (endptr == buffer)
+	// A timestamp must be one finite decimal number. In particular,
+	// strtod() accepts the year at the start of an ISO date on its own.
+	if(endptr != buffer + ret || !isfinite(val) || strspn(buffer, "+-0123456789.eE") != (size_t)ret)
 	{
-		*msg = "No digits were found";
+		*msg = "Expected a decimal number";
 		return false;
 	}
 
-	// Otherwise: success
 	*num = val;
 	return true;
 }
@@ -606,14 +675,23 @@ bool read_and_parse_payload(struct ftl_conn *api)
 	if(!payload_expected(api))
 		return true;
 
-	api->payload.raw = calloc(MAX_PAYLOAD_BYTES, sizeof(char));
+	// A peer's push carries whole items, and dns.hosts on its own outgrows
+	// what any other request needs. Only a sender that has signed a request
+	// here before gets the larger buffer, as the signature over these bytes
+	// can only be checked once they have all been read
+	const bool cluster_push = api->method == HTTP_PATCH &&
+	                          strcmp(api->request->local_uri_raw, "/api/config") == 0 &&
+	                          cluster_push_plausible(api);
+	const size_t max = cluster_push ? CLUSTER_MAX_PUSH_BYTES : MAX_PAYLOAD_BYTES;
+
+	api->payload.raw = calloc(max, sizeof(char));
 	if(api->payload.raw == NULL)
 		return false;
 
 	// Read payload. mg_read() reports a read error as a negative number,
 	// which must not reach the unsigned payload size - it would wrap and
 	// read as a payload too large to handle
-	const int nread = mg_read(api->conn, api->payload.raw, MAX_PAYLOAD_BYTES - 1);
+	const int nread = mg_read(api->conn, api->payload.raw, max - 1);
 	if (nread < 0)
 	{
 		log_web_debug(DEBUG_API, "Error reading payload");
@@ -626,7 +704,7 @@ bool read_and_parse_payload(struct ftl_conn *api)
 		log_web_debug(DEBUG_API, "Received no payload");
 		return true;
 	}
-	else if (api->payload.size >= MAX_PAYLOAD_BYTES-1)
+	else if (api->payload.size >= max - 1)
 	{
 		// If we reached the upper limit of payload size, we have likely
 		// truncated the payload. The only reasonable thing to do here is to

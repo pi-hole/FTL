@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <sys/types.h>
 
 #include "upstream_uri.h"
@@ -43,11 +44,25 @@ struct dotdoh_stats {
 	unsigned long long conns_dead_on_reuse;        // reuse hit a dead connection
 };
 
+// Failed connection attempts to one upstream, logged at most once a minute.
+// Zeroed memory is a valid initial state.
+struct upstream_failures {
+	_Atomic uint32_t last;        // when a failure was logged last (monotonic seconds)
+	_Atomic unsigned int skipped; // failures not logged since then
+	atomic_bool failing;          // a failure was logged and no attempt succeeded since
+};
+void upstream_failed(struct upstream_failures *f, const char *format, ...) __attribute__((format(printf, 2, 3)));
+void upstream_connected(struct upstream_failures *f, const struct upstream_uri *u);
+
 // Build the shared, read-only-after-init SSL_CTX: trust store (ca_file NULL
 // selects the system bundle), fail-closed verification and the client session
 // cache used for resumption. Returns true on success. Idempotent.
 bool tls_client_global_init(const char *ca_file);
 void tls_client_global_free(void);
+
+// Why the handshake on this connection failed, for the log
+struct ssl_st;
+const char *tls_handshake_error(const struct ssl_st *ssl, bool timed_out);
 
 // Create / destroy a per-upstream pool. max_conns bounds the concurrent
 // connections to this upstream. The pool copies *u.

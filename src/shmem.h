@@ -35,12 +35,29 @@ typedef struct {
 } SharedMemory;
 
 typedef struct {
+	double expires; // Monotonic deadline in seconds, zero for no expiration
+	int64_t added; // Creation time of the gravity row, survives a rename
+	int32_t id; // Gravity ID, or a pinned SHM client ID for BLOCKING_ADDRESS
+	int32_t domain_id; // Pinned SHM domain ID of an allowed domain, -1 otherwise
+	enum blocking_scope scope:2;
+	bool enabled:1;
+} blocking_override;
+
+typedef struct {
+	blocking_override overrides[256];
+	unsigned int count:9; // Includes the full table (256)
+	bool master_disabled:1; // Also visible to already forked TCP workers
+	bool global_exempt:1;
+} blocking_overrides;
+
+typedef struct {
 	int version;
 	pid_t pid;
 	unsigned int global_shm_counter;
 	size_t next_str_pos;
 	size_t next_intarray_pos;
 	unsigned int qps[QPS_AVGLEN];
+	blocking_overrides blocking;
 } ShmSettings;
 
 typedef struct {
@@ -76,7 +93,6 @@ typedef struct {
 	unsigned int reply_domain;
 	unsigned int dns_cache_size;
 	unsigned int dns_cache_MAX;
-	unsigned int per_client_regex_MAX;
 	unsigned int clients_lookup_MAX;
 	unsigned int clients_lookup_size;
 	unsigned int domains_lookup_MAX;
@@ -86,6 +102,13 @@ typedef struct {
 	unsigned int intarrays_MAX;
 	unsigned int regex_change;
 	unsigned int aliasclients; // rows of the last alias-client import
+	// Special domains that are blocked. Forked TCP workers read them here, as
+	// their copy of the configuration is as old as the fork
+	struct {
+		bool mozillaCanary;
+		bool iCloudPrivateRelay;
+		unsigned char designatedResolver; // enum designated_resolver_mode
+	} blocking;
 	struct {
 		int gravity;
 		int antigravity;
@@ -121,6 +144,14 @@ typedef struct {
 } countersStruct;
 
 extern countersStruct *counters;
+extern blocking_overrides *blocking_rules;
+
+// Called under the SHM lock. The timer and group lookup paths have already
+// resolved any overlapping overrides, including the master switch.
+static inline bool blocking_exempts(const clientsData *client)
+{
+	return client != NULL ? client->flags.exempt : blocking_rules->global_exempt;
+}
 
 // Number of elements in the recycle arrays
 // Default: 65535 (which is 2^16 - 1)
@@ -202,6 +233,9 @@ void _unlock_shm(const char* func, const int line, const char* file);
 bool init_shmem(void);
 void destroy_shmem(void);
 void init_queries_shm_sz(void);
+void report_shm_shortage(void);
+size_t get_shm_room(void);
+bool is_shm_running_full(void) __attribute__((pure));
 #define addstr(str) _addstr(str, __FUNCTION__, __LINE__, __FILE__)
 size_t _addstr(const char *str, const char *func, const int line, const char *file);
 #define getstr(pos) _getstr(pos, __FUNCTION__, __LINE__, __FILE__)
@@ -221,11 +255,6 @@ const char *fmt_intarray(const size_t pos, char *buf, const size_t bufsz);
 void chown_all_shmem(struct passwd *ent_pw);
 
 // Per-client regex buffer storing whether or not a specific regex is enabled for a particular client
-void add_per_client_regex(unsigned int clientID);
-void reset_per_client_regex(const unsigned int clientID);
-bool get_per_client_regex(const unsigned int clientID, const unsigned int regexID);
-const bool *get_client_regex_row(const unsigned int clientID);
-void set_per_client_regex(const unsigned int clientID, const unsigned int regexID, const bool value);
 
 // Used in dnsmasq/utils.c
 int is_shm_fd(const int fd);
