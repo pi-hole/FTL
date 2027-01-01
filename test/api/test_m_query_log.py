@@ -104,7 +104,9 @@ class TestRetriedQueries:
             return summary - sum(slot["forwarded"] for slot in _get(api_session, "history")["history"])
 
         before = beyond_graph()
-        slow_upstream("5")
+        # Longer than the 5 s after which FTL closes an idle API connection, a
+        # request sent at that moment gets no reply
+        slow_upstream("7")
         first = _dig("retried.delayed.ftl", "127.0.0.2", 15)
         time.sleep(3)
         second = _dig("retried.delayed.ftl", "127.0.0.3", 15)

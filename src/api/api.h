@@ -59,6 +59,7 @@ int api_queries_suggestions(struct ftl_conn *api);
 bool compile_filter_regex(struct ftl_conn *api, const struct conf_item *item,
                           regex_t **regex, unsigned int *N_regex, int *ret);
 void free_filter_regex(regex_t *regex, const unsigned int N_regex);
+bool matches_exclude_filter(const regex_t *regex, const unsigned int N_regex, const char *str);
 
 // Statistics methods (database)
 int api_stats_database_top_items(struct ftl_conn *api);
@@ -145,6 +146,7 @@ int api_docs(struct ftl_conn *api);
 
 // Teleporter methods
 int api_teleporter(struct ftl_conn *api);
+int api_teleporter_export(struct ftl_conn *api);
 
 // Action methods
 int api_action_gravity(struct ftl_conn *api);

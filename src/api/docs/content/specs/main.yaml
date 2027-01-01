@@ -470,6 +470,9 @@ paths:
   /cluster/leave:
     $ref: 'cluster.yaml#/components/paths/leave'
 
+  /teleporter/export:
+    $ref: 'teleporter.yaml#/components/paths/teleporter_export'
+
   /action/gravity:
     $ref: 'action.yaml#/components/paths/gravity'
 

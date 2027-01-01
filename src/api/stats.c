@@ -202,7 +202,7 @@ static void selection_free(struct top_selection *sel)
 
 // Check whether a string matches any of the compiled exclude filters. This can
 // take long and must not be done while holding the SHM lock
-static bool matches_filter(const regex_t *regex, const unsigned int N_regex, const char *str)
+bool matches_exclude_filter(const regex_t *regex, const unsigned int N_regex, const char *str)
 {
 	for(unsigned int j = 0; j < N_regex; j++)
 		if(regexec(&regex[j], str, 0, NULL, 0) == 0)
@@ -226,8 +226,8 @@ static bool selection_filter(struct top_selection *sel, const unsigned int k,
 		const char *ip = sel->strings + sel->heap[i].ippos;
 		const char *name = sel->strings + sel->heap[i].namepos;
 		// Domains have no IP address
-		if((ip[0] != '\0' && matches_filter(regex, N_regex, ip)) ||
-		   matches_filter(regex, N_regex, name))
+		if((ip[0] != '\0' && matches_exclude_filter(regex, N_regex, ip)) ||
+		   matches_exclude_filter(regex, N_regex, name))
 		{
 			log_debug(DEBUG_API, "Skipping %s because it matches a filter", ip[0] != '\0' ? ip : name);
 			continue;
