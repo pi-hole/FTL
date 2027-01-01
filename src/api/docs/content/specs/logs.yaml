@@ -146,7 +146,7 @@ components:
             file:
               type: string
               description: Path to respective log file on disk
-              example: /var/log/pihole/pihole.log
+              example: "@PIHOLE_LOG_DIR@/pihole.log"
 
   parameters:
     logs:

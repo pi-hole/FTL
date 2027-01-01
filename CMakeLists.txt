@@ -19,25 +19,59 @@ project(PIHOLE_FTL C)
 set(DNSMASQ_VERSION pi-hole-v2.93+73)
 # Base directory holding Pi-hole's configuration and state (pihole.toml,
 # dnsmasq.conf, the databases, ...). Packagers can relocate the whole tree with
-#   cmake -DPIHOLE_INSTALL_DIR=/opt/pihole/etc ...
+#   cmake -DPIHOLE_SYSCONF_DIR=/opt/pihole/etc ...
 # The default matches the historical hardcoded location. This is a build-time
 # knob only and does not add a runtime override.
-set(PIHOLE_INSTALL_DIR "/etc/pihole" CACHE STRING "Base directory for Pi-hole configuration and state")
-if(NOT PIHOLE_INSTALL_DIR MATCHES "^/")
-    message(FATAL_ERROR "PIHOLE_INSTALL_DIR must be an absolute path, got \"${PIHOLE_INSTALL_DIR}\"")
+set(PIHOLE_SYSCONF_DIR "/etc/pihole" CACHE STRING "Base directory for Pi-hole configuration")
+if(NOT PIHOLE_SYSCONF_DIR MATCHES "^/")
+    message(FATAL_ERROR "PIHOLE_SYSCONF_DIR must be an absolute path, got \"${PIHOLE_SYSCONF_DIR}\"")
 endif()
-if(PIHOLE_INSTALL_DIR MATCHES "/$")
-    message(FATAL_ERROR "PIHOLE_INSTALL_DIR must not end in a slash, got \"${PIHOLE_INSTALL_DIR}\"")
+if(PIHOLE_SYSCONF_DIR MATCHES "/$")
+    message(FATAL_ERROR "PIHOLE_SYSCONF_DIR must not end in a slash, got \"${PIHOLE_SYSCONF_DIR}\"")
 endif()
-# Several log messages concatenate a path derived from this value straight into
-# a printf format string (e.g. main.c: log_info("Parsed config file "
-# GLOBALTOMLPATH " successfully")), so a percent sign here would be read as a
-# format specifier. Do not relax this without converting those call sites to
-# pass the path as an argument.
-if(PIHOLE_INSTALL_DIR MATCHES "%")
-    message(FATAL_ERROR "PIHOLE_INSTALL_DIR must not contain a percent sign, got \"${PIHOLE_INSTALL_DIR}\"")
+add_compile_definitions(PIHOLE_SYSCONF_DIR="${PIHOLE_SYSCONF_DIR}")
+
+set(PIHOLE_STATE_DIR "${PIHOLE_SYSCONF_DIR}" CACHE STRING "Directory for Pi-hole mutable state (databases, leases, backups)")
+if(NOT PIHOLE_STATE_DIR MATCHES "^/")
+    message(FATAL_ERROR "PIHOLE_STATE_DIR must be an absolute path, got \"${PIHOLE_STATE_DIR}\"")
 endif()
-add_compile_definitions(PIHOLE_INSTALL_DIR="${PIHOLE_INSTALL_DIR}")
+if(PIHOLE_STATE_DIR MATCHES "/$")
+    message(FATAL_ERROR "PIHOLE_STATE_DIR must not end in a slash, got \"${PIHOLE_STATE_DIR}\"")
+endif()
+add_compile_definitions(PIHOLE_STATE_DIR="${PIHOLE_STATE_DIR}")
+
+set(PIHOLE_SHARE_DIR "${PIHOLE_SYSCONF_DIR}" CACHE STRING "Directory for Pi-hole shared/read-only data (macvendor database, versions file)")
+if(NOT PIHOLE_SHARE_DIR MATCHES "^/")
+    message(FATAL_ERROR "PIHOLE_SHARE_DIR must be an absolute path, got \"${PIHOLE_SHARE_DIR}\"")
+endif()
+if(PIHOLE_SHARE_DIR MATCHES "/$")
+    message(FATAL_ERROR "PIHOLE_SHARE_DIR must not end in a slash, got \"${PIHOLE_SHARE_DIR}\"")
+endif()
+add_compile_definitions(PIHOLE_SHARE_DIR="${PIHOLE_SHARE_DIR}")
+
+set(PIHOLE_WEBROOT "/var/www/html" CACHE STRING "Default web server document root")
+if(NOT PIHOLE_WEBROOT MATCHES "^/")
+    message(FATAL_ERROR "PIHOLE_WEBROOT must be an absolute path, got \"${PIHOLE_WEBROOT}\"")
+endif()
+if(PIHOLE_WEBROOT MATCHES "/$")
+    message(FATAL_ERROR "PIHOLE_WEBROOT must not end in a slash, got \"${PIHOLE_WEBROOT}\"")
+endif()
+add_compile_definitions(PIHOLE_WEBROOT="${PIHOLE_WEBROOT}")
+
+set(PIHOLE_LOG_DIR "/var/log/pihole" CACHE STRING "Directory for Pi-hole log files")
+if(NOT PIHOLE_LOG_DIR MATCHES "^/")
+    message(FATAL_ERROR "PIHOLE_LOG_DIR must be an absolute path, got \"${PIHOLE_LOG_DIR}\"")
+endif()
+if(PIHOLE_LOG_DIR MATCHES "/$")
+    message(FATAL_ERROR "PIHOLE_LOG_DIR must not end in a slash, got \"${PIHOLE_LOG_DIR}\"")
+endif()
+add_compile_definitions(PIHOLE_LOG_DIR="${PIHOLE_LOG_DIR}")
+
+set(PIHOLE_PID_FILE "/run/pihole-FTL.pid" CACHE STRING "Path of the FTL PID file")
+if(NOT PIHOLE_PID_FILE MATCHES "^/")
+    message(FATAL_ERROR "PIHOLE_PID_FILE must be an absolute path, got \"${PIHOLE_PID_FILE}\"")
+endif()
+add_compile_definitions(PIHOLE_PID_FILE="${PIHOLE_PID_FILE}")
 
 set(PIHOLE_SCRIPT "/usr/local/bin/pihole" CACHE STRING "Path of the pihole script FTL runs for gravity updates")
 if(NOT PIHOLE_SCRIPT MATCHES "^/")

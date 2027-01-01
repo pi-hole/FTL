@@ -32,14 +32,14 @@ bool read_legacy_cnames_config(struct config *conf);
 bool read_legacy_custom_hosts_config(struct config *conf);
 bool write_custom_list(void);
 
-#define DNSMASQ_PH_CONFIG PIHOLE_INSTALL_DIR "/dnsmasq.conf"
-#define DNSMASQ_TEMP_CONF PIHOLE_INSTALL_DIR "/dnsmasq.conf.temp"
+#define DNSMASQ_PH_CONFIG PIHOLE_SYSCONF_DIR "/dnsmasq.conf"
+#define DNSMASQ_TEMP_CONF PIHOLE_SYSCONF_DIR "/dnsmasq.conf.temp"
 #define DNSMASQ_STATIC_LEASES MIGRATION_TARGET_V6"/04-pihole-static-dhcp.conf"
 #define DNSMASQ_CNAMES MIGRATION_TARGET_V6"/05-pihole-custom-cname.conf"
-#define DNSMASQ_HOSTSDIR PIHOLE_INSTALL_DIR "/hosts"
+#define DNSMASQ_HOSTSDIR PIHOLE_SYSCONF_DIR "/hosts"
 #define DNSMASQ_CUSTOM_LIST DNSMASQ_HOSTSDIR"/custom.list"
-#define DNSMASQ_CUSTOM_LIST_LEGACY PIHOLE_INSTALL_DIR "/custom.list"
+#define DNSMASQ_CUSTOM_LIST_LEGACY PIHOLE_SYSCONF_DIR "/custom.list"
 #define DNSMASQ_CUSTOM_LIST_LEGACY_TARGET MIGRATION_TARGET_V6"/custom.list"
-#define DHCPLEASESFILE PIHOLE_INSTALL_DIR "/dhcp.leases"
+#define DHCPLEASESFILE PIHOLE_STATE_DIR "/dhcp.leases"
 
 #endif //DNSMASQ_CONFIG_H

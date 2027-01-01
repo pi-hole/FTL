@@ -106,7 +106,7 @@ class TestTeleporter:
     def test_teleporter_export_entry_names(self, ftl):
         """Exported archives must use the canonical etc/pihole/... entry names.
 
-        The names are independent of PIHOLE_INSTALL_DIR and of the runtime
+        The names are independent of PIHOLE_SYSCONF_DIR and of the runtime
         files.gravity / files.database values, so that archives stay portable
         between differently configured installations and the import side
         (which matches fixed names) keeps accepting them.

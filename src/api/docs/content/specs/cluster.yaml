@@ -651,7 +651,7 @@ components:
           type: string
           description: |
             Identity of this node, generated once and kept in
-            /etc/pihole/cluster.state. Names can collide - two Pi-holes imaged
+            @PIHOLE_STATE_DIR@/cluster.state. Names can collide - two Pi-holes imaged
             from the same card are both called "raspberrypi" - so this is what
             the nodes compare when an election has to pick one of two.
           example: "aB3dEf7hJ9kLmN2p"
@@ -671,7 +671,7 @@ components:
             A token this run of FTL made up for itself. Two members that answer
             with the same identity are one node listed twice when they answer
             with the same token, and two machines carrying the same
-            /etc/pihole/cluster.state when they do not. The certificate cannot
+            @PIHOLE_STATE_DIR@/cluster.state when they do not. The certificate cannot
             answer that question - it lives in /etc/pihole beside the identity,
             so every route that clones a node copies both.
           example: "9f2c1ab7e04d5386a1bc77e2d0934f15"
@@ -717,7 +717,7 @@ components:
           type: boolean
           description: |
             Whether another machine is answering with this node's identity,
-            which happens when /etc/pihole/cluster.state was copied along with
+            which happens when @PIHOLE_STATE_DIR@/cluster.state was copied along with
             the rest of a disk image. Both machines then stand down from DHCP
             and the virtual address until one of them is given a new identity.
           example: false
@@ -854,7 +854,7 @@ components:
             The token this member's running FTL made up for itself. Two members
             answering with the same identity are one Pi-hole listed twice when
             they answer with the same token, and two machines carrying one
-            /etc/pihole/cluster.state when they do not - and a third node is
+            @PIHOLE_STATE_DIR@/cluster.state when they do not - and a third node is
             where a pair that cannot poll each other is visible at all.
           example: "9f2c1ab7e04d5386a1bc77e2d0934f15"
         identity_shared:

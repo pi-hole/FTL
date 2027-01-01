@@ -3972,8 +3972,8 @@ static void cluster_round(void)
 		warned_listed_twice = false;
 
 	if(duplicate_identity && !warned_twin)
-		log_err("cluster: %u member%s answer%s with this node's identity (%s) from a different running Pi-hole - two machines are carrying the same /etc/pihole/cluster.state, and one of them has to be given a new one. This node takes no part in DHCP or the virtual address until then",
-		        mine, mine == 1 ? "" : "s", mine == 1 ? "s" : "", cluster_node_id());
+		log_err("cluster: %u member%s answer%s with this node's identity (%s) from a different running Pi-hole - two machines are carrying the same %s, and one of them has to be given a new one. This node takes no part in DHCP or the virtual address until then",
+		        mine, mine == 1 ? "" : "s", mine == 1 ? "s" : "", cluster_node_id(), CLUSTER_STATE_FILE_NAME);
 	if(!duplicate_identity)
 		warned_twin = false;
 	else

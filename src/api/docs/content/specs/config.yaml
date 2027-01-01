@@ -1282,12 +1282,12 @@ components:
               timeout: 300
               restore: true
             tls:
-              cert: "@PIHOLE_INSTALL_DIR@/tls.pem"
+              cert: "@PIHOLE_SYSCONF_DIR@/tls.pem"
               validity: 47
               minVersion: "1.2"
               groups: ""
             paths:
-              webroot: "/var/www/html"
+              webroot: "@PIHOLE_WEBROOT@"
               webhome: "/admin/"
               prefix: ""
             interface:
@@ -1318,15 +1318,15 @@ components:
                 config: false
                 maintenance: false
           files:
-            database: "@PIHOLE_INSTALL_DIR@/pihole-FTL.db"
-            gravity: "@PIHOLE_INSTALL_DIR@/gravity.db"
+            database: "@PIHOLE_STATE_DIR@/pihole-FTL.db"
+            gravity: "@PIHOLE_STATE_DIR@/gravity.db"
             gravity_tmp: "/tmp"
-            macvendor: "@PIHOLE_INSTALL_DIR@/macvendor.db"
+            macvendor: "@PIHOLE_SHARE_DIR@/macvendor.db"
             pcap: ""
             log:
-              ftl: "/var/log/pihole/FTL.log"
-              dnsmasq: "/var/log/pihole/pihole.log"
-              webserver: "/var/log/pihole/webserver.log"
+              ftl: "@PIHOLE_LOG_DIR@/FTL.log"
+              dnsmasq: "@PIHOLE_LOG_DIR@/pihole.log"
+              webserver: "@PIHOLE_LOG_DIR@/webserver.log"
           misc:
             nice: -10
             delay_startup: 10

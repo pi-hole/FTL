@@ -13,9 +13,10 @@
 
 #include "FTL.h"
 #include "cluster/cluster.h"
+#include "install_paths.h"
 
 // Where the item versions and this node's identity live
-#define CLUSTER_STATE_FILE_NAME "/etc/pihole/cluster.state"
+#define CLUSTER_STATE_FILE_NAME PIHOLE_STATE_DIR "/cluster.state"
 
 // What this node knows about its own list tables. The configuration is not in
 // here: when each item was last changed is kept per item below

@@ -58,7 +58,7 @@
 // sufficient access to the memory (ptrace, swapfile) would also have access to
 // the password file. Leaking the password after exit is not a concern as a new
 // password is generated on every start.
-#define CLI_PW_FILE PIHOLE_INSTALL_DIR "/cli_pw"
+#define CLI_PW_FILE PIHOLE_SYSCONF_DIR "/cli_pw"
 
 // Cached content of CLUSTER_SECRET_FILE. Replaced from a webserver thread when
 // this node joins a cluster, while the cluster thread and the other webserver
