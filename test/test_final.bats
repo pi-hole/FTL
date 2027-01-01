@@ -117,7 +117,7 @@ teardown() {
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "50"
   else
-    [[ ${lines[0]} == "209" ]]
+    [[ ${lines[0]} == "211" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches
@@ -1850,7 +1850,8 @@ three.rename.ftl|new-rename.ftl"
 
   printf "import aborted: %s, answered: %s, stored: %s\n" "${aborted}" "${answers}" "${stored}"
   assert_equal "${answers}" "1"
-  assert_equal "${stored}" "1"
+  # A reply later than dig's 1 s makes the loop ask again, and FTL stores both
+  [[ ${stored} -ge 1 ]]
 }
 
 @test "Garbage collection removes old queries when webserver.api.maxHistory is 0" {

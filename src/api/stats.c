@@ -26,6 +26,8 @@
 #include "regex_r.h"
 // sqrt()
 #include <math.h>
+// UINT_MAX
+#include <limits.h>
 
 struct top_entries {
 	int count;
@@ -101,17 +103,140 @@ static void heap_sift_down(struct top_entries *heap, const unsigned int size, un
 	}
 }
 
-// Check whether a string matches any of the compiled exclude filters
-bool matches_exclude_filter(const regex_t *regex, const unsigned int N_regex, const char *str)
+// The entries with the highest counts and everything else needed of them after
+// unlocking
+struct top_selection {
+	struct top_entries *heap;
+	char *strings;
+	unsigned int size;
+	unsigned int cap;
+	unsigned int records;
+	int total_queries;
+	int blocked_queries;
+	bool heap_ready;
+};
+
+// Add an entry to the selection: append until the heap is full, then replace the
+// smallest entry whenever a larger one comes along
+static void selection_add(struct top_selection *sel, const int count, const size_t ippos, const size_t namepos)
 {
-	if(str == NULL)
+	const struct top_entries entry = { .count = count, .ippos = ippos, .namepos = namepos };
+	if(sel->size < sel->cap)
+	{
+		// Heap not full yet, append directly
+		sel->heap[sel->size++] = entry;
+		return;
+	}
+
+	// Build min-heap once on first overflow
+	if(!sel->heap_ready)
+	{
+		for(int j = (int)(sel->size / 2) - 1; j >= 0; j--)
+			heap_sift_down(sel->heap, sel->size, (unsigned int)j);
+		sel->heap_ready = true;
+	}
+
+	// Replace root (minimum) if this entry is larger
+	if(count > sel->heap[0].count)
+	{
+		sel->heap[0] = entry;
+		heap_sift_down(sel->heap, sel->size, 0);
+	}
+}
+
+// Allocate a selection of up to cap out of the given number of records and get
+// the totals belonging to it. Call with the SHM lock held
+static bool selection_init(struct top_selection *sel, const unsigned int cap, const unsigned int records)
+{
+	memset(sel, 0, sizeof(*sel));
+	sel->records = records;
+	sel->cap = cap < records ? cap : records;
+	sel->total_queries = get_query_count();
+	sel->blocked_queries = get_blocked_count();
+	if(sel->cap == 0)
+		return true;
+
+	sel->heap = calloc(sel->cap, sizeof(*sel->heap));
+	return sel->heap != NULL;
+}
+
+// Copy the strings of the selected entries, positions in the string pool are
+// only valid while the SHM lock is held
+static bool selection_copy_strings(struct top_selection *sel)
+{
+	size_t len = 0;
+	for(unsigned int i = 0; i < sel->size; i++)
+		len += strlen(getstr(sel->heap[i].ippos)) + strlen(getstr(sel->heap[i].namepos)) + 2;
+	if(len == 0)
+		return true;
+
+	sel->strings = malloc(len);
+	if(sel->strings == NULL)
 		return false;
 
+	size_t pos = 0;
+	for(unsigned int i = 0; i < sel->size; i++)
+	{
+		size_t *positions[] = { &sel->heap[i].ippos, &sel->heap[i].namepos };
+		for(unsigned int j = 0; j < ArraySize(positions); j++)
+		{
+			const char *str = getstr(*positions[j]);
+			const size_t n = strlen(str) + 1;
+			memcpy(sel->strings + pos, str, n);
+			*positions[j] = pos;
+			pos += n;
+		}
+	}
+
+	return true;
+}
+
+static void selection_free(struct top_selection *sel)
+{
+	// FTL's free() warns about NULL pointers
+	if(sel->heap != NULL)
+		free(sel->heap);
+	if(sel->strings != NULL)
+		free(sel->strings);
+}
+
+// Check whether a string matches any of the compiled exclude filters. This can
+// take long and must not be done while holding the SHM lock
+bool matches_exclude_filter(const regex_t *regex, const unsigned int N_regex, const char *str)
+{
 	for(unsigned int j = 0; j < N_regex; j++)
 		if(regexec(&regex[j], str, 0, NULL, 0) == 0)
 			return true;
 
 	return false;
+}
+
+// Sort the selection and reduce it to the first k entries no filter matches.
+// Returns false if there are too few of them and a larger selection has more
+static bool selection_filter(struct top_selection *sel, const unsigned int k,
+                             const regex_t *regex, const unsigned int N_regex)
+{
+	if(sel->size > 1)
+		qsort(sel->heap, sel->size, sizeof(*sel->heap), cmpdesc_te);
+
+	const bool complete = sel->size < sel->cap || sel->cap == sel->records;
+	unsigned int kept = 0;
+	for(unsigned int i = 0; i < sel->size && kept < k; i++)
+	{
+		const char *ip = sel->strings + sel->heap[i].ippos;
+		const char *name = sel->strings + sel->heap[i].namepos;
+		// Domains have no IP address
+		if((ip[0] != '\0' && matches_exclude_filter(regex, N_regex, ip)) ||
+		   matches_exclude_filter(regex, N_regex, name))
+		{
+			log_debug(DEBUG_API, "Skipping %s because it matches a filter", ip[0] != '\0' ? ip : name);
+			continue;
+		}
+		sel->heap[kept++] = sel->heap[i];
+	}
+	sel->size = kept;
+
+	return kept == k || complete;
 }
 
 static int get_query_types_obj(struct ftl_conn *api, cJSON *types, const unsigned int *counts)
@@ -211,6 +336,49 @@ int api_stats_summary(struct ftl_conn *api)
 	JSON_SEND_OBJECT(json);
 }
 
+// Select up to cap domains with the highest counts
+static bool select_top_domains(struct top_selection *sel, const unsigned int cap, const bool blocked)
+{
+	lock_shm();
+
+	bool okay = selection_init(sel, cap, counters->domains);
+	const unsigned int domains = okay && sel->cap > 0 ? counters->domains : 0u;
+	for(unsigned int domainID = 0; domainID < domains; domainID++)
+	{
+		// Get domain pointer
+		const domainsData *domain = getDomain(domainID, true);
+		if(domain == NULL)
+			continue;
+
+		// Skip recycled domains
+		if(domain->domainpos == 0)
+		{
+			log_debug(DEBUG_API, "Skipping domain %u because it is recycled", domainID);
+			continue;
+		}
+
+		const char *domain_name = getstr(domain->domainpos);
+
+		// Hidden domain, probably due to privacy level. Skip this in the top lists
+		if(strcmp(domain_name, HIDDEN_DOMAIN) == 0)
+			continue;
+
+		// Use either blocked or total count based on request string
+		const int entry_count = blocked ? domain->blockedcount : domain->count - domain->blockedcount;
+
+		// Skip zero-count entries early
+		if(entry_count < 1)
+			continue;
+
+		selection_add(sel, entry_count, 0, domain->domainpos);
+	}
+
+	okay = okay && selection_copy_strings(sel);
+	unlock_shm();
+
+	return okay;
+}
+
 cJSON *get_top_domains(struct ftl_conn *api, const int count,
                        const bool blocked, const bool domains_only)
 {
@@ -241,133 +409,48 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 	compile_filter_regex(api, &config.webserver.api.excludeDomains,
 	                     &regex_domains, &N_regex_domains, NULL);
 
-	// Lock shared memory
-	lock_shm();
-
-	// As on the long-term endpoint, count=0 requests only the totals.
+	// As on the long-term endpoint, count=0 requests only the totals
 	const unsigned int k = count > 0 ? (unsigned int)count : 0u;
-	const unsigned int domains = k > 0 ? counters->domains : 0u;
-	const unsigned int total_queries = get_query_count();
-	const unsigned int blocked_count = get_blocked_count();
 
-	// Heap-based top-K selection: allocate only for the top entries
-	// rather than for all domains, reducing memory from O(N) to O(K).
-	const unsigned int heap_cap = (k <= domains / 4) ? k * 4 : domains;
-	struct top_entries *top_domains = heap_cap > 0 ? calloc(heap_cap, sizeof(struct top_entries)) : NULL;
-	if(heap_cap > 0 && top_domains == NULL)
+	// Select more entries than needed as some may be excluded, and even more
+	// if these were not enough. Filtering afterwards keeps excluded entries
+	// from evicting genuine ones (see issue #2946)
+	struct top_selection sel;
+	unsigned int cap = k <= UINT_MAX / 4 ? k * 4 : UINT_MAX;
+	bool okay;
+	while((okay = select_top_domains(&sel, cap, blocked)) &&
+	      !selection_filter(&sel, k, regex_domains, N_regex_domains))
 	{
-		log_err("Memory allocation failed in %s()", __FUNCTION__);
-		unlock_shm();
-		free_filter_regex(regex_domains, N_regex_domains);
-		return NULL;
+		selection_free(&sel);
+		cap = cap <= UINT_MAX / 4 ? cap * 4 : UINT_MAX;
 	}
-
-	unsigned int heap_size = 0;
-	bool heap_ready = false;
-	for(unsigned int domainID = 0; domainID < domains; domainID++)
-	{
-		// Get domain pointer
-		const domainsData *domain = getDomain(domainID, true);
-		if(domain == NULL)
-			continue;
-
-		// Skip recycled domains
-		if(domain->domainpos == 0)
-		{
-			log_debug(DEBUG_API, "Skipping domain %u because it is recycled", domainID);
-			continue;
-		}
-
-		const char *domain_name = getstr(domain->domainpos);
-
-		// Hidden domain, probably due to privacy level. Skip this in the top lists
-		if(strcmp(domain_name, HIDDEN_DOMAIN) == 0)
-			continue;
-
-		// Use either blocked or total count based on request string
-		const int entry_count = blocked ? domain->blockedcount : domain->count - domain->blockedcount;
-
-		// Skip zero-count entries early
-		if(entry_count < 1)
-			continue;
-
-		// An entry too small for the full heap needs no filtering
-		if(heap_ready && entry_count <= top_domains[0].count)
-			continue;
-
-		// Skip domains the user does not want to see. We filter here,
-		// before the heap, so excluded domains cannot occupy heap capacity
-		// and evict genuine top entries (see issue #2946)
-		if(matches_exclude_filter(regex_domains, N_regex_domains, domain_name))
-			continue;
-
-		if(heap_size < heap_cap)
-		{
-			// Heap not full yet, append directly
-			top_domains[heap_size].count = entry_count;
-			top_domains[heap_size].namepos = domain->domainpos;
-			heap_size++;
-		}
-		else
-		{
-			// Build min-heap once on first overflow
-			if(!heap_ready)
-			{
-				for(int j = (int)(heap_size / 2) - 1; j >= 0; j--)
-					heap_sift_down(top_domains, heap_size, (unsigned int)j);
-				heap_ready = true;
-			}
-			// Replace root (minimum) if this entry is larger
-			if(entry_count > top_domains[0].count)
-			{
-				top_domains[0].count = entry_count;
-				top_domains[0].namepos = domain->domainpos;
-				heap_sift_down(top_domains, heap_size, 0);
-			}
-		}
-	}
-
-	// Sort the small heap array descending. The lock stays held, the string
-	// positions in it are only valid until the string pool is compacted
-	if(heap_size > 1)
-		qsort(top_domains, heap_size, sizeof(*top_domains), cmpdesc_te);
-
-	int n = 0;
-	cJSON *jtop_domains = cJSON_CreateArray();
-
-	for(unsigned int i = 0; i < heap_size; i++)
-	{
-		const char *domain = getstr(top_domains[i].namepos);
-
-		if(top_domains[i].count < 1)
-			continue;
-
-		if(domains_only)
-		{
-			cJSON_AddStringToArray(jtop_domains, domain);
-		}
-		else
-		{
-			cJSON *domain_item = cJSON_CreateObject();
-			cJSON_AddStringToObject(domain_item, "domain", domain);
-			cJSON_AddNumberToObject(domain_item, "count", top_domains[i].count);
-			cJSON_AddItemToArray(jtop_domains, domain_item);
-		}
-
-		// Only count entries that are actually sent and return when we have send enough data
-		if(++n >= count)
-			break;
-	}
-
-	// Unlock shared memory
-	unlock_shm();
-
-	// Free temporary array
-	if(top_domains != NULL)
-		free(top_domains);
 
 	// Free regexes
 	free_filter_regex(regex_domains, N_regex_domains);
+
+	if(!okay)
+	{
+		log_err("Memory allocation failed in %s()", __FUNCTION__);
+		selection_free(&sel);
+		return NULL;
+	}
+
+	cJSON *jtop_domains = cJSON_CreateArray();
+	for(unsigned int i = 0; i < sel.size; i++)
+	{
+		const char *domain = sel.strings + sel.heap[i].namepos;
+		if(domains_only)
+		{
+			cJSON_AddStringToArray(jtop_domains, domain);
+			continue;
+		}
+
+		cJSON *domain_item = cJSON_CreateObject();
+		cJSON_AddStringToObject(domain_item, "domain", domain);
+		cJSON_AddNumberToObject(domain_item, "count", sel.heap[i].count);
+		cJSON_AddItemToArray(jtop_domains, domain_item);
+	}
+	selection_free(&sel);
 
 	if(domains_only)
 	{
@@ -378,8 +461,8 @@ cJSON *get_top_domains(struct ftl_conn *api, const int count,
 	// else: Build and return full object
 	cJSON *json = cJSON_CreateObject();
 	cJSON_AddItemToObject(json, "domains", jtop_domains);
-	cJSON_AddNumberToObject(json, "total_queries", total_queries);
-	cJSON_AddNumberToObject(json, "blocked_queries", blocked_count);
+	cJSON_AddNumberToObject(json, "total_queries", sel.total_queries);
+	cJSON_AddNumberToObject(json, "blocked_queries", sel.blocked_queries);
 	return json;
 }
 
@@ -401,59 +484,14 @@ int api_stats_top_domains(struct ftl_conn *api)
 	JSON_SEND_OBJECT(json);
 }
 
-cJSON *get_top_clients(struct ftl_conn *api, const int count,
-                       const bool blocked, const bool clients_only,
-                       const bool names_only, const bool ip_if_no_name)
+// Select up to cap clients with the highest counts
+static bool select_top_clients(struct top_selection *sel, const unsigned int cap,
+                               const bool blocked, const bool require_name)
 {
-	// Exit before processing any data if requested via config setting
-	if(config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS_CLIENTS)
-	{
-		log_web_debug(DEBUG_API, "Not returning top clients: Privacy level is set to %i",
-		          config.misc.privacylevel.v.privacy_level);
-
-		// Minimum structure is
-		// {"top_clients":[]}
-		if(clients_only)
-			return cJSON_CreateArray();
-
-		cJSON *json = cJSON_CreateObject();
-		cJSON_AddItemToObject(json, "clients", cJSON_CreateArray());
-		cJSON_AddNumberToObject(json, "total_queries", -1);
-		cJSON_AddNumberToObject(json, "blocked_queries", -1);
-		return json;
-	}
-
-	// Get clients which the user doesn't want to see
-	regex_t *regex_clients = NULL;
-	unsigned int N_regex_clients = 0;
-	// NULL for the same reason as in get_top_domains() above
-	compile_filter_regex(api, &config.webserver.api.excludeClients,
-	                     &regex_clients, &N_regex_clients, NULL);
-
-	// Lock shared memory
 	lock_shm();
 
-	const bool require_name = clients_only && names_only && !ip_if_no_name;
-	// As on the long-term endpoint, count=0 requests only the totals.
-	const unsigned int k = count > 0 ? (unsigned int)count : 0u;
-	const unsigned int clients = k > 0 ? counters->clients : 0u;
-	const int total_queries = get_query_count();
-	const int blocked_count = get_blocked_count();
-
-	// Heap-based top-K selection: allocate only for the top entries
-	// rather than for all clients, reducing memory from O(N) to O(K).
-	const unsigned int heap_cap = (k <= clients / 4) ? k * 4 : clients;
-	struct top_entries *top_clients = heap_cap > 0 ? calloc(heap_cap, sizeof(struct top_entries)) : NULL;
-	if(heap_cap > 0 && top_clients == NULL)
-	{
-		log_err("Memory allocation failed in %s()", __FUNCTION__);
-		unlock_shm();
-		free_filter_regex(regex_clients, N_regex_clients);
-		return 0;
-	}
-
-	unsigned int heap_size = 0;
-	bool heap_ready = false;
+	bool okay = selection_init(sel, cap, counters->clients);
+	const unsigned int clients = okay && sel->cap > 0 ? counters->clients : 0u;
 	for(unsigned int clientID = 0; clientID < clients; clientID++)
 	{
 		// Get client pointer
@@ -489,75 +527,84 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 		if(entry_count < 1)
 			continue;
 
-		// An entry too small for the full heap needs no filtering
-		if(heap_ready && entry_count <= top_clients[0].count)
-			continue;
-
 		// Unnamed clients cannot supply name suggestions. They still
 		// qualify for IP suggestions, PADD and the dashboard.
-		const char *client_name = getstr(client->namepos);
-		if(require_name && client_name[0] == '\0')
+		if(require_name && getstr(client->namepos)[0] == '\0')
 			continue;
 
-		// Skip clients the user does not want to see. We filter here,
-		// before the heap, so excluded clients cannot occupy heap capacity
-		// and evict genuine top entries (see issue #2946)
-		if(matches_exclude_filter(regex_clients, N_regex_clients, client_ip) ||
-		   matches_exclude_filter(regex_clients, N_regex_clients, client_name))
-		{
-			log_debug(DEBUG_API, "Skipping client %u because it matches a filter", clientID);
-			continue;
-		}
-
-		if(heap_size < heap_cap)
-		{
-			// Heap not full yet, append directly
-			top_clients[heap_size].count = entry_count;
-			top_clients[heap_size].ippos = client->ippos;
-			top_clients[heap_size].namepos = client->namepos;
-			heap_size++;
-		}
-		else
-		{
-			// Build min-heap once on first overflow
-			if(!heap_ready)
-			{
-				for(int j = (int)(heap_size / 2) - 1; j >= 0; j--)
-					heap_sift_down(top_clients, heap_size, (unsigned int)j);
-				heap_ready = true;
-			}
-			// Replace root (minimum) if this entry is larger
-			if(entry_count > top_clients[0].count)
-			{
-				top_clients[0].count = entry_count;
-				top_clients[0].ippos = client->ippos;
-				top_clients[0].namepos = client->namepos;
-				heap_sift_down(top_clients, heap_size, 0);
-			}
-		}
+		selection_add(sel, entry_count, client->ippos, client->namepos);
 	}
 
-	log_web_debug(DEBUG_API, "Found %u clients (heap selected from %u)", heap_size, clients);
+	okay = okay && selection_copy_strings(sel);
+	unlock_shm();
 
-	// Sort the small heap array descending. The lock stays held, the string
-	// positions in it are only valid until the string pool is compacted
-	if(heap_size > 1)
-		qsort(top_clients, heap_size, sizeof(*top_clients), cmpdesc_te);
+	return okay;
+}
 
-	int n = 0;
-	cJSON *jtop_clients = JSON_NEW_ARRAY();
-
-	for(unsigned int i = 0; i < heap_size; i++)
+cJSON *get_top_clients(struct ftl_conn *api, const int count,
+                       const bool blocked, const bool clients_only,
+                       const bool names_only, const bool ip_if_no_name)
+{
+	// Exit before processing any data if requested via config setting
+	if(config.misc.privacylevel.v.privacy_level >= PRIVACY_HIDE_DOMAINS_CLIENTS)
 	{
-		const char *client_ip = getstr(top_clients[i].ippos);
-		const char *client_name = getstr(top_clients[i].namepos);
+		log_web_debug(DEBUG_API, "Not returning top clients: Privacy level is set to %i",
+		          config.misc.privacylevel.v.privacy_level);
 
-		if(top_clients[i].count < 1)
-		{
-			log_web_debug(DEBUG_API, "Skipping client %s because it has no queries", client_ip);
-			continue;
-		}
+		// Minimum structure is
+		// {"top_clients":[]}
+		if(clients_only)
+			return cJSON_CreateArray();
 
+		cJSON *json = cJSON_CreateObject();
+		cJSON_AddItemToObject(json, "clients", cJSON_CreateArray());
+		cJSON_AddNumberToObject(json, "total_queries", -1);
+		cJSON_AddNumberToObject(json, "blocked_queries", -1);
+		return json;
+	}
+
+	// Get clients which the user doesn't want to see
+	regex_t *regex_clients = NULL;
+	unsigned int N_regex_clients = 0;
+	// NULL for the same reason as in get_top_domains() above
+	compile_filter_regex(api, &config.webserver.api.excludeClients,
+	                     &regex_clients, &N_regex_clients, NULL);
+
+	const bool require_name = clients_only && names_only && !ip_if_no_name;
+
+	// As on the long-term endpoint, count=0 requests only the totals
+	const unsigned int k = count > 0 ? (unsigned int)count : 0u;
+
+	// Select more entries than needed as some may be excluded, and even more
+	// if these were not enough. Filtering afterwards keeps excluded entries
+	// from evicting genuine ones (see issue #2946)
+	struct top_selection sel;
+	unsigned int cap = k <= UINT_MAX / 4 ? k * 4 : UINT_MAX;
+	bool okay;
+	while((okay = select_top_clients(&sel, cap, blocked, require_name)) &&
+	      !selection_filter(&sel, k, regex_clients, N_regex_clients))
+	{
+		selection_free(&sel);
+		cap = cap <= UINT_MAX / 4 ? cap * 4 : UINT_MAX;
+	}
+
+	// Free regexes
+	free_filter_regex(regex_clients, N_regex_clients);
+
+	if(!okay)
+	{
+		log_err("Memory allocation failed in %s()", __FUNCTION__);
+		selection_free(&sel);
+		return NULL;
+	}
+
+	log_web_debug(DEBUG_API, "Found %u clients (selected from %u)", sel.size, sel.records);
+
+	cJSON *jtop_clients = JSON_NEW_ARRAY();
+	for(unsigned int i = 0; i < sel.size; i++)
+	{
+		const char *client_ip = sel.strings + sel.heap[i].ippos;
+		const char *client_name = sel.strings + sel.heap[i].namepos;
 		if(clients_only)
 		{
 			if(ip_if_no_name)
@@ -577,23 +624,11 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 			cJSON *client_item = cJSON_CreateObject();
 			cJSON_AddStringToObject(client_item, "name", client_name);
 			cJSON_AddStringToObject(client_item, "ip", client_ip);
-			cJSON_AddNumberToObject(client_item, "count", top_clients[i].count);
+			cJSON_AddNumberToObject(client_item, "count", sel.heap[i].count);
 			cJSON_AddItemToArray(jtop_clients, client_item);
 		}
-
-		if(++n == count)
-			break;
 	}
-
-	// Unlock shared memory
-	unlock_shm();
-
-	// Free temporary array
-	if(top_clients != NULL)
-		free(top_clients);
-
-	// Free regexes
-	free_filter_regex(regex_clients, N_regex_clients);
+	selection_free(&sel);
 
 	if(clients_only)
 	{
@@ -604,8 +639,8 @@ cJSON *get_top_clients(struct ftl_conn *api, const int count,
 	// else: Build and return full object
 	cJSON *json = cJSON_CreateObject();
 	cJSON_AddItemToObject(json, "clients", jtop_clients);
-	cJSON_AddNumberToObject(json, "total_queries", total_queries);
-	cJSON_AddNumberToObject(json, "blocked_queries", blocked_count);
+	cJSON_AddNumberToObject(json, "total_queries", sel.total_queries);
+	cJSON_AddNumberToObject(json, "blocked_queries", sel.blocked_queries);
 	return json;
 }
 

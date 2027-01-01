@@ -1015,6 +1015,39 @@ class TestStatsTopClients:
             f"Not sorted descending: {counts}"
         assert data["total_queries"] == TOTAL
 
+    def test_top_clients_exclude_filter(self, api_session):
+        """Clients are excluded by IP address and by name, in the top list and
+        in the query log suggestions"""
+        url = f"{FTL_URL}/api/stats/top_clients?count="
+        unfiltered = _j(api_session.get(f"{url}100", timeout=5))
+        full = unfiltered["clients"]
+        by_ip = next(c for c in full if not c["name"])
+        by_name = next(c for c in full if c["name"])
+        expected = [c for c in full
+                    if c["ip"] != by_ip["ip"] and c["name"] != by_name["name"]]
+        assert expected, f"no client left to show: {full}"
+
+        conf = f"{FTL_URL}/api/config/webserver/api/excludeClients"
+        before = _j(api_session.get(conf, timeout=5))["config"]["webserver"]["api"]["excludeClients"]
+        try:
+            set_config(api_session, "webserver.api.excludeClients",
+                       [f"^{re.escape(by_ip['ip'])}$", f"^{re.escape(by_name['name'])}$"])
+            data = _j(api_session.get(f"{url}100", timeout=5))
+            # Equal counts have no defined order
+            assert sorted(c["ip"] for c in data["clients"]) == sorted(c["ip"] for c in expected)
+            assert [c["count"] for c in data["clients"]] == [c["count"] for c in expected]
+            assert data["total_queries"] == unfiltered["total_queries"]
+
+            data = _j(api_session.get(f"{url}1", timeout=5))
+            assert [c["count"] for c in data["clients"]] == [expected[0]["count"]]
+
+            sugg = _j(api_session.get(f"{FTL_URL}/api/queries/suggestions", timeout=5))["suggestions"]
+            assert by_ip["ip"] not in sugg["client_ip"]
+            assert by_name["ip"] not in sugg["client_ip"]
+            assert by_name["name"] not in sugg["client_name"]
+        finally:
+            set_config(api_session, "webserver.api.excludeClients", before)
+
 
 # ---------------------------------------------------------------------------
 # Stats: upstreams
