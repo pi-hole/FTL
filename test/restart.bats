@@ -398,27 +398,33 @@ wait_for_blocking() {
   # A rejected change
   run patch_restart '{"dns":{"cache":{"size":"many"}}}'
   assert_output "null"
-  run patch_restart '{"dns":{"cache":{"size":10001}}}' "?restart=false"
+  run patch_restart '{"dns":{"cache":{"size":9001}}}' "?restart=false"
   assert_output "false"
 
   # This save itself needs no restart, but the edit of the file it takes in does
-  ./pihole-FTL --config dns.cache.size 10002 >/dev/null
+  ./pihole-FTL --config dns.cache.size 9002 >/dev/null
   run patch_restart '{"misc":{"check":{"load":true}}}'
   assert_output "true"
   # Still waiting for the delay. The edit of the file it takes in is part of
   # the dnsmasq.conf this save tests and installs
-  ./pihole-FTL --config dns.cache.size 10003 >/dev/null
+  ./pihole-FTL --config dns.cache.size 9003 >/dev/null
   run patch_restart '{"dns":{"tcpLimit":61}}' "?restart=false"
   assert_output "true"
-  run grep -xcE "cache-size=10003|max-tcp-connections=61" /etc/pihole/dnsmasq.conf
+  run grep -xcE "cache-size=9003|max-tcp-connections=61" /etc/pihole/dnsmasq.conf
   assert_output "2"
 
   # Refused by dnsmasq only, for a file it has read already
   run patch_restart '{"dns":{"cnameRecords":["target.loop.ftl,loop.ftl"]}}'
   assert_output "null"
 
-  # Without a delay, FTL restarts right away
+  # Without a delay, the restart still pending is due at once
+  before=$(stat -c%s "$FTL_LOG")
   patch_restart '{"misc":{"restart_delay":0}}'
+  run ./pihole-FTL wait-for "########## FTL started" "$FTL_LOG" 30 "$before"
+  assert_success
+  wait_for_blocking '"blocking":'
+
+  # and FTL restarts right away
   before=$(stat -c%s "$FTL_LOG")
   run patch_restart '{"dns":{"cache":{"size":10000},"tcpLimit":60},"misc":{"check":{"load":false}}}'
   assert_output "true"
