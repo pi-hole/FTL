@@ -13,6 +13,8 @@
 
 #include "FTL.h"
 #include "config/config.h"
+// regex_t
+#include "regex_r.h"
 
 bool validate_stub(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]) __attribute__((const));
 bool validate_dns_hosts(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
@@ -34,6 +36,7 @@ bool validate_config_paths(struct config *conf, char err[VALIDATOR_ERRBUF_LEN],
 void resolve_config_paths(struct config *conf);
 bool validate_webroot(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
 bool validate_regex_array(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
+const char *filter_regex_unsupported(const regex_t *preg) __attribute__((pure));
 bool validate_dns_revServers(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
 bool validate_ui_min_1(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);
 bool validate_max_sessions(union conf_value *val, const char *key, char err[VALIDATOR_ERRBUF_LEN]);

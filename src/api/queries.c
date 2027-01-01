@@ -28,6 +28,8 @@
 #include <inttypes.h>
 // lock_shm(), unlock_shm()
 #include "shmem.h"
+// filter_regex_unsupported()
+#include "config/validator.h"
 
 
 int api_queries_suggestions(struct ftl_conn *api)
@@ -1608,17 +1610,24 @@ static bool compile_filter_regex_json(struct ftl_conn *api, const char *path, cJ
 			continue;
 		}
 
-		// Compile regex
+		// Compile regex. A value from a hand-edited pihole.toml has not
+		// been through the validator
 		const char *too_complex = regex_too_complex(filter->valuestring);
 		int rc = too_complex == NULL ?
 		         regcomp(&(*regex)[i], filter->valuestring, REG_EXTENDED | REG_ICASE | REG_NOSUB) :
 		         REG_ESPACE;
+		const char *unsupported = rc == 0 ? filter_regex_unsupported(&(*regex)[i]) : NULL;
+		if(unsupported != NULL)
+		{
+			regfree(&(*regex)[i]);
+			rc = REG_BADPAT;
+		}
 		if(rc != 0)
 		{
 			// Failed to compile regex
 			char errbuf[1024] = { 0 };
-			if(too_complex != NULL)
-				snprintf(errbuf, sizeof(errbuf), "%s", too_complex);
+			if(too_complex != NULL || unsupported != NULL)
+				snprintf(errbuf, sizeof(errbuf), "%s", too_complex != NULL ? too_complex : unsupported);
 			else
 				regerror(rc, &(*regex)[i], errbuf, sizeof(errbuf));
 			log_web(LOG_ERR, "Failed to compile regex \"%s\": %s",
