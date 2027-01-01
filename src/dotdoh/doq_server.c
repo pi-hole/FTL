@@ -1328,12 +1328,6 @@ static SSL *conn_take_stream(struct doq_conn *c)
 	return st;
 }
 
-// Accept every QUIC stream the client has opened on this connection. Only
-// client-initiated bidirectional streams carry queries; a unidirectional stream
-// is not part of DoQ, so it is reset rather than served. Streams beyond the
-// stream caps stay queued in OpenSSL until a slot frees (see
-// conns_limit_waiting()), and those a retiring or closing connection does not
-// accept end with the connection.
 static void conn_accept_streams(struct doq_conn *c)
 {
 	while(!c->closing && (!c->retiring || c->retire_left > 0) && conn_has_room(c))
@@ -1341,12 +1335,11 @@ static void conn_accept_streams(struct doq_conn *c)
 		SSL *st = conn_take_stream(c);
 		if(st == NULL)
 			break;
-		if((SSL_get_stream_type(st) & SSL_STREAM_TYPE_WRITE) == 0)
+		if(SSL_get_stream_type(st) != SSL_STREAM_TYPE_BIDI)
 		{
-			// A receive-only (unidirectional) stream cannot carry a response.
-			doq_reset_stream(st, DOQ_PROTOCOL_ERROR);
 			SSL_free(st);
-			continue;
+			doq_close_conn(c, DOQ_PROTOCOL_ERROR);
+			break;
 		}
 		struct doq_stream *s = stream_new(c, st); // frees st on failure
 		if(s == NULL)
@@ -1441,13 +1434,23 @@ static void conns_limit_waiting(const int first)
 			SSL *st = conn_take_stream(c);
 			if(st == NULL)
 				break;
-			const bool bidi = (SSL_get_stream_type(st) & SSL_STREAM_TYPE_WRITE) != 0;
-			doq_reset_stream(st, bidi ? DOQ_EXCESSIVE_LOAD : DOQ_PROTOCOL_ERROR);
+			if(SSL_get_stream_type(st) != SSL_STREAM_TYPE_BIDI)
+			{
+				SSL_free(st);
+				all -= was;
+				c->waiting = 0;
+				doq_close_conn(c, DOQ_PROTOCOL_ERROR);
+				break;
+			}
+			doq_reset_stream(st, DOQ_EXCESSIVE_LOAD);
 			SSL_free(st);
 			reset++;
 		}
-		c->waiting = queued[i] - reset;
-		all += c->waiting - was;
+		if(!c->closing)
+		{
+			c->waiting = queued[i] - reset;
+			all += c->waiting - was;
+		}
 	}
 }
 

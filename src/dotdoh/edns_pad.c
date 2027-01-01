@@ -199,61 +199,49 @@ size_t edns_remove_option(uint8_t *buf, size_t len, uint16_t code)
 {
 	size_t rdlen_off = 0, rdata_off = 0, rdlen = 0;
 	bool is_last = false;
-	if(find_opt(buf, len, &rdlen_off, &rdata_off, &rdlen, &is_last) != 1)
-		return len; // no OPT or malformed -> nothing to do (fail-open)
+	if(find_opt(buf, len, &rdlen_off, &rdata_off, &rdlen, &is_last) != 1 || !is_last)
+		return len;
 
-	// Locate the option to drop and, in the same pass, a Padding option that ends
-	// the RDATA - only a trailing one can absorb the freed bytes in place.
 	const size_t rdata_end = rdata_off + rdlen;
-	size_t opt_off = 0, opt_total = 0, pad_len_off = 0;
-	for(size_t o = rdata_off; o + 4 <= rdata_end;
-	    o += 4 + (size_t)((buf[o + 2] << 8) | buf[o + 3]))
+	size_t write_off = rdata_off;
+	size_t pad_len_off = 0;
+	for(size_t o = rdata_off; o + 4 <= rdata_end; )
 	{
 		const uint16_t c = (uint16_t)((buf[o] << 8) | buf[o + 1]);
 		const size_t total = 4 + (size_t)((buf[o + 2] << 8) | buf[o + 3]);
-		if(c == code && opt_total == 0)
+		if(c == code)
 		{
-			opt_off = o;
-			opt_total = total;
+			o += total;
+			continue;
 		}
-		else if(c == EDNS_OPT_PAD && o + total == rdata_end)
-			pad_len_off = o + 2;
+		if(write_off != o)
+			memmove(buf + write_off, buf + o, total);
+		if(c == EDNS_OPT_PAD && o + total == rdata_end)
+			pad_len_off = write_off + 2;
+		write_off += total;
+		o += total;
 	}
-	// Removing response padding must never shift later records, which may
-	// be targets of DNS compression pointers.
-	if(opt_total == 0 || (code == EDNS_OPT_PAD && !is_last))
+
+	const size_t removed = rdata_end - write_off;
+	if(removed == 0)
 		return len;
 
-	// Absorb the freed bytes into a trailing Padding option rather than shrinking
-	// the message: the query was padded to a block boundary before it reached us
-	// (RFC 8467) and should stay there. Both the OPT RR and the Padding option
-	// must end the message for the freed bytes to land inside that padding.
-	const size_t padlen = pad_len_off > 0
-	                    ? (size_t)((buf[pad_len_off] << 8) | buf[pad_len_off + 1]) : 0;
-	const bool absorb = pad_len_off > 0 && is_last && pad_len_off > opt_off &&
-	                    padlen + opt_total <= 0xffff;
-
-	// Drop the option's bytes from the RDATA.
-	memmove(buf + opt_off, buf + opt_off + opt_total, len - (opt_off + opt_total));
-
-	if(absorb)
+	if(pad_len_off > 0)
 	{
-		// The padding option moved down by what we removed; its data now ends
-		// opt_total bytes short of the message, so zero-fill that tail (RFC 7830
-		// padding octets SHOULD be zero) and grow its length by the same amount.
-		// RDLENGTH and the total message length are unchanged.
-		const size_t moved = pad_len_off - opt_total;
-		memset(buf + len - opt_total, 0, opt_total);
-		buf[moved] = (uint8_t)((padlen + opt_total) >> 8);
-		buf[moved + 1] = (uint8_t)((padlen + opt_total) & 0xff);
-		return len;
+		const size_t padlen = (size_t)((buf[pad_len_off] << 8) | buf[pad_len_off + 1]);
+		if(padlen + removed <= 0xffff)
+		{
+			memset(buf + write_off, 0, removed);
+			buf[pad_len_off] = (uint8_t)((padlen + removed) >> 8);
+			buf[pad_len_off + 1] = (uint8_t)((padlen + removed) & 0xff);
+			return len;
+		}
 	}
 
-	// Nothing to absorb into: shrink the OPT RDLENGTH by what we removed.
-	const size_t new_rdlen = rdlen - opt_total;
+	const size_t new_rdlen = rdlen - removed;
 	buf[rdlen_off] = (uint8_t)(new_rdlen >> 8);
 	buf[rdlen_off + 1] = (uint8_t)(new_rdlen & 0xff);
-	return len - opt_total;
+	return len - removed;
 }
 
 // Core padding: round the message up to the next `block` boundary by appending a
