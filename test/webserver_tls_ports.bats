@@ -116,6 +116,10 @@ teardown() {
   if [[ -f "${BATS_FILE_TMPDIR}/tls_policy_changed" ]]; then
     set_tls "1.2" ""
   fi
+  if [[ -f "${BATS_FILE_TMPDIR}/ddr_changed" ]]; then
+    rm -f "${BATS_FILE_TMPDIR}/ddr_changed"
+    ./pihole-FTL --config dns.specialDomains.designatedResolver BLOCK || true
+  fi
 }
 
 teardown_file() {
@@ -217,6 +221,61 @@ with tempfile.NamedTemporaryFile(dir="/var/www/html/admin") as asset, \
             bodies[stream].extend(data)
             if flags & H2_END_STREAM:
                 assert bodies.pop(stream) == content
+PY
+  assert_success
+}
+
+@test "HTTP/2 falls back to the Host header when :authority is omitted" {
+  run env PYTHONPATH=test python3 - <<'PY'
+import socket, ssl, struct
+from dotdoh_shim import (H2_PREFACE, H2_SETTINGS, H2_ACK, H2_HEADERS,
+                         H2_END_HEADERS, H2_END_STREAM, h2_frame, h2_literal_header, recvall)
+
+def req_status(host):
+    ctx = ssl.create_default_context(cafile="/etc/pihole/test.crt")
+    ctx.set_alpn_protocols(["h2"])
+    with socket.create_connection(("127.0.0.1", 443), timeout=5) as raw, \
+         ctx.wrap_socket(raw, server_hostname="pi.hole") as conn:
+        assert conn.selected_alpn_protocol() == "h2"
+        headers = b"\x82\x87\x84" + h2_literal_header("host", host)
+        conn.sendall(H2_PREFACE + h2_frame(H2_SETTINGS, 0, 0) +
+                     h2_frame(H2_HEADERS, H2_END_HEADERS | H2_END_STREAM, 1, headers))
+        while True:
+            hdr = recvall(conn, 9)
+            assert hdr, "connection closed before HEADERS"
+            size, kind, flags, stream = struct.unpack("!3sBBI", hdr)
+            data = recvall(conn, int.from_bytes(size, "big"))
+            if kind == H2_SETTINGS and not flags & H2_ACK:
+                conn.sendall(h2_frame(H2_SETTINGS, H2_ACK, 0))
+            elif kind == H2_HEADERS and stream == 1:
+                if data[:1] == b"\x88":
+                    return 200
+                if data[:1] == b"\x8d":
+                    return 404
+                if b"308" in data:
+                    return 308
+                return data
+assert req_status("example.test") == 404
+assert req_status("pi.hole") == 308
+PY
+  assert_success
+}
+
+@test "HTTP/3 falls back to the Host header when :authority is omitted" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run env PYTHONPATH=test python3 - <<'PY'
+import asyncio
+from dotdoh_query import doh3_client
+
+async def main():
+    c = await doh3_client("127.0.0.1", 443)("127.0.0.1")
+    try:
+        assert await c.wait(c.request(b"GET", b"/", host=b"example.test")) == "404"
+        assert await c.wait(c.request(b"GET", b"/", host=b"pi.hole")) == "308"
+    finally:
+        c.close()
+
+asyncio.run(main())
 PY
   assert_success
 }
@@ -366,6 +425,33 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
     run python3 test/dotdoh_query.py doh3 ::1 9443 a.ftl 192.168.1.1
     assert_output "OK"
   fi
+}
+
+@test "webserver.port: wildcard TLS entry is not narrowed by an address-scoped plaintext entry" {
+  touch "${BATS_FILE_TMPDIR}/ddr_changed"
+  LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config dns.specialDomains.designatedResolver SYNTHESIZE
+  assert_success
+  ./pihole-FTL wait-for "pihole.toml unchanged" /var/log/pihole/FTL.log 15 "$LOG_OFFSET"
+  LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config webserver.port "127.0.0.1:80,[::1]:80o,4443s,[0:0:0:0:0:0:0:0]:4443os"
+  assert_success
+  ./pihole-FTL wait-for "[::]:4443 (HTTPS" /var/log/pihole/FTL.log 60 "$LOG_OFFSET"
+  run status_at 127.0.0.2 4443 --http2
+  assert_output "200"
+  run bash -c "tail -c +$((LOG_OFFSET + 1)) /var/log/pihole/FTL.log | grep -oE '[^ ]+:4443 \(HTTPS'"
+  assert_output $'0.0.0.0:4443 (HTTPS\n[::]:4443 (HTTPS'
+  run bash -c "dig +short SVCB _dns.resolver.arpa @127.0.0.2"
+  assert_output --partial "port=4443"
+  if ipv6_loopback_available; then
+    run bash -c "dig -6 +short SVCB _dns.resolver.arpa @::1"
+    assert_output --partial "port=4443"
+  fi
+  rm -f "${BATS_FILE_TMPDIR}/ddr_changed"
+  LOG_OFFSET=$(stat -c%s /var/log/pihole/FTL.log)
+  run ./pihole-FTL --config dns.specialDomains.designatedResolver BLOCK
+  assert_success
+  ./pihole-FTL wait-for "pihole.toml unchanged" /var/log/pihole/FTL.log 15 "$LOG_OFFSET"
 }
 
 # Write a Pi-hole certificate to /etc/pihole/renew.pem that expires within the

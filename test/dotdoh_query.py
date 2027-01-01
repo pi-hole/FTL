@@ -677,15 +677,18 @@ def doh3_client(host, port):
                 if isinstance(e, (HeadersReceived, DataReceived)) and e.stream_ended:
                     self.done.setdefault(e.stream_id, asyncio.Event()).set()
 
-        def request(self, method, path, length=None):
+        def request(self, method, path, length=None, host=None):
             sid = self._quic.get_next_available_stream_id()
             self.done.setdefault(sid, asyncio.Event())
             headers = [
                 (b":method", method),
                 (b":scheme", b"https"),
-                (b":authority", b"pi.hole"),
                 (b":path", path),
             ]
+            if host is not None:
+                headers.append((b"host", host))
+            else:
+                headers.insert(2, (b":authority", b"pi.hole"))
             if length is not None:
                 headers.append((b"content-length", str(length).encode()))
             self.http.send_headers(sid, headers, end_stream=length is None)

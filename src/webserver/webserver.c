@@ -1281,11 +1281,16 @@ static void tls_port_row(struct serverports *row, const char *a, const int port,
 {
 	// An IPv6 literal needs brackets, or "::1" + ":443" reads as "::1:443"
 	const bool v6 = strchr(a, ':') != NULL;
+	char canon[INET6_ADDRSTRLEN] = { 0 };
+	unsigned char raw[sizeof(struct in6_addr)];
+	const int af = v6 ? AF_INET6 : AF_INET;
+	const char *addr = inet_pton(af, a, raw) == 1 &&
+	                   inet_ntop(af, raw, canon, sizeof(canon)) != NULL ? canon : a;
 	memset(row, 0, sizeof(*row));
 	if(v6)
-		snprintf(row->addr, sizeof(row->addr), "[%s]", a);
+		snprintf(row->addr, sizeof(row->addr), "[%s]", addr);
 	else
-		strncpy(row->addr, a, sizeof(row->addr) - 1);
+		strncpy(row->addr, addr, sizeof(row->addr) - 1);
 	row->port = port;
 	row->is_secure = true;
 	row->is_bound = bound;
@@ -1338,9 +1343,7 @@ static bool terminator_optional(void)
 #endif
 }
 
-// Whether the primary TLS listener also answers on a plaintext row's address
-// ("a.b.c.d" or "[v6]")
-static bool terminator_covers(const char *row_addr)
+static bool terminator_matches_row(const char *row_addr)
 {
 	char a[INET6_ADDRSTRLEN] = { 0 };
 	const size_t rl = strlen(row_addr);
@@ -1348,7 +1351,10 @@ static bool terminator_covers(const char *row_addr)
 		memcpy(a, row_addr + 1, rl - 2);
 	else
 		strncpy(a, row_addr, sizeof(a) - 1);
-	return tls_addr_covers(terminator_addr, a);
+
+	if(terminator_addr[0] == '\0')
+		return strcmp(a, "0.0.0.0") == 0 || strcmp(a, "::") == 0;
+	return tls_addr_covers(terminator_addr, a) && tls_addr_covers(a, terminator_addr);
 }
 
 /**
@@ -1450,11 +1456,10 @@ static bool get_server_ports(void)
 		         server_ports[n].is_bound ? "OK" : "NOT bound");
 		n++;
 
-		// Mirror each public plaintext (non-redirect) port with the terminator's
-		// TLS port on the same address, if the terminator answers there too
+		const bool already_mirrored = server_ports[n - 1].protocol == 1 ? mirrored_v4 : mirrored_v6;
 		if(terminator_port > 0 && !mgports[i].is_ssl &&
-		   !is_redirect && n < MAXPORTS &&
-		   terminator_covers(server_ports[n - 1].addr))
+		   !is_redirect && !already_mirrored && n < MAXPORTS &&
+		   terminator_matches_row(server_ports[n - 1].addr))
 		{
 			server_ports[n] = server_ports[n - 1];
 			server_ports[n].port = terminator_port;
