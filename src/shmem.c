@@ -45,7 +45,7 @@
 #include "name-history.h"
 
 /// The version of shared memory used
-#define SHARED_MEMORY_VERSION 26
+#define SHARED_MEMORY_VERSION 28
 
 // Every struct below is stored in shared memory, so a change to any of their
 // layouts makes a segment written by an older build unreadable and needs the
@@ -68,7 +68,7 @@
 ASSERT_SHM_SIZE(queriesData,            64,     64,     64);
 ASSERT_SHM_SIZE(domainsData,            48,     40,     40);
 ASSERT_SHM_SIZE(clientsData,           688,    672,    672);
-ASSERT_SHM_SIZE(upstreamsData,          64,     56,     52);
+ASSERT_SHM_SIZE(upstreamsData,        4416,   4416,   4416);
 ASSERT_SHM_SIZE(DNSCacheData,           40,     40,     40);
 // overTimeData is the one of these that ends in a time_t, whose alignment is 8
 // on 64-bit and on ARM EABI but 4 on i386, which moves the timestamp and with

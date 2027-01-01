@@ -22,6 +22,7 @@
 #include "signals.h"
 
 #include "proxy.h"
+#include "database/attempts.h"
 // dotdoh_fd_track(), dotdoh_fd_close()
 #include "server.h"
 #include "registry.h"
@@ -78,7 +79,7 @@ static const char *ustype_name(enum ustype t)
 
 // Route one exchange to this upstream's transport: DoH3 and DoQ over QUIC, else
 // the TCP TLS pool. Returns the answer length or -1.
-static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, size_t qlen,
+static ssize_t pool_exchange(struct proxy_up *up, const uint8_t *query, size_t qlen,
                            uint8_t *answer, size_t answer_sz)
 {
 	if(up->uri.type == UST_DOH3)
@@ -89,6 +90,28 @@ static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, size_t qle
 }
 
 static struct proxy_up g_ups[DOTDOH_MAX_UPSTREAMS];
+
+// Capture the original ID before a transport rewrites it. Observe the
+// result before sending it back to a possibly closed dnsmasq socket.
+static ssize_t up_exchange(struct proxy_up *up, const uint8_t *query, const size_t qlen,
+                           uint8_t *answer, const size_t answer_sz, const uint16_t source)
+{
+	uint64_t ticket = 0;
+	if(!source)
+		ticket = attempt_stream((int)(up - g_ups), up->listener.ip, up->listener.port);
+	else if(qlen >= 12)
+		ticket = attempt_proxy_start((uint16_t)((query[0] << 8) | query[1]),
+		                             up->listener.ip, up->listener.port, source);
+	exchange_timed_out = false;
+	const ssize_t n = pool_exchange(up, query, qlen, answer, answer_sz);
+	if(ticket)
+		attempt_finish(ticket, n >= 12 ? answer[3] & 15 : -1,
+		               n >= 12 && (answer[2] & 2), exchange_timed_out);
+	return n;
+}
+
+static pthread_mutex_t g_summary_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_published = 0;
 static int g_nups = 0;       // number of encrypted upstreams recorded
 static int g_nactive = 0;    // number of those successfully armed
 static bool g_armed = false; // init runs once per process
@@ -288,6 +311,10 @@ static void arm_upstreams(const cJSON *ups, const char *upstream_ca)
 		}
 		enc++;
 	}
+
+	pthread_mutex_lock(&g_summary_lock);
+	g_published = g_nups;
+	pthread_mutex_unlock(&g_summary_lock);
 
 	if(g_nactive == 0)
 	{
@@ -529,7 +556,7 @@ static void handle_udp(struct proxy_up *up)
 	// ciphertext size no longer leaks the query. Only this encrypted leg is
 	// padded; the plaintext dnsmasq spoke to us over loopback is left untouched.
 	const size_t qlen = edns_pad_query(query, (size_t)n, DNS_MSG_MAX);
-	ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX);
+	ssize_t a = up_exchange(up, query, qlen, answer, DNS_MSG_MAX, ntohs(src.sin_port));
 	if(a < 0)
 		return; // drop -> dnsmasq times out and fails over
 
@@ -717,7 +744,7 @@ static void handle_tcp(struct proxy_up *up)
 
 		// Pad before encrypting (see handle_udp()); the loopback leg stays plain.
 		const size_t plen = edns_pad_query(query, qlen, DNS_MSG_MAX);
-		ssize_t a = up_exchange(up, query, plen, answer, DNS_MSG_MAX);
+		ssize_t a = up_exchange(up, query, plen, answer, DNS_MSG_MAX, 0);
 		if(a < 0)
 			break; // drop: closing the connection makes dnsmasq retry/fail over
 		a = (ssize_t)edns_remove_option(answer, (size_t)a, EDNS_OPT_PAD);
@@ -739,8 +766,37 @@ static void handle_tcp(struct proxy_up *up)
 // debug.dotdoh. Single-flighted so exactly one worker prints per interval. The
 // interval is short because it only fires when the (verbose) debug flag is on.
 #define SUMMARY_INTERVAL_MS 10000
-static pthread_mutex_t g_summary_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_last_summary_ms = 0;
+
+static void pool_snapshot(struct proxy_up *up, struct dotdoh_stats *s)
+{
+	if(up->qpool)
+		quic_pool_get_stats(up->qpool, s);
+	else if(up->dpool)
+		doq_pool_get_stats(up->dpool, s);
+	else if(up->pool)
+		tls_pool_get_stats(up->pool, s);
+}
+
+bool dotdoh_snapshot(const int index, struct upstream_uri *uri, const char **transport,
+                     bool *active, struct dotdoh_stats *stats)
+{
+	// Publish only fully initialized pools. Cleanup withdraws them under
+	// the same lock before freeing any connection.
+	pthread_mutex_lock(&g_summary_lock);
+	const bool found = index >= 0 && index < g_published;
+	if(found)
+	{
+		struct proxy_up *up = &g_ups[index];
+		*uri = up->uri;
+		*transport = ustype_name(uri->type);
+		*active = up->active;
+		if(*active)
+			pool_snapshot(up, stats);
+	}
+	pthread_mutex_unlock(&g_summary_lock);
+	return found;
+}
 
 static void emit_summary(void)
 {
@@ -748,25 +804,8 @@ static void emit_summary(void)
 	{
 		if(!g_ups[i].active)
 			continue;
-		struct dotdoh_stats s;
-		if(g_ups[i].uri.type == UST_DOH3)
-		{
-			if(g_ups[i].qpool == NULL)
-				continue;
-			quic_pool_get_stats(g_ups[i].qpool, &s);
-		}
-		else if(g_ups[i].uri.type == UST_DOQ)
-		{
-			if(g_ups[i].dpool == NULL)
-				continue;
-			doq_pool_get_stats(g_ups[i].dpool, &s);
-		}
-		else
-		{
-			if(g_ups[i].pool == NULL)
-				continue;
-			tls_pool_get_stats(g_ups[i].pool, &s);
-		}
+		struct dotdoh_stats s = { 0 };
+		pool_snapshot(&g_ups[i], &s);
 		const double avg = s.sessions_closed > 0
 		                 ? (double)s.queries_per_session_sum / (double)s.sessions_closed : 0.0;
 		log_debug(DEBUG_DOTDOH,
@@ -862,6 +901,10 @@ void dotdoh_cleanup(void)
 	// A final statistics summary on the way out, if anyone is watching.
 	if(debug_flags[DEBUG_DOTDOH])
 		emit_summary();
+
+	pthread_mutex_lock(&g_summary_lock);
+	g_published = 0;
+	pthread_mutex_unlock(&g_summary_lock);
 
 	// Now no worker touches the pools; tear them down.
 	for(int i = 0; i < g_nups; i++)

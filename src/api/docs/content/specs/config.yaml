@@ -693,6 +693,10 @@ components:
               properties:
                 DBimport:
                   type: boolean
+                insightsHistory:
+                  type: boolean
+                  default: true
+                  description: Save DNS Insights history for up to 24 hours. Turning it off deletes it.
                 maxDBdays:
                   type: integer
                 DBinterval:
@@ -1256,6 +1260,7 @@ components:
             refreshNames: IPV4_ONLY
           database:
             DBimport: true
+            insightsHistory: true
             maxDBdays: 365
             DBinterval: 60
             useWAL: true

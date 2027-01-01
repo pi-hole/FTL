@@ -97,6 +97,7 @@ teardown() {
   # restart.bats: 8x pihole.toml writes (blocking disabled permanently + enabled again, four times)
   # restart.bats: 2x pihole.toml writes (webserver.tls.cert set + restore around a certificate renewal, skipped on riscv64)
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
+  # restart.bats: 2x pihole.toml writes (database.DBimport disabled + enabled again)
   # restart.bats: 6x pihole.toml writes (six accepted PATCHes to see whether FTL restarts)
   # pytest: 2x pihole.toml writes (auth workflow test 07k debug.api enable + restore)
   #
@@ -114,7 +115,7 @@ teardown() {
   # matches, so they log "pihole.toml unchanged" - which the next assertion
   # below counts.
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
-    assert_line --index 0 "50"
+    assert_line --index 0 "52"
   else
     [[ ${lines[0]} == "209" ]]
   fi
@@ -817,6 +818,35 @@ print(before, ask(s, "t2.cname-tcp.ftl"))
   [[ "${unknown}" == "0" ]]
   # The second one keeps the status it got when dnsmasq attached it
   [[ "${statuses}" == '["FORWARDED","IN_PROGRESS"]' ]]
+}
+
+@test "DNS statistics count an address refresh separately from the stale client answer" {
+  python3 test/slow_upstream.py 5559 0.12 1 > "${BATS_TEST_TMPDIR}/stats.out" 2>&1 3>&- &
+  pid=$!
+  for i in $(seq 1 50); do
+    grep -q ready "${BATS_TEST_TMPDIR}/stats.out" && break
+    sleep 0.1
+  done
+
+  # Other tests use this server too. Compare deltas for this pair only.
+  counts() {
+    curl -fsS '127.0.0.1/api/stats/dns' | jq -c '
+      ([.upstreams[] | select(.port == 5559)][0] // {}) |
+      [.sent, .replies, .refresh_sent, .refresh_replies, .refresh_positive, .ttl[1], .slow, .refresh_short, .refresh_slow, .refresh_compared, .refresh_changed] |
+      map(. // 0)'
+  }
+  before=$(counts)
+  first=$(dig +short +tries=1 +time=2 stats.delayed.ftl @127.0.0.1)
+  sleep 2.2
+  second=$(dig +short +tries=1 +time=2 stats.delayed.ftl @127.0.0.1)
+  for i in $(seq 1 30); do
+    delta=$(counts | jq -c --argjson before "$before" '. as $after | [range(length) | $after[.] - $before[.]]')
+    [[ "$delta" == '[2,2,1,1,1,2,2,1,1,1,0]' ]] && break
+    sleep 0.1
+  done
+  kill "$pid"
+  [[ "$first" == "192.168.7.1" && "$second" == "$first" ]]
+  [[ "$delta" == '[2,2,1,1,1,2,2,1,1,1,0]' ]]
 }
 
 @test "Clients answered from stale cache keep their status when the refresh gets no reply" {
@@ -3657,6 +3687,36 @@ with socket.create_connection(("127.0.0.1", 53), timeout=10) as s:
   assert_equal "$reaped" "0"
   run ./pihole-FTL sqlite3 "$db" "SELECT COUNT(*) FROM queries WHERE domain = 'a.ftl';"
   assert_output '1'
+}
+
+@test "A rejected DNSSEC reply is attributed to the responding upstream" {
+  # Only the second server answers. The test zone has a mismatched trust
+  # anchor, so validation rejects the reply before normal answer logging.
+  local db=/etc/pihole/parallel-bogus.db log=/var/log/pihole/FTL.log
+  local pos=$(stat -c%s "$log")
+  run su pihole -s /bin/sh -c "FTLCONF_files_database=$db FTLCONF_dns_upstreams='127.0.0.1#5599;127.0.0.1#5555' FTLCONF_misc_dnsmasq_lines=all-servers FTLCONF_dns_dnssec=true FTLCONF_misc_etc_dnsmasq_d=true /home/pihole/pihole-FTL"
+  assert_success
+  run ./pihole-FTL wait-for ' -> Known forward destinations' "$log" 30 "$pos"
+  assert_success
+  run dig @127.0.0.1 a.bogus A +tries=1 +time=5
+  reply=$output
+  pos=$(stat -c%s "$log")
+  kill "$(cat /run/pihole-FTL.pid)"
+  run ./pihole-FTL wait-for '########## FTL terminated after' "$log" 30 "$pos"
+  assert_success
+  [[ "$reply" == *"status: SERVFAIL"* ]]
+  run ./pihole-FTL sqlite3 "$db" "SELECT forward FROM queries WHERE domain = 'a.bogus' AND type = 1;"
+  assert_output '127.0.0.1#5555'
+}
+
+@test "DNS findings cover busy logs, scoped evidence, adjacent periods and live waits" {
+  run su pihole -s /bin/sh -c "python3 test/api/dns_findings.py"
+  assert_success
+}
+
+@test "Late parallel UDP replies update only the matching upstream attempt" {
+  run su pihole -s /bin/sh -c "python3 test/api/late_udp.py"
+  assert_success
 }
 
 @test "pihole.log lines logged before a rotation stay in the rotated file" {

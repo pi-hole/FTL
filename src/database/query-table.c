@@ -10,6 +10,8 @@
 
 #include "FTL.h"
 #include "database/query-table.h"
+#include "database/dns-insights.h"
+#include "database/attempts.h"
 #include "database/sqlite3.h"
 #include "log.h"
 #include "config/config.h"
@@ -34,6 +36,9 @@
 
 // The database thread's own connection to pihole-FTL.db, kept open
 static sqlite3 *querydb = NULL;
+// A config reload can enable persistence before the outgoing process
+// shuts down. Never export observations collected with history disabled.
+static bool insights_at_start;
 // Unix timestamp of the newest query stored
 static double new_last_timestamp = 0;
 static uint64_t diskdb_queries_count = 0;
@@ -281,6 +286,9 @@ void init_query_database(void)
 
 	if(opened)
 	{
+		insights_at_start = config.database.insightsHistory.v.b;
+		load_dns_insights(querydb);
+
 		// Compensate for possible jumps in time
 		runGC(time(NULL), NULL, false);
 
@@ -2236,6 +2244,14 @@ bool export_queries_to_disk(const bool final)
 {
 	pthread_mutex_lock(&export_lock);
 	const bool okay = store_ready_queries(final);
+	// A failed statistics checkpoint must never roll back the Query Log.
+	if(okay && insights_at_start && config.database.insightsHistory.v.b)
+	{
+		if(!save_attempts(querydb, final))
+			log_warn("Could not save upstream attempts: %s", sqlite3_errmsg(querydb));
+		if(!save_dns_insights(querydb))
+			log_warn("Could not save DNS Insights: %s", sqlite3_errmsg(querydb));
+	}
 	pthread_mutex_unlock(&export_lock);
 	return okay;
 }

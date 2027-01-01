@@ -1083,6 +1083,12 @@
   #     true or false
   DBimport = true
 
+  # Save DNS Insights history for up to 24 hours? Turning it off deletes it.
+  #
+  # Allowed values are:
+  #     true or false
+  insightsHistory = true
+
   # How long should queries be stored in the database [days]?
   #
   # Allowed values are:
@@ -2142,7 +2148,7 @@
   all = true ### CHANGED, default = false
 
 # Configuration statistics:
-# 195 total entries out of which 133 entries are default
+# 196 total entries out of which 134 entries are default
 # --> 62 entries are modified
 # 3 entries are forced through environment:
 #   - misc.nice

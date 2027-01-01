@@ -22,6 +22,7 @@
 #include "shmem.h"
 #include "overTime.h"
 #include "database/common.h"
+#include "database/attempts.h"
 #include "database/database-thread.h"
 #include "datastructure.h"
 #include "database/gravity-db.h"
@@ -42,6 +43,7 @@
 #include "signals.h"
 // atomic_flag_test_and_set()
 #include <stdatomic.h>
+#include <sys/eventfd.h>
 // Eventqueue routines
 #include "events.h"
 #include <netinet/in.h>
@@ -79,7 +81,7 @@ static bool FTL_check_blocking(const char *domainstr, queriesData *query, client
 static void query_blocked(queriesData *query, domainsData *domain, clientsData *client, const enum query_status new_status);
 static void query_unblocked(queriesData *query);
 static enum query_status detect_blocked_IP(const unsigned short flags, const union all_addr *addr);
-static void FTL_forwarded(const unsigned int flags, const char *name, const union all_addr *addr, unsigned short port, const int id, const char *file, const int line);
+static void FTL_forwarded(const bool udp, const unsigned int flags, const char *name, const union all_addr *addr, unsigned short port, const int id, const char *file, const int line);
 static void FTL_reply(const unsigned int flags, const char *name, const union all_addr *addr, const char *arg, const int id, const char *file, const int line);
 static void FTL_upstream_error(const union all_addr *addr, const unsigned int flags, const int id, const char *file, const int line);
 static void FTL_dnssec(const char *result, const union all_addr *addr, const int id, const char *file, const int line);
@@ -365,7 +367,8 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 		print_flags(flags);
 	}
 
-	// The query ID may be negative if this is a TCP query
+	// TCP logs the forward after tcp_talk() returns, too late to time it.
+	const bool udp = id >= 0;
 	if(id < 0)
 		id = -id;
 
@@ -377,7 +380,7 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 		; // New query, handled by FTL_new_query via separate call
 	else if(flags & F_FORWARD && flags & F_SERVER)
 		// forwarded upstream (type is used to store the upstream port)
-		FTL_forwarded(flags, name, addr, type, id, path, line);
+		FTL_forwarded(udp, flags, name, addr, type, id, path, line);
 	else if(flags == F_SECSTAT)
 		// DNSSEC validation result
 		FTL_dnssec(arg, addr, id, path, line);
@@ -420,7 +423,7 @@ void FTL_hook(unsigned int flags, const char *name, const union all_addr *addr, 
 
 		_FTL_new_query(flags, name, NULL, arg, qtype, id, INTERNAL, file, line);
 		// forwarded upstream (type is used to store the upstream port)
-		FTL_forwarded(flags, name, addr, type, id, path, line);
+		FTL_forwarded(udp, flags, name, addr, type, id, path, line);
 	}
 	else if(flags & F_AUTH)
 		; // Ignored
@@ -1566,6 +1569,7 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	track_query_time(query);
 	query->flags.complete = false;
 	query->flags.upstream_counted = false;
+	query->flags.insecure_ds = false;
 	query->response = querytimestamp;
 	query->flags.response_calculated = false;
 	// Initialize reply type
@@ -3216,7 +3220,512 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 	return block;
 }
 
-static void FTL_forwarded(const unsigned int flags, const char *name, const union all_addr *addr,
+// Inclusive upper bounds. The final bucket has no upper bound.
+const double dns_latency_limits[] = { 0.5, 1, 2, 4, 6, 8, 10, 12, 16, 20, 25, 32, 40, 50, 75, 100, 200, 500, 1000 };
+const unsigned int dns_ttl_limits[] = { 0, 30, 60, 300, 3600 };
+
+// dnsmasq processes replies serially in each process. Keep only the start
+// of the first forward per log ID, even in all-servers mode. A collision
+// drops an old sample, never attributing its time to a different ID.
+struct pending_forward {
+	uint64_t ticket;
+	int id, upstream_id;
+	bool refresh, bogus, abandoned, secure, multiple, upstream_servfail;
+	union mysockaddr candidate;
+	struct timespec start;
+};
+static struct pending_forward pending[4096];
+
+// dnsmasq closes the other sockets of a parallel UDP forward as soon as it
+// has selected a reply. Keep a duplicate of up to 16 of them for one second
+// and read only the header and question to complete the saved attempt.
+// Nothing read here reaches the answer, the cache or DNSSEC validation.
+static struct late_reply {
+	uint64_t ticket, deadline;
+	dev_t dev;
+	ino_t inode;
+	int fd, orig;
+	uint16_t id, length;
+	unsigned char question[MAXDNAME + 4];
+} late[16];
+static unsigned int nlate;
+static int late_wake = -1;
+static pthread_mutex_t late_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t late_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void late_prepare(void)
+{
+	pthread_mutex_lock(&late_lock);
+}
+
+static void late_parent(void)
+{
+	pthread_mutex_unlock(&late_lock);
+}
+
+// TCP workers and DNSSEC TCP retries must not keep these ports bound
+static void late_child(void)
+{
+	while(nlate)
+		close(late[--nlate].fd);
+	pthread_mutex_unlock(&late_lock);
+}
+
+// The first name in a reply is never compressed
+static size_t __attribute__((pure)) question_length(const unsigned char *q, const unsigned char *end)
+{
+	const unsigned char *p = q;
+	while(p < end && *p && (*p & 0xc0) == 0)
+		p += *p + 1;
+	if(p >= end || *p)
+		return 0;
+	return p + 5 <= end ? (size_t)(p + 5 - q) : 0;
+}
+
+// Called from reply_query() before dnsmasq releases the other sockets
+static void watch_late_replies(const struct dns_header *header, const size_t n, const struct server *server)
+{
+	if(n < sizeof(*header) || ntohs(header->qdcount) != 1)
+		return;
+	const unsigned short wire = ntohs(header->id);
+	const struct frec *f = daemon->frec_list;
+	for(; f; f = f->next)
+		if(f->sentto && f->new_id == wire && !(f->flags & (FREC_DNSKEY_QUERY | FREC_DS_QUERY)))
+			break;
+	if(!f)
+		return;
+	const int id = f->frec_src.log_id;
+	struct pending_forward *slot = &pending[id % ArraySize(pending)];
+	// The first reply of a round goes to validation. A different final
+	// server in the same round is evidence of an actual switch.
+	if(slot->id == id && slot->multiple && !slot->refresh && !(f->flags & FREC_CHECKING_DISABLED) &&
+	   !(header->hb3 & HB3_TC) && slot->candidate.sa.sa_family == 0)
+		slot->candidate = server->addr;
+	if(late_wake < 0 || daemon->max_port || !f->rfds || !f->rfds->next)
+		return;
+	const unsigned char *question = (const unsigned char *)(header + 1);
+	const size_t length = question_length(question, (const unsigned char *)header + n);
+	if(slot->id != id || !slot->ticket || !slot->multiple || length < 5 || length > sizeof(late[0].question))
+		return;
+
+	// Upstream may restore the client's spelling before this hook. Match a
+	// late echo against the randomized question actually sent.
+	unsigned char sent[sizeof(*header) + sizeof(late[0].question)];
+	if(f->frec_src.encode_bitmap)
+	{
+		const size_t bytes = sizeof(*header) + length;
+		if(!f->stash || f->stash_len < bytes)
+			return;
+		blockdata_retrieve(f->stash, bytes, sent);
+		question = sent + sizeof(*header);
+	}
+
+	// Scale down on systems with a small descriptor budget
+	const unsigned int limit = MIN(ArraySize(late), (unsigned int)daemon->numrrand / 4);
+	bool added = false;
+	pthread_mutex_lock(&late_lock);
+	for(const struct randfd_list *r = f->rfds; r && nlate < limit; r = r->next)
+	{
+		// Leave shared and overflow sockets to dnsmasq
+		if(r->rfd->refcount != 1 || r->rfd->serv == server)
+			continue;
+		const uint64_t ticket = attempt_late_ticket(slot->ticket, r->rfd->fd);
+		bool known = false;
+		for(unsigned int i = 0; i < nlate && !known; i++)
+			known = late[i].ticket == ticket;
+		if(!ticket || known)
+			continue;
+		const int copy = fcntl(r->rfd->fd, F_DUPFD_CLOEXEC, 3);
+		struct stat st;
+		if(copy == -1)
+			break;
+		if(fstat(copy, &st) != 0)
+		{
+			close(copy);
+			continue;
+		}
+		struct late_reply *l = &late[nlate++];
+		*l = (struct late_reply){
+			.ticket = ticket, .deadline = late_ms() + 1000, .dev = st.st_dev, .inode = st.st_ino,
+			.fd = copy, .orig = r->rfd->fd, .id = header->id, .length = length
+		};
+		memcpy(l->question, question, length);
+		added = true;
+	}
+	pthread_mutex_unlock(&late_lock);
+	if(added && eventfd_write(late_wake, 1) != 0)
+		log_debug(DEBUG_EXTRA, "Cannot wake late reply thread: %s", strerror(errno));
+}
+
+// dnsmasq may still read the socket until it closes its own descriptor
+static bool late_owned(const struct late_reply *l)
+{
+	struct stat st;
+	return fstat(l->orig, &st) == 0 && st.st_dev == l->dev && st.st_ino == l->inode;
+}
+
+static void *late_thread(void *arg)
+{
+	(void)arg;
+	prctl(PR_SET_NAME, "late-udp", 0, 0, 0);
+	for(;;)
+	{
+		struct pollfd fds[ArraySize(late) + 1] = { { .fd = late_wake, .events = POLLIN } };
+		nfds_t nfds = 1;
+		int timeout = -1;
+		pthread_mutex_lock(&late_lock);
+		const uint64_t now = late_ms();
+		for(unsigned int i = nlate; i-- > 0;)
+		{
+			struct late_reply *l = &late[i];
+			const int left = l->deadline > now ? (int)(l->deadline - now) : 0;
+			if(left > 0 && late_owned(l))
+			{
+				timeout = timeout < 0 ? MIN(left, 10) : MIN(timeout, MIN(left, 10));
+				continue;
+			}
+			if(left > 0)
+			{
+				struct {
+					struct dns_header header;
+					unsigned char question[MAXDNAME + 4];
+				} reply;
+				// An empty queue or an ICMP error from a silent peer is expected
+				const ssize_t n = FTLrecv(l->fd, &reply, sizeof(reply), MSG_DONTWAIT, false,
+				                          __FILE__, __FUNCTION__, __LINE__);
+				if(n < 0 && errno == EAGAIN)
+				{
+					fds[nfds++] = (struct pollfd){ .fd = l->fd, .events = POLLIN };
+					timeout = timeout < 0 ? left : MIN(timeout, left);
+					continue;
+				}
+				if(n >= (ssize_t)(sizeof(reply.header) + l->length) &&
+				   reply.header.id == l->id && (reply.header.hb3 & HB3_QR) && OPCODE(&reply.header) == QUERY &&
+				   ntohs(reply.header.qdcount) == 1 && !memcmp(reply.question, l->question, l->length))
+					attempt_finish(l->ticket, RCODE(&reply.header), reply.header.hb3 & HB3_TC, false);
+			}
+			// The first datagram, error or expiry releases the duplicate
+			close(l->fd);
+			*l = late[--nlate];
+			memset(&late[nlate], 0, sizeof(late[nlate]));
+		}
+		pthread_mutex_unlock(&late_lock);
+		if(poll(fds, nfds, timeout) > 0 && (fds[0].revents & POLLIN))
+		{
+			eventfd_t value;
+			eventfd_read(late_wake, &value);
+		}
+	}
+	return NULL;
+}
+
+static void start_late_replies(void)
+{
+	const int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if(wake < 0)
+	{
+		log_warn("Cannot observe late UDP replies: %s", strerror(errno));
+		return;
+	}
+	pthread_atfork(late_prepare, late_parent, late_child);
+
+	// This thread never handles process signals
+	sigset_t all, old;
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	pthread_t tid;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	const int ret = pthread_create(&tid, &attr, late_thread, NULL);
+	pthread_attr_destroy(&attr);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if(ret == 0)
+		late_wake = wake;
+	else
+	{
+		log_warn("Cannot observe late UDP replies: %s", strerror(ret));
+		close(wake);
+	}
+}
+
+static struct pending_forward *start_forward(const int id)
+{
+	struct pending_forward *slot = &pending[id % ArraySize(pending)];
+	if(slot->id != id)
+	{
+		*slot = (struct pending_forward){ .id = id, .upstream_id = -1 };
+		clock_gettime(CLOCK_MONOTONIC, &slot->start);
+	}
+	return slot;
+}
+
+static void observe_forward(const int upstream_id, const int id, const bool refresh)
+{
+	upstreamsData *up = getUpstream(upstream_id, true);
+	if(up == NULL)
+		return;
+	up->stats.sent++;
+	up->stats.refresh_sent += refresh;
+	struct pending_forward *slot = start_forward(id);
+	slot->refresh = refresh;
+	slot->candidate.sa.sa_family = 0;
+	slot->multiple |= slot->upstream_id >= 0 && slot->upstream_id != upstream_id;
+	slot->upstream_id = upstream_id;
+}
+
+// Only direct, complete A/AAAA sets can be compared reliably. Keep a bounded
+// sample per outstanding refresh in this dnsmasq process, never in the log.
+struct address_set {
+	int id;
+	unsigned int size, count;
+	bool skip;
+	unsigned char addresses[16][16];
+};
+static struct address_set served[256];
+
+static void add_address(struct address_set *set, const void *value, const unsigned int size)
+{
+	if(set->skip || (set->size && set->size != size))
+	{
+		set->skip = true;
+		return;
+	}
+	set->size = size;
+	for(unsigned int i = 0; i < set->count; i++)
+		if(memcmp(set->addresses[i], value, size) == 0)
+			return;
+	if(set->count == ArraySize(set->addresses))
+		set->skip = true;
+	else
+		memcpy(set->addresses[set->count++], value, size);
+}
+
+// Minimum TTL across the address answer and any CNAME chain. Never
+// use authority, additional or OPT TTLs. For comparisons also check owners.
+static bool address_ttl(struct dns_header *header, const size_t length, unsigned int *minimum,
+                        struct address_set *set)
+{
+	unsigned char *p = skip_questions(header, length);
+	char owner[MAXDNAMESTR + 1];
+	if(set && (ntohs(header->qdcount) != 1 ||
+	           !extract_name(header, length, NULL, owner, EXTR_NAME_EXTRACT, 4)))
+		set->skip = true;
+	bool address = false;
+	*minimum = UINT32_MAX;
+	for(unsigned int i = 0; i < ntohs(header->ancount); i++)
+	{
+		unsigned char *name = p;
+		if(!p || !(p = skip_name(p, header, length, 10)))
+			return false;
+		unsigned int type, class, ttl, len;
+		GETSHORT(type, p);
+		GETSHORT(class, p);
+		GETLONG(ttl, p);
+		GETSHORT(len, p);
+		if(!ADD_RDLEN(header, p, length, len))
+			return false;
+		if(class != C_IN || (type != T_A && type != T_AAAA && type != T_CNAME))
+			continue;
+		if((type == T_A && len != 4) || (type == T_AAAA && len != 16))
+			return false;
+		if(set && !set->skip)
+		{
+			if(type == T_CNAME || extract_name(header, length, &name, owner, EXTR_NAME_COMPARE, 10) != 1)
+				set->skip = true;
+			else
+				add_address(set, p - len, len);
+		}
+		address |= type != T_CNAME;
+		// dnsmasq treats TTLs with the high bit set as zero.
+		if(ttl & 0x80000000u)
+			ttl = 0;
+		if(ttl < *minimum)
+			*minimum = ttl;
+	}
+	return address;
+}
+
+static void assign_reply_upstream(queriesData *query, const int id, const int upstreamID,
+                                  const char *ip, const in_port_t port);
+
+static void observe_reply(struct dns_header *header, const size_t length, const int id)
+{
+	struct pending_forward *slot = &pending[id % ArraySize(pending)];
+	if(id == 0 || slot->id != id || slot->upstream_id < 0)
+		return;
+	slot->id = 0;
+	struct timespec end;
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	const double ms = time_diff(slot->start, end) * 1000.0;
+	const double now = double_time();
+	const uint64_t hour = (uint64_t)now / 3600;
+	const ednsData *edns = peekEDNS(id);
+	const bool stale = edns && (edns->ede == EDE_STALE || edns->ede == EDE_STALE_NXD);
+	const bool truncated = (header->hb3 & HB3_TC) != 0;
+	const int rcode = RCODE(header);
+	unsigned int ttl = 0;
+	struct address_set *old = &served[id % ArraySize(served)];
+	const bool compare = slot->refresh && !stale && old->id == id && !old->skip && old->count;
+	struct address_set fresh;
+	if(compare)
+		fresh = (struct address_set){ 0 };
+	const bool rejected = slot->bogus || slot->abandoned;
+	const bool positive = rcode == NOERROR && !rejected && !truncated &&
+	                      address_ttl(header, length, &ttl, compare ? &fresh : NULL);
+	const bool compared = positive && compare && !fresh.skip && old->size == fresh.size;
+	bool changed = false;
+	if(compared)
+	{
+		// The sets are equal if they have equal sizes and the union adds nothing.
+		changed = old->count != fresh.count;
+		for(unsigned int i = 0; !changed && i < old->count; i++)
+		{
+			add_address(&fresh, old->addresses[i], old->size);
+			changed = fresh.skip || fresh.count != old->count;
+		}
+	}
+	if(old->id == id)
+		*old = (struct address_set){ 0 };
+
+	// Upstream IDs are stable for the run. Only races and failovers need
+	// a second address conversion and lookup to identify the winner.
+	lock_shm();
+	int upstream_id = slot->upstream_id;
+	if(slot->multiple)
+	{
+		char ip[ADDRSTRLEN+1];
+		in_port_t port;
+		mysockaddr_extract_ip_port(&last_server, ip, &port);
+		upstream_id = findUpstreamID(ip, port);
+
+		// Validation records REPLY_NONE before process_reply() tells us
+		// which server answered. A rejected answer can skip FTL_reply()
+		// entirely. Keep the Query Log and the reply counters together.
+		if(rejected && !slot->refresh && upstream_id >= 0)
+		{
+			const int index = findQueryID(id);
+			queriesData *query = index >= 0 ? getQuery(index, true) : NULL;
+			if(query && query->flags.upstream_counted)
+				assign_reply_upstream(query, id, upstream_id, ip, port);
+		}
+	}
+	uint64_t first = 0;
+	if(slot->ticket && getpid() == main_pid())
+		first = attempt_selected(slot->ticket, upstream_id, rejected);
+	upstreamsData *up = getUpstream(upstream_id, true);
+	if(up != NULL)
+	{
+		struct dns_stats *s = &up->stats;
+		// Pair the two measurements on the same successful client lookups.
+		// The first packet can be from a different server in a parallel round.
+		if(!slot->refresh && !rejected && !truncated && (rcode == NOERROR || rcode == NXDOMAIN))
+		{
+			const uint64_t start = (uint64_t)slot->start.tv_sec * 1000000 + slot->start.tv_nsec / 1000;
+			if(first && first >= start && (first - start) <= ms * 1000.0)
+			{
+				s->paired++;
+				s->first_ms += (first - start) / 1000.0;
+				s->result_ms += ms;
+			}
+			if(slot->secure && slot->candidate.sa.sa_family &&
+			   !sockaddr_isequal(&slot->candidate, &last_server))
+				s->secure_fallbacks++;
+		}
+		s->replies++;
+		s->last_at = now;
+		s->last_ms = ms;
+		s->total_ms += ms;
+		if(ms > s->max_ms)
+			s->max_ms = ms;
+		s->slow += ms > 100;
+		unsigned int bin = 0;
+		while(bin < ArraySize(dns_latency_limits) && ms > dns_latency_limits[bin])
+			bin++;
+		s->latency[bin]++;
+		struct dns_hour *h = &s->history[hour % DNS_HISTORY_HOURS];
+		if(h->hour != hour)
+			*h = (struct dns_hour){ .hour = hour };
+		h->replies++;
+		h->total_ms += ms;
+		if(ms > h->max_ms)
+			h->max_ms = ms;
+		h->latency[bin]++;
+		h->slow += ms > 100;
+		h->bogus += slot->bogus;
+		h->errors += rcode != NOERROR && rcode != NXDOMAIN;
+		h->refresh += slot->refresh;
+		h->compared += compared;
+		h->changed += changed;
+		s->stale += stale;
+		s->bogus += slot->bogus;
+		s->abandoned += slot->abandoned;
+		s->upstream_servfail += slot->bogus && slot->upstream_servfail;
+		s->truncated += truncated;
+		// Optimizer refreshes run after the client has its answer. Keep
+		// outcomes exclusive so a normal negative answer is never counted
+		// as a failure. A short positive TTL is a subset of positive.
+		if(slot->refresh)
+		{
+			s->refresh_replies++;
+			s->refresh_compared += compared;
+			s->refresh_changed += changed;
+			s->refresh_ms += ms;
+			s->refresh_slow += ms > 100;
+			if(slot->abandoned)
+				s->refresh_errors++;
+			else if(slot->bogus)
+				s->refresh_bogus++;
+			else if(rcode != NOERROR && rcode != NXDOMAIN)
+				s->refresh_errors++;
+			else if(stale)
+				s->refresh_expired++;
+			else if(!truncated && rcode == NXDOMAIN)
+				s->refresh_nxdomain++;
+			else if(positive && ttl == 0)
+				s->refresh_zero++;
+			else if(positive)
+			{
+				s->refresh_positive++;
+				s->refresh_short += ttl <= 30;
+			}
+		}
+		if(positive)
+		{
+			bin = 0;
+			while(bin < ArraySize(dns_ttl_limits) && ttl > dns_ttl_limits[bin])
+				bin++;
+			s->ttl[bin]++;
+			h->ttl[bin]++;
+		}
+		switch(rcode)
+		{
+			case NOERROR: break;
+			case NXDOMAIN: s->nxdomain++; break;
+			case SERVFAIL: s->servfail++; break;
+			case REFUSED: s->refused++; break;
+			default: s->other_error++; break;
+		}
+		// Track upstream RCODEs separately from local validation results.
+		if(rcode != NOERROR && rcode != NXDOMAIN)
+			s->consecutive++;
+		else if(!truncated)
+		{
+			s->last_success = now;
+			s->recoveries += s->consecutive != 0;
+			s->consecutive = 0;
+		}
+	}
+	unlock_shm();
+}
+
+static void FTL_forwarded(const bool udp, const unsigned int flags, const char *name, const union all_addr *addr,
                           unsigned short port, const int id, const char *file, const int line)
 {
 	// Save that this query got forwarded to an upstream server
@@ -3278,6 +3787,39 @@ static void FTL_forwarded(const unsigned int flags, const char *name, const unio
 		return;
 	}
 
+	const int upstreamID = findUpstreamID(dest, upstreamPort);
+	// Internal validation fetches do not pass through process_reply.
+	const bool internal = flags & F_NOEXTRA && flags & F_DNSSEC;
+	const bool refresh = query->status == QUERY_CACHE_STALE;
+	uint64_t ticket = 0;
+	if(udp && query->privacylevel < PRIVACY_MAXIMUM && getpid() == main_pid())
+	{
+		uint16_t wire;
+		memcpy(&wire, daemon->packet, sizeof(wire));
+		int fd = daemon->fd_save;
+		// Internal validation sends do not update fd_save. Only use
+		// a socket that belongs to this outstanding subquery.
+		if(internal)
+		{
+			fd = -1;
+			for(const struct frec *f = daemon->frec_list; f; f = f->next)
+				if(f->sentto && f->new_id == ntohs(wire) && f->frec_src.log_id == (unsigned int)id)
+				{
+					if(f->rfds && !f->rfds->next)
+						fd = f->rfds->rfd->fd;
+					break;
+				}
+		}
+		ticket = attempt_sent(ntohs(wire), query->db, upstreamID,
+		                      internal ? ATT_VALIDATION : refresh ? ATT_REFRESH : ATT_CLIENT,
+		                      dest, upstreamPort, fd, now);
+	}
+	if(!internal)
+	{
+		observe_forward(upstreamID, id, refresh);
+		start_forward(id)->ticket = ticket;
+	}
+
 	// Check if this query is already marked as complete
 	// This can happen when multiple upstream servers respond to the same
 	// query or when the query has already been replied to from stale cache
@@ -3288,10 +3830,6 @@ static void FTL_forwarded(const unsigned int flags, const char *name, const unio
 		unlock_shm();
 		return;
 	}
-
-	// Get ID of upstream destination, create new upstream record
-	// if not found in current data structure
-	const unsigned int upstreamID = findUpstreamID(dest, upstreamPort);
 
 	// A query is counted against one upstream at a time. If it is forwarded
 	// again before it is complete, the count moves along
@@ -3467,7 +4005,12 @@ static void update_upstream(queriesData *query, const int id)
 	char ip[ADDRSTRLEN+1] = { 0 };
 	in_port_t port = 0;
 	mysockaddr_extract_ip_port(&last_server, ip, &port);
-	int upstreamID = findUpstreamID(ip, port);
+	assign_reply_upstream(query, id, findUpstreamID(ip, port), ip, port);
+}
+
+static void assign_reply_upstream(queriesData *query, const int id, const int upstreamID,
+                                  const char *ip, const in_port_t port)
+{
 	if(upstreamID != query->upstreamID)
 	{
 		// Debug output
@@ -3590,6 +4133,14 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 		domainsData *qdomain = getDomain(query->domainID, true);
 		if(qdomain != NULL && strcasecmp(name, getstr(qdomain->domainpos)) == 0)
 		{
+			if((flags & F_STALE) && !(flags & (F_CNAME | F_NEG)) &&
+			   (query->type == TYPE_A || query->type == TYPE_AAAA))
+			{
+				struct address_set *set = &served[id % ArraySize(served)];
+				if(!query->flags.complete || set->id != id)
+					*set = (struct address_set){ .id = id, .skip = query->flags.complete };
+				add_address(set, addr, flags & F_IPV4 ? 4 : 16);
+			}
 			const enum query_status new_status = detect_blocked_IP(flags, addr);
 			if(new_status != QUERY_UNKNOWN)
 				query_blocked(query, qdomain, getClient(query->clientID, true), new_status);
@@ -3833,7 +4384,9 @@ static void FTL_reply(const unsigned int flags, const char *name, const union al
 			}
 			else if(strstr(arg, "BOGUS") != NULL)
 			{
-				// BOGUS DS
+				// Only this diagnostic identifies an insecure DS reply.
+				// Neither NODATA nor an indeterminate EDE proves that.
+				query->flags.insecure_ds = strcmp(arg, "BOGUS DS - not secure") == 0;
 				query_set_dnssec(query, DNSSEC_BOGUS);
 			}
 			else if(truncated)
@@ -4058,6 +4611,12 @@ static void query_unblocked(queriesData *query)
 
 static void FTL_dnssec(const char *arg, const union all_addr *addr, const int id, const char *file, const int line)
 {
+	// dnsmasq replaces its internal SERVFAIL diagnostic with generic EDE 6
+	// on the wire. Keep the distinction without changing validation or EDE.
+	struct pending_forward *slot = &pending[abs(id) % ArraySize(pending)];
+	if(slot->id == abs(id))
+		slot->upstream_servfail = addr && addr->log.ede == EDE_US_SERVFAIL;
+
 	// Process DNSSEC result for a domain
 	const double now = double_time();
 
@@ -4415,9 +4974,17 @@ int _FTL_check_reply(const unsigned int rcode, const unsigned short flags,
 	return 0;
 }
 
-void _FTL_header_analysis(const struct dns_header *header, const struct server *server,
-                          const int id, const char *file, const int line)
+void _FTL_header_analysis(struct dns_header *header, const struct server *server,
+                          const int id, const size_t length, const size_t received, const char *file, const int line)
 {
+	if(received && server)
+	{
+		char address[ADDRSTRLEN+1];
+		in_port_t port;
+		mysockaddr_extract_ip_port(&server->addr, address, &port);
+		attempt_received(ntohs(header->id), address, port, RCODE(header), header->hb3 & HB3_TC);
+		watch_late_replies(header, received, server);
+	}
 	// Analyze DNS header bits
 
 	// Check if AD bit is set in DNS header
@@ -4432,6 +4999,8 @@ void _FTL_header_analysis(const struct dns_header *header, const struct server *
 	if(server)
 	{
 		memcpy(&last_server, &server->addr, sizeof(last_server));
+		if(length > 0)
+			observe_reply(header, length, abs(id));
 		if(config.debug.extra.v.b)
 		{
 			char ip[ADDRSTRLEN+1] = { 0 };
@@ -4638,6 +5207,9 @@ void FTL_fork_and_bind_sockets(struct passwd *ent_pw, bool dnsmasq_start)
 	// Make sure a crash cannot leave this process hanging in its shutdown.
 	// No earlier: this thread would not survive the fork in go_daemon()
 	start_crash_watchdog();
+
+	// Observe slower parallel UDP replies for the attempt statistics
+	start_late_replies();
 
 	// Initialize query database (pihole-FTL.db)
 	db_init();
@@ -4908,8 +5480,21 @@ static char *get_ptrname(const struct in_addr *addr)
 void FTL_forwarding_retried(struct frec *forward, const int newID, const bool dnssec)
 {
 	// Forwarding to upstream server failed
+	attempt_retry(forward->new_id);
 	const struct server *serv = forward->sentto;
 	const int oldID = forward->frec_src.log_id;
+	// In a race sentto alone cannot identify a failing upstream.
+	if(serv && !forward->forwardall && !dnssec)
+	{
+		char ip[ADDRSTRLEN+1];
+		in_port_t port;
+		mysockaddr_extract_ip_port(&serv->addr, ip, &port);
+		lock_shm();
+		upstreamsData *up = getUpstream(findUpstreamID(ip, port), true);
+		if(up != NULL)
+			up->stats.retries++;
+		unlock_shm();
+	}
 	if(oldID == newID)
 	{
 		log_debug(DEBUG_QUERIES, "%d: Ignoring self-retry", oldID);
@@ -5472,6 +6057,13 @@ static void _query_set_dnssec(queriesData *query, const enum dnssec_status dnsse
 
 	// Set DNSSEC status
 	query->dnssec = dnssec;
+	struct pending_forward *slot = &pending[abs(query->id) % ArraySize(pending)];
+	if(slot->id == abs(query->id))
+	{
+		slot->bogus = dnssec == DNSSEC_BOGUS;
+		slot->abandoned = dnssec == DNSSEC_ABANDONED;
+		slot->secure = dnssec == DNSSEC_SECURE;
+	}
 }
 
 size_t FTL_dnsmasq_query_max(void)
@@ -5576,8 +6168,13 @@ void copy_dnsmasq_metrics(struct metrics *metrics)
 	// The counters are plain integers that need no walk, they are read live
 	// the same way get_dnsmasq_metrics() reads them
 	metrics->dns.cache.size = daemon->cachesize;
+	// Translate dnsmasq's disabled (0) and unlimited (-1) settings to
+	// the values used by Pi-hole's dns.cache.optimizer.
+	const int expiry = daemon->cache_max_expiry;
+	metrics->dns.cache.optimizer = expiry > 0 ? expiry : (expiry == 0 ? -1 : 0);
 	metrics->dns.cache.inserted = daemon->metrics[METRIC_DNS_CACHE_INSERTED];
 	metrics->dns.cache.live_freed = daemon->metrics[METRIC_DNS_CACHE_LIVE_FREED];
+	metrics->dns.all_servers = option_bool(OPT_ALL_SERVERS);
 	metrics->dns.local_answered = daemon->metrics[METRIC_DNS_LOCAL_ANSWERED];
 	metrics->dns.stale_answered = daemon->metrics[METRIC_DNS_STALE_ANSWERED];
 	metrics->dns.auth_answered = daemon->metrics[METRIC_DNS_AUTH_ANSWERED];
@@ -5606,6 +6203,11 @@ void copy_dnsmasq_metrics(struct metrics *metrics)
 // is always available, decided in two comparisons to keep this hot path cheap.
 bool FTL_is_forward_available(const union mysockaddr *addr)
 {
+	// tcp_talk() checks availability before connecting, but logs the
+	// forward only after receiving the answer. Start its clock here.
+	if(daemon->log_display_id < 0)
+		start_forward(-daemon->log_display_id);
+
 	if(addr == NULL || addr->sa.sa_family != AF_INET)
 		return true;
 	const uint32_t a = ntohl(addr->in.sin_addr.s_addr);
@@ -5650,6 +6252,15 @@ void FTL_connection_error(const char *reason, const union mysockaddr *addr, cons
 	char ip[ADDRSTRLEN + 1] = { 0 };
 	if(addr != NULL)
 		mysockaddr_extract_ip_port(addr, ip, &port);
+
+	if(addr && ((signed char)where >= 0 || strcmp(reason, "failed to send UDP request") == 0))
+	{
+		lock_shm();
+		upstreamsData *up = getUpstream(findUpstreamID(ip, port), true);
+		if(up != NULL)
+			up->stats.connection_errors++;
+		unlock_shm();
+	}
 
 	// Get query ID, may be negative if this is a TCP query
 	const int id = daemon->log_display_id > 0 ? daemon->log_display_id : -daemon->log_display_id;

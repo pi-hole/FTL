@@ -1033,6 +1033,174 @@ class TestStatsTopClients:
 
 class TestStatsUpstreams:
 
+    def test_dns_findings(self, api_session):
+        url = f"{FTL_URL}/api/stats/dns/"
+        end = int(time.time()) - 1
+        bounds = {"from": end - 1800, "until": end}
+        report = _j(api_session.get(url + "findings", params={**bounds, "compare": "true"}, timeout=5))
+        assert not report["limited"] and not report["hidden"]
+        for current, period in ((report, bounds), (report["previous"], {"from": end - 3600, "until": end - 1800})):
+            impact = _j(api_session.get(url + "impact", params=period, timeout=5))
+            for field in ("from", "until", "count", "slow", "failed", "cached", "optimized", "pending", "p95"):
+                assert current[field] == impact[field]
+        details = report["findings"]
+        assert len(details["timeline"]) <= 12
+        assert len(details["recurring"]) <= 3
+        assert all(g["count"] >= len(g["examples"]) for g in details["groups"])
+        empty = _j(api_session.get(url + "findings?domain=absent.invalid", timeout=5))
+        assert not empty["records"] and not empty["findings"]["groups"]
+        assert "previous" not in empty and "comparison" not in empty
+        waits = _j(api_session.get(url + "waiting?domain=absent.invalid", timeout=5))
+        assert not waits["count"] and not waits["findings"]["waiting"]
+        for outcome in ("reply=NXDOMAIN", "reply=SERVFAIL", "reply=REFUSED", "dnssec=BOGUS"):
+            query = f"findings?{outcome}&upstream=192.0.2.1%2353"
+            filtered = _j(api_session.get(url + query + "&compare=false", timeout=5))
+            assert "visible" in filtered["findings"] and "previous" not in filtered
+            assert api_session.get(url + query + "&compare=true", timeout=5).status_code == 400
+        for path in ("findings?compare=2", "findings?from=1&until=50000&compare=true",
+                     "findings?reply=REFUSED&dnssec=BOGUS", "findings?reply=NOERROR",
+                     "findings?upstream=127.0.0.1", "findings?dnssec=SECURE", "waiting?domain=*",
+                     "waiting?client_ip=not-an-ip"):
+            assert api_session.get(url + path, timeout=5).status_code == 400, path
+
+    def test_dns_impact(self, api_session):
+        url = f"{FTL_URL}/api/stats/dns/impact"
+        end = int(time.time()) - 1
+        data = _j(api_session.get(url, params={"until": end}, timeout=5))
+        assert (data["from"], data["until"]) == (end - 3600, end)
+        assert _j(api_session.get(url, timeout=5))["from"] >= end - 3600
+        bounds = {"from": end - 3600, "until": end}
+        rows = _j(api_session.get(f"{FTL_URL}/api/queries",
+                  params={**bounds, "length": 1000}, timeout=5))["queries"]
+        assert data["records"] == len(rows) > 0
+        eligible = [q for q in rows if q["type"] in ("A", "AAAA", "HTTPS")
+                    and q["status"] in ("FORWARDED", "CACHE", "CACHE_STALE")
+                    and q["client"]["ip"] not in ("::", "::1", "0.0.0.0")
+                    and not q["client"]["ip"].startswith("127.")]
+        measured = [q for q in eligible if q["reply"]["time"] > 0
+                    and q["reply"]["type"] not in ("UNKNOWN", "NONE")]
+        times = sorted(q["reply"]["time"] for q in measured)
+        assert data["count"] == len(times)
+        assert data["slow"] == sum(t > .1 for t in times)
+        assert data["cached"] == sum(q["status"] != "FORWARDED" for q in measured)
+        assert data["optimized"] == sum(q["status"] == "CACHE_STALE" for q in measured)
+        assert data["failed"] == sum(q["dnssec"] == "BOGUS" or q["reply"]["type"]
+                                     in ("REFUSED", "SERVFAIL") for q in eligible)
+        assert data["pending"] == sum(q["reply"]["type"] in ("UNKNOWN", "NONE") for q in eligible)
+        if times:
+            assert data["p95"] == pytest.approx(times[-1 - len(times) // 20] * 1000)
+        else:
+            assert data["p95"] is None
+        assert "validation" not in data
+        evidence = _j(api_session.get(url, params={**bounds, "validation": "true"}, timeout=5))
+        assert evidence["records"] == data["records"]
+        v = evidence["validation"]
+        assert not v["related"]
+        assert all("client" not in b for b in v["blocked"])
+        local = {"GRAVITY", "GRAVITY_CNAME", "REGEX", "REGEX_CNAME", "DENYLIST", "DENYLIST_CNAME"}
+        assert sum(b["count"] for b in v["blocked"]) == sum(
+            q["status"] in local and q["type"] in ("DS", "DNSKEY") and q["client"]["ip"] != "::"
+            for q in rows)
+        for code in ("SERVFAIL", "REFUSED", "NXDOMAIN"):
+            assert v[code.lower()] == sum(q["reply"]["type"] == code for q in rows)
+        checks = [q for q in rows if q["type"] in ("DS", "DNSKEY") and q["client"]["ip"] == "::"]
+        assert sum(r["ds"] + r["dnskey"] for r in v["sources"]) == len(checks)
+        assert v["names"] == len({q["domain"] for q in checks if q["dnssec"] == "BOGUS"})
+        assert "clients" not in data
+        grouped = _j(api_session.get(url, params={**bounds, "clients": "true"}, timeout=5))
+        for key in ("count", "cached", "slow", "pending", "failed", "blocked"):
+            assert sum(c[key] for c in grouped["clients"]) == data[key]
+        for field, cached in [("cached_p95", True), ("forwarded_p95", False)]:
+            subset = sorted(q["reply"]["time"] for q in measured
+                            if (q["status"] != "FORWARDED") == cached)
+            if subset:
+                assert data[field] == pytest.approx(subset[-1 - len(subset) // 20] * 1000)
+            else:
+                assert data[field] is None
+        client, domain = rows[0]["client"]["ip"], rows[0]["domain"]
+        filtered = _j(api_session.get(url, params={**bounds, "client_ip": client,
+                      "domain": domain}, timeout=5))
+        assert filtered["records"] == sum(q["client"]["ip"] == client
+                                          and q["domain"] == domain for q in rows)
+        scoped = _j(api_session.get(url, params={**bounds, "domain": domain, "client_ip": client,
+                    "validation": "true"}, timeout=5))
+        assert scoped["records"] == filtered["records"]
+        assert scoped["validation"]["related"]
+        for invalid in [{"domain": "*"}, {"domain": "x"*254}, {"client_ip": "not-an-address"},
+                        {"clients": "maybe"}, {"validation": "maybe"}]:
+            assert api_session.get(url, params=invalid, timeout=5).status_code == 400
+        for start in [end, end + 1, end - 86401, "1.5", "bad"]:
+            assert api_session.get(url, params={"from": start, "until": end},
+                                   timeout=5).status_code == 400
+
+    def test_dns_connectivity(self, api_session):
+        url = f"{FTL_URL}/api/stats/dns"
+        data = _j(api_session.get(url, timeout=5))
+        assert all({"name", "running", "wifi"} <= link.keys() for link in data["links"])
+        assert all(u["upstream_servfail"] <= u["bogus"] for u in data["upstreams"])
+        for u in data["upstreams"]:
+            assert 0 <= u["paired"] <= u["replies"]
+            assert 0 <= u["first_ms"] <= u["result_ms"] <= u["total_ms"]
+            assert 0 <= u["secure_fallbacks"] <= u["replies"]
+        assert all(u["abandoned"] + u["bogus"] <= u["replies"] for u in data["upstreams"])
+        for pool in data["encryption"]:
+            events = pool["failure_seconds"]
+            assert len(events) <= 32
+            assert sum(e["setup"] for e in events) <= pool["setup_failed"]
+            assert sum(e["exchanges"] for e in events) <= pool["failed"]
+        assert api_session.get(url + "/impact?incidents=x", timeout=5).status_code == 400
+        sample = _j(api_session.get(url + "/impact?incidents=true&domain=absent.invalid",
+                                    timeout=5))
+        assert sample["incidents"] == []
+        assert "clients" not in sample
+
+    def test_dns_statistics(self, api_session):
+        data = _j(api_session.get(f"{FTL_URL}/api/stats/dns", timeout=5))
+        assert data["uptime"] > 0
+        attempts = data["attempts"]
+        assert attempts["capacity"] > 0 and attempts["dropped"] >= 0
+        assert sum(r["sent"] for r in attempts["servers"]) <= attempts["capacity"]
+        for r in attempts["servers"]:
+            assert r["sent"] == r["replies"] + r["pending"] + r["unobserved"] + r["failed"]
+            assert r["earlier"] <= r["compared"] <= r["selected"] <= r["replies"]
+            assert r["timeouts"] <= r["failed"]
+            assert r["max_ms"] <= r["total_ms"]
+        assert 0 <= data["recent"]["optimized"] <= data["recent"]["cached"]
+        assert data["recent"]["forwarded"] > 0
+        history = data["insights"]
+        assert history["configured"] is True
+        assert history["enabled"] and not history["partial"]
+        assert 0 < history["hours"] <= 24
+        assert history["upstreams"]
+        for row in history["upstreams"]:
+            assert sum(h["replies"] for h in row["history"]) == row["replies"] == sum(row["latency"])
+            assert sum(row["ttl"]) <= row["replies"]
+            assert row["refresh_changed"] <= row["refresh_compared"] <= row["refresh_replies"]
+            assert all(0 <= data["now"] - h["timestamp"] <= 86400 for h in row["history"])
+        # The live counters may have seen negative replies only since the last restart
+        assert sum(sum(row["ttl"]) for row in history["upstreams"]) > 0
+        for pool in history["encryption"]:
+            assert pool["queries_reused"] <= pool["queries_total"]
+            assert pool["timeouts"] <= pool["failed"]
+        assert data["resolver"]["optimizer"] == 3600
+        assert data["resolver"]["cache_size"] > 0
+        assert data["upstreams"]
+        for row in data["upstreams"]:
+            assert len(row["latency"]) == len(data["latency_limits"]) + 1
+            assert len(row["ttl"]) == len(data["ttl_limits"]) + 1
+            assert sum(row["latency"]) == row["replies"]
+            assert sum(row["ttl"]) <= row["replies"]
+            outcomes = ("positive", "zero", "expired", "nxdomain", "errors", "bogus")
+            assert sum(row["refresh_" + k] for k in outcomes) <= row["refresh_replies"] <= row["replies"]
+            assert row["refresh_changed"] <= row["refresh_compared"] <= row["refresh_replies"]
+            assert row["refresh_short"] <= row["refresh_positive"]
+            assert row["refresh_slow"] <= row["slow"]
+            assert row["refresh_ms"] <= row["total_ms"]
+            assert row["slow"] == sum(row["latency"][data["latency_limits"].index(100) + 1:])
+            assert sum(h["replies"] for h in row["history"]) == row["replies"]
+            assert 0 <= row["last_success"] <= row["last_at"] <= data["now"]
+        assert any(row["last_at"] % 1 for row in data["upstreams"])
+
     def test_upstreams(self, api_session):
         data = _j(api_session.get(f"{FTL_URL}/api/stats/upstreams", timeout=5), dump="upstreams")
         upstreams = data["upstreams"]

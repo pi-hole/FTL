@@ -740,11 +740,14 @@ static struct quic_client_conn *borrow(struct quic_pool *p, uint64_t deadline,
 	}
 	pthread_mutex_unlock(&p->lock);
 
+	const uint64_t start = quic_now_ms();
 	const bool ok = conn_connect(p, c, deadline);
+	const uint64_t elapsed = quic_now_ms() - start;
 
 	pthread_mutex_lock(&p->lock);
 	if(!ok)
 	{
+		record_setup_failure(&p->stats);
 		// Never became a connection; drop the slot without reuse stats.
 		if(c->pooled)
 		{
@@ -755,6 +758,7 @@ static struct quic_client_conn *borrow(struct quic_pool *p, uint64_t deadline,
 		pthread_mutex_unlock(&p->lock);
 		return NULL;
 	}
+	p->stats.setup_ms += elapsed;
 	p->stats.conns_opened++;
 	p->stats.handshakes_fresh_cold++;
 	pthread_mutex_unlock(&p->lock);
@@ -769,8 +773,8 @@ static void return_ok(struct quic_pool *p, struct quic_client_conn *c)
 	pthread_mutex_lock(&p->lock);
 	c->in_use = false;
 	c->last_used_ms = quic_now_ms();
+	record_exchange(&p->stats, true, c->queries_served > 0, false);
 	c->queries_served++;
-	p->stats.queries_total++;
 	if(!c->pooled)
 		retire(p, c);
 	pthread_mutex_unlock(&p->lock);
@@ -832,6 +836,9 @@ ssize_t quic_pool_exchange(struct quic_pool *p, const uint8_t *query, size_t qle
 		if(!lost)
 			break;
 	}
+	pthread_mutex_lock(&p->lock);
+	record_exchange(&p->stats, false, false, quic_now_ms() >= deadline);
+	pthread_mutex_unlock(&p->lock);
 	return -1;
 }
 

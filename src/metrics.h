@@ -10,6 +10,7 @@
 #ifndef METRICS_H
 #define METRICS_H
 
+#include <stdbool.h>
 #include "webserver/cJSON/cJSON.h"
 
 // defined in src/dnsmasq/cache.c
@@ -40,6 +41,7 @@ struct metrics
 		{
 			// <cache-size> is obvious
 			int size;
+			int optimizer;
 			// It means the resolver handled <cache-inserted> names lookups that
 			// needed to be sent to upstream servers and that <cache-live-freed>
 			// was thrown out of the cache before reaching the end of its
@@ -60,6 +62,7 @@ struct metrics
 				int count[CACHE_LIVE_MAX]; // 0 = valid, 1 = stale
 			} content[RRTYPES];
 		} cache;
+		bool all_servers;
 		int local_answered;
 		int forwarded_queries;
 		int stale_answered;

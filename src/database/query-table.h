@@ -24,7 +24,7 @@
                                                        "forward TEXT );"
 
 // The schema version of pihole-FTL.db
-#define FTL_DB_VERSION 22
+#define FTL_DB_VERSION 23
 
 // Version 1
 #define CREATE_QUERIES_TIMESTAMP_INDEX		"CREATE INDEX idx_queries_timestamp ON queries (timestamp);"

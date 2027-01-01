@@ -236,7 +236,8 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 	if(qlen < DNS_HEADER_LEN || qlen > DNS_MSG_MAX)
 		return -1;
 
-	const uint64_t deadline = quic_now_ms() + DOQ_EXCHANGE_TIMEOUT_MS;
+	const uint64_t start = quic_now_ms();
+	const uint64_t deadline = start + DOQ_EXCHANGE_TIMEOUT_MS;
 
 	pthread_mutex_lock(&p->lock);
 	struct quic_peer peer = p->peer;
@@ -245,20 +246,27 @@ ssize_t doq_pool_exchange(struct doq_pool *p, const uint8_t *query, size_t qlen,
 	int fd = -1;
 	SSL *conn = quic_connect(&p->u, DOQ_ALPN, sizeof(DOQ_ALPN), &peer, &p->failures, deadline, &fd);
 	if(conn == NULL)
+	{
+		pthread_mutex_lock(&p->lock);
+		record_setup_failure(&p->stats);
+		record_exchange(&p->stats, false, false, quic_now_ms() >= deadline);
+		pthread_mutex_unlock(&p->lock);
 		return -1;
+	}
+	const uint64_t setup_ms = quic_now_ms() - start;
 
 	const ssize_t rv = doq_exchange_on_conn(conn, fd, query, qlen, answer, answer_sz, deadline);
 
 	pthread_mutex_lock(&p->lock);
 	p->peer = peer;
+	p->stats.setup_ms += setup_ms;
 	p->stats.conns_opened++;
 	p->stats.handshakes_fresh_cold++; // DoQ exchange = one fresh connection
 	p->stats.sessions_closed++;
 	p->stats.queries_per_session_sum += (rv >= 0) ? 1u : 0u;
 	if(rv >= 0 && p->stats.queries_per_session_max < 1)
 		p->stats.queries_per_session_max = 1;
-	if(rv >= 0)
-		p->stats.queries_total++;
+	record_exchange(&p->stats, rv >= 0, false, rv < 0 && quic_now_ms() >= deadline);
 	pthread_mutex_unlock(&p->lock);
 
 	quic_close(conn);

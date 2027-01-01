@@ -32,6 +32,8 @@ set(sources
         search.c
         stats_database.c
         stats.c
+        dns_stats.c
+        dns_findings.c
         teleporter.c
         theme.c
         theme.h

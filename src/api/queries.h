@@ -52,10 +52,22 @@ enum qlog_upstream {
 	QLOG_UPSTREAM_PERMITTED
 };
 
+// Full-period client timings. No individual query rows leave the scan.
+struct dns_impact {
+	unsigned int count, slow, failed, cached, optimized, pending;
+	unsigned int blocked, negative, addresses, cached_slow;
+	double p95, cached_p95, forwarded_p95, maximum;
+	cJSON *clients; // Only requested for an interactive investigation
+	cJSON *validation; // Optional DNSSEC evidence
+	cJSON *incidents; // Overlapping forwarded lookups, no client or domain names
+};
+
 // A /api/queries request after parsing. A string filter with a '*' in it is
 // a LIKE pattern ('*' replaced by '%'), as are the column searches, both with
 // '\' as escape character. The filters' buffers have room for the escapes
 struct qlog_request {
+	struct dns_impact *impact;
+	struct dns_findings *findings;
 	bool disk;
 	// Criteria of the startup import when serving the memory log from disk
 	double window_from, window_until;
