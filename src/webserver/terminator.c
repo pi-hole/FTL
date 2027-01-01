@@ -2488,6 +2488,8 @@ static int h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
                         uint8_t flags, void *user_data)
 {
 	(void)flags; (void)user_data;
+	if(frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_REQUEST)
+		return 0;
 	struct h2_stream *s = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
 	if(s == NULL)
 		return 0;
@@ -2503,6 +2505,13 @@ static int h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
 		else if(namelen == 10 && memcmp(n, ":authority", 10) == 0)
 			copy_pseudo_header(s->authority, sizeof(s->authority), v, valuelen, &s->oversize);
 		// :scheme is always https at the terminator and is not forwarded
+		return 0;
+	}
+
+	if(namelen == 4 && strncasecmp(n, "host", 4) == 0)
+	{
+		if(s->authority[0] == '\0')
+			copy_pseudo_header(s->authority, sizeof(s->authority), v, valuelen, &s->be.hdr_oversize);
 		return 0;
 	}
 
@@ -3810,6 +3819,13 @@ static int h3_cb_recv_header(nghttp3_conn *h3, int64_t stream_id, int32_t token,
 		else if(nl == 10 && memcmp(n, ":authority", 10) == 0)
 			copy_pseudo_header(s->authority, sizeof(s->authority), v, vl, &s->oversize);
 		// :scheme is always https at the terminator and is not forwarded
+		return 0;
+	}
+
+	if(nl == 4 && strncasecmp(n, "host", 4) == 0)
+	{
+		if(s->authority[0] == '\0')
+			copy_pseudo_header(s->authority, sizeof(s->authority), v, vl, &s->be.hdr_oversize);
 		return 0;
 	}
 
