@@ -473,6 +473,19 @@ static bool check_wildcard_domain(const char *domain, const char *san, const siz
 	return strncasecmp(domain + label_len, tail, tail_len) == 0;
 }
 
+// Get the length of an ASN.1 string. ASN1_STRING_length() is deprecated since
+// OpenSSL 4.1 in favor of ASN1_STRING_get_length(), which older versions lack.
+// Like the latter, return 0 if the length is negative.
+static size_t get_asn1_string_length(const ASN1_STRING *str)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+	return ASN1_STRING_get_length(str);
+#else
+	const int len = ASN1_STRING_length(str);
+	return len > 0 ? (size_t)len : 0;
+#endif
+}
+
 // Copy the first entry of the given type (NID) of an X.509 name into buf as a
 // NUL-terminated string, returning its length or -1 if there is none (or it
 // does not fit). Replaces the convenience X509_NAME_get_text_by_NID(),
@@ -489,13 +502,13 @@ static int get_name_entry(const X509_NAME *name, const int nid, char *buf, size_
 	const ASN1_STRING *data = entry != NULL ? X509_NAME_ENTRY_get_data(entry) : NULL;
 	if(data == NULL)
 		return -1;
-	const int len = ASN1_STRING_length(data);
+	const size_t len = get_asn1_string_length(data);
 	const unsigned char *txt = ASN1_STRING_get0_data(data);
-	if(txt == NULL || len < 0 || (size_t)len >= buflen)
+	if(txt == NULL || len >= buflen)
 		return -1;
-	memcpy(buf, txt, (size_t)len);
+	memcpy(buf, txt, len);
 	buf[len] = '\0';
-	return len;
+	return (int)len;
 }
 
 // Copy the first Common Name (CN) of an X.509 name into buf
@@ -526,7 +539,7 @@ static bool search_domain(X509 *crt, const char *domain)
 			// Attention: The SAN is not NUL-terminated, so we need
 			//            to use the length field
 			const char *name = (const char *)ASN1_STRING_get0_data(gn->d.dNSName);
-			const size_t len = (size_t)ASN1_STRING_length(gn->d.dNSName);
+			const size_t len = get_asn1_string_length(gn->d.dNSName);
 
 			if(strlen(domain) == len && strncasecmp(domain, name, len) == 0)
 				found = true;
