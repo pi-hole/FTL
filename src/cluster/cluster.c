@@ -366,6 +366,8 @@ static void status_path(char *path, const size_t size, const uint64_t totp)
 		snprintf(path + len, size - len, "&totp=%llu", (unsigned long long)totp);
 }
 
+static unsigned int cluster_interval(void);
+
 static void poll_peer(struct cluster_peer *peer)
 {
 	cJSON *json = NULL;
@@ -379,7 +381,21 @@ static void poll_peer(struct cluster_peer *peer)
 	                      signer, sizeof(signer)))
 	{
 		// Interrupting our own poll says nothing about the peer.
-		if(!stopping())
+		if(stopping())
+			return;
+
+		// A member that said it is stopping is gone, also where its web
+		// server answers with an error on the way down. Not a refusal
+		// either, which would hold DHCP. For two rounds: a later error
+		// comes from whatever answers there now
+		const double window = 2.0 * cluster_interval();
+		if(strlen(peer->stopped_run) > 0 &&
+		   cluster_waiting(peer->stopped_at + window, double_time(), window))
+		{
+			peer->answered = false;
+			mark_unreachable(peer, "stopping");
+		}
+		else
 			mark_unreachable(peer, err);
 		return;
 	}

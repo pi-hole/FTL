@@ -1601,6 +1601,141 @@ class TestClusterStopping:
             _FakePeer.bad_gateway_once = False
             _FakePeer.run = new_run
 
+    @pytest.mark.parametrize("code", [502, 401])
+    def test_an_error_from_a_stopping_member_is_no_refusal(self, signed, code):
+        """A member on its way down can answer every poll after its notice with
+        an error. It is gone then as well, not a member that refuses this node,
+        which would leave DHCP and the virtual IP where they are."""
+        if signed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        secret = signed["secret"]
+
+        def stand_in():
+            status = _poll(secret, OTHER_NODE)
+            return status, next(p for p in status["peers"] if p["url"] == _FakePeer.url)
+
+        def next_round(status, entry, timeout):
+            last = status["last_round"]
+            deadline = time.time() + timeout
+            while status["last_round"] == last and time.time() < deadline:
+                time.sleep(0.2)
+                status, entry = stand_in()
+            assert status["last_round"] != last, "no round was completed"
+            return status, entry
+
+        status, entry = stand_in()
+        interval = status["node"]["interval"]
+        deadline = time.time() + 3 * interval + 10
+        while not entry["reachable"] and time.time() < deadline:
+            time.sleep(1)
+            status, entry = stand_in()
+        assert entry["reachable"], "the stand-in peer is not reachable to begin with"
+
+        # Sent right after a round, so no round that started before the notice
+        # polls the stand-in once it answers with errors
+        status, entry = next_round(status, entry, interval + 10)
+        with open(FTL_LOG, "rb") as handle:
+            logged = handle.seek(0, os.SEEK_END)
+
+        old_run = _FakePeer.run
+        new_run = "5" * 32 if old_run != "5" * 32 else "6" * 32
+        _FakePeer.refuse = code
+        try:
+            _poll(secret, FAKE_NODE, f"?stopping={old_run}")
+
+            # The round the notice asks for, and the next one
+            errors = []
+            for _ in range(2):
+                status, entry = next_round(status, entry, interval + 10)
+                errors.append(entry["error"])
+
+            with open(FTL_LOG, "rb") as handle:
+                handle.seek(logged)
+                held = b"do not accept this one" in handle.read()
+            assert not held, f"a stopping member answering {code} held DHCP and the virtual IP back ({errors})"
+            assert errors == ["stopping", "stopping"], errors
+
+            _FakePeer.refuse = 0
+            _FakePeer.run = new_run
+            deadline = time.time() + 3 * interval + 10
+            while not entry["reachable"] and time.time() < deadline:
+                time.sleep(1)
+                status, entry = stand_in()
+            assert entry["reachable"], "the member never counted again under a new run"
+        finally:
+            _FakePeer.refuse = 0
+            _FakePeer.run = new_run
+
+    def test_an_error_after_the_stopping_window_is_a_refusal(self, signed):
+        """An error reads as stopping for two rounds after the notice. A later
+        one comes from whatever answers there now, and a member that refuses
+        this node reads as refusing again."""
+        if signed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        secret = signed["secret"]
+        session = signed["session"]
+
+        def stand_in():
+            status = _poll(secret, OTHER_NODE)
+            return status, next(p for p in status["peers"] if p["url"] == _FakePeer.url)
+
+        r = session.get(f"{FTL_URL}/api/config/cluster/interval", timeout=10)
+        was_interval = _j(r)["config"]["cluster"]["interval"]
+        old_run = _FakePeer.run
+        new_run = "7" * 32 if old_run != "7" * 32 else "8" * 32
+        # One-second rounds, so the window of two is over quickly
+        _patch(session, {"cluster": {"interval": 1}})
+        try:
+            status, entry = stand_in()
+            deadline = time.time() + 20
+            while not entry["reachable"] and time.time() < deadline:
+                time.sleep(0.2)
+                status, entry = stand_in()
+            assert entry["reachable"], "the stand-in peer is not reachable to begin with"
+
+            # Sent right after a round, as in the test above
+            last = status["last_round"]
+            deadline = time.time() + 5
+            while status["last_round"] == last and time.time() < deadline:
+                time.sleep(0.05)
+                status, entry = stand_in()
+            with open(FTL_LOG, "rb") as handle:
+                logged = handle.seek(0, os.SEEK_END)
+
+            _FakePeer.refuse = 502
+            _poll(secret, FAKE_NODE, f"?stopping={old_run}")
+
+            # Every error reported, once and in order
+            errors = []
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                status, entry = stand_in()
+                if not entry["reachable"] and entry["error"] not in errors:
+                    errors.append(entry["error"])
+                if entry["error"] == "Unexpected answer":
+                    break
+                time.sleep(0.2)
+
+            with open(FTL_LOG, "rb") as handle:
+                handle.seek(logged)
+                held = b"do not accept this one" in handle.read()
+            assert errors == ["stopping", "Unexpected answer"], errors
+            assert held, "the refusal after the window did not leave DHCP and the virtual IP as they are"
+
+            _FakePeer.refuse = 0
+            _FakePeer.run = new_run
+            deadline = time.time() + 20
+            while not entry["reachable"] and time.time() < deadline:
+                time.sleep(0.2)
+                status, entry = stand_in()
+            assert entry["reachable"], "the member never counted again under a new run"
+        finally:
+            _FakePeer.refuse = 0
+            _FakePeer.run = new_run
+            _patch(session, {"cluster": {"interval": was_interval}})
+
     def test_a_stopping_member_no_longer_proves_itself_alive(self, signed):
         """In a pair, the other member counts against this node while it polls
         this node and cannot be polled. One that said it is stopping does not:
