@@ -538,7 +538,10 @@ static int api_teleporter_POST(struct ftl_conn *api)
 			                       "Invalid file",
 			                       "The decrypted file is not a valid Pi-hole Teleporter archive");
 		}
-		return process_received_zip(api, &data);
+		cluster_sync_lock();
+		const int code = process_received_zip(api, &data);
+		cluster_sync_unlock();
+		return code;
 	}
 
 	// A password asks for an encrypted archive, never import something else
