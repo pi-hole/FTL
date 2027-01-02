@@ -1014,6 +1014,24 @@ doh_via_trusted_proxy() {
   done
 }
 
+@test "dotdoh-server: DoH over HTTP/1.1 refuses a Content-Length it cannot frame (400)" {
+  local how
+  # Each carries another DoH GET as its body, which must not be answered as
+  # the next request
+  for how in padded twice negative; do
+    run python3 test/dotdoh_query.py h1doh 127.0.0.1 443 "$how"
+    assert_output "400 close"
+  done
+  # Whitespace around the value is not part of it
+  run python3 test/dotdoh_query.py h1doh 127.0.0.1 443 ows
+  assert_output "200 close"
+}
+
+@test "dotdoh-server: DoH over HTTP/1.1 closes on a close token anywhere in Connection" {
+  run python3 test/dotdoh_query.py h1doh 127.0.0.1 443 close
+  assert_output "200 close"
+}
+
 @test "dotdoh-server: DoH POST over HTTP/1.1 with a body above 65535 octets is refused (413)" {
   local ca big; ca="$(pwd)/test/test_ca.crt"; big="${BATS_FILE_TMPDIR}/big.bin"
   head -c 70000 /dev/zero > "$big"

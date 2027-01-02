@@ -651,8 +651,8 @@ static int write_all_fd(int fd, const char *buf, size_t len)
 	return 0;
 }
 
-// Write the full buffer to the TLS connection (blocking socket). Returns 0 or -1.
-// The socket carries SO_SNDTIMEO, so each SSL_write() waits at most IO_TIMEOUT_SEC
+// Write the full buffer to the TLS connection. Returns 0 or -1. A blocking
+// socket carries SO_SNDTIMEO, so each SSL_write() waits at most IO_TIMEOUT_SEC
 // for the peer to accept data; a WANT_WRITE then means a full timeout elapsed with
 // no progress. Bound the total no-progress time so a client that stops reading a
 // large response cannot pin this handler thread (and its active_handlers slot)
@@ -662,6 +662,7 @@ static int write_all_ssl(SSL *ssl, const char *buf, size_t len)
 	uint64_t deadline = mono_ms() + (uint64_t)IO_TIMEOUT_SEC * 1000u;
 	while(len > 0)
 	{
+		ERR_clear_error();
 		const int n = SSL_write(ssl, buf, (int)len);
 		if(n > 0)
 		{
@@ -674,8 +675,14 @@ static int write_all_ssl(SSL *ssl, const char *buf, size_t len)
 			const int err = SSL_get_error(ssl, n);
 			if(err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
 				return -1;
-			if(mono_ms() >= deadline)
+			const uint64_t now = mono_ms();
+			if(now >= deadline)
 				return -1;
+			// relay() runs the socket non-blocking
+			struct pollfd pfd = { .fd = SSL_get_fd(ssl),
+			                      .events = (short)((err == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN),
+			                      .revents = 0 };
+			poll(&pfd, 1, (int)(deadline - now));
 		}
 	}
 	return 0;
@@ -796,15 +803,21 @@ static int send_proxy_v2(int be_fd, int client_fd)
 // Relay bytes both ways between the TLS'd client and the plaintext backend until
 // either side closes. CivetWeb sees a normal HTTP/1.1 stream, so keep-alive,
 // chunked bodies, ranges, etc. all work unchanged. It also owns the idle limits:
-// it closes the backend socket when a request does not come in time.
+// it closes the backend socket when a request does not come in time. The client
+// socket is non-blocking here, so a partial TLS record cannot keep SSL_read()
+// from returning and that close from being noticed.
 static void relay(SSL *ssl, int client_fd, int be_fd)
 {
+	const int fl = fcntl(client_fd, F_GETFL, 0);
+	if(fl >= 0)
+		fcntl(client_fd, F_SETFL, fl | O_NONBLOCK);
 	char buf[RELAY_BUF];
+	short want = POLLIN; // what SSL_read() waits for
 	for(;;)
 	{
 		struct pollfd fds[2];
 		fds[0].fd = client_fd;
-		fds[0].events = POLLIN;
+		fds[0].events = want;
 		fds[0].revents = 0;
 		fds[1].fd = be_fd;
 		fds[1].events = POLLIN;
@@ -820,9 +833,11 @@ static void relay(SSL *ssl, int client_fd, int be_fd)
 		}
 
 		// client -> backend
-		if(SSL_pending(ssl) > 0 || (fds[0].revents & (POLLIN | POLLHUP | POLLERR)))
+		if(SSL_pending(ssl) > 0 || (fds[0].revents & (want | POLLHUP | POLLERR)))
 		{
+			ERR_clear_error();
 			const int n = SSL_read(ssl, buf, sizeof(buf));
+			want = POLLIN;
 			if(n > 0)
 			{
 				if(write_all_fd(be_fd, buf, (size_t)n) != 0)
@@ -833,6 +848,8 @@ static void relay(SSL *ssl, int client_fd, int be_fd)
 				const int err = SSL_get_error(ssl, n);
 				if(err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
 					break; // clean close or fatal error
+				if(err == SSL_ERROR_WANT_WRITE)
+					want = POLLOUT;
 			}
 		}
 
@@ -984,8 +1001,29 @@ struct h1_req {
 	bool expect_100;      // client sent Expect: 100-continue
 };
 
+// Whether the comma-separated field value v[0..vl) lists tok, ignoring case
+static bool __attribute__((pure)) h1_has_token(const char *v, size_t vl, const char *tok)
+{
+	const size_t tl = strlen(tok);
+	for(const char *end = v + vl; v < end; v++)
+	{
+		const char *comma = memchr(v, ',', (size_t)(end - v));
+		const char *e = comma != NULL ? comma : end;
+		while(v < e && (*v == ' ' || *v == '\t'))
+			v++;
+		const char *t = e;
+		while(t > v && (t[-1] == ' ' || t[-1] == '\t'))
+			t--;
+		if((size_t)(t - v) == tl && strncasecmp(v, tok, tl) == 0)
+			return true;
+		v = e;
+	}
+	return false;
+}
+
 // Parse an HTTP/1.1 request head in buf[0..len) (must contain the trailing
-// CRLFCRLF). Returns 0 on success, -1 on a malformed request line.
+// CRLFCRLF). Returns 0 on success, -1 on a malformed request line or
+// Content-Length.
 static int h1_parse_head(const char *buf, size_t len, struct h1_req *r)
 {
 	memset(r, 0, sizeof(*r));
@@ -1019,12 +1057,22 @@ static int h1_parse_head(const char *buf, size_t len, struct h1_req *r)
 			const char *v = colon + 1;
 			while(v < le && (*v == ' ' || *v == '\t'))
 				v++;
-			const size_t vl = (size_t)(le - v);
+			size_t vl = (size_t)(le - v);
+			while(vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t'))
+				vl--;
 			if(nl == 14 && strncasecmp(p, "content-length", 14) == 0)
 			{
-				char tmp[24];
-				if(vl < sizeof(tmp))
-				{ memcpy(tmp, v, vl); tmp[vl] = '\0'; r->content_length = strtol(tmp, NULL, 10); }
+				// Digits only and once, a body we cannot frame must not be read
+				// as the next request (RFC 9112 Sec. 6.3)
+				char tmp[24], *end = NULL;
+				if(r->content_length >= 0 || vl == 0 || vl >= sizeof(tmp) ||
+				   !isdigit((unsigned char)v[0]))
+					return -1;
+				memcpy(tmp, v, vl); tmp[vl] = '\0';
+				errno = 0;
+				r->content_length = strtol(tmp, &end, 10);
+				if(errno != 0 || *end != '\0')
+					return -1;
 			}
 			else if(nl == 12 && strncasecmp(p, "content-type", 12) == 0)
 			{
@@ -1033,7 +1081,7 @@ static int h1_parse_head(const char *buf, size_t len, struct h1_req *r)
 				r->ctype_count++;
 			}
 			else if(nl == 10 && strncasecmp(p, "connection", 10) == 0 &&
-			        vl >= 5 && strncasecmp(v, "close", 5) == 0)
+			        h1_has_token(v, vl, "close"))
 				r->conn_close = true;
 			else if(nl == 17 && strncasecmp(p, "transfer-encoding", 17) == 0)
 				r->has_te = true;
