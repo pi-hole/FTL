@@ -2814,6 +2814,7 @@ PY
   assert_success
   chown pihole:pihole "${db}"
 
+  logsize_start=$(stat -c%s /var/log/pihole/FTL.log)
   run su pihole -s /bin/sh -c "FTLCONF_files_database=${db} FTLCONF_dns_ignoreLocalhost=true FTLCONF_webserver_api_excludeClients='' FTLCONF_webserver_api_excludeDomains='' /home/pihole/pihole-FTL"
   assert_success
   run python3 -c 'import json, sys, time, urllib.request
@@ -2876,6 +2877,9 @@ if missing:
   if [[ "${check_status}" == 77 ]]; then skip "${result}"; fi
   echo "${result}"
   assert_equal "${check_status}" 0
+  # /api/padd passes over the slots not imported yet without logging each
+  run bash -c "tail -c +$((logsize_start + 1)) /var/log/pihole/FTL.log | grep -c 'magic byte is 0'"
+  assert_line --index 0 "0"
 }
 
 @test "A history import that cannot run leaves no reserved slots behind" {

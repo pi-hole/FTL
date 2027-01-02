@@ -94,11 +94,12 @@ int api_padd(struct ftl_conn *api)
 	// recent blocked domain
 	if(config.misc.privacylevel.v.privacy_level < PRIVACY_HIDE_DOMAINS)
 	{
-		// Find most recently blocked query
+		// Find most recently blocked query. Slots the history import
+		// has reserved stay empty until it fills them, skip them silently
 		for(int queryID = counters->queries - 1; queryID >= 0 ; queryID--)
 		{
-			const queriesData *query = getQuery(queryID, true);
-			if(query == NULL)
+			const queriesData *query = getQuery(queryID, false);
+			if(query == NULL || query->magic != MAGICBYTE)
 				continue;
 
 			if(query->flags.blocked)
