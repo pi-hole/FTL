@@ -34,6 +34,8 @@
 #include <linux/if_packet.h>
 #include <linux/neighbour.h>
 #include <sys/ioctl.h>
+#include <stdint.h>
+#include <time.h>
 
 // The interface the virtual IP address is added to: the configured one, or the
 // interface holding the route to the default gateway
@@ -478,6 +480,14 @@ static void gratuitous_arp(const char *address, const char *iface, const unsigne
 	close(fd);
 }
 
+// Monotonic milliseconds so a backward NTP step cannot stall the probe loop.
+static int64_t monotonic_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 // Ask the link whether anybody holds the address, the way RFC 5227 and RFC 4862
 // do before an address is used: from no address at all, so no cache learns ours.
 // Returns how many MACs answered, up to max, or -1 when it could not ask
@@ -554,11 +564,11 @@ static int probe_address(const int family, const unsigned char *addr, const char
 		if(sendto(fd, frame, len, 0, (struct sockaddr *)&sll, sizeof(sll)) < 0)
 			break;
 
-		const double until = double_time() + 0.25;
-		for(int left = 250; left > 0; left = (int)((until - double_time()) * 1000.0))
+		const int64_t until = monotonic_ms() + 250;
+		for(int64_t left = 250; left > 0; left = until - monotonic_ms())
 		{
 			struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-			if(poll(&pfd, 1, left) <= 0)
+			if(poll(&pfd, 1, (int)left) <= 0)
 				break;
 
 			unsigned char in[128] = { 0 };
