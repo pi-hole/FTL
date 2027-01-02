@@ -101,7 +101,7 @@ static atomic_int active_handlers = 0;
 // a quarter of the global caps; a browser or DoH client stays well under it.
 #define TERMINATOR_MAX_CONNS_PER_IP 64
 // served: when a DoH3 worker last took one of the source's jobs, under h3_jobs_mtx
-// streams: HTTP/2 requests forwarded to CivetWeb and not finished yet
+// streams: HTTP/2 and HTTP/3 requests forwarded to CivetWeb and not finished yet
 struct ip_slot { uint8_t key[16]; unsigned count; unsigned jobs; uint64_t served; unsigned streams; };
 // One slot per distinct source. Sized for the combined worst case of both
 // subsystems (TCP handlers and HTTP/3 connections, each with its own global cap
@@ -159,9 +159,10 @@ static void ip_release(const uint8_t key[16])
 	pthread_mutex_unlock(&ip_table_mtx);
 }
 
-#ifdef HAVE_HTTP2
-// Caps on forwarded HTTP/2 requests, as each one can hold up to 256 KiB of a
-// response its client does not read. A single source gets a quarter of them
+#if defined(HAVE_HTTP2) || defined(HAVE_HTTP3)
+// Caps on forwarded HTTP/2 and HTTP/3 requests together, as each one can hold up
+// to 256 KiB of a response its client does not read. A single source gets a
+// quarter of them
 #define H2_MAX_STREAMS 512u
 #define H2_MAX_STREAMS_PER_IP (H2_MAX_STREAMS / 4)
 static unsigned h2_streams_n = 0; // under ip_table_mtx
@@ -2993,6 +2994,7 @@ struct h3_stream {
 	bool reset;              // QUIC RESET_STREAM sent, stop writing this stream
 	bool send_concluded;     // response FIN queued (SSL_stream_conclude called)
 	bool write_blocked;      // QUIC takes no more response data for now
+	bool counted;            // holds an ip_stream_start() slot
 };
 
 struct h3_conn {
@@ -3006,7 +3008,7 @@ struct h3_conn {
 	unsigned nrequests;    // open request streams, at most H3_MAX_STREAMS
 	unsigned nuni;         // client's unidirectional streams, at most H3_MAX_UNI_STREAMS
 	size_t waiting;        // streams left in OpenSSL's accept queue
-	uint64_t last_request; // monotonic ms a request was last open
+	uint64_t last_request; // monotonic ms a request last made progress
 	uint64_t close_code;   // sent when the connection is freed
 	bool dead;             // scheduled for teardown
 	bool ready;            // control and QPACK streams are open
@@ -3161,16 +3163,30 @@ static void h3_be_close(struct h3_stream *s)
 }
 
 // Reset the QUIC stream (send RESET_STREAM) and tell nghttp3 to stop writing it.
-// Used when a framed response body is truncated by an early backend close.
-static void h3_reset_stream(struct h3_stream *s)
+static void h3_reset_stream_code(struct h3_stream *s, uint64_t code)
 {
 	if(s->reset)
 		return;
-	const SSL_STREAM_RESET_ARGS rargs = { NGHTTP3_H3_INTERNAL_ERROR };
+	const SSL_STREAM_RESET_ARGS rargs = { code };
 	SSL_stream_reset(s->ssl, &rargs, sizeof(rargs));
 	nghttp3_conn_shutdown_stream_write(s->conn->h3, s->id);
 	s->reset = true;
 	s->be.resp_complete = true;
+}
+
+// Used when a framed response body is truncated by an early backend close.
+static void h3_reset_stream(struct h3_stream *s)
+{
+	h3_reset_stream_code(s, NGHTTP3_H3_INTERNAL_ERROR);
+}
+
+// The request no longer counts against its source, see ip_stream_start()
+static void h3_stream_uncount(struct h3_stream *s)
+{
+	if(!s->counted)
+		return;
+	s->counted = false;
+	ip_stream_done(s->conn->ipkey);
 }
 
 // nghttp3 data reader: hand decoded response body bytes to nghttp3 on demand,
@@ -3481,6 +3497,16 @@ static void h3_start_backend(struct h3_stream *s, bool has_body)
 	if(s->be.hdr_oversize)
 	{
 		h3_gateway_error(s, "431");
+		return;
+	}
+
+	// The client may retry a rejected request (RFC 9114 Sec. 4.1.1)
+	s->counted = ip_stream_start(s->conn->ipkey);
+	if(!s->counted)
+	{
+		log_debug(DEBUG_WEBSERVER, "Terminator: too many open HTTP/3 requests, refusing one");
+		s->error = true;
+		h3_reset_stream_code(s, NGHTTP3_H3_REQUEST_REJECTED);
 		return;
 	}
 
@@ -3959,6 +3985,7 @@ static int h3_stream_pump_read(struct h3_stream *s)
 		const int r = SSL_read_ex(s->ssl, buf, sizeof(buf), &nread);
 		if(r == 1 && nread > 0)
 		{
+			s->conn->last_request = mono_ms();
 			const nghttp3_ssize rc = nghttp3_conn_read_stream2(s->conn->h3, s->id, buf,
 			                                                   nread, 0, h3_now());
 			if(rc < 0)
@@ -4059,6 +4086,8 @@ static int h3_conn_pump_write(struct h3_conn *c)
 			continue;
 		}
 
+		if(total > 0)
+			c->last_request = mono_ms();
 		int rc = nghttp3_conn_add_write_offset(c->h3, sid, total);
 		// OpenSSL owns retransmission once bytes are accepted, so nghttp3 may
 		// release its copy immediately.
@@ -4312,6 +4341,7 @@ static void h3_conn_free(struct h3_conn *c)
 		if(s->ssl != NULL)
 			SSL_free(s->ssl);
 		h3_be_close(s);
+		h3_stream_uncount(s);
 		be_free(&s->be);
 		free(s);
 		s = nx;
@@ -4325,10 +4355,10 @@ static void h3_conn_free(struct h3_conn *c)
 
 // A finished request stream may be reclaimed once its QUIC send part is
 // concluded or reset. For a normal finish we also wait until the client has the
-// whole response, so one it does not read counts against H3_MAX_STREAMS and keeps
-// the connection from being idle, and for the receive part to end so we do not
-// STOP_SENDING a request body still in flight; a reset stream is reaped
-// regardless. Control/QPACK streams live for the whole connection.
+// whole response, so one it does not read counts against H3_MAX_STREAMS, and for
+// the receive part to end so we do not STOP_SENDING a request body still in
+// flight; a reset stream is reaped regardless. Control/QPACK streams live for the
+// whole connection.
 static bool h3_stream_reapable(const struct h3_stream *s)
 {
 	if(s->uni_local)
@@ -4367,6 +4397,7 @@ static void h3_conn_reap_streams(struct h3_conn *c)
 		nghttp3_conn_close_stream(c->h3, s->id, 0);
 		*pp = s->next;
 		h3_be_close(s);
+		h3_stream_uncount(s);
 		be_free(&s->be);
 		if(s->ssl != NULL)
 			SSL_free(s->ssl);
@@ -4383,6 +4414,17 @@ static bool __attribute__((pure)) h3_stream_wants_read(const struct h3_stream *s
 	if(s->uni_local || s->read_done)
 		return false;
 	return s->be_fd < 0 || (s->be.req_out_len - s->be.req_out_off) < H3_REQ_HIGH_WATER;
+}
+
+// Whether a request waits for its backend or DoH answer rather than for the
+// client, which keeps the connection from being idle, like h2_backend_pending()
+static bool __attribute__((pure)) h3_backend_pending(const struct h3_conn *c)
+{
+	for(const struct h3_stream *s = c->streams; s != NULL; s = s->next)
+		if(s->resolving || (s->be_fd >= 0 && !s->be.resp_complete &&
+		                    s->be.body_len == s->be.body_off))
+			return true;
+	return false;
 }
 
 // Whether a stream has input the loop has not read: data, a FIN or a reset.
@@ -4921,8 +4963,9 @@ static void *quic_accept_loop(void *arg)
 			if(c->h3_err == 0)
 			{
 				h3_conn_reap_streams(c); // reclaim finished request streams
-				// Close it when idle for as long as HTTP/1.1 and HTTP/2 connections
-				if(c->nrequests > 0)
+				// Close it when idle for as long as HTTP/1.1 and HTTP/2 connections.
+				// A request left open that moves no data does not keep it
+				if(h3_backend_pending(c))
 					c->last_request = mono_ms();
 				else if(mono_ms() - c->last_request >= IO_TIMEOUT_SEC * 1000u)
 					c->dead = true;

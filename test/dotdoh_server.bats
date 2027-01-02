@@ -1440,3 +1440,21 @@ slow_upstream() {
   run python3 test/dotdoh_query.py doh3cancel 127.0.0.1 443 upload
   assert_output "200"
 }
+
+@test "dotdoh-server: HTTP/3 rejects the requests of a source beyond the forwarding cap" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # A source may have 128 requests forwarded over HTTP/2 and HTTP/3 together
+  # (H2_MAX_STREAMS_PER_IP), the others get H3_REQUEST_REJECTED
+  run python3 test/dotdoh_query.py h3streams 127.0.0.1 443 127.0.0.42
+  assert_output "rejected 72, then 150 answered"
+}
+
+@test "dotdoh-server: an HTTP/3 connection whose only request stalls is closed as idle" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  # After IO_TIMEOUT_SEC (30 s), with H3_NO_ERROR (0x100), although the client
+  # keeps the QUIC connection alive
+  run python3 test/dotdoh_query.py h3stall 127.0.0.1 443 45
+  echo "$output"
+  [[ "$output" =~ ^closed\ 256\ after\ ([0-9]+)\ s$ ]]
+  [[ "${BASH_REMATCH[1]}" -ge 29 ]]
+}
