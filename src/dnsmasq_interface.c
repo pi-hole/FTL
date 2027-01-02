@@ -4569,15 +4569,15 @@ static void _query_set_reply(const unsigned int flags, const enum reply_type rep
 	set_response_time(query, now);
 }
 
-// Hand a file to the pihole user only when it sits directly in /etc/pihole or
-// /var/log/pihole. The path comes from the pihole-owned config while we still
+// Hand a file to the pihole user only when it sits directly in a configured
+// Pi-hole directory. The path comes from the pihole-owned config while we still
 // run as root, and the pihole user cannot swap out either directory
 static void chown_pihole_own_dir(const char *path, struct passwd *pwd)
 {
 	if(in_pihole_dir(path))
 		chown_pihole(path, pwd);
 	else
-		log_warn("Not changing ownership of %s, it is outside of /etc/pihole and /var/log/pihole", path);
+		log_warn("Not changing ownership of %s, it is outside of configured Pi-hole directories", path);
 }
 
 // TCP children dnsmasq serves to clients, see dnsmasq_max_tcp_children()

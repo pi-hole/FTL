@@ -13,6 +13,8 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+// PIHOLE_SYSCONF_DIR
+#include "install_paths.h"
 
 void sha256_raw_to_hex(uint8_t *data, char *buffer);
 void body_sha256_hex(const char *data, const size_t len, char *out);
@@ -32,7 +34,7 @@ bool remove_cli_password(void);
 // is stored in its own file instead of in pihole.toml so it is neither
 // world-readable nor served by the API. Only its owner may read it, as it can
 // set the web interface password while the credentials are synchronized
-#define CLUSTER_SECRET_FILE "/etc/pihole/cluster_secret"
+#define CLUSTER_SECRET_FILE PIHOLE_SYSCONF_DIR "/cluster_secret"
 
 // One signed request is enough to test guesses of the secret against offline,
 // so it has to be too long to guess. FTL generates 256 bits; this only bounds

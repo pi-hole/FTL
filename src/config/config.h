@@ -10,9 +10,6 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
-// Hardcoded PID path — see GHSA-6w8x-p785-6pm4
-#define FTL_PID_FILE "/run/pihole-FTL.pid"
-
 // enum privacy_level
 #include "enums.h"
 #include <stdbool.h>
@@ -30,10 +27,13 @@
 #include "webserver/cJSON/cJSON.h"
 // enum web_theme
 #include "api/theme.h"
-// PIHOLE_INSTALL_DIR
+// PIHOLE_SYSCONF_DIR, PIHOLE_LOG_DIR, PIHOLE_PID_FILE
 #include "install_paths.h"
 
-#define CONFIG_DIR PIHOLE_INSTALL_DIR
+// Compile-time PID path — see GHSA-6w8x-p785-6pm4
+#define FTL_PID_FILE PIHOLE_PID_FILE
+
+#define CONFIG_DIR PIHOLE_SYSCONF_DIR
 #define GLOBALTOMLPATH CONFIG_DIR "/pihole.toml"
 
 // This static string represents an unchanged password
@@ -48,13 +48,13 @@
 #define MAX_CERT_VALIDITY 36500u
 
 // Location of the legacy (pre-v6.0) config file
-#define GLOBALCONFFILE_LEGACY PIHOLE_INSTALL_DIR "/pihole-FTL.conf"
+#define GLOBALCONFFILE_LEGACY PIHOLE_SYSCONF_DIR "/pihole-FTL.conf"
 
 // Migration target for the legacy (pre-v6.0) config file
-#define MIGRATION_TARGET_V6 PIHOLE_INSTALL_DIR "/migration_backup_v6"
+#define MIGRATION_TARGET_V6 PIHOLE_SYSCONF_DIR "/migration_backup_v6"
 
 // Location of the legacy (pre-v6.0) setupVars config file
-#define SETUPVARS_CONF PIHOLE_INSTALL_DIR "/setupVars.conf"
+#define SETUPVARS_CONF PIHOLE_SYSCONF_DIR "/setupVars.conf"
 
 union conf_value {
 	bool b;                                     // boolean value

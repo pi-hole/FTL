@@ -428,7 +428,7 @@ static int apply_cli_config(struct config *newconf, struct conf_item *new_item,
 
 	if(dnsmasq && !write_dnsmasq_config(&config, DNSMASQ_INSTALL, errbuf))
 	{
-		log_err("Saved %s to "GLOBALTOMLPATH" but could not update dnsmasq.conf", item->k);
+		log_err("Saved %s to %s but could not update dnsmasq.conf", item->k, GLOBALTOMLPATH);
 		return FAIL;
 	}
 

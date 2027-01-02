@@ -70,7 +70,11 @@ endif()
 
 # If CI_ARCH is unset (local compilation), ask uname -m and add locally compiled comment
 if(DEFINED ENV{CI_ARCH})
-    set(FTL_ARCH "$ENV{CI_ARCH} (compiled on CI)")
+    if(DEFINED ENV{CI_ARCH_MSG})
+        set(FTL_ARCH "$ENV{CI_ARCH} ($ENV{CI_ARCH_MSG})")
+    else()
+        set(FTL_ARCH "$ENV{CI_ARCH} (compiled on CI)")
+    endif()
 else()
     execute_process(
             COMMAND           uname -m

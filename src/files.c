@@ -42,7 +42,7 @@
 #include <nettle/sha2.h>
 #include <nettle/version.h>
 
-// Check if a path names an entry directly in /etc/pihole or /var/log/pihole.
+// Check if a path names an entry directly in a configured Pi-hole directory.
 // The path is taken literally, so no symbolic link along it can redirect it
 bool in_pihole_dir(const char *path)
 {
@@ -52,8 +52,10 @@ bool in_pihole_dir(const char *path)
 		return false;
 
 	const size_t dirlen = slash - path;
-	return (dirlen == strlen("/etc/pihole") && strncmp(path, "/etc/pihole", dirlen) == 0) ||
-	       (dirlen == strlen("/var/log/pihole") && strncmp(path, "/var/log/pihole", dirlen) == 0);
+	return (dirlen == (sizeof(PIHOLE_SYSCONF_DIR) - 1) && strncmp(path, PIHOLE_SYSCONF_DIR, dirlen) == 0) ||
+	       (dirlen == (sizeof(PIHOLE_STATE_DIR) - 1) && strncmp(path, PIHOLE_STATE_DIR, dirlen) == 0) ||
+	       (dirlen == (sizeof(PIHOLE_SHARE_DIR) - 1) && strncmp(path, PIHOLE_SHARE_DIR, dirlen) == 0) ||
+	       (dirlen == (sizeof(PIHOLE_LOG_DIR) - 1) && strncmp(path, PIHOLE_LOG_DIR, dirlen) == 0);
 }
 
 // chmod_file() changes the file mode bits of a given regular file according
@@ -63,7 +65,7 @@ bool chmod_file(const char *filename, const mode_t mode)
 {
 	if(geteuid() == 0 && !in_pihole_dir(filename))
 	{
-		log_warn("Not changing mode of %s, it is outside of /etc/pihole and /var/log/pihole", filename);
+		log_warn("Not changing mode of %s, it is outside of configured Pi-hole directories", filename);
 		return false;
 	}
 

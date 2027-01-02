@@ -153,7 +153,7 @@ int main (int argc, char *argv[])
 	// The file is rewritten after parsing to ensure that all
 	// settings are present and have a valid value
 	if(readFTLconf(&config, true))
-		log_info("Parsed config file "GLOBALTOMLPATH" successfully");
+		log_info("Parsed config file %s successfully", GLOBALTOMLPATH);
 
 	set_default_tcp_limit();
 

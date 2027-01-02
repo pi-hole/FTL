@@ -23,10 +23,10 @@
 #include <sys/time.h>
 // free()
 #include <stdlib.h>
-// PIHOLE_INSTALL_DIR
+// PIHOLE_SYSCONF_DIR
 #include "install_paths.h"
 
-#define WATCHDIR PIHOLE_INSTALL_DIR
+#define WATCHDIR PIHOLE_SYSCONF_DIR
 
 static int inotify_fd = -1;
 static int inotify_wd = -1;

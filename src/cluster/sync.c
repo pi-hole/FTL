@@ -703,7 +703,7 @@ static bool cluster_leases_write(const uint8_t *data, const size_t size,
 		if(fsetxattr(fd, LEASE_SOURCE, source, strlen(source), 0) != 0 && !warned)
 		{
 			log_warn("cluster: cannot set extended file attributes in %s (%s), released DHCP leases may come back after a restart",
-			         PIHOLE_INSTALL_DIR, strerror(errno));
+			         PIHOLE_SYSCONF_DIR, strerror(errno));
 			warned = true;
 		}
 	}
@@ -2140,7 +2140,7 @@ static void write_state_file(const struct cluster_sync_state *state)
 		return;
 	}
 
-	const int dirfd = open("/etc/pihole", O_RDONLY | O_DIRECTORY);
+	const int dirfd = open(PIHOLE_SYSCONF_DIR, O_RDONLY | O_DIRECTORY);
 	if(dirfd >= 0)
 	{
 		fsync(dirfd);

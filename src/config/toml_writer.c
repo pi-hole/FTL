@@ -321,7 +321,7 @@ static bool write_config_contents(const bool verbose, FILE *fp, struct config *c
 			// Rotating the good config away and renaming this over
 			// it would leave FTL starting from a file cut off
 			// mid-value next time
-			log_err("Not replacing "GLOBALTOMLPATH", the new config could not be written");
+			log_err("Not replacing %s, the new config could not be written", GLOBALTOMLPATH);
 			if(unlink(GLOBALTOMLPATH".tmp") != 0)
 				log_warn("Cannot remove temporary config file: %s", strerror(errno));
 			return false;

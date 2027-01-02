@@ -1586,7 +1586,7 @@ void initConfig(struct config *conf)
 	conf->webserver.tls.cert.a = cJSON_CreateStringReference("A valid TLS certificate file (*.pem)");
 	conf->webserver.tls.cert.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
 	conf->webserver.tls.cert.t = CONF_STRING;
-	conf->webserver.tls.cert.d.s = (char*)(PIHOLE_INSTALL_DIR "/tls.pem");
+	conf->webserver.tls.cert.d.s = (char*)(PIHOLE_SYSCONF_DIR "/tls.pem");
 	conf->webserver.tls.cert.c = validate_filepath_empty;
 
 	conf->webserver.tls.minVersion.k = "webserver.tls.minVersion";
@@ -1618,7 +1618,7 @@ void initConfig(struct config *conf)
 	conf->webserver.paths.webroot.a = cJSON_CreateStringReference("A valid absolute path not containing \""CONFIG_DIR"\"");
 	conf->webserver.paths.webroot.t = CONF_STRING;
 	conf->webserver.paths.webroot.f = FLAG_RESTART_FTL | FLAG_API_READ_ONLY | FLAG_NO_CLUSTER;
-	conf->webserver.paths.webroot.d.s = (char*)"/var/www/html";
+	conf->webserver.paths.webroot.d.s = (char*)PIHOLE_WEBROOT;
 	conf->webserver.paths.webroot.c = validate_webroot;
 
 	conf->webserver.paths.webhome.k = "webserver.paths.webhome";
@@ -1714,7 +1714,7 @@ void initConfig(struct config *conf)
 	conf->webserver.api.app_sudo.c = validate_stub; // Only type-based checking
 
 	conf->webserver.api.cli_pw.k = "webserver.api.cli_pw";
-	conf->webserver.api.cli_pw.h = "Should FTL create a temporary CLI password?\n\n This password is stored in clear in "PIHOLE_INSTALL_DIR" and can be used by the CLI (pihole ...  commands) to authenticate against the API. Note that the password is only valid for the current session and regenerated on each FTL restart. Sessions initiated with this password cannot modify the Pi-hole configuration (change passwords, etc.) for security reasons but can still use the API to query data and manage lists.";
+	conf->webserver.api.cli_pw.h = "Should FTL create a temporary CLI password?\n\n This password is stored in clear in "PIHOLE_SYSCONF_DIR" and can be used by the CLI (pihole ...  commands) to authenticate against the API. Note that the password is only valid for the current session and regenerated on each FTL restart. Sessions initiated with this password cannot modify the Pi-hole configuration (change passwords, etc.) for security reasons but can still use the API to query data and manage lists.";
 	conf->webserver.api.cli_pw.t = CONF_BOOL;
 	conf->webserver.api.cli_pw.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
 	conf->webserver.api.cli_pw.d.b = true;
@@ -1832,7 +1832,7 @@ void initConfig(struct config *conf)
 	conf->files.database.a = cJSON_CreateStringReference("Any FTL database");
 	conf->files.database.t = CONF_STRING;
 	conf->files.database.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
-	conf->files.database.d.s = (char*)(PIHOLE_INSTALL_DIR "/pihole-FTL.db");
+	conf->files.database.d.s = (char*)(PIHOLE_STATE_DIR "/pihole-FTL.db");
 	conf->files.database.c = validate_filepath;
 
 	conf->files.gravity.k = "files.gravity";
@@ -1840,7 +1840,7 @@ void initConfig(struct config *conf)
 	conf->files.gravity.a = cJSON_CreateStringReference("Any Pi-hole gravity database");
 	conf->files.gravity.t = CONF_STRING;
 	conf->files.gravity.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
-	conf->files.gravity.d.s = (char*)(PIHOLE_INSTALL_DIR "/gravity.db");
+	conf->files.gravity.d.s = (char*)(PIHOLE_STATE_DIR "/gravity.db");
 	conf->files.gravity.c = validate_filepath;
 
 	conf->files.gravity_tmp.k = "files.gravity_tmp";
@@ -1856,7 +1856,7 @@ void initConfig(struct config *conf)
 	conf->files.macvendor.a = cJSON_CreateStringReference("Any Pi-hole macvendor database");
 	conf->files.macvendor.t = CONF_STRING;
 	conf->files.macvendor.f = FLAG_NO_CLUSTER;
-	conf->files.macvendor.d.s = (char*)(PIHOLE_INSTALL_DIR "/macvendor.db");
+	conf->files.macvendor.d.s = (char*)(PIHOLE_SHARE_DIR "/macvendor.db");
 	conf->files.macvendor.c = validate_filepath;
 
 	conf->files.pcap.k = "files.pcap";
@@ -1875,7 +1875,7 @@ void initConfig(struct config *conf)
 	conf->files.log.dnsmasq.a = cJSON_CreateStringReference("Any writable file");
 	conf->files.log.dnsmasq.t = CONF_STRING;
 	conf->files.log.dnsmasq.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
-	conf->files.log.dnsmasq.d.s = (char*)"/var/log/pihole/pihole.log";
+	conf->files.log.dnsmasq.d.s = (char*)(PIHOLE_LOG_DIR "/pihole.log");
 	conf->files.log.dnsmasq.c = validate_filepath_empty;
 
 	conf->files.log.webserver.k = "files.log.webserver";
@@ -1883,7 +1883,7 @@ void initConfig(struct config *conf)
 	conf->files.log.webserver.a = cJSON_CreateStringReference("Any writable file");
 	conf->files.log.webserver.t = CONF_STRING;
 	conf->files.log.webserver.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;
-	conf->files.log.webserver.d.s = (char*)"/var/log/pihole/webserver.log";
+	conf->files.log.webserver.d.s = (char*)(PIHOLE_LOG_DIR "/webserver.log");
 	conf->files.log.webserver.c = validate_filepath;
 
 	// struct misc
@@ -2164,7 +2164,7 @@ void initConfig(struct config *conf)
 	conf->debug.config.c = validate_stub; // Only type-based checking
 
 	conf->debug.inotify.k = "debug.inotify";
-	conf->debug.inotify.h = "Debug monitoring of "PIHOLE_INSTALL_DIR" filesystem events";
+	conf->debug.inotify.h = "Debug monitoring of "PIHOLE_SYSCONF_DIR" filesystem events";
 	conf->debug.inotify.t = CONF_BOOL;
 	conf->debug.inotify.f = FLAG_NO_CLUSTER;
 	conf->debug.inotify.d.b = false;
@@ -2854,7 +2854,7 @@ bool getLogFilePath(bool try_read)
 	config.files.log.ftl.h = "The location of FTL's log file";
 	config.files.log.ftl.a = cJSON_CreateStringReference("any writable file");
 	config.files.log.ftl.t = CONF_STRING;
-	config.files.log.ftl.d.s = (char*)"/var/log/pihole/FTL.log";
+	config.files.log.ftl.d.s = (char*)(PIHOLE_LOG_DIR "/FTL.log");
 	config.files.log.ftl.v.s = config.files.log.ftl.d.s;
 	config.files.log.ftl.c = validate_filepath;
 	config.files.log.ftl.f = FLAG_RESTART_FTL | FLAG_NO_CLUSTER;

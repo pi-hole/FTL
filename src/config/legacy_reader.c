@@ -61,7 +61,7 @@ bool getLogFilePathLegacy(struct config *conf, FILE *fp)
 		return false;
 
 	// Read LOGFILE value if available
-	// defaults to: "/var/log/pihole/FTL.log"
+	// defaults to: PIHOLE_LOG_DIR "/FTL.log"
 	char *buffer = parseFTLconf(fp, "LOGFILE");
 	char *val_buffer = NULL;
 
@@ -74,7 +74,7 @@ bool getLogFilePathLegacy(struct config *conf, FILE *fp)
 			free(conf->files.log.ftl.v.s);
 
 		// Use standard path if no custom path was obtained from the config file
-		conf->files.log.ftl.v.s = strdup("/var/log/pihole/FTL.log");
+		conf->files.log.ftl.v.s = strdup(PIHOLE_LOG_DIR "/FTL.log");
 		conf->files.log.ftl.t = CONF_STRING_ALLOCATED;
 
 		// Test if memory allocation was successful
