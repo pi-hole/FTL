@@ -109,8 +109,9 @@ static unsigned int build_client_temparray(int *temparray, const int slot, const
 		// Get client pointer
 		const clientsData *client = getClient(clientID, true);
 
-		// Skip invalid (recycled) clients
-		if(client == NULL)
+		// Skip invalid (recycled) clients and those only hidden queries
+		// have counted
+		if(client == NULL || client->flags.hidden_only)
 			continue;
 
 		// Skip clients matching webserver.api.excludeClients, and those

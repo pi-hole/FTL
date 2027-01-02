@@ -700,7 +700,7 @@ void initConfig(struct config *conf)
 	conf->dns.EDNS0ECS.c = validate_stub; // Only type-based checking
 
 	conf->dns.ignoreLocalhost.k = "dns.ignoreLocalhost";
-	conf->dns.ignoreLocalhost.h = "Should FTL hide queries made by localhost?";
+	conf->dns.ignoreLocalhost.h = "Should FTL hide queries made by localhost? Such queries are analyzed and filtered like any other query, they are only left out of the statistics, the query log and the long-term database.";
 	conf->dns.ignoreLocalhost.t = CONF_BOOL;
 	conf->dns.ignoreLocalhost.d.b = false;
 	conf->dns.ignoreLocalhost.c = validate_stub; // Only type-based checking
@@ -3401,7 +3401,7 @@ static void mark_host_client(const cJSON *entry, const bool old_record)
 	if(inet_pton(AF_INET6, ip, &addr) == 1 && inet_ntop(AF_INET6, &addr, ip, sizeof(ip)) == NULL)
 		return;
 
-	const int id = findClientID(ip, false, false, 0);
+	const int id = findClientID(ip, false, false, 0, false);
 	clientsData *client = id < 0 ? NULL : getClient(id, true);
 	if(client == NULL)
 		return;

@@ -106,7 +106,7 @@ static cJSON *blocking_snapshot(void)
 				continue;
 			}
 			if(rule->scope == BLOCKING_CLIENT)
-				clientID = findClientID(label, false, false, 0);
+				clientID = findClientID(label, false, false, 0, false);
 		}
 
 		if(label == NULL)
@@ -147,7 +147,7 @@ static int resolve_target(enum blocking_scope *scope, const char *name, int64_t 
 		char ip[INET6_ADDRSTRLEN];
 		const int family = strchr(name, ':') == NULL ? AF_INET : AF_INET6;
 		if(inet_pton(family, name, addr) == 1 && inet_ntop(family, addr, ip, sizeof(ip)) != NULL)
-			clientID = findClientID(ip, false, false, 0);
+			clientID = findClientID(ip, false, false, 0, false);
 	}
 
 	// A domain is allowed for one address, never for all hidden clients

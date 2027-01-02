@@ -282,6 +282,8 @@ int api_stats_summary(struct ftl_conn *api)
 	const int forwarded = get_forwarded_count();
 	const int cached = get_cached_count();
 	const countersStruct snapshot = *counters;
+	const unsigned int num_clients = get_visible_client_count();
+	const unsigned int num_domains = get_visible_domain_count();
 
 	// Count clients that have been active within the most recent 24 hours
 	unsigned int activeclients = get_active_clients();
@@ -299,7 +301,7 @@ int api_stats_summary(struct ftl_conn *api)
 	JSON_ADD_NUMBER_TO_OBJECT(queries, "total", total);
 	JSON_ADD_NUMBER_TO_OBJECT(queries, "blocked", blocked);
 	JSON_ADD_NUMBER_TO_OBJECT(queries, "percent_blocked", percent_blocked);
-	JSON_ADD_NUMBER_TO_OBJECT(queries, "unique_domains", snapshot.domains_total);
+	JSON_ADD_NUMBER_TO_OBJECT(queries, "unique_domains", num_domains);
 	JSON_ADD_NUMBER_TO_OBJECT(queries, "forwarded", forwarded);
 	JSON_ADD_NUMBER_TO_OBJECT(queries, "cached", cached);
 
@@ -323,7 +325,7 @@ int api_stats_summary(struct ftl_conn *api)
 
 	cJSON *clients = JSON_NEW_OBJECT();
 	JSON_ADD_NUMBER_TO_OBJECT(clients, "active", activeclients);
-	JSON_ADD_NUMBER_TO_OBJECT(clients, "total", snapshot.clients_total);
+	JSON_ADD_NUMBER_TO_OBJECT(clients, "total", num_clients);
 
 	cJSON *gravity = JSON_NEW_OBJECT();
 	JSON_ADD_NUMBER_TO_OBJECT(gravity, "domains_being_blocked", snapshot.database.gravity);
@@ -874,7 +876,7 @@ int api_stats_recentblocked(struct ftl_conn *api)
 	for(int queryID = counters->queries - 1; queryID >= 0 && found < count; queryID--)
 	{
 		const queriesData *query = getQuery(queryID, true);
-		if(query == NULL)
+		if(query == NULL || query->flags.hidden)
 			continue;
 
 		if(query->flags.blocked)

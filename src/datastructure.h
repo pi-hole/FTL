@@ -59,6 +59,10 @@ typedef struct {
 		// query stops being a forwarded one, or by the GC when it expires
 		bool upstream_counted :1;
 		bool has_ede :1;
+		// Query is filtered like any other but kept out of the statistics,
+		// the query log and the database (dns.ignoreLocalhost). It holds
+		// its client and domain through their hiddencount only
+		bool hidden :1;
 		// The lists could not be checked (database busy), so being
 		// answered says nothing about the domain
 		bool unchecked :1;
@@ -94,7 +98,7 @@ typedef struct {
 typedef struct {
 	// Hot fields ordered first for cache locality; cold overTime[] array at
 	// end. Contains size_t fields -> size differs by architecture (64-bit:
-	// 688 bytes for OVERTIME_SLOTS=145; 32-bit: 672 bytes).
+	// 696 bytes for OVERTIME_SLOTS=145; 32-bit: 680 on armhf, 676 on i386).
 	// On 64-bit gravity_id fills the padding between hash and groupspos,
 	// keeping ippos at the start of the next cache line (offset 64).
 	unsigned char magic;
@@ -117,6 +121,7 @@ typedef struct {
 		bool nameFromDB:1;
 		bool local_name_changed:1; // re-resolve after a dns.hosts edit
 		bool unnamed_ipv6:1; // no name yet, look once more when refreshing
+		bool hidden_only:1; // only hidden queries have counted this client
 		bool local_name_removed:1; // current name matched an edited hosts line
 		bool retry_name:1; // looked up already, look once more when due
 		bool name_invalidated:1; // discard an in-flight lookup after a network change
@@ -137,6 +142,10 @@ typedef struct {
 	double firstSeen;
 	double lastQuery;
 	uint32_t lastMACLookup; // last recorded MAC lookup, see SHM_TIME_EPOCH
+	// Queries kept out of the statistics (dns.ignoreLocalhost) are counted
+	// here instead. Not a statistic - it only tells garbage collection that
+	// this client is still referenced by a query
+	int hiddencount;
 	// overTime is accessed only every 10 minutes (cold), so it lives at the
 	// end to keep hot fields within the first two 64-byte cache lines:
 	// line 0 (0–63): magic...hash + groupspos; line 1 (64–127): ippos...lastMACLookup.
@@ -154,11 +163,14 @@ typedef struct {
 	unsigned char magic;
 	struct domain_flags {
 		bool in_database:1;
+		bool hidden_only:1; // See clientsData.flags.hidden_only
 	} flags;
 	uint16_t allowances; // Clients this domain is temporarily allowed for
 	int count;
 	int blockedcount;
 	int cname_refcount;
+	// See clientsData.hiddencount
+	int hiddencount;
 	int db_id;
 	unsigned int id;
 	uint32_t hash;
@@ -209,11 +221,11 @@ void queryIDMap_insert(const int dnsmasq_id, const int query_index);
 void queryIDMap_clear(void);
 #define findUpstreamID(upstream, port) _findUpstreamID(upstream, port, __LINE__, __FUNCTION__, __FILE__)
 int _findUpstreamID(const char *upstream, const in_port_t port, int line, const char *func, const char *file);
-#define findDomainID(domain, count) _findDomainID(domain, count, __LINE__, __FUNCTION__, __FILE__)
-int _findDomainID(const char *domain, const bool count, int line, const char *func, const char *file);
+#define findDomainID(domain, count, hidden) _findDomainID(domain, count, hidden, __LINE__, __FUNCTION__, __FILE__)
+int _findDomainID(const char *domain, const bool count, const bool hidden, int line, const char *func, const char *file);
 int lookupDomainID(const char *domain);
-#define findClientID(client, count, aliasclient, now) _findClientID(client, count, aliasclient, now, __LINE__, __FUNCTION__, __FILE__)
-int _findClientID(const char *client, const bool count, const bool aliasclient, const double now, int line, const char *func, const char *file);
+#define findClientID(client, count, aliasclient, now, hidden) _findClientID(client, count, aliasclient, now, hidden, __LINE__, __FUNCTION__, __FILE__)
+int _findClientID(const char *client, const bool count, const bool aliasclient, const double now, const bool hidden, int line, const char *func, const char *file);
 #define findCacheID(domainID, clientID, query_type, create_new) _findCacheID(domainID, clientID, query_type, create_new, __FUNCTION__, __LINE__, __FILE__)
 int _findCacheID(const unsigned int domainID, const unsigned int clientID, const enum query_type query_type, const bool create_new, const char *func, const int line, const char *file);
 bool isValidIPv4(const char *addr);
@@ -245,7 +257,9 @@ const char *getClientNameString(const queriesData *query);
 int query_get_ede(const queriesData *query) __attribute__((pure));
 void query_set_ede(queriesData *query, const int ede);
 
-void change_clientcount(clientsData *client, const int total, const int blocked, const int overTimeIdx, const int overTimeMod);
+void change_clientcount(clientsData *client, const int total, const int blocked, const int overTimeIdx, const int overTimeMod, const bool hidden);
+unsigned int get_visible_client_count(void);
+unsigned int get_visible_domain_count(void);
 const char *get_query_type_str(const enum query_type type, const queriesData *query, char buffer[20]);
 const char *get_query_status_str(const enum query_status status) __attribute__ ((const));
 const char *get_query_dnssec_str(const enum dnssec_status dnssec) __attribute__ ((const));

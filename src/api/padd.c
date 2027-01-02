@@ -98,7 +98,7 @@ int api_padd(struct ftl_conn *api)
 		for(int queryID = counters->queries - 1; queryID >= 0 ; queryID--)
 		{
 			const queriesData *query = getQuery(queryID, true);
-			if(query == NULL)
+			if(query == NULL || query->flags.hidden)
 				continue;
 
 			if(query->flags.blocked)
