@@ -132,7 +132,7 @@ def test_token_lifecycle(auth, admin, app):
     fresh = provision(admin)
     assert requests.post(MCP, headers=auth, json={}, timeout=5).status_code == 401
     auth.update(fresh)
-    assert token not in Path("/var/log/pihole/FTL.log").read_text()
+    assert token not in Path("/var/log/pihole/FTL.log").read_text(errors="replace")
 
 
 def test_isolated_credentials(auth, admin):

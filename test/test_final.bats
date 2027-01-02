@@ -100,6 +100,8 @@ teardown() {
   # restart.bats: 2x pihole.toml writes (misc.restart_delay + dns.cache.size before a stop, restored by the CLI)
   # restart.bats: 6x pihole.toml writes (six accepted PATCHes to see whether FTL restarts)
   # pytest: 2x pihole.toml writes (auth workflow test 07k debug.api enable + restore)
+  # pytest: 5x pihole.toml writes (Prometheus token generate + reset, per-entity test token, enable + restore)
+  # pytest: 4x pihole.toml writes (Prometheus blocking test: token generate + reset, blocking disabled + enabled again)
   #
   # This count also depends on test/pihole.toml being what this build writes:
   # FTL rewrites the file at startup when it is not, which is one more write
@@ -117,7 +119,7 @@ teardown() {
   if [[ "${CI_ARCH}" == "linux/riscv64" ]]; then
     assert_line --index 0 "50"
   else
-    [[ ${lines[0]} == "211" ]]
+    [[ ${lines[0]} == "220" ]]
   fi
   # CLI password set/remove trigger inotify reload but result in
   # "pihole.toml unchanged" as the in-memory config already matches

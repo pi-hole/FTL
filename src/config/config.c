@@ -1360,7 +1360,7 @@ void initConfig(struct config *conf)
 	conf->cluster.tls.ca.c = validate_filepath_empty;
 
 	conf->cluster.sync.credentials.k = "cluster.sync.credentials";
-	conf->cluster.sync.credentials.h = "Should the web interface password travel with the rest of the configuration? With this enabled the nodes are interchangeable down to the password, which is what most people want from a cluster - a node that takes over is the same Pi-hole with the same login.\n\n It is worth knowing what it costs. The nodes authenticate to each other with the shared secret in /etc/pihole/cluster_secret, and with the password synchronized that file becomes as good as the password on every node: whoever holds it can set a password they know everywhere. With this disabled the secret can still change what the cluster keeps in step, but it cannot log in anywhere.\n\n The two-factor secret travels with it. A cluster that synchronized the password but not the second factor would be one where the second factor is skipped by opening a different node instead. A node that accepts a two-factor code tells the others right away, so the same code is refused on them a moment later, and within one cluster.interval on a node it could not reach at the time. The application passwords travel as well, and webserver.api.app_sudo stays on each node, so an application password can change the configuration of every node as soon as one of them allows it.\n\n Credentials only travel while every member is an https:// one, whatever this is set to: a signature keeps a peer from changing them, not from reading them. This setting is not synchronized - each node decides for itself what it accepts.";
+	conf->cluster.sync.credentials.h = "Should the web interface password travel with the rest of the configuration? With this enabled the nodes are interchangeable down to the password, which is what most people want from a cluster - a node that takes over is the same Pi-hole with the same login.\n\n It is worth knowing what it costs. The nodes authenticate to each other with the shared secret in /etc/pihole/cluster_secret, and with the password synchronized that file becomes as good as the password on every node: whoever holds it can set a password they know everywhere. With this disabled the secret can still change what the cluster keeps in step, but it cannot log in anywhere.\n\n The two-factor secret travels with it. A cluster that synchronized the password but not the second factor would be one where the second factor is skipped by opening a different node instead. A node that accepts a two-factor code tells the others right away, so the same code is refused on them a moment later, and within one cluster.interval on a node it could not reach at the time. The application passwords and the Prometheus token travel as well, and webserver.api.app_sudo stays on each node, so an application password can change the configuration of every node as soon as one of them allows it.\n\n Credentials only travel while every member is an https:// one, whatever this is set to: a signature keeps a peer from changing them, not from reading them. This setting is not synchronized - each node decides for itself what it accepts.";
 	conf->cluster.sync.credentials.t = CONF_BOOL;
 	conf->cluster.sync.credentials.f = FLAG_NO_CLUSTER;
 	conf->cluster.sync.credentials.d.b = true;
@@ -1824,6 +1824,31 @@ void initConfig(struct config *conf)
 	conf->webserver.api.mcp.maintenance.f = FLAG_NO_CLUSTER;
 	conf->webserver.api.mcp.maintenance.d.b = false;
 	conf->webserver.api.mcp.maintenance.c = validate_stub;
+
+	// sub-struct webserver.api.prometheus
+	conf->webserver.api.prometheus.token.k = "webserver.api.prometheus.token";
+	conf->webserver.api.prometheus.token.h = "SHA-256 hash of the token required to scrape the Prometheus endpoint at /api/metrics.\n\n This endpoint is disabled and returns HTTP 404 while this value is empty (the default). Generate a token through the API (POST /api/auth/prometheus): FTL creates a random token, stores its hash here automatically (invalidating any previous token) and returns the raw token exactly once. The scraper must then send that raw token in an \"Authorization: Bearer <token>\" header. To disable the endpoint again, set this value back to an empty string. The token is intentionally separate from the login/session password so a long-running scraper does not consume login sessions, and it stays required even on installs without a UI password.\n\n This setting is write-only, the hash itself cannot be read back, but the CLI and the API will show \"" PASSWORD_VALUE "\" to indicate that a token is configured.";
+	conf->webserver.api.prometheus.token.a = cJSON_CreateStringReference("A 64-character lowercase SHA-256 hex digest, or an empty string to disable the endpoint");
+	conf->webserver.api.prometheus.token.t = CONF_STRING;
+	conf->webserver.api.prometheus.token.d.s = (char*)"";
+	// Masked on API/CLI reads like the TOTP secret. It stays in pihole.toml, so
+	// teleporter backups keep working, and travels with the other credentials,
+	// so one scraper token works on every node of a cluster
+	conf->webserver.api.prometheus.token.f = FLAG_WRITE_ONLY | FLAG_CREDENTIAL;
+	conf->webserver.api.prometheus.token.c = validate_prometheus_token_hash;
+
+	conf->webserver.api.prometheus.perEntityMetrics.k = "webserver.api.prometheus.perEntityMetrics";
+	conf->webserver.api.prometheus.perEntityMetrics.h = "Should the Prometheus endpoint expose per-domain and per-client time series (top domains/clients as labeled metrics)?\n\n These series reveal browsing behavior and the list of active clients, so they are disabled by default and only aggregate metrics are exported. When enabled, the misc.privacylevel setting and the webserver.api.excludeDomains/excludeClients filters are still honored, and the number of series is capped by webserver.api.prometheus.topN.";
+	conf->webserver.api.prometheus.perEntityMetrics.t = CONF_BOOL;
+	conf->webserver.api.prometheus.perEntityMetrics.d.b = false;
+	conf->webserver.api.prometheus.perEntityMetrics.c = validate_stub; // Only type-based checking
+
+	conf->webserver.api.prometheus.topN.k = "webserver.api.prometheus.topN";
+	conf->webserver.api.prometheus.topN.h = "When webserver.api.prometheus.perEntityMetrics is enabled, up to how many top domains and top clients should be exported? This bounds the number of time series (and hence the label cardinality) the endpoint produces. Setting this to 0 disables the per-entity series entirely.";
+	conf->webserver.api.prometheus.topN.a = cJSON_CreateStringReference("A non-negative integer (0 - 1000)");
+	conf->webserver.api.prometheus.topN.t = CONF_UINT;
+	conf->webserver.api.prometheus.topN.d.ui = 100;
+	conf->webserver.api.prometheus.topN.c = validate_prometheus_topn;
 
 	// struct files
 	// Note: files.pid is hardcoded as FTL_PID_FILE — see GHSA-6w8x-p785-6pm4

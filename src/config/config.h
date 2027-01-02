@@ -366,6 +366,11 @@ struct config {
 				struct conf_item config;
 				struct conf_item maintenance;
 			} mcp;
+			struct {
+				struct conf_item token;
+				struct conf_item perEntityMetrics;
+				struct conf_item topN;
+			} prometheus;
 		} api;
 	} webserver;
 
