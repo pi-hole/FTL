@@ -565,3 +565,12 @@ time.sleep(120)' > /dev/null 2>&1 3>&- &
   assert_success
   assert_output "$fp_b"
 }
+
+@test "webserver: a client stalling in a TLS record does not hold a relayed connection" {
+  # CivetWeb closes the idle keep-alive connection after 5 s, which has to end
+  # the relay although the client keeps sending bytes of an unfinished record
+  run python3 test/dotdoh_query.py h1drip 127.0.0.1 443 15
+  echo "$output"
+  [[ "$output" =~ ^closed\ after\ ([0-9]+)\ s$ ]]
+  [[ "${BASH_REMATCH[1]}" -lt 15 ]]
+}

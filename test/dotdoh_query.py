@@ -61,6 +61,11 @@
 #                                                 <secs>; creates <ready> once bound
 #                                                 and leaves the first copy of each
 #                                                 drop-* name unanswered
+#   h1doh <host> <port> <how>                     DoH GET over HTTP/1.1 with an odd
+#                                                 Content-Length or Connection, print
+#                                                 the responses
+#   h1drip <host> <port> <secs>                   stall mid TLS record after a
+#                                                 request, print when FTL closes
 #
 # The whole 127.0.0.0/8 is loopback on Linux, so binding <src> (e.g. 127.0.0.2)
 # as the source address while connecting to 127.0.0.1 lets the test assert that
@@ -1564,6 +1569,101 @@ def proxy_request(host, port, client_ip, source, req, pad=0, drip=0.0, ssl=True)
     return status, headers, payload
 
 
+def _h1_ctx():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
+
+
+def h1_doh(host, port, how):
+    """Send a DoH GET over HTTP/1.1 with the Content-Length or Connection field
+    how names. The first three carry a second DoH GET as their body. Returns the
+    status and Connection header of each response until FTL closes the
+    connection or 3 s pass."""
+    dns = base64.urlsafe_b64encode(build_query("a.ftl")).rstrip(b"=")
+    get = b"GET /dns-query?dns=" + dns + b" HTTP/1.1\r\nHost: pi.hole\r\n"
+    tail = get + b"Connection: close\r\n\r\n"
+    n = str(len(tail)).encode()
+    fields = {
+        "padded": b"Content-Length: " + n.rjust(24, b"0") + b"\r\n",
+        "twice": b"Content-Length: " + n + b"\r\nContent-Length: 0\r\n",
+        "negative": b"Content-Length: -" + n + b"\r\n",
+        "ows": b"Content-Length: 0 \t\r\nConnection: close\r\n",
+        "close": b"Connection: keep-alive, close\r\n",
+    }
+    req = get + fields[how] + b"\r\n"
+    if how in ("padded", "twice", "negative"):
+        req += tail
+    data = b""
+    with socket.create_connection((host, port), timeout=1) as raw:
+        with _h1_ctx().wrap_socket(raw, server_hostname="pi.hole") as conn:
+            conn.sendall(req)
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                try:
+                    chunk = conn.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+    out = []
+    while b"\r\n\r\n" in data:
+        head, _, data = data.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        data = data[int(headers.get("content-length", "0")):]
+        out.append("%s %s" % (lines[0].split(" ", 2)[1], headers.get("connection", "-")))
+    return out
+
+
+def h1_drip(host, port, secs):
+    """Send a request over HTTP/1.1 and read its response, then start a TLS
+    record and send one byte of it per second. Returns after how many seconds
+    FTL closed the connection, or None if it did not within secs."""
+    with socket.create_connection((host, port), timeout=5) as raw:
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        tls = _h1_ctx().wrap_bio(incoming, outgoing, server_hostname="pi.hole")
+
+        def pump(op):
+            while True:
+                try:
+                    return op()
+                except ssl.SSLWantReadError:
+                    raw.sendall(outgoing.read())
+                    chunk = raw.recv(65536)
+                    if not chunk:
+                        raise ConnectionError("closed before the response")
+                    incoming.write(chunk)
+        pump(tls.do_handshake)
+        tls.write(b"GET /api/info/login HTTP/1.1\r\nHost: pi.hole\r\n\r\n")
+        raw.sendall(outgoing.read())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            resp += pump(lambda: tls.read(65536))
+        # Header of a 1000 byte application data record
+        raw.sendall(b"\x17\x03\x03\x03\xe8")
+        raw.settimeout(1)
+        start = time.monotonic()
+        while time.monotonic() - start < secs:
+            try:
+                raw.sendall(b"\x00")
+                if not raw.recv(65536):
+                    return time.monotonic() - start
+            except socket.timeout:
+                pass
+            except OSError:
+                return time.monotonic() - start
+    return None
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit("usage: dotdoh_query.py <emit|emitpad|emitqr|emiturl|slowserver|check|tcpkeep|tcpcross|dot|dotqr|dotmulti|dotgarbage|"
@@ -1708,6 +1808,13 @@ def main():
         req = ("GET %s HTTP/1.1\r\nHost: pi.hole\r\nConnection: close\r\n\r\n" % path).encode()
         status, _, _ = proxy_request(host, int(port), client_ip, source, req)
         print("HTTP %s" % status)
+    elif cmd == "h1doh":
+        _, _, host, port, how = sys.argv[:5]
+        print(", ".join(h1_doh(host, int(port), how)))
+    elif cmd == "h1drip":
+        _, _, host, port, secs = sys.argv[:5]
+        elapsed = h1_drip(host, int(port), float(secs))
+        print("open after %s s" % secs if elapsed is None else "closed after %d s" % elapsed)
     elif cmd == "dohproxyerror":
         # Status, Content-Type and first body line of a refused request
         _, _, host, port, domain, client_ip, source = sys.argv[:8]
