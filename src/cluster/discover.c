@@ -20,10 +20,21 @@
 #include "timers.h"
 
 #include <ifaddrs.h>
+#include <limits.h>
 #include <net/if.h>
 #include <arpa/inet.h>
 #include <poll.h>
 #include <fcntl.h>
+#include <stdint.h>
+#include <time.h>
+
+// Monotonic milliseconds so a backward wall-clock step cannot stall discovery.
+static int64_t monotonic_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 // A node joining a cluster has to find one that is already in it, and it cannot
 // ask the cluster because it is not a member yet. DNS would have to travel
@@ -287,15 +298,17 @@ unsigned int cluster_discover(struct cluster_found *found, const unsigned int ma
 		log_debug(DEBUG_API, "cluster: no interface to ask for other nodes");
 
 	unsigned int num = 0;
-	const double deadline = double_time() + timeout;
+	const int64_t timeout_ms = timeout > 0.0 ? (int64_t)(timeout * 1000.0) : 0;
+	const int64_t deadline = monotonic_ms() + timeout_ms;
 	while(num < max)
 	{
-		const double left = deadline - double_time();
-		if(left <= 0.0)
+		const int64_t left = deadline - monotonic_ms();
+		if(left <= 0)
 			break;
 
+		const int wait_ms = left > INT_MAX ? INT_MAX : (int)left;
 		struct pollfd p = { .fd = fd, .events = POLLIN };
-		if(poll(&p, 1, (int)(left * 1000)) < 1)
+		if(poll(&p, 1, wait_ms) < 1)
 			break;
 
 		char buf[128];
