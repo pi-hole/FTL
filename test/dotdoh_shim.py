@@ -75,6 +75,16 @@ def note_msgid(transport, query):
             fh.write("%s-msgid %d\n" % (transport, (query[0] << 8) | query[1]))
 
 
+def note_fin(transport, with_data):
+    # Record whether the FIN came in the same STREAM frame as the end of the query
+    # or in an empty one of its own, which some servers never answer
+    if not PAD_LOG:
+        return
+    with _pad_lock:
+        with open(PAD_LOG, "a") as fh:
+            fh.write("%s-fin %s\n" % (transport, "with-query" if with_data else "separate"))
+
+
 def note_proto(transport, proto):
     # Record the wire protocol a request arrived on (e.g. "HTTP/1.1") so the test
     # suite can assert the DoH transport. Written with a distinct "<t>-proto"
@@ -571,6 +581,7 @@ def start_doq_listener():
             # forgets to conclude its send side times out instead of passing.
             if not event.end_stream:
                 return
+            note_fin("doq", bool(event.data))
             self._bufs.pop(event.stream_id, None)
             if len(buf) < 2:
                 return

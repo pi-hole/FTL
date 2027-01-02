@@ -94,8 +94,11 @@ void doq_pool_free(struct doq_pool *p)
 }
 
 // Write the whole framed query to the request stream and close our sending side
-// with a FIN, which is how DoQ delimits the query (RFC 9250 Sec. 4.2). Returns
-// false on a fatal stream/connection error or on running out of time.
+// with a FIN, which is how DoQ delimits the query (RFC 9250 Sec. 4.2). The FIN
+// goes out with the last of the query: concluding the stream in a call of its own
+// sends it in a separate packet, and some servers never answer such a query
+// (dnsdist, see https://github.com/PowerDNS/pdns/issues/18438). Returns false on
+// a fatal stream/connection error or on running out of time.
 static bool doq_send_query(SSL *conn, SSL *stream, int fd,
                            const uint8_t *buf, size_t len, uint64_t deadline)
 {
@@ -103,7 +106,9 @@ static bool doq_send_query(SSL *conn, SSL *stream, int fd,
 	while(off < len)
 	{
 		size_t written = 0;
-		const int r = SSL_write_ex(stream, buf + off, len - off, &written);
+		// Concludes the stream only once all that was passed is written
+		const int r = SSL_write_ex2(stream, buf + off, len - off,
+		                            SSL_WRITE_FLAG_CONCLUDE, &written);
 		if(r == 1 && written > 0)
 		{
 			off += written;
@@ -121,8 +126,7 @@ static bool doq_send_query(SSL *conn, SSL *stream, int fd,
 		quic_wait(conn, fd, deadline);
 		SSL_handle_events(conn);
 	}
-	// FIN: no more data on this stream. The peer needs it to start resolving.
-	return SSL_stream_conclude(stream, 0) == 1;
+	return true;
 }
 
 // Read the length-prefixed answer from the request stream into buf. Returns the
