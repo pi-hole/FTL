@@ -958,11 +958,8 @@ void initConfig(struct config *conf)
 
 	// sub-struct dns.blocking
 	conf->dns.blocking.active.k = "dns.blocking.active";
-	conf->dns.blocking.active.h = "Should FTL block queries?\n\n A temporary status set with a timer is kept in memory only and ends when FTL restarts. If the requested mode is the one this setting already holds, the setting is changed to the opposite mode, which applies once the timer has elapsed.\n\n The status of individual clients and groups is kept in memory as well. It has no effect while blocking is disabled without a timer.";
+	conf->dns.blocking.active.h = "Should FTL block queries?\n\n A temporary status set with a timer is kept in memory only and ends when FTL restarts, unless another member of the cluster still has it. If the requested mode is the one this setting already holds, the setting is changed to the opposite mode, which applies once the timer has elapsed.\n\n The status of individual clients and groups is kept in memory as well. It has no effect while blocking is disabled without a timer.";
 	conf->dns.blocking.active.t = CONF_BOOL;
-	// Each node's own, as a timed status lives in this node's memory only:
-	// "Disable blocking" has to reach the same nodes with a timer and without
-	conf->dns.blocking.active.f = FLAG_NO_CLUSTER;
 	conf->dns.blocking.active.d.b = true;
 	conf->dns.blocking.active.c = validate_stub; // Only type-based checking
 
@@ -1305,7 +1302,7 @@ void initConfig(struct config *conf)
 	conf->cluster.name.c = validate_str_no_newline;
 
 	conf->cluster.members.k = "cluster.members";
-	conf->cluster.members.h = "The Pi-holes forming this cluster, as the URLs of their web interfaces - all of them, including this one. FTL recognizes its own entry and skips it, so the same list can be used on every node, and it is synchronized like any other setting: a node added on one of them is known to all of them shortly afterwards.\n\n At most eight nodes: every node polls every other one, so what a round costs the network grows with the square of the size.\n\n The nodes authenticate to each other with a shared secret rather than with individual passwords: FTL creates one in /etc/pihole/cluster_secret when clustering is enabled, and that file is copied to every other node once. A node that is already clustering reads it when FTL starts, so restart it after the copy.\n\n Write every node the same way and leave a default port off: \"https://192.168.0.5\" and \"https://192.168.0.5:443\" are polled as two nodes. A node written as an IPv6 address has to listen on IPv6 as well, which the default webserver.port does and a plain \"80\" does not.\n\n The nodes have to be able to reach each other: webserver.acl on every node has to admit the others, and a node with misc.readOnly set takes no configuration from them. Upstream servers are synchronized too, so a resolver on the node itself, such as 127.0.0.1#5335, has to exist on every node. Pausing blocking stays on the node it was paused on.\n\n Example: [ \"https://192.168.0.5\", \"https://192.168.0.6\" ]";
+	conf->cluster.members.h = "The Pi-holes forming this cluster, as the URLs of their web interfaces - all of them, including this one. FTL recognizes its own entry and skips it, so the same list can be used on every node, and it is synchronized like any other setting: a node added on one of them is known to all of them shortly afterwards.\n\n At most eight nodes: every node polls every other one, so what a round costs the network grows with the square of the size.\n\n The nodes authenticate to each other with a shared secret rather than with individual passwords: FTL creates one in /etc/pihole/cluster_secret when clustering is enabled, and that file is copied to every other node once. A node that is already clustering reads it when FTL starts, so restart it after the copy.\n\n Write every node the same way and leave a default port off: \"https://192.168.0.5\" and \"https://192.168.0.5:443\" are polled as two nodes. A node written as an IPv6 address has to listen on IPv6 as well, which the default webserver.port does and a plain \"80\" does not.\n\n The nodes have to be able to reach each other: webserver.acl on every node has to admit the others, and a node with misc.readOnly set takes no configuration from them. Upstream servers are synchronized too, so a resolver on the node itself, such as 127.0.0.1#5335, has to exist on every node. Pausing blocking on one node pauses it on all of them.\n\n Example: [ \"https://192.168.0.5\", \"https://192.168.0.6\" ]";
 	conf->cluster.members.a = cJSON_CreateStringReference("Array of http:// or https:// URLs, one per node of the cluster, e.g. \"https://192.168.0.5\"");
 	conf->cluster.members.t = CONF_JSON_STRING_ARRAY;
 	// The cluster thread rebuilds its peer list from this before every
@@ -2898,10 +2895,14 @@ void set_blockingstatus(const bool enabled, const double delay)
 	lock_shm();
 	const bool changed = config.dns.blocking.active.v.b != active;
 	config.dns.blocking.active.v.b = active;
-	set_blocking_override(BLOCKING_GLOBAL, 0, -1, 0, delay > 0 ? timed : BLOCKING_UNKNOWN, delay);
-	unlock_shm();
 	if(changed)
-		writeFTLtoml(true, NULL);
+		config_generation++;
+	set_blocking_override(BLOCKING_GLOBAL, 0, -1, 0, delay > 0 ? timed : BLOCKING_UNKNOWN, delay, false);
+	unlock_shm();
+	// A read-only node is back to its file after a restart, so the change is
+	// not one for the cluster
+	if(changed && config_write() && !config.misc.readOnly.v.b)
+		config_stamp_local_change();
 }
 
 const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type)

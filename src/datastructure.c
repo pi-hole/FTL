@@ -366,6 +366,10 @@ int _findDomainID(const char *domainString, const bool count, int line, const ch
 		counters->domains++;
 	counters->domains_total++;
 
+	// It may be allowed already on another cluster member
+	if(blocking_rules->waiting > 0)
+		resolve_waiting_overrides(false);
+
 	return domainID;
 }
 
@@ -490,6 +494,10 @@ int _findClientID(const char *clientIP, const bool count, const bool aliasclient
 	// Check if this client is managed by a alias-client
 	if(!aliasclient)
 		reset_aliasclient(NULL, client);
+
+	// It may be paused already on another cluster member
+	if(blocking_rules->waiting > 0)
+		resolve_waiting_overrides(false);
 
 	return clientID;
 }
@@ -814,7 +822,10 @@ void FTL_reload_all_domainlists(void)
 
 	// Group resolution below applies live overrides to the new membership.
 	if(blocking_rules->count > 0)
+	{
 		expire_blocking_overrides(blocking_now(), true);
+		resolve_waiting_overrides(true);
+	}
 
 	// Get size of gravity, number of domains, groups, clients, and lists
 	counters->database.gravity = gravityDB_count(GRAVITY_TABLE, false);

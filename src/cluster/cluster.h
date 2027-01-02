@@ -136,6 +136,7 @@ struct cluster_peer {
 	double answered_at;                // ...and when its answer was in hand
 	double clock_offset;               // how far the peer's clock is from ours [s]
 	double header_skew;                // the same, from the HTTP date of any answer, refusals included [s]
+	double blocking_changed;           // when its timers and overrides of the blocking status last changed
 	bool gravity_owed;                 // it took lists from somebody and has not rebuilt over them yet
 	char pinned[256];                  // settings it hashes but pins through the environment, so no push moves them
 	char pinned_credentials[256];      // the same, for the credential fingerprint
@@ -156,6 +157,7 @@ struct cluster_peer {
 	char pushed_confhash[CLUSTER_HASHLEN]; // what the peer held when we last caught it up
 	char pushed_ourhash[CLUSTER_HASHLEN];  // ...and what we held ourselves at the time
 	char pushed_credhash[CLUSTER_HASHLEN]; // ...and our credentials, which neither of those covers
+	double pushed_changed;             // ...and when we had last changed something, as a value can come back
 	bool stuck_valid;                  // ...and the same for its lists
 	double stuck_changed;
 	double retry_leases_at;            // when to try a failed lease download again
@@ -325,6 +327,8 @@ void cluster_note_poll(const char *from, const bool idle);
 double cluster_polled_by(const struct cluster_peer *peer, bool *idle);
 // A member said it is stopping, so the others take over without waiting
 void cluster_note_stopping(const char *from, const char *run);
+// A member changed its timers or overrides of the blocking status
+void cluster_note_blocking(const char *from);
 // ...whether one that served DHCP or held the address did so recently
 bool cluster_holder_stopped(void);
 

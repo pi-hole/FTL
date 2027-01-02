@@ -459,6 +459,8 @@ paths:
     $ref: 'cluster.yaml#/components/paths/status'
   /cluster/lists:
     $ref: 'cluster.yaml#/components/paths/lists'
+  /cluster/blocking:
+    $ref: 'cluster.yaml#/components/paths/blocking'
   /cluster/leases:
     $ref: 'cluster.yaml#/components/paths/leases'
   /cluster/discover:

@@ -36,16 +36,25 @@ typedef struct {
 
 typedef struct {
 	double expires; // Monotonic deadline in seconds, zero for no expiration
-	int64_t added; // Creation time of the gravity row, survives a rename
+	union {
+		int64_t added; // Creation time of the gravity row, survives a rename
+		struct {
+			uint32_t target; // String positions, the domain is zero for none
+			uint32_t domain;
+		} names; // What a waiting override is for
+	};
 	int32_t id; // Gravity ID, or a pinned SHM client ID for BLOCKING_ADDRESS
 	int32_t domain_id; // Pinned SHM domain ID of an allowed domain, -1 otherwise
 	enum blocking_scope scope:2;
 	bool enabled:1;
+	bool local:1; // Not shared with the other cluster members
+	bool waiting:1; // Has names instead of IDs, FTL does not know the target yet
 } blocking_override;
 
 typedef struct {
 	blocking_override overrides[256];
 	unsigned int count:9; // Includes the full table (256)
+	unsigned int waiting:9; // How many of them are waiting
 	bool master_disabled:1; // Also visible to already forked TCP workers
 	bool global_exempt:1;
 } blocking_overrides;

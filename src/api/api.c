@@ -115,6 +115,7 @@ static struct {
 	{ "/api/action/flush/logs",                 "",                           api_action_flush_logs,                 { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
 	{ "/api/action/flush/network",              "",                           api_action_flush_network,              { API_PARSE_JSON, 0                         }, true,  HTTP_POST },
 	{ "/api/cluster/lists",                     "",                           api_cluster_lists,                     { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
+	{ "/api/cluster/blocking",                  "",                           api_cluster_blocking,                  { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
 	{ "/api/cluster/leases",                    "",                           api_cluster_leases,                    { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
 	{ "/api/cluster/discover",                  "",                           api_cluster_discover,                  { API_FLAG_NONE, 0                          }, true,  HTTP_GET },
 	{ "/api/cluster/enroll",                    "",                           api_cluster_enroll,                    { API_PARSE_JSON, 0                         }, true,  HTTP_POST },

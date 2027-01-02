@@ -33,6 +33,8 @@
 #include "signals.h"
 // totp_last_counter(), totp_local_counter(), totp_observe_counter()
 #include "api/api.h"
+// take_shared_blocking_overrides()
+#include "timers.h"
 // prctl()
 #include <sys/prctl.h>
 
@@ -364,6 +366,14 @@ static void status_path(char *path, const size_t size, const uint64_t totp)
 	                         config.dhcp.active.v.b ? "true" : "false", holding ? "true" : "false");
 	if(totp > 0 && len > 0 && (size_t)len < size)
 		snprintf(path + len, size - len, "&totp=%llu", (unsigned long long)totp);
+}
+
+// When a peer changed its blocking status, zero for anything unusable. A stamp
+// from the future would outrank every later change
+static double blocking_stamp(const cJSON *changed)
+{
+	return cJSON_IsNumber(changed) && isfinite(changed->valuedouble) && changed->valuedouble > 0.0 &&
+	       changed->valuedouble <= double_time() + CLUSTER_MAX_CLOCK_OFFSET ? changed->valuedouble : 0.0;
 }
 
 static void poll_peer(struct cluster_peer *peer)
@@ -962,6 +972,8 @@ static void poll_peer(struct cluster_peer *peer)
 	const cJSON *theirlists = cJSON_GetObjectItem(sync, "gravity");
 	read_domain(theirlists, peer->gravityhash, &peer->gravity_changed);
 	peer->gravity_owed = cJSON_IsTrue(cJSON_GetObjectItem(theirlists, "owed"));
+	const cJSON *blocking = status_item(node, "sync", "blocking");
+	peer->blocking_changed = blocking_stamp(cJSON_GetObjectItem(blocking, "changed"));
 
 	cJSON_Delete(json);
 
@@ -1368,6 +1380,26 @@ void cluster_note_stopping(const char *from, const char *run)
 	pthread_mutex_unlock(&polled_lock);
 
 	round_now = true;
+}
+
+// Members that said their blocking status changed
+static char blocking_notes[CLUSTER_MAX_PEERS][CLUSTER_HASHLEN];
+static volatile bool blocking_noted = false;
+
+void cluster_note_blocking(const char *from)
+{
+	if(from == NULL || !cluster_plain_id(from) || strcmp(from, cluster_node_id()) == 0)
+		return;
+
+	pthread_mutex_lock(&polled_lock);
+	unsigned int slot = 0;
+	while(slot < ArraySize(blocking_notes) && strlen(blocking_notes[slot]) > 0 &&
+	      strcmp(blocking_notes[slot], from) != 0)
+		slot++;
+	if(slot < ArraySize(blocking_notes))
+		strncpy(blocking_notes[slot], from, sizeof(blocking_notes[slot]) - 1);
+	blocking_noted = true;
+	pthread_mutex_unlock(&polled_lock);
 }
 
 // How long a member that said it is stopping stays gone without answering under
@@ -3169,7 +3201,11 @@ static void baseline_config(void)
 	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 	{
 		const struct conf_item *item = get_conf_item(&config, i);
-		if(unversioned[i] && compare_config_item(item->t, &item->v, &item->d))
+		// Blocking that is off on one node stays off there only until somebody
+		// decides, so the nodes start with it enabled even though that is the default
+		if(item == &config.dns.blocking.active)
+			unversioned[i] = unversioned[i] && item->v.b;
+		else if(unversioned[i] && compare_config_item(item->t, &item->v, &item->d))
 			unversioned[i] = false;
 	}
 	cluster_sync_unlock();
@@ -3465,6 +3501,11 @@ void cluster_local_status(cJSON *node)
 	if(error != NULL)
 		cJSON_AddStringToObject(lists, "error", error);
 	cJSON_AddItemToObject(sync, "gravity", lists);
+	cJSON *blocking = cJSON_CreateObject();
+	lock_shm();
+	cJSON_AddNumberToObject(blocking, "changed", blocking_changed());
+	unlock_shm();
+	cJSON_AddItemToObject(sync, "blocking", blocking);
 	cJSON_AddItemToObject(node, "sync", sync);
 }
 
@@ -3629,6 +3670,7 @@ static void catch_up(void)
 		// change or a restart here would ever say anything again
 		if(strcmp(peer->confhash, peer->pushed_confhash) == 0 &&
 		   strcmp(published_confhash, peer->pushed_ourhash) == 0 &&
+		   our_changed() <= peer->pushed_changed &&
 		   strcmp(ourcreds, peer->pushed_credhash) == 0)
 		{
 			// ...with one exception: a peer that refused the document
@@ -3649,6 +3691,7 @@ static void catch_up(void)
 
 		// Only what this peer lacks, and only if there is somebody to send
 		// it to
+		const double changed = our_changed();
 		char *body = document_for(include);
 		if(body == NULL)
 			break;
@@ -3674,6 +3717,7 @@ static void catch_up(void)
 			strncpy(peer->pushed_credhash, ourcreds,
 			        sizeof(peer->pushed_credhash) - 1);
 			peer->pushed_credhash[sizeof(peer->pushed_credhash) - 1] = '\0';
+			peer->pushed_changed = changed;
 
 			if(possible)
 			{
@@ -3701,6 +3745,7 @@ static void catch_up(void)
 		peer->pushed_ourhash[sizeof(peer->pushed_ourhash) - 1] = '\0';
 		strncpy(peer->pushed_credhash, ourcreds, sizeof(peer->pushed_credhash) - 1);
 		peer->pushed_credhash[sizeof(peer->pushed_credhash) - 1] = '\0';
+		peer->pushed_changed = changed;
 		peer->push_backoff = 0.0;
 		peer->retry_push_at = 0.0;
 
@@ -3856,6 +3901,107 @@ static void tell_totp(void)
 	}
 }
 
+// The local changes of the blocking timers and overrides the peers were told about
+static unsigned int told_blocking = 0;
+
+// The peers take them from here at once rather than at their next round
+static void tell_blocking(void)
+{
+	const unsigned int generation = blocking_generation();
+	if(generation == told_blocking)
+		return;
+	told_blocking = generation;
+
+	if(!a_member())
+		return;
+
+	char path[96] = "";
+	status_path(path, sizeof(path), 0);
+	strncat(path, "&blocking=true", sizeof(path) - strlen(path) - 1);
+	for(unsigned int i = 0; i < num_peers; i++)
+	{
+		struct cluster_peer *peer = &peers[i];
+		if(!peer->reachable || !peer->clock_agrees || peer->is_self)
+			continue;
+
+		cJSON *answer = NULL;
+		char err[CLUSTER_STRLEN] = "";
+		if(cluster_http_json(peer, path, &answer, err, sizeof(err), NULL, 0))
+			cJSON_Delete(answer);
+		else
+			log_debug(DEBUG_CLUSTER, "cluster: cannot tell %s about the changed blocking status: %s",
+			          peer->url, err);
+	}
+}
+
+// Take the timers and overrides of a peer if they are newer than the ones here
+static void take_blocking(struct cluster_peer *peer)
+{
+	// The list names clients and domains
+	if(!peer->reachable || !peer->clock_agrees || peer->is_self || read_refused(peer))
+		return;
+
+	cJSON *answer = NULL;
+	char err[CLUSTER_STRLEN] = "";
+	if(!cluster_http_json(peer, "/api/cluster/blocking", &answer, err, sizeof(err), NULL, 0))
+	{
+		log_debug(DEBUG_CLUSTER, "cluster: cannot take the blocking status of %s: %s", peer->url, err);
+		return;
+	}
+
+	const double changed = blocking_stamp(cJSON_GetObjectItem(answer, "changed"));
+	lock_shm();
+	const bool taken = take_shared_blocking_overrides(cJSON_GetObjectItem(answer, "overrides"), changed);
+	unlock_shm();
+	cJSON_Delete(answer);
+
+	if(taken)
+		log_debug(DEBUG_CLUSTER, "cluster: took the blocking status of %s", peer->url);
+}
+
+// ...from those that said it changed
+static void take_blocking_notes(void)
+{
+	if(!blocking_noted)
+		return;
+
+	char notes[ArraySize(blocking_notes)][CLUSTER_HASHLEN];
+	pthread_mutex_lock(&polled_lock);
+	memcpy(notes, blocking_notes, sizeof(notes));
+	memset(blocking_notes, 0, sizeof(blocking_notes));
+	blocking_noted = false;
+	pthread_mutex_unlock(&polled_lock);
+
+	if(!a_member())
+		return;
+
+	for(unsigned int i = 0; i < num_peers; i++)
+		for(unsigned int n = 0; n < ArraySize(notes); n++)
+			if(strlen(notes[n]) > 0 && strcmp(peers[i].last_id, notes[n]) == 0)
+				take_blocking(&peers[i]);
+}
+
+// ...and from the one with the newest, for a node that was away or restarted
+static void blocking_round(void)
+{
+	lock_shm();
+	double newest = blocking_changed();
+	// Groups and clients may have arrived since
+	resolve_waiting_overrides(true);
+	unlock_shm();
+
+	struct cluster_peer *from = NULL;
+	for(unsigned int i = 0; i < num_peers; i++)
+		if(peers[i].reachable && peers[i].clock_agrees && !peers[i].is_self &&
+		   peers[i].blocking_changed > newest)
+		{
+			from = &peers[i];
+			newest = from->blocking_changed;
+		}
+	if(from != NULL)
+		take_blocking(from);
+}
+
 static void cluster_round(void)
 {
 	// Nothing to poll, nobody to tell, and a restart on its way
@@ -4008,6 +4154,9 @@ static void cluster_round(void)
 		return;
 	}
 
+	if(a_member())
+		blocking_round();
+
 	// The configuration first: it is a request and an answer, and it decides
 	// nothing about who runs DHCP
 	sync_round();
@@ -4129,6 +4278,8 @@ static void *run_cluster_thread(void *val)
 		{
 			tell_totp();
 			push_round();
+			tell_blocking();
+			take_blocking_notes();
 		}
 
 		// A gravity run started after a list synchronization takes

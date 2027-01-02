@@ -86,6 +86,9 @@ int api_cluster_status(struct ftl_conn *api)
 		const bool told = get_bool_var(api->request->query_string, "dhcp", &dhcp) &&
 		                  get_bool_var(api->request->query_string, "vip", &vip);
 		cluster_note_poll(mg_get_header(api->conn, CLUSTER_HDR_FROM), told && !dhcp && !vip);
+		bool blocking = false;
+		if(get_bool_var(api->request->query_string, "blocking", &blocking) && blocking)
+			cluster_note_blocking(mg_get_header(api->conn, CLUSTER_HDR_FROM));
 		totp_told(api);
 	}
 
@@ -705,6 +708,24 @@ int api_cluster_leave(struct ftl_conn *api)
 	// before anything has been attempted said the opposite of what happens
 	// when a peer is down - "0 of 1 nodes told"
 
+	JSON_SEND_OBJECT(json);
+}
+
+// The timers and overrides of the blocking status that apply to the whole
+// cluster, with when they were last changed
+int api_cluster_blocking(struct ftl_conn *api)
+{
+	lock_shm();
+	cJSON *overrides = shared_blocking_overrides();
+	const double changed = blocking_changed();
+	unlock_shm();
+	if(overrides == NULL)
+		return send_json_error(api, 500, "internal_error",
+		                       "Could not read the blocking overrides", NULL);
+
+	cJSON *json = JSON_NEW_OBJECT();
+	JSON_ADD_NUMBER_TO_OBJECT(json, "changed", changed);
+	JSON_ADD_ITEM_TO_OBJECT(json, "overrides", overrides);
 	JSON_SEND_OBJECT(json);
 }
 
