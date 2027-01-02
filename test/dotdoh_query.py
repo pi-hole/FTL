@@ -1192,6 +1192,19 @@ def doq_refused(host, port, sources, count, last):
             k.close()
 
 
+def doq_uni_error(host, port, qname, source):
+    c = doq_connect(host, port, source)
+    query = b"\x00\x00" + build_query(qname)[2:]
+    try:
+        sid = c.conn.get_next_available_stream_id(is_unidirectional=True)
+        c.conn.send_stream_data(sid, struct.pack("!H", len(query)) + query, end_stream=True)
+        c.flush()
+        c.wait(lambda: False, 3)
+        return c.closed
+    finally:
+        c.close()
+
+
 def doq_busy_error(host, port, qname, source, count):
     """Ask count queries one after the other on one connection, then one more
     whose answer is lost on the way and so not acknowledged, and then one with a
@@ -1898,6 +1911,9 @@ def main():
         _, _, host, port, domain, source, budget, count = sys.argv[:8]
         print("closed %s" % doq_retire_flood(host, int(port), domain, source,
                                              int(budget), int(count)))
+    elif cmd == "doquni":
+        _, _, host, port, domain, source = sys.argv[:6]
+        print("closed %s" % doq_uni_error(host, int(port), domain, source))
     elif cmd == "doqcycle":
         # A client that opens a new stream for every one reset gets a bounded
         # number of resets before the connection is closed

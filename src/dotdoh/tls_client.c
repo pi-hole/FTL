@@ -829,7 +829,7 @@ static ssize_t conn_do_h2(struct tls_conn *c, const struct upstream_uri *u,
 
 	// A cleanly closed stream carrying a 200 with a non-empty body is the only
 	// success; anything else fails closed.
-	if(x.failed || x.overflow || x.status != 200 || x.answer_len == 0)
+	if(!x.closed || x.failed || x.overflow || x.status != 200 || x.answer_len == 0)
 		return -1;
 	return (ssize_t)x.answer_len;
 }
@@ -1147,6 +1147,20 @@ static void return_ok(struct tls_pool *p, struct tls_conn *c)
 	p->stats.queries_total++;
 	if(c->borrowed_idle_ms > 0)
 		adapt_idle(p, c->borrowed_idle_ms, true);
+#ifdef HAVE_HTTP2
+	if(c->h2 != NULL &&
+	   !nghttp2_session_want_read(c->h2) && !nghttp2_session_want_write(c->h2))
+	{
+		for(int i = 0; i < p->max; i++)
+		{
+			if(p->slots[i] == c)
+			{
+				retire_slot(p, i);
+				break;
+			}
+		}
+	}
+#endif
 	pthread_cond_signal(&p->cond);
 	pthread_mutex_unlock(&p->lock);
 }

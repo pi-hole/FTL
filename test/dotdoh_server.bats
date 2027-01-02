@@ -1433,6 +1433,13 @@ slow_upstream() {
   assert_output "kept 64 open, closed 263"
 }
 
+@test "dotdoh-server: DoQ closes the connection with DOQ_PROTOCOL_ERROR on a unidirectional stream" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  run python3 test/dotdoh_query.py doquni 127.0.0.1 853 "$DOMAIN" "$CLIENT"
+  assert_success
+  assert_output "closed 2"
+}
+
 @test "dotdoh-server: an HTTP/3 connection stays usable after cancelled requests" {
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
   run python3 test/dotdoh_query.py doh3cancel 127.0.0.1 443 download

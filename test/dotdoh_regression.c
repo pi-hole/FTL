@@ -563,6 +563,83 @@ static void test_edns_remove_option(void)
 
 		EXPECT(edns_remove_option(buf, 5, 11) == 5, "short: length changed");
 	}
+
+	{
+		uint8_t buf[512];
+		memset(buf, 0, sizeof(buf));
+		put_header(buf, 1, 0, 0, 2);
+		memcpy(buf + 12, QUESTION, sizeof(QUESTION));
+		size_t p = 12 + sizeof(QUESTION);
+		buf[p++] = 0x00;
+		buf[p++] = 0x00; buf[p++] = 0x29;
+		buf[p++] = 0x10; buf[p++] = 0x00;
+		buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0x00;
+		buf[p++] = 0x00; buf[p++] = 0x04;
+		buf[p++] = 0x00; buf[p++] = 0x0B;
+		buf[p++] = 0x00; buf[p++] = 0x00;
+		const uint8_t rr[] = { 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1 };
+		memcpy(buf + p, rr, sizeof(rr));
+		const size_t len = p + sizeof(rr);
+		uint8_t copy[512];
+		memcpy(copy, buf, len);
+
+		EXPECT(edns_remove_option(buf, len, 11) == len, "non-final OPT: length changed");
+		EXPECT(memcmp(buf, copy, len) == 0, "non-final OPT: bytes modified");
+	}
+
+	{
+		uint8_t buf[512];
+		memset(buf, 0, sizeof(buf));
+		put_header(buf, 1, 0, 0, 1);
+		memcpy(buf + 12, QUESTION, sizeof(QUESTION));
+		size_t p = 12 + sizeof(QUESTION);
+		buf[p++] = 0x00;
+		buf[p++] = 0x00; buf[p++] = 0x29;
+		buf[p++] = 0x10; buf[p++] = 0x00;
+		buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0x00;
+		const size_t rdlen_off = p;
+		buf[p++] = 0x00; buf[p++] = 0x0C;
+		buf[p++] = 0x00; buf[p++] = 0x0B;
+		buf[p++] = 0x00; buf[p++] = 0x02;
+		buf[p++] = 0x00; buf[p++] = 0x10;
+		buf[p++] = 0x00; buf[p++] = 0x0B;
+		buf[p++] = 0x00; buf[p++] = 0x02;
+		buf[p++] = 0x00; buf[p++] = 0x20;
+		const size_t len = p;
+
+		const size_t out = edns_remove_option(buf, len, 11);
+		EXPECT(out == len - 12, "dup-keepalive-bare: length %zu != %zu", out, len - 12);
+		EXPECT(!edns_has_option(buf, out, 11), "dup-keepalive-bare: option still present");
+		EXPECT(buf[rdlen_off] == 0x00 && buf[rdlen_off + 1] == 0x00,
+		       "dup-keepalive-bare: RDLEN not zeroed");
+	}
+
+	{
+		uint8_t buf[512];
+		memset(buf, 0, sizeof(buf));
+		put_header(buf, 1, 0, 0, 1);
+		memcpy(buf + 12, QUESTION, sizeof(QUESTION));
+		size_t p = 12 + sizeof(QUESTION);
+		buf[p++] = 0x00;
+		buf[p++] = 0x00; buf[p++] = 0x29;
+		buf[p++] = 0x10; buf[p++] = 0x00;
+		buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0x00;
+		buf[p++] = 0x00; buf[p++] = 0x0C;
+		buf[p++] = 0x00; buf[p++] = 0x0B;
+		buf[p++] = 0x00; buf[p++] = 0x02;
+		buf[p++] = 0x00; buf[p++] = 0x10;
+		buf[p++] = 0x00; buf[p++] = 0x0B;
+		buf[p++] = 0x00; buf[p++] = 0x02;
+		buf[p++] = 0x00; buf[p++] = 0x20;
+		const size_t padded = edns_pad_query(buf, p, sizeof(buf));
+		EXPECT(padded == 128, "dup-keepalive-padded: length %zu != 128", padded);
+
+		const size_t out = edns_remove_option(buf, padded, 11);
+		EXPECT(out == padded, "dup-keepalive-padded: length changed %zu -> %zu", padded, out);
+		EXPECT(!edns_has_option(buf, out, 11), "dup-keepalive-padded: option still present");
+		EXPECT(edns_has_padding_option(buf, out), "dup-keepalive-padded: padding option lost");
+		expect_zeros(buf, 44, out, "dup-keepalive-padded: absorbed padding octets");
+	}
 }
 
 static void test_edns_pad_response(void)

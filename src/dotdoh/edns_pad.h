@@ -60,14 +60,12 @@ bool edns_query_opt(const uint8_t *buf, size_t len, bool *do_bit);
 // RR. Fail-safe: returns false on any malformed input.
 bool edns_has_option(const uint8_t *msg, size_t len, uint16_t code) __attribute__((pure));
 
-// Remove the first EDNS(0) option with the given code from the OPT RR of buf,
+// Remove every EDNS(0) option with the given code from the OPT RR of buf,
 // which holds a len-byte message, and return the new message length. When the
-// message also carries a Padding option, the freed bytes are absorbed into it so
-// the (RFC 8467) padded length is preserved; otherwise the message shrinks.
-// Fail-open: a message without an OPT, without that option, or malformed is
-// returned unchanged. The freed bytes are only absorbed when the OPT RR ends the
-// message and the Padding option ends its RDATA; otherwise the message shrinks.
-// Padding itself is only removed if the OPT is the last record.
+// message also carries a trailing Padding option, the freed bytes are absorbed
+// into it so the (RFC 8467) padded length is preserved; otherwise the message
+// shrinks. Fail-open: a message without an OPT, with a non-final OPT, without
+// that option, or malformed is returned unchanged.
 size_t edns_remove_option(uint8_t *buf, size_t len, uint16_t code);
 
 // Whether the DNS message msg carries an EDNS(0) Padding option in its OPT RR.

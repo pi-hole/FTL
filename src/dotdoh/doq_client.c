@@ -187,6 +187,8 @@ static ssize_t doq_exchange_on_conn(SSL *conn, int fd, const uint8_t *query, siz
 	// keeps the padded length intact by absorbing the freed bytes into the
 	// padding, so this is usually length-neutral) and correct the prefix if not.
 	const size_t stripped = edns_remove_option(sendbuf + 2, qlen, EDNS_OPT_TCP_KEEPALIVE);
+	if(edns_has_option(sendbuf + 2, stripped, EDNS_OPT_TCP_KEEPALIVE))
+		return -1;
 	if(stripped != qlen)
 	{
 		sendbuf[0] = (uint8_t)((stripped >> 8) & 0xff);
