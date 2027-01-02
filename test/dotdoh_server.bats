@@ -1352,8 +1352,10 @@ doh_via_trusted_proxy() {
 @test "dotdoh-server: DoQ binds UDP port 853 again after a certificate change while a TCP worker is alive" {
   # dnsmasq forks a worker for every TCP DNS connection. If the worker keeps a
   # copy of the DoQ sockets, rebinding them after a certificate change fails
-  local log_off holder i
+  local log_off holder i before_inodes after_inodes
   python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  before_inodes=$(awk '$2 ~ /:0355$/ {print $10}' /proc/net/udp /proc/net/udp6 2>/dev/null | sort -u)
+  [[ -n "$before_inodes" ]]
   log_off=$(stat -c%s /var/log/pihole/FTL.log)
   python3 -c 'import socket, struct, time
 c = socket.create_connection(("127.0.0.1", 53), timeout=5)
@@ -1372,6 +1374,8 @@ c.sendall(struct.pack("!H", len(q)) + q); c.recv(4096); time.sleep(120)' &
   printf "%s\n" "${lines[@]}"
   assert_output --partial "reloaded DoQ certificate"
   refute_output --partial "could not rebind"
+  after_inodes=$(awk '$2 ~ /:0355$/ {print $10}' /proc/net/udp /proc/net/udp6 2>/dev/null | sort -u)
+  [[ "$after_inodes" == "$before_inodes" ]]
   run python3 test/dotdoh_query.py doq 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP"
   assert_output "OK"
 }

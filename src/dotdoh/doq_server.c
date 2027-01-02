@@ -58,6 +58,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/prctl.h>
 #include <time.h>
 
@@ -547,6 +548,63 @@ static void stream_free(struct doq_stream *s);
 static void conn_free(struct doq_conn *c);
 static void refused_free_all(void);
 
+static _Atomic bool doq_running = false;
+static int g_prebound[2] = { -1, -1 };
+static int g_nprebound = 0;
+
+void dotdoh_doq_bind(void)
+{
+	const int families[2] = { AF_INET, AF_INET6 };
+	g_nprebound = 0;
+	for(int i = 0; i < 2; i++)
+	{
+		const int fd = doq_bind_socket(families[i], true);
+		if(fd >= 0)
+		{
+			dotdoh_fd_track(fd);
+			g_prebound[g_nprebound++] = fd;
+		}
+	}
+}
+
+static void doq_close_prebound(void)
+{
+	for(int i = 0; i < g_nprebound; i++)
+	{
+		if(g_prebound[i] >= 0)
+			dotdoh_fd_close(g_prebound[i]);
+		g_prebound[i] = -1;
+	}
+	g_nprebound = 0;
+}
+
+// Attach OpenSSL QUIC listeners to pre-bound UDP/853 sockets. Keep any fd
+// whose listener creation fails so it can be retried without rebinding port
+// 853 after privileges have been dropped.
+static int listeners_attach_pending(void)
+{
+	int remaining = 0;
+	for(int i = 0; i < g_nprebound; i++)
+	{
+		const int fd = g_prebound[i];
+		if(fd < 0)
+			continue;
+		SSL *l = doq_make_listener(fd);
+		if(l == NULL)
+		{
+			g_prebound[remaining++] = fd;
+			continue;
+		}
+		g_listeners[g_nlisten].fd = fd;
+		g_listeners[g_nlisten].ssl = l;
+		g_nlisten++;
+	}
+	for(int i = remaining; i < 2; i++)
+		g_prebound[i] = -1;
+	g_nprebound = remaining;
+	return g_nlisten;
+}
+
 // Drop every listener (and its socket). Connections are torn down separately.
 static void listeners_close(void)
 {
@@ -563,31 +621,6 @@ static void listeners_close(void)
 		g_listeners[i].fd = -1;
 	}
 	g_nlisten = 0;
-}
-
-// Bind IPv4 and IPv6 listeners. Returns the number that came up. Failures are
-// logged with report set only, a failed rebind is repeated every second.
-static int listeners_open(const bool report)
-{
-	const int families[2] = { AF_INET, AF_INET6 };
-	for(int i = 0; i < 2; i++)
-	{
-		const int fd = doq_bind_socket(families[i], report);
-		if(fd < 0)
-			continue;
-		SSL *l = doq_make_listener(fd);
-		if(l == NULL)
-		{
-			close(fd);
-			continue;
-		}
-		// A forked dnsmasq TCP worker must not keep the port bound
-		dotdoh_fd_track(fd);
-		g_listeners[g_nlisten].fd = fd;
-		g_listeners[g_nlisten].ssl = l;
-		g_nlisten++;
-	}
-	return g_nlisten;
 }
 
 // Rebuild the context and the listeners when the certificate file changes (the
@@ -623,14 +656,28 @@ static void doq_reload_cert_if_changed(void)
 		if(g_conns[i].used)
 			conn_free(&g_conns[i]);
 	refused_free_all();
-	listeners_close();
+
+	// Reuse the bound UDP/853 sockets across reloads instead of closing and
+	// rebinding them, which fails with EACCES after root-to-pihole drop.
+	for(int i = 0; i < g_nlisten; i++)
+	{
+		if(g_listeners[i].ssl != NULL)
+			SSL_free(g_listeners[i].ssl);
+		if(g_listeners[i].fd >= 0 && g_nprebound < 2)
+			g_prebound[g_nprebound++] = g_listeners[i].fd;
+		g_listeners[i].ssl = NULL;
+		g_listeners[i].fd = -1;
+	}
+	g_nlisten = 0;
 
 	// The old context is released only after everything that referenced it is
 	// gone (OpenSSL refcounts it, so this is belt and braces).
 	if(octx != NULL)
 		SSL_CTX_free(octx);
 
-	if(listeners_open(true) == 0)
+	const int up = listeners_attach_pending();
+	atomic_store_explicit(&doq_running, up > 0, memory_order_relaxed);
+	if(up == 0)
 		log_err("dotdoh: DoQ could not rebind after a certificate change");
 	else
 		log_info("dotdoh: reloaded DoQ certificate from %s", cert);
@@ -1642,11 +1689,9 @@ static void doq_reap(void)
 	}
 }
 
-static bool doq_running = false;
-
-bool __attribute__((pure)) dotdoh_doq_running(void)
+bool dotdoh_doq_running(void)
 {
-	return doq_running;
+	return atomic_load_explicit(&doq_running, memory_order_relaxed);
 }
 
 void *dotdoh_doq_thread(void *val)
@@ -1679,7 +1724,10 @@ void *dotdoh_doq_thread(void *val)
 		if(g_ctx != NULL)
 			break;
 		if(killed)
+		{
+			doq_close_prebound();
 			return NULL;
+		}
 		if(!waited)
 		{
 			log_info("dotdoh: DoQ waiting for the webserver TLS certificate");
@@ -1687,20 +1735,29 @@ void *dotdoh_doq_thread(void *val)
 		}
 		wait_for_shutdown(1000);
 		if(killed)
+		{
+			doq_close_prebound();
 			return NULL;
+		}
 	}
 
-	if(listeners_open(true) == 0)
+	if(g_nprebound == 0)
 	{
 		log_err("dotdoh: DoQ listener could not bind any socket on UDP port %d", DOQ_PORT);
 		SSL_CTX_free(g_ctx);
 		g_ctx = NULL;
 		return NULL;
 	}
-	log_info("dotdoh: DoQ server listening on UDP port %d", DOQ_PORT);
-	doq_running = true;
+	bool logged_listening = false;
+	if(listeners_attach_pending() > 0)
+	{
+		log_info("dotdoh: DoQ server listening on UDP port %d", DOQ_PORT);
+		logged_listening = true;
+		atomic_store_explicit(&doq_running, true, memory_order_relaxed);
+	}
 
 	time_t last_cert_check = doq_now();
+	time_t last_attach_retry = last_cert_check;
 	while(!killed)
 	{
 		// Pick up a renewed certificate (checked at a coarse interval; renewal is
@@ -1718,8 +1775,21 @@ void *dotdoh_doq_thread(void *val)
 			wait_for_shutdown(1000);
 			if(killed)
 				break;
-			listeners_open(false);
+			if(listeners_attach_pending() > 0)
+			{
+				if(!logged_listening)
+				{
+					log_info("dotdoh: DoQ server listening on UDP port %d", DOQ_PORT);
+					logged_listening = true;
+				}
+				atomic_store_explicit(&doq_running, true, memory_order_relaxed);
+			}
 			continue;
+		}
+		if(g_nprebound > 0 && tnow - last_attach_retry >= 1)
+		{
+			last_attach_retry = tnow;
+			listeners_attach_pending();
 		}
 
 		// Poll set: every listener socket plus the loopback socket of each stream
@@ -1848,7 +1918,7 @@ void *dotdoh_doq_thread(void *val)
 		// Streams that waited for a slot freed above
 		conns_accept_streams();
 	}
-	doq_running = false;
+	atomic_store_explicit(&doq_running, false, memory_order_relaxed);
 
 	for(int i = 0; i < DOQ_MAX_STREAMS; i++)
 		if(g_streams[i].used)
@@ -1869,6 +1939,7 @@ void *dotdoh_doq_thread(void *val)
 		g_streams[i].rbuf = g_streams[i].abuf = g_streams[i].wbuf = NULL;
 	}
 	listeners_close();
+	doq_close_prebound();
 	if(g_ctx != NULL)
 	{
 		SSL_CTX_free(g_ctx);
@@ -1893,6 +1964,10 @@ void *dotdoh_doq_thread(void *val)
 bool dotdoh_doq_running(void)
 {
 	return false;
+}
+
+void dotdoh_doq_bind(void)
+{
 }
 
 void *dotdoh_doq_thread(void *val)
