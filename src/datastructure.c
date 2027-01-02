@@ -767,6 +767,10 @@ void reset_dns_cache_entry(DNSCacheData *dns_cache)
 
 void FTL_reset_per_client_domain_data(void)
 {
+	// Replies to queries started before this reset still carry the verdict
+	// of the old lists. Query IDs are assigned under the same SHM lock
+	counters->first_cacheable_query_id = counters->next_query_id;
+
 	log_debug(DEBUG_DATABASE, "Resetting per-client DNS cache, size is %u", counters->dns_cache_size);
 
 	for(unsigned int cacheID = 0; cacheID < counters->dns_cache_size; cacheID++)
@@ -1439,6 +1443,7 @@ void _query_set_status(queriesData *query, const enum query_status new_status, c
 	// A reply to a query made during a pause may arrive after it ended.
 	// Keep the last filtered verdict intact, even for these late replies.
 	if(!init && !unchecked && !query->flags.exempt &&
+	   query->db >= counters->first_cacheable_query_id &&
 	   new_status != QUERY_UNKNOWN &&
 	   new_status != QUERY_DBBUSY &&
 	   new_status != QUERY_IN_PROGRESS &&

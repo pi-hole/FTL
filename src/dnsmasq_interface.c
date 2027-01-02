@@ -3109,6 +3109,14 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 		return false;
 	}
 
+	// A reply to a query started before the last list reload must not change
+	// the DNS cache, check its CNAME target on a scratch entry instead
+	const bool cacheable = query->db >= counters->first_cacheable_query_id;
+	DNSCacheData scratch = { .query_type = query->type, .list_id = query->list_id,
+	                         .CNAME_domainID = (unsigned int)-1 };
+	if(!cacheable)
+		dns_cache = &scratch;
+
 	// Check per-client blocking for the child domain. Timed into its own
 	// slot (not PERF_STAT_CHECK_BLOCKING) so the 5-minute rollup splits
 	// primary-query work from CNAME-hop work: one user-facing DNS query
@@ -3157,7 +3165,7 @@ bool FTL_CNAME(const char *dst, const char *src, const int id)
 		// Take a reference only when the entry is not already holding one
 		// for this domain, and hand back the old one when it moves
 		const int parent_cacheID = query->cacheID > -1 ? query->cacheID : findCacheID(parent_domainID, clientID, query->type, false);
-		DNSCacheData *parent_cache = parent_cacheID < 0 ? NULL : getDNSCache(parent_cacheID, true);
+		DNSCacheData *parent_cache = !cacheable || parent_cacheID < 0 ? NULL : getDNSCache(parent_cacheID, true);
 		if(parent_cache != NULL && parent_cache->CNAME_domainID != (unsigned int)child_domainID)
 		{
 			if(parent_cache->CNAME_domainID != (unsigned int)-1)
@@ -5451,7 +5459,18 @@ void FTL_multiple_replies(const int id, int *firstID)
 	if(source_query->status == QUERY_GRAVITY_CNAME ||
 	   source_query->status == QUERY_REGEX_CNAME ||
 	   source_query->status == QUERY_DENYLIST_CNAME)
+	{
 		duplicated_query->list_id = source_query->list_id;
+
+		// The list is unknown in the DNS cache if only the original query
+		// was checked, and a verdict from before a list reload must not
+		// stay in it. Check the next query in both cases
+		const int cacheID = findCacheID(duplicated_query->domainID, duplicated_query->clientID, duplicated_query->type, false);
+		DNSCacheData *dns_cache = cacheID < 0 ? NULL : getDNSCache(cacheID, true);
+		if(dns_cache != NULL && (dns_cache->list_id == -1 ||
+		                         source_query->db < counters->first_cacheable_query_id))
+			dns_cache->blocking_status = QUERY_UNKNOWN;
+	}
 
 	// Unlock shared memory
 	unlock_shm();
