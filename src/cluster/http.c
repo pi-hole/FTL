@@ -248,7 +248,24 @@ static bool is_address(const char *host)
 {
 	struct in_addr v4;
 	struct in6_addr v6;
-	return inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1;
+	if(inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1)
+		return true;
+
+	// Link-local IPv6 URLs carry a %zone (or %25zone) suffix that inet_pton()
+	// rejects; recognize the address portion so resolve_entry() does not pass
+	// a colon-bearing literal to CURLOPT_RESOLVE.
+	const char *pct = strchr(host, '%');
+	if(pct == NULL || pct == host || pct[1] == '\0')
+		return false;
+
+	const size_t addrlen = (size_t)(pct - host);
+	if(addrlen >= INET6_ADDRSTRLEN)
+		return false;
+
+	char stripped[INET6_ADDRSTRLEN];
+	memcpy(stripped, host, addrlen);
+	stripped[addrlen] = '\0';
+	return inet_pton(AF_INET6, stripped, &v6) == 1;
 }
 
 // Point curl at the address this peer last answered on instead of asking the
