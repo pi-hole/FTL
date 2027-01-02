@@ -1233,6 +1233,28 @@ static bool take_over_repeat(const union mysockaddr *addr, const char *domain,
 	return false;
 }
 
+// Whether this is a CHAOS query below .ftl, where FTL has its own records
+// (version.ftl, local.api.ftl, ...). receive_query() and tcp_request() hold the
+// query in daemon->packet, where extract_request() has checked its question
+static bool is_ftl_chaos_query(const char *domain)
+{
+	const size_t len = strlen(domain);
+	if(len < 5 || strcmp(domain + len - 4, ".ftl") != 0)
+		return false;
+
+	struct dns_header *header = (struct dns_header *)(void *)daemon->packet;
+	unsigned char *p = skip_name((unsigned char *)(header + 1), header,
+	                             (size_t)daemon->packet_buff_sz, 4);
+	if(p == NULL)
+		return false;
+
+	// Skip QTYPE, then read QCLASS
+	unsigned short qclass;
+	p += 2;
+	GETSHORT(qclass, p);
+	return qclass == C_CHAOS;
+}
+
 bool _FTL_new_query(const unsigned int flags, const char *name,
                     union mysockaddr *addr, char *arg,
                     const unsigned short qtype, int id,
@@ -1405,6 +1427,11 @@ bool _FTL_new_query(const unsigned int flags, const char *name,
 	// Check if user wants to skip queries coming from localhost
 	if(config.dns.ignoreLocalhost.v.b &&
 	   (strcmp(clientIP, "127.0.0.1") == 0 || strcmp(clientIP, "::1") == 0))
+		return false;
+
+	// FTL's own CHAOS names are answered but not counted when this host asks for
+	// them: Pi-hole's CLI looks up local.api.ftl before every API call
+	if(!edns_client && mysockaddr_is_loopback(addr) && is_ftl_chaos_query(domainString))
 		return false;
 
 	// Lock shared memory

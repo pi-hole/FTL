@@ -915,6 +915,38 @@ print(before, ask(s, "t2.cname-tcp.ftl"))
 address-null.ftl CACHE"
 }
 
+@test "CHAOS queries for FTL's own names from this host are answered but not counted" {
+  txt_before="$(curl -s 127.0.0.1/api/stats/summary | jq .queries.types.TXT)"
+  # Pi-hole's CLI asks for local.api.ftl before every API call
+  run bash -c "dig +short CHAOS TXT local.api.ftl @127.0.0.1"
+  assert_output --partial '"http://127.0.0.1:80/api/"'
+  run bash -c "dig +short +tcp CHAOS TXT local.api.ftl @127.0.0.1"
+  assert_output --partial '"http://127.0.0.1:80/api/"'
+  run bash -c "dig +short -6 CHAOS TXT local.api.ftl @::1"
+  assert_output --partial '"http://127.0.0.1:80/api/"'
+  run bash -c "dig +short -b 127.0.0.58 CHAOS TXT version.ftl @127.0.0.1"
+  [[ -n "${output}" ]]
+
+  # Still counted: another CHAOS name, and FTL's own name for a client behind
+  # another resolver (ECS)
+  run bash -c "dig +short -b 127.0.0.58 CHAOS TXT version.bind @127.0.0.1"
+  assert_output --partial "dnsmasq-"
+  run bash -c "dig +short +subnet=10.0.58.1/32 CHAOS TXT local.api.ftl @127.0.0.1"
+  assert_output --partial '"http://127.0.0.1:80/api/"'
+
+  # The query log is filled once a second, in the order of the queries
+  for i in $(seq 1 20); do
+    run bash -c "curl -s '127.0.0.1/api/queries?domain=local.api.ftl' | jq -r '.queries[] | .client.ip + \" \" + .type'"
+    [[ "${output}" == "10.0.58.1 TXT" ]] && break
+    sleep 0.5
+  done
+  assert_output "10.0.58.1 TXT"
+  run bash -c "curl -s '127.0.0.1/api/queries?client_ip=127.0.0.58' | jq -r '.queries[].domain'"
+  assert_output "version.bind"
+  run bash -c "curl -s 127.0.0.1/api/stats/summary | jq .queries.types.TXT"
+  assert_output "$((txt_before + 2))"
+}
+
 @test "Gravity action streams NUL bytes, reports a failure and refuses a second run" {
   # Stand-in for pihole -g: output with a NUL byte in it, then fail after a moment
   if [ -e /usr/local/bin/pihole ]; then

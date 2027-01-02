@@ -33,7 +33,7 @@ FTL_URL = "http://127.0.0.1"
 # DNSSEC-dependent counters below flaky.  If you add or remove queries in
 # test_suite.bats, update these.
 
-TOTAL       = 157
+TOTAL       = 152
 FORWARDED   = 46
 DNSKEY      = 5
 TOP_DOMAIN  = "_dns.resolver.arpa"
@@ -901,12 +901,12 @@ class TestStatsSummary:
         assert sum(q["replies"].values()) == q["total"]
         assert q["blocked"] == 55
         assert q["forwarded"] == FORWARDED
-        assert q["cached"] == 56
-        assert q["unique_domains"] == 79
+        assert q["cached"] == 51
+        assert q["unique_domains"] == 75
         assert q["status"]["UNKNOWN"] == 0
         assert q["status"]["GRAVITY"] == 7
         assert q["status"]["FORWARDED"] == FORWARDED
-        assert q["status"]["CACHE"] == 56
+        assert q["status"]["CACHE"] == 51
         assert q["status"]["REGEX"] == 21
         assert q["status"]["DENYLIST"] == 5
         assert q["status"]["SPECIAL_DOMAIN"] == 5
@@ -1067,7 +1067,7 @@ class TestStatsUpstreams:
         assert blocklist["port"] == -1
 
         cache = next(u for u in upstreams if u["ip"] == "cache")
-        assert cache["count"] == 56
+        assert cache["count"] == 51
         assert cache["port"] == -1
 
 
@@ -1081,7 +1081,7 @@ class TestStatsQueryTypes:
         data = _j(api_session.get(f"{FTL_URL}/api/stats/query_types", timeout=5), dump="query_types")
         assert data["types"] == {
             "A": 79, "AAAA": 21, "ANY": 3, "SRV": 1, "SOA": 0,
-            "PTR": 8, "TXT": 12, "NAPTR": 1, "MX": 1, "DS": 7,
+            "PTR": 8, "TXT": 7, "NAPTR": 1, "MX": 1, "DS": 7,
             "RRSIG": 0, "DNSKEY": DNSKEY, "NS": 0, "SVCB": 13, "HTTPS": 3,
             "OTHER": 1,
         }, json.dumps(data, indent=2)
