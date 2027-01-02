@@ -19,6 +19,7 @@
 #include <nettle/gcm.h>
 #include <nettle/memops.h>
 #include <nettle/sha2.h>
+#include <nettle/version.h>
 
 // Encrypted archive layout, all integers big-endian:
 //   magic[8] | version | kdf | cipher | reserved | s_cost (4) | t_cost (4) |
@@ -118,7 +119,11 @@ const char *teleporter_encrypt(const uint8_t *in, const size_t inlen, const char
 	gcm_aes256_set_iv(&ctx, ENC_NONCE_LEN, nonce);
 	gcm_aes256_update(&ctx, ENC_HEADER_LEN, buf);
 	gcm_aes256_encrypt(&ctx, inlen, buf + ENC_HEADER_LEN, in);
+#if NETTLE_VERSION_MAJOR >= 4
+	gcm_aes256_digest(&ctx, buf + ENC_HEADER_LEN + inlen);
+#else
 	gcm_aes256_digest(&ctx, ENC_TAG_LEN, buf + ENC_HEADER_LEN + inlen);
+#endif
 	explicit_bzero(&ctx, sizeof(ctx));
 	explicit_bzero(key, sizeof(key));
 
@@ -170,7 +175,11 @@ const char *teleporter_decrypt(const uint8_t *in, const size_t inlen, const char
 	gcm_aes256_set_iv(&ctx, ENC_NONCE_LEN, nonce);
 	gcm_aes256_update(&ctx, ENC_HEADER_LEN, in);
 	gcm_aes256_decrypt(&ctx, clen, buf, in + ENC_HEADER_LEN);
+#if NETTLE_VERSION_MAJOR >= 4
+	gcm_aes256_digest(&ctx, tag);
+#else
 	gcm_aes256_digest(&ctx, ENC_TAG_LEN, tag);
+#endif
 	explicit_bzero(&ctx, sizeof(ctx));
 	explicit_bzero(key, sizeof(key));
 
