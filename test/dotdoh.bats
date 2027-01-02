@@ -373,6 +373,19 @@ teardown_file() {
   assert_output ""
 }
 
+@test "dotdoh-client: the DoQ query and its FIN are sent together" {
+  # A FIN in an empty STREAM frame of its own is valid QUIC, but resolvers running
+  # an affected dnsdist (https://github.com/PowerDNS/pdns/issues/18438) never
+  # answer such a query, so FTL has to send it along with the query.
+  wait_for_quic_shim "$SHIM_DOQ_READY" "DoQ" || false
+  run bash -c "dig +short +tries=1 +time=8 $(proxy_at 5) a.ftl"
+  assert_output --partial "192.168.1.1"
+  run bash -c "grep -c '^doq-fin with-query$' \"$SHIM_PAD_LOG\""
+  assert_success
+  run bash -c "grep '^doq-fin separate$' \"$SHIM_PAD_LOG\" || true"
+  assert_output ""
+}
+
 @test "dotdoh-client: the quic:// alias resolves over the same DoQ transport" {
   # "quic://" is what AdGuard and dnsproxy configs use, so a copy-pasted resolver
   # address has to work. It must arm and resolve exactly like doq://.
