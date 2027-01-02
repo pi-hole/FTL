@@ -178,6 +178,9 @@ void dotdoh_fd_close_inherited(int keep_fd);
 // the setting, anything else, e.g., no IPv6 on this host, is for debugging.
 void dotdoh_log_bind_error(const char *proto, const char *key, int family, int port);
 
+void dotdoh_dot_bind(void);
+void dotdoh_doq_bind(void);
+
 // FTL worker thread entry for the inbound DoT (DNS-over-TLS) listener on port
 // 853. Runs only when dns.dot is enabled. Terminates TLS itself (DoT is not
 // HTTP, so it needs its own raw-TLS listener) and resolves via

@@ -54,6 +54,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/prctl.h>
 #include <time.h>
 
@@ -851,10 +852,10 @@ static bool conn_lookup_timeout(struct dot_conn *c)
 	return conn_answer_error(c, DOT_RCODE_SERVFAIL) > 0 && drive_conn(c) == 0;
 }
 
-// Create a bound, listening, non-blocking DoT socket for the given family, or -1.
+// Create a bound, non-blocking DoT socket for the given family, or -1.
 // The v6 socket is v6-only so v4 and v6 can share port 853 (and v4 clients arrive
 // as AF_INET, not v4-mapped).
-static int dot_listen_socket(int family)
+static int dot_bind_socket(int family)
 {
 	const int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if(fd < 0)
@@ -887,7 +888,7 @@ static int dot_listen_socket(int family)
 		sa->sin6_port = htons(DOT_PORT);
 		slen = sizeof(*sa);
 	}
-	if(bind(fd, (struct sockaddr *)&ss, slen) != 0 || listen(fd, SOMAXCONN) != 0)
+	if(bind(fd, (struct sockaddr *)&ss, slen) != 0)
 	{
 		dotdoh_log_bind_error("DoT", "dns.dot", family, DOT_PORT);
 		close(fd);
@@ -896,6 +897,52 @@ static int dot_listen_socket(int family)
 	// A forked dnsmasq TCP worker must not keep the port bound
 	dotdoh_fd_track(fd);
 	return fd;
+}
+
+static int dot_listen_fd(int fd, int family)
+{
+	if(fd < 0)
+		return -1;
+	if(listen(fd, SOMAXCONN) != 0)
+	{
+		dotdoh_log_bind_error("DoT", "dns.dot", family, DOT_PORT);
+		dotdoh_fd_close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+// Pre-bound port 853 sockets from before privilege drop; listen() runs in
+// dotdoh_dot_thread() only after the TLS certificate has loaded.
+static int g_prebound[2] = { -1, -1 };
+static int g_prebound_family[2] = { 0, 0 };
+static int g_nprebound = 0;
+
+void dotdoh_dot_bind(void)
+{
+	const int families[2] = { AF_INET, AF_INET6 };
+	g_nprebound = 0;
+	for(int i = 0; i < 2; i++)
+	{
+		const int fd = dot_bind_socket(families[i]);
+		if(fd >= 0)
+		{
+			g_prebound[g_nprebound] = fd;
+			g_prebound_family[g_nprebound] = families[i];
+			g_nprebound++;
+		}
+	}
+}
+
+static void dot_close_prebound(void)
+{
+	for(int i = 0; i < g_nprebound; i++)
+	{
+		if(g_prebound[i] >= 0)
+			dotdoh_fd_close(g_prebound[i]);
+		g_prebound[i] = -1;
+	}
+	g_nprebound = 0;
 }
 
 // Accept every pending connection on a ready listener, applying the source filter
@@ -982,11 +1029,11 @@ static void dot_accept_all(int lfd)
 	}
 }
 
-static bool dot_running = false;
+static _Atomic bool dot_running = false;
 
-bool __attribute__((pure)) dotdoh_dot_running(void)
+bool dotdoh_dot_running(void)
 {
-	return dot_running;
+	return atomic_load_explicit(&dot_running, memory_order_relaxed);
 }
 
 void *dotdoh_dot_thread(void *val)
@@ -1009,7 +1056,10 @@ void *dotdoh_dot_thread(void *val)
 	while(!dot_server_init())
 	{
 		if(killed)
+		{
+			dot_close_prebound();
 			return NULL;
+		}
 		if(!waited)
 		{
 			log_info("dotdoh: DoT waiting for the webserver TLS certificate");
@@ -1017,22 +1067,29 @@ void *dotdoh_dot_thread(void *val)
 		}
 		wait_for_shutdown(1000);
 		if(killed)
+		{
+			dot_close_prebound();
 			return NULL;
+		}
 	}
 
 	int lfds[2];
 	int nlisten = 0;
-	const int f4 = dot_listen_socket(AF_INET);
-	if(f4 >= 0) lfds[nlisten++] = f4;
-	const int f6 = dot_listen_socket(AF_INET6);
-	if(f6 >= 0) lfds[nlisten++] = f6;
+	for(int i = 0; i < g_nprebound; i++)
+	{
+		const int fd = dot_listen_fd(g_prebound[i], g_prebound_family[i]);
+		g_prebound[i] = -1;
+		if(fd >= 0)
+			lfds[nlisten++] = fd;
+	}
+	g_nprebound = 0;
 	if(nlisten == 0)
 	{
 		log_err("dotdoh: DoT listener could not bind any socket on port %d", DOT_PORT);
 		return NULL;
 	}
 	log_info("dotdoh: DoT server listening on port %d", DOT_PORT);
-	dot_running = true;
+	atomic_store_explicit(&dot_running, true, memory_order_relaxed);
 
 	time_t last_cert_check = dot_now();
 	while(!killed)
@@ -1127,7 +1184,7 @@ void *dotdoh_dot_thread(void *val)
 			conn_free(c);
 		}
 	}
-	dot_running = false;
+	atomic_store_explicit(&dot_running, false, memory_order_relaxed);
 
 	for(int i = 0; i < DOT_MAX_CONNS; i++)
 		if(g_conns[i].used)
@@ -1161,6 +1218,10 @@ void *dotdoh_dot_thread(void *val)
 bool dotdoh_dot_running(void)
 {
 	return false;
+}
+
+void dotdoh_dot_bind(void)
+{
 }
 
 void *dotdoh_dot_thread(void *val)
