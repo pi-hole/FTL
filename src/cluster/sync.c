@@ -1797,6 +1797,7 @@ void cluster_state_load(struct cluster_sync_state *state)
 	uint64_t stored_items[CONFIG_ELEMENTS] = { 0 };
 	bool stored_any = false;
 	char stored_version[64] = "";
+	char stored_vip[64] = "";
 	memset(state, 0, sizeof(*state));
 	node_id[0] = '\0';
 
@@ -1881,7 +1882,10 @@ void cluster_state_load(struct cluster_sync_state *state)
 				stored_version[sizeof(stored_version) - 1] = '\0';
 			}
 			else if(sscanf(line, "vip %63s", vip) == 1)
-				vip_note_placed(vip, "");
+			{
+				strncpy(stored_vip, vip, sizeof(stored_vip) - 1);
+				stored_vip[sizeof(stored_vip) - 1] = '\0';
+			}
 			else if(sscanf(line, "lists %lf %lf %llu %16s", &when, &written, &inode, hash) == 4)
 			{
 				pthread_mutex_lock(&lists_lock);
@@ -1998,6 +2002,12 @@ void cluster_state_load(struct cluster_sync_state *state)
 	//
 	// ...and once a pinned item's version was dropped, which must be gone
 	// from the file before the override is removed
+	// Publish the stored VIP only after saved_state, node_id, and item
+	// fingerprints are restored so an early shutdown release cannot save
+	// partial state over cluster.state.
+	if(stored_vip[0] != '\0')
+		vip_note_placed(stored_vip, "");
+
 	if(generated_id || !same_build || dropped_pin)
 		cluster_state_save(state);
 

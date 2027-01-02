@@ -22,6 +22,7 @@
 #include "shmem.h"
 // CLUSTER_STRLEN
 #include "cluster/cluster.h"
+#include "signals.h"
 
 #include <ifaddrs.h>
 #include <poll.h>
@@ -594,6 +595,14 @@ static int probe_address(const int family, const unsigned char *addr, const char
 	return found;
 }
 
+// Serializes claim, release, and announcement across the cluster thread and
+// shutdown. Lock order: vip_op_lock before vip_state_lock (leaf lock, never
+// held across netlink, SHM, or state-file writes). Cancellation stays disabled
+// while vip_op_lock is held so cleanup() cannot deadlock behind a cancelled
+// cluster thread.
+static pthread_mutex_t vip_op_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t vip_state_lock = PTHREAD_MUTEX_INITIALIZER;
+
 // Set once this process put the address there. An address FTL did not place is
 // an address FTL does not remove, as the v4 delete matches on the address alone
 // What this process put there, remembered as it was placed. Reading the address
@@ -611,44 +620,68 @@ static char claimed_iface[IF_NAMESIZE] = "";
 // takes the machine with it
 static char placed_address[CLUSTER_STRLEN] = "";
 
+static void restore_cancelstate(const int state)
+{
+	if(!killed)
+		pthread_setcancelstate(state, NULL);
+}
+
 void vip_note_placed(const char *address, const char *iface)
 {
 	(void)iface;
+	pthread_mutex_lock(&vip_state_lock);
 	strncpy(placed_address, address != NULL ? address : "", sizeof(placed_address) - 1);
 	placed_address[sizeof(placed_address) - 1] = '\0';
+	pthread_mutex_unlock(&vip_state_lock);
 }
 
 bool vip_placed_address(char *buf, const size_t size)
 {
-	if(strlen(placed_address) == 0)
-		return false;
+	pthread_mutex_lock(&vip_state_lock);
+	const bool have = strlen(placed_address) > 0;
+	if(have)
+	{
+		strncpy(buf, placed_address, size - 1);
+		buf[size - 1] = '\0';
+	}
+	pthread_mutex_unlock(&vip_state_lock);
 
-	strncpy(buf, placed_address, size - 1);
-	buf[size - 1] = '\0';
-
-	return true;
+	return have;
 }
 
 bool vip_was_placed(const char *address)
 {
-	return address != NULL && strlen(placed_address) > 0 &&
-	       strcmp(placed_address, address) == 0;
+	if(address == NULL)
+		return false;
+
+	pthread_mutex_lock(&vip_state_lock);
+	const bool match = strlen(placed_address) > 0 && strcmp(placed_address, address) == 0;
+	pthread_mutex_unlock(&vip_state_lock);
+
+	return match;
 }
 
 bool vip_claimed(void)
 {
-	return claimed;
+	pthread_mutex_lock(&vip_state_lock);
+	const bool held = claimed;
+	pthread_mutex_unlock(&vip_state_lock);
+
+	return held;
 }
 
 bool vip_claimed_address(char *buf, const size_t size)
 {
-	if(!claimed)
-		return false;
+	pthread_mutex_lock(&vip_state_lock);
+	const bool held = claimed;
+	if(held)
+	{
+		strncpy(buf, claimed_address, size - 1);
+		buf[size - 1] = '\0';
+	}
+	pthread_mutex_unlock(&vip_state_lock);
 
-	strncpy(buf, claimed_address, size - 1);
-	buf[size - 1] = '\0';
-
-	return true;
+	return held;
 }
 
 
@@ -842,20 +875,31 @@ static bool vip_owned_elsewhere(const char *address, const char *iface)
 	return true;
 }
 
+static bool vip_release_locked(const char *address);
+
 // Said once: a machine whose own address is the virtual one is a decision
 // somebody made, not a fault to repeat every round
 static bool warned_borrowed = false;
 
 bool vip_claim(const char *address)
 {
+	int cancelstate = PTHREAD_CANCEL_ENABLE;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+	pthread_mutex_lock(&vip_op_lock);
+
+	bool result = false;
+	if(killed)
+		goto out;
+
 	// An address somebody changed cluster.vip.address away from is still on
 	// this interface, and the clients still have it in their ARP caches.
 	// Given back before the new one is taken, or this node answers for two
-	if(claimed && strcmp(claimed_address, address) != 0)
+	char held_addr[CLUSTER_STRLEN] = "";
+	if(vip_claimed_address(held_addr, sizeof(held_addr)) && strcmp(held_addr, address) != 0)
 	{
 		log_info("cluster: the virtual IP address changed, giving %s back",
-		         claimed_address);
-		vip_release(claimed_address);
+		         held_addr);
+		vip_release_locked(held_addr);
 	}
 
 	// ...and the same where cluster.vip.interface names another interface
@@ -869,8 +913,8 @@ bool vip_claim(const char *address)
 	{
 		log_info("cluster: cluster.vip.interface is %s, moving %s there from %s",
 		         configured, address, on);
-		if(!vip_release(address))
-			return false;
+		if(!vip_release_locked(address))
+			goto out;
 	}
 
 	char present_on[IF_NAMESIZE] = "";
@@ -891,13 +935,16 @@ bool vip_claim(const char *address)
 				log_warn("cluster: %s was already on %s and this node did not put it there, so it stays whoever serves",
 				         address, present_on);
 			warned_borrowed = true;
-			return true;
+			result = true;
+			goto out;
 		}
 		warned_borrowed = false;
 
 		// Left behind by an FTL that was killed, and the switches still
 		// send it to whoever answered for it last. Taking it over silently
 		// would leave them doing that
+		bool newly_adopted = false;
+		pthread_mutex_lock(&vip_state_lock);
 		if(!claimed)
 		{
 			strncpy(claimed_address, address, sizeof(claimed_address) - 1);
@@ -910,47 +957,80 @@ bool vip_claim(const char *address)
 			strncpy(claimed_iface, present_on, sizeof(claimed_iface) - 1);
 			claimed_iface[sizeof(claimed_iface) - 1] = '\0';
 			claimed = true;
-
-			log_info("cluster: %s was already on %s, taking it over",
-			         address, claimed_iface);
-			gratuitous_arp(address, claimed_iface, 3);
+			newly_adopted = true;
 		}
-		return true;
+		pthread_mutex_unlock(&vip_state_lock);
+		if(newly_adopted)
+		{
+			log_info("cluster: %s was already on %s, taking it over",
+			         address, present_on);
+			gratuitous_arp(address, present_on, 3);
+		}
+		result = true;
+		goto out;
 	}
 
 	char iface[IF_NAMESIZE] = { 0 };
 	if(!vip_interface(iface))
-		return false;
+		goto out;
 
 	if(vip_owned_elsewhere(address, iface))
-		return false;
+		goto out;
+
+	if(killed)
+		goto out;
 
 	if(!netlink_address(true, address, iface))
-		return false;
+		goto out;
 
+	pthread_mutex_lock(&vip_state_lock);
 	claimed = true;
 	strncpy(claimed_address, address, sizeof(claimed_address) - 1);
 	claimed_address[sizeof(claimed_address) - 1] = '\0';
 	strncpy(claimed_iface, iface, sizeof(claimed_iface) - 1);
 	claimed_iface[sizeof(claimed_iface) - 1] = '\0';
-	vip_note_placed(address, iface);
+	strncpy(placed_address, address, sizeof(placed_address) - 1);
+	placed_address[sizeof(placed_address) - 1] = '\0';
+	pthread_mutex_unlock(&vip_state_lock);
 	cluster_state_save(NULL);
 	log_info("cluster: claimed %s on %s", address, iface);
 	// Three: ARP is unacknowledged
 	gratuitous_arp(address, iface, 3);
+	result = true;
 
-	return true;
+out:
+	pthread_mutex_unlock(&vip_op_lock);
+	restore_cancelstate(cancelstate);
+	return result;
 }
 
 // Said again while held, as keepalived does: a client that last heard another
 // holder keeps sending there until its cache ages out
 void vip_announce(const bool loud)
 {
-	if(claimed)
-		gratuitous_arp(claimed_address, claimed_iface, loud ? 3 : 1);
+	int cancelstate = PTHREAD_CANCEL_ENABLE;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+	pthread_mutex_lock(&vip_op_lock);
+
+	char addr[CLUSTER_STRLEN] = "";
+	char iface[IF_NAMESIZE] = "";
+	pthread_mutex_lock(&vip_state_lock);
+	const bool held = claimed;
+	if(held)
+	{
+		strncpy(addr, claimed_address, sizeof(addr) - 1);
+		strncpy(iface, claimed_iface, sizeof(iface) - 1);
+	}
+	pthread_mutex_unlock(&vip_state_lock);
+
+	if(held && !killed)
+		gratuitous_arp(addr, iface, loud ? 3 : 1);
+
+	pthread_mutex_unlock(&vip_op_lock);
+	restore_cancelstate(cancelstate);
 }
 
-bool vip_release(const char *address)
+static bool vip_release_locked(const char *address)
 {
 	// Never an address this node did not place. Deleting one that was
 	// already on the interface takes its subnet route with it, and with it
@@ -961,13 +1041,22 @@ bool vip_release(const char *address)
 	// could give it back. Without the second, an address left behind by a
 	// process that never ran its shutdown stays on the interface for good,
 	// answering for a node that no longer holds the role
+	char target[CLUSTER_STRLEN] = "";
 	char iface[IF_NAMESIZE] = { 0 };
-	if(claimed)
+	pthread_mutex_lock(&vip_state_lock);
+	const bool held = claimed;
+	if(held)
 	{
 		// Exactly the one that was placed, on the interface it went on,
 		// whatever the configuration says today
 		strncpy(iface, claimed_iface, sizeof(iface) - 1);
-		address = claimed_address;
+		strncpy(target, claimed_address, sizeof(target) - 1);
+	}
+	pthread_mutex_unlock(&vip_state_lock);
+
+	if(held)
+	{
+		address = target;
 	}
 	else if(vip_was_placed(address))
 	{
@@ -990,8 +1079,10 @@ bool vip_release(const char *address)
 
 	if(!vip_present(address))
 	{
+		pthread_mutex_lock(&vip_state_lock);
 		claimed = false;
-		vip_note_placed("", "");
+		placed_address[0] = '\0';
+		pthread_mutex_unlock(&vip_state_lock);
 		cluster_state_save(NULL);
 		return true;
 	}
@@ -1013,10 +1104,23 @@ bool vip_release(const char *address)
 	// Recorded as gone only now that it is: clearing it while the removal is
 	// still failing would leave an address on this machine that no later run
 	// knows to take back
+	pthread_mutex_lock(&vip_state_lock);
 	claimed = false;
-	vip_note_placed("", "");
+	placed_address[0] = '\0';
+	pthread_mutex_unlock(&vip_state_lock);
 	cluster_state_save(NULL);
 	log_info("cluster: released %s on %s", address, iface);
 
 	return true;
+}
+
+bool vip_release(const char *address)
+{
+	int cancelstate = PTHREAD_CANCEL_ENABLE;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+	pthread_mutex_lock(&vip_op_lock);
+	const bool ok = vip_release_locked(address);
+	pthread_mutex_unlock(&vip_op_lock);
+	restore_cancelstate(cancelstate);
+	return ok;
 }

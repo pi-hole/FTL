@@ -31,7 +31,7 @@ bool vip_was_placed(const char *address);
 bool vip_placed_address(char *buf, const size_t size);
 
 // Did this process put the address there? Nothing else may be removed
-bool vip_claimed(void) __attribute__ ((pure));
+bool vip_claimed(void);
 
 // ...and which address it was. False when nothing is held
 bool vip_claimed_address(char *buf, const size_t size);
