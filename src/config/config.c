@@ -3042,8 +3042,10 @@ void config_stamp_rewrite(void)
 // Items taken from a peer were changed when that peer says they were, not now:
 // this node holds them from now on, and says so to the rest of the cluster.
 // Stamping them with the present would make every node that took a change look
-// newer than the node that made it. changed is zero for every item not taken
-void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS])
+// newer than the node that made it. changed is zero for every item not taken.
+// edited are the items an edit of pihole.toml set in the same install. That
+// edit was made here and is dated now, as reread_config() dates one
+void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS], const bool edited[CONFIG_ELEMENTS])
 {
 	if(!cluster_state_known())
 		return;
@@ -3052,11 +3054,23 @@ void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS])
 	bool moved[CONFIG_ELEMENTS] = { false };
 	cluster_config_moved(moved);
 
-	bool taken[CONFIG_ELEMENTS] = { false };
+	const double now = double_time();
+	bool which[CONFIG_ELEMENTS] = { false }, local = false;
+	double when[CONFIG_ELEMENTS];
 	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
-		taken[i] = changed[i] > 0.0;
+	{
+		// Only synchronized items move or are taken
+		const bool edit = edited != NULL && edited[i] && (moved[i] || changed[i] > 0.0);
+		which[i] = edit || changed[i] > 0.0;
+		when[i] = edit ? now : changed[i];
+		local |= edit;
+	}
 
-	cluster_stamp_items(taken, changed);
+	cluster_stamp_items(which, when);
+
+	// ...and handed to the peers at once
+	if(local)
+		config_local_generation = config_generation;
 }
 
 static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem)
@@ -3532,6 +3546,10 @@ static void install_local_hosts(void)
 		set_event(RESOLVE_LOCAL_HOSTNAMES);
 }
 
+// The items the last merge into a candidate changed there, read when that
+// candidate is installed under the same install lock
+static bool merged_edits[CONFIG_ELEMENTS] = { false };
+
 // Take in whatever changed in pihole.toml since it was last read or written,
 // keeping the running config's values for the items the file left alone.
 // Outside read-only mode the caller holds the install lock, so no other writer
@@ -3541,6 +3559,9 @@ static void install_local_hosts(void)
 // changes
 bool merge_config_file(struct config *candidate)
 {
+	if(candidate != NULL)
+		memset(merged_edits, 0, sizeof(merged_edits));
+
 	// Without a snapshot (pihole-FTL migrate v6) the config written is the
 	// one meant to replace the file
 	if(!have_last_seen)
@@ -3625,6 +3646,7 @@ bool merge_config_file(struct config *candidate)
 
 				// The candidate's value is freed with taken below
 				struct conf_item *new_item = get_conf_item(candidate, i);
+				merged_edits[i] = !compare_config_item(new_item->t, &new_item->v, &file_item->v);
 				const struct conf_item tmp = *new_item;
 				*new_item = *file_item;
 				*file_item = tmp;
@@ -4109,7 +4131,7 @@ bool config_install(struct config *newconf, const struct config_apply *result,
 		// Nothing to write, but a peer's newer stamp for a value this node
 		// already holds is still the version this node holds now
 		if(from_cluster && changed != NULL)
-			config_stamp_cluster_change(changed);
+			config_stamp_cluster_change(changed, NULL);
 		return true;
 	}
 
@@ -4168,7 +4190,7 @@ bool config_install(struct config *newconf, const struct config_apply *result,
 	// are not has the next start read the old file as a change made while
 	// down and hand it to every peer
 	if(from_cluster && changed != NULL)
-		config_stamp_cluster_change(changed);
+		config_stamp_cluster_change(changed, merged_edits);
 	else if(!from_cluster)
 		config_stamp_local_change();
 
