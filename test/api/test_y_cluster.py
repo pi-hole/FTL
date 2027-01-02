@@ -16,6 +16,7 @@ Usage:
 """
 
 import base64
+import fcntl
 import hashlib
 import hmac
 import http.server
@@ -984,6 +985,22 @@ class TestClusterTeleporter:
 # Handing the configuration to a peer
 # ---------------------------------------------------------------------------
 
+# misc.check.disk as pihole.toml has it
+CHECK_DISK = re.compile(r"(^[ \t]*\[misc\.check\].*?^[ \t]*disk[ \t]*=[ \t]*)(\d+)", re.M | re.S)
+
+
+def _lock_waiter():
+    """True once some process waits in flock() for pihole.toml.lock, as in
+    test/toml_lock_fork.py."""
+    ino = os.stat(TOML_FILE + ".lock").st_ino
+    with open("/proc/locks", encoding="ascii") as handle:
+        for line in handle:
+            fields = line.split()
+            if "->" in fields and "FLOCK" in fields and fields[-3].endswith(f":{ino}"):
+                return True
+    return False
+
+
 class TestClusterPush:
 
     def test_node_pushes_to_a_peer_and_survives(self, signed, api_session):
@@ -1142,6 +1159,32 @@ def _wait_for_answer(read, expected, timeout=60):
     pytest.fail(f"got {answer!r}, not {expected!r}")
 
 
+def _edited(disk):
+    """A value of misc.check.disk other than disk that never warns, however
+    full the disk of the machine running the tests is."""
+    return 100 if disk != 100 else 99
+
+
+def _edit_under_lock(start, edited, timeout=20):
+    """Holds pihole.toml.lock, calls start, and once FTL waits for the lock
+    sets misc.check.disk to edited in pihole.toml, as the CLI writes under the
+    same lock. FTL then takes the edit in with the write it was waiting to
+    make, which it decided on without it."""
+    with open(TOML_FILE + ".lock", "r", encoding="ascii") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        start()
+        deadline = time.time() + timeout
+        while not _lock_waiter():
+            assert time.time() < deadline, "FTL never waited for pihole.toml"
+            time.sleep(0.05)
+
+        with open(TOML_FILE, encoding="utf-8") as handle:
+            toml, found = CHECK_DISK.subn(lambda m: m.group(1) + str(edited), handle.read(), count=1)
+        assert found == 1, "misc.check.disk not found in pihole.toml"
+        with open(TOML_FILE, "w", encoding="utf-8") as handle:
+            handle.write(toml)
+
+
 class TestClusterLeases:
 
     @pytest.fixture(scope="class")
@@ -1215,6 +1258,45 @@ class TestClusterLeases:
             # Left set, the next restart without the cluster would serve DHCP
             if _saved_dhcp_active() != "false":
                 _cold_start_with_dhcp(api_session, "false")
+
+    def test_file_edit_pending_while_settling_keeps_dhcp_off(self, standby, api_session):
+        """Writing the held-back dhcp.active down takes in an edit of
+        pihole.toml made meanwhile. The true the file still holds is the value
+        held back, not part of that edit, so DHCP stays off and nothing
+        restarts. The stand-in answers only once this process holds the lock
+        the write waits for."""
+        if os.geteuid() != 0 or not os.path.exists(FTL_BINARY):
+            pytest.skip("needs to stop and start the FTL of test/run.sh")
+
+        disk = _disk_value(api_session)
+        edited = _edited(disk)
+        _FakePeer.down = True
+        try:
+            _cold_start_with_dhcp(api_session, "true")
+            starts = _starts()
+            logged = os.path.getsize(FTL_LOG)
+            _edit_under_lock(lambda: setattr(_FakePeer, "down", False), edited, timeout=60)
+            _wait_for_answer(_saved_dhcp_active, "false")
+            assert _disk_value(api_session) == edited, "the edit of pihole.toml was lost"
+
+            # ...and for two more rounds, the first of which finds a node
+            # that switched DHCP on serving next to the stand-in
+            polls = _FakePeer.polls
+            deadline = time.time() + 45
+            while _FakePeer.polls < polls + 2:
+                assert time.time() < deadline, "the node stopped polling the stand-in"
+                time.sleep(0.5)
+            assert _starts() == starts, "FTL restarted"
+            r = api_session.get(f"{FTL_URL}/api/config/dhcp/active", timeout=10)
+            assert _j(r)["config"]["dhcp"]["active"] is False, "DHCP was switched on"
+            with open(FTL_LOG, "rb") as handle:
+                handle.seek(logged)
+                assert b"both serve DHCP" not in handle.read()
+        finally:
+            _FakePeer.down = False
+            if _saved_dhcp_active() != "false":
+                _cold_start_with_dhcp(api_session, "false")
+            _patch(api_session, {"misc": {"check": {"disk": disk}}})
 
     def test_config_change_keeps_dhcp_held_back(self, standby, api_session):
         """Another setting saved while DHCP waits for the cluster, or a save

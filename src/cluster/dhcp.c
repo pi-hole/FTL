@@ -95,6 +95,8 @@ bool cluster_dhcp_handing_over(void)
 // DHCP is off in the running configuration only, pihole.toml keeps what the
 // administrator set until the cluster switches DHCP itself
 static bool held_back = false;
+// ...and while the end of the hold-back is written down
+static bool settling = false;
 
 bool cluster_dhcp_held_back(void)
 {
@@ -102,10 +104,11 @@ bool cluster_dhcp_held_back(void)
 }
 
 // pihole.toml read again while held back: true stays held, false is somebody
-// switching DHCP off, which ends the hold-back
+// switching DHCP off, which ends the hold-back. The same while that end is
+// written: the true still in the file is the one being replaced
 void cluster_dhcp_reread(bool *active)
 {
-	if(!held_back)
+	if(!held_back && !settling)
 		return;
 
 	if(*active)
@@ -600,7 +603,9 @@ static void settle_held_back(const char *owner)
 
 	cluster_sync_lock();
 	held_back = false;
+	settling = true;
 	const bool written = writeFTLtoml(true, NULL);
+	settling = false;
 	// Tried again next round
 	if(!written)
 		held_back = true;
