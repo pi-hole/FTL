@@ -72,6 +72,7 @@ void cluster_vip_round(bool mine);
 // Give the virtual IP address up when FTL stops
 void cluster_vip_shutdown(void);
 void cluster_shutdown(const bool restart);
+void cluster_shutdown_post_join(const bool restart);
 
 // Hold a persisted dhcp.active back at start-up until the cluster was asked
 struct config;

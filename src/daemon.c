@@ -477,6 +477,7 @@ void cleanup(const int ret)
 		// Terminate threads
 		log_debug(DEBUG_ANY, "Terminating: Stopping threads");
 		terminate_threads();
+		cluster_shutdown_post_join(ret == RESTART_FTL_CODE);
 
 		// Tear down the encrypted-upstream proxy. Runs after the worker thread
 		// has joined, so freeing its pooled connections and the shared SSL_CTX

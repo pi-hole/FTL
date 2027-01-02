@@ -1393,27 +1393,53 @@ void cluster_dhcp_not_running(void)
 	set_dhcp_active(true, "clustering is not running", true);
 }
 
-void cluster_shutdown(const bool restart)
+static bool keep_vip_logged = false;
+
+// Snapshot the VIP once per pass so a concurrent vip_note_placed() during
+// startup cannot make an internal restart skip the keep check and release a
+// matching address. Anything published later is handled after thread join.
+static void cluster_vip_shutdown_pass(const bool restart)
 {
-	if(restart && config.cluster.enabled.v.b)
-		setenv(CLUSTER_RESTART_ENV, cluster_dhcp_held_back() ? CLUSTER_RESTART_HELD : "1", 1);
+	char address[CLUSTER_STRLEN] = "";
+	if(!vip_claimed_address(address, sizeof(address)) &&
+	   !vip_placed_address(address, sizeof(address)))
+		return;
 
 	// The address stays across an internal restart unless the restart hands
 	// it away: cluster.state records it, and the next process adopts it
-	char address[CLUSTER_STRLEN] = "";
-	if(restart && !handing_over && config.cluster.enabled.v.b &&
-	   vip_claimed_address(address, sizeof(address)))
+	if(restart && !handing_over && config.cluster.enabled.v.b)
 	{
 		char configured[CLUSTER_STRLEN] = "";
 		cluster_vip_address(configured);
 		if(strcmp(address, configured) == 0)
 		{
-			log_info("cluster: keeping %s across the restart", address);
+			if(!keep_vip_logged)
+			{
+				keep_vip_logged = true;
+				log_info("cluster: keeping %s across the restart", address);
+			}
 			return;
 		}
 	}
 
-	cluster_vip_shutdown();
+	// Leaving the address behind would keep clients talking to a Pi-hole
+	// that is no longer answering
+	vip_release(address);
+}
+
+void cluster_shutdown(const bool restart)
+{
+	if(restart && config.cluster.enabled.v.b)
+		setenv(CLUSTER_RESTART_ENV, cluster_dhcp_held_back() ? CLUSTER_RESTART_HELD : "1", 1);
+
+	cluster_vip_shutdown_pass(restart);
+}
+
+// Re-run once worker threads have joined to catch any VIP claimed or loaded
+// while the early pass ran, without delaying the early release behind joins.
+void cluster_shutdown_post_join(const bool restart)
+{
+	cluster_vip_shutdown_pass(restart);
 }
 
 void cluster_vip_shutdown(void)
@@ -1422,11 +1448,5 @@ void cluster_vip_shutdown(void)
 	// clustering was switched off under it. Nothing else is touched: FTL
 	// stops for many reasons on machines that are not in a cluster at all,
 	// and cluster.vip.address may be filled in on one of them
-	char address[CLUSTER_STRLEN] = "";
-	if(!vip_claimed_address(address, sizeof(address)))
-		return;
-
-	// Leaving the address behind would keep clients talking to a Pi-hole
-	// that is no longer answering
-	vip_release(address);
+	cluster_vip_shutdown_pass(false);
 }
