@@ -16,6 +16,7 @@ Usage:
 """
 
 import base64
+import fcntl
 import hashlib
 import hmac
 import http.server
@@ -984,6 +985,22 @@ class TestClusterTeleporter:
 # Handing the configuration to a peer
 # ---------------------------------------------------------------------------
 
+# misc.check.disk as pihole.toml has it
+CHECK_DISK = re.compile(r"(^[ \t]*\[misc\.check\].*?^[ \t]*disk[ \t]*=[ \t]*)(\d+)", re.M | re.S)
+
+
+def _lock_waiter():
+    """True once some process waits in flock() for pihole.toml.lock, as in
+    test/toml_lock_fork.py."""
+    ino = os.stat(TOML_FILE + ".lock").st_ino
+    with open("/proc/locks", encoding="ascii") as handle:
+        for line in handle:
+            fields = line.split()
+            if "->" in fields and "FLOCK" in fields and fields[-3].endswith(f":{ino}"):
+                return True
+    return False
+
+
 class TestClusterPush:
 
     def test_node_pushes_to_a_peer_and_survives(self, signed, api_session):
@@ -1080,6 +1097,82 @@ class TestClusterPush:
             r = api_session.patch(f"{FTL_URL}/api/config?restart=false",
                                   json={"config": {"dhcp": {"hosts": []}}}, timeout=25)
             assert r.status_code == 200, r.text[:200]
+
+    @pytest.mark.parametrize("pushed", ["misc.check.disk", "misc.check.load"])
+    def test_file_edit_taken_in_by_a_push_is_dated_here(self, addressed, pushed):
+        """pihole-FTL --config and a hand edit only write pihole.toml, which the
+        running FTL reads within the second. A push installed before that takes
+        the edit in and keeps it, and it is a change made here: dated now, not
+        with the push's stamp or not at all, so it reaches the peer that sent
+        the push. Holding the lock the CLI writes under makes the push wait
+        for the edit, after it was judged against the config without it."""
+        if addressed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+        if os.geteuid() != 0:
+            pytest.skip("editing pihole.toml needs root")
+
+        session = addressed["session"]
+        disk = _disk(addressed)
+        load = _j(session.get(f"{FTL_URL}/api/config/misc/check/load", timeout=10))
+        load = load["config"]["misc"]["check"]["load"]
+        status = _j(session.get(f"{FTL_URL}/api/cluster/status", timeout=10))
+        stamps = status["cluster"]["node"]["sync"]["config"]["items"]
+        edited = 71 if disk != 71 else 72
+        theirs = {"misc.check.disk": {"disk": 61 if disk != 61 else 62},
+                  "misc.check.load": {"load": not load}}[pushed]
+
+        changed = time.time()
+        body = _push({"misc": {"check": theirs}}, {pushed: changed})
+        # The peer holds what it pushed, and this node's stamp of the rest
+        _FakePeer.items = {"misc.check.disk": stamps["misc.check.disk"], pushed: changed}
+        start = len(_FakePeer.pushes)
+        answer = []
+        pusher = threading.Thread(target=lambda: answer.append(_signed_patch(addressed, body)))
+        try:
+            with open(TOML_FILE + ".lock", "r", encoding="ascii") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                pusher.start()
+                deadline = time.time() + 20
+                while not _lock_waiter():
+                    assert time.time() < deadline, "the push never waited for pihole.toml"
+                    time.sleep(0.05)
+
+                with open(TOML_FILE, encoding="utf-8") as handle:
+                    toml, found = CHECK_DISK.subn(lambda m: m.group(1) + str(edited),
+                                                  handle.read(), count=1)
+                assert found == 1, "misc.check.disk not found in pihole.toml"
+                with open(TOML_FILE, "w", encoding="utf-8") as handle:
+                    handle.write(toml)
+            pusher.join(30)
+            assert answer, "the push was not answered"
+            assert answer[0].status_code == 200, answer[0].text[:200]
+            assert _j(answer[0]).get("taken") is True, answer[0].text[:200]
+            assert _disk_value(session) == edited, "the edit of pihole.toml was lost"
+
+            status = _j(session.get(f"{FTL_URL}/api/cluster/status", timeout=10))
+            stamp = status["cluster"]["node"]["sync"]["config"]["items"]["misc.check.disk"]
+            assert stamp > changed, f"the edit is dated {stamp}, the push {changed}"
+
+            # ...and handed to the peer, which holds an older version
+            handed = None
+            deadline = time.time() + 45
+            while handed is None and time.time() < deadline:
+                for _, sent in _FakePeer.pushes[start:]:
+                    document = json.loads(sent)
+                    if document.get("changed", {}).get("misc.check.disk", 0) > changed:
+                        handed = document
+                time.sleep(0.5)
+            assert handed is not None, "the edit never reached the peer"
+            assert handed["config"]["misc"]["check"]["disk"] == edited, json.dumps(handed)[:300]
+        finally:
+            if pusher.is_alive():
+                pusher.join(30)
+            _FakePeer.items = {}
+            now = time.time()
+            r = _signed_patch(addressed, _push({"misc": {"check": {"disk": disk, "load": load}}},
+                                               {"misc.check.disk": now, "misc.check.load": now}))
+            assert r.status_code == 200, r.text[:200]
+        assert _disk_value(session) == disk
 
 
 LEASES_FILE = "/etc/pihole/dhcp.leases"

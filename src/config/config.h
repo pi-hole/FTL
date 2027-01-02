@@ -554,7 +554,7 @@ void config_stamp_rewrite(void);
 // Write the running configuration out, complaining if the file did not take it
 bool config_write(void);
 void config_stamp_baseline(const bool which[CONFIG_ELEMENTS]);
-void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS]);
+void config_stamp_cluster_change(const double changed[CONFIG_ELEMENTS], const bool edited[CONFIG_ELEMENTS]);
 void reread_config(void);
 void remember_config(struct config *conf);
 bool merge_config_file(struct config *candidate);
