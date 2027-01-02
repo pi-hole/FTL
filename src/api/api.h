@@ -168,6 +168,7 @@ int api_cluster_enroll(struct ftl_conn *api);
 int api_cluster_join(struct ftl_conn *api);
 int api_cluster_lists(struct ftl_conn *api);
 int api_cluster_leases(struct ftl_conn *api);
+int api_cluster_blocking(struct ftl_conn *api);
 int api_cluster_leave(struct ftl_conn *api);
 
 // PADD methods

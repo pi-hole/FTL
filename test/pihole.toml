@@ -438,8 +438,9 @@
     # Should FTL block queries?
     #
     # A temporary status set with a timer is kept in memory only and ends when FTL
-    # restarts. If the requested mode is the one this setting already holds, the setting
-    # is changed to the opposite mode, which applies once the timer has elapsed.
+    # restarts, unless another member of the cluster still has it. If the requested mode
+    # is the one this setting already holds, the setting is changed to the opposite mode,
+    # which applies once the timer has elapsed.
     #
     # The status of individual clients and groups is kept in memory as well. It has no
     # effect while blocking is disabled without a timer.
@@ -865,8 +866,8 @@
   # The nodes have to be able to reach each other: webserver.acl on every node has to
   # admit the others, and a node with misc.readOnly set takes no configuration from
   # them. Upstream servers are synchronized too, so a resolver on the node itself, such
-  # as 127.0.0.1#5335, has to exist on every node. Pausing blocking stays on the node it
-  # was paused on.
+  # as 127.0.0.1#5335, has to exist on every node. Pausing blocking on one node pauses
+  # it on all of them.
   #
   # Example: [ "https://192.168.0.5", "https://192.168.0.6" ]
   #

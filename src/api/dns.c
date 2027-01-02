@@ -37,12 +37,12 @@ static bool add_name(cJSON *json, const int clientID)
 
 static bool add_allowance(cJSON *allowances, const blocking_override *rule, const double now)
 {
-	const clientsData *client = getClient(rule->id, true);
-	const domainsData *domain = getDomain(rule->domain_id, true);
+	const clientsData *client = rule->waiting ? NULL : getClient(rule->id, true);
+	const domainsData *domain = rule->waiting ? NULL : getDomain(rule->domain_id, true);
 	cJSON *item = JSON_NEW_OBJECT();
-	if(client != NULL && domain != NULL && item != NULL &&
-	   cJSON_AddStringToObject(item, "client", getstr(client->ippos)) &&
-	   cJSON_AddStringToObject(item, "domain", getstr(domain->domainpos)) &&
+	if((rule->waiting || (client != NULL && domain != NULL)) && item != NULL &&
+	   cJSON_AddStringToObject(item, "client", getstr(rule->waiting ? rule->names.target : client->ippos)) &&
+	   cJSON_AddStringToObject(item, "domain", getstr(rule->waiting ? rule->names.domain : domain->domainpos)) &&
 	   add_timer(item, rule->expires, now) &&
 	   add_name(item, rule->id) &&
 	   cJSON_AddItemToArray(allowances, item))
@@ -77,7 +77,7 @@ static cJSON *blocking_snapshot(void)
 			continue;
 		}
 
-		if(rule->domain_id >= 0)
+		if(rule->domain_id >= 0 || (rule->waiting && rule->names.domain != 0))
 		{
 			if(!add_allowance(allowances, rule, now))
 				goto fail;
@@ -86,7 +86,9 @@ static cJSON *blocking_snapshot(void)
 
 		char *label = NULL;
 		int clientID = -1;
-		if(rule->scope == BLOCKING_ADDRESS)
+		if(rule->waiting)
+			label = strdup(getstr(rule->names.target));
+		else if(rule->scope == BLOCKING_ADDRESS)
 		{
 			clientID = rule->id;
 			const clientsData *client = getClient(clientID, true);
@@ -135,6 +137,15 @@ fail:
 	return NULL;
 }
 
+// Bring an IP address into the form FTL stores it in. Returns false for
+// anything else
+static bool normalize_ip(const char *name, char ip[INET6_ADDRSTRLEN])
+{
+	unsigned char addr[sizeof(struct in6_addr)];
+	const int family = strchr(name, ':') == NULL ? AF_INET : AF_INET6;
+	return inet_pton(family, name, addr) == 1 && inet_ntop(family, addr, ip, INET6_ADDRSTRLEN) != NULL;
+}
+
 // A configured client is identified just as in /api/clients. For an
 // unconfigured IP only use a client already seen by FTL, never create a
 // client record as a side effect of a request or exempt its whole subnet.
@@ -143,10 +154,8 @@ static int resolve_target(enum blocking_scope *scope, const char *name, int64_t 
 	int clientID = -1;
 	if(*scope == BLOCKING_CLIENT || *scope == BLOCKING_ADDRESS)
 	{
-		unsigned char addr[sizeof(struct in6_addr)];
 		char ip[INET6_ADDRSTRLEN];
-		const int family = strchr(name, ':') == NULL ? AF_INET : AF_INET6;
-		if(inet_pton(family, name, addr) == 1 && inet_ntop(family, addr, ip, sizeof(ip)) != NULL)
+		if(normalize_ip(name, ip))
 			clientID = findClientID(ip, false, false, 0);
 	}
 
@@ -234,11 +243,24 @@ static int set_blocking(struct ftl_conn *api)
 	                                    cJSON_IsTrue(state) ? BLOCKING_ENABLED : BLOCKING_DISABLED;
 	lock_shm();
 	expire_blocking_overrides(blocking_now(), false);
+
+	// One taken from another cluster member may still wait for its target
+	resolve_waiting_overrides(true);
+	char ip[INET6_ADDRSTRLEN];
+	if(target != NULL && blocking_rules->waiting > 0 &&
+	   set_waiting_override(scope, client != NULL && normalize_ip(target->valuestring, ip) ? ip : target->valuestring,
+	                        name, status, delay))
+	{
+		unlock_shm();
+		return 0;
+	}
+
 	int64_t added = 0;
 	const int id = target == NULL ? 0 : resolve_target(&scope, target->valuestring, &added);
+	const bool local = target != NULL && blocking_target_is_local(scope, target->valuestring);
 	const int domain_id = domain == NULL || strcmp(name, HIDDEN_DOMAIN) == 0 ? -1 : lookupDomainID(name);
 	const bool unknown = domain != NULL && domain_id < 0;
-	const bool ok = id >= 0 && !unknown && set_blocking_override(scope, id, domain_id, added, status, delay);
+	const bool ok = id >= 0 && !unknown && set_blocking_override(scope, id, domain_id, added, status, delay, local);
 	unlock_shm();
 
 	if(id == -1 || unknown)

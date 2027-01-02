@@ -53,6 +53,16 @@ components:
               type: string
             required: false
             example: "3f0c5b1e9a7d4c2e8b6a1f0d9c8e7b6a"
+          - name: blocking
+            in: query
+            description: |
+              A signed notice from a peer whose blocking timers or overrides
+              changed. This node then reads them from `/api/cluster/blocking`
+              right away rather than after its next poll.
+            schema:
+              type: boolean
+            required: false
+            example: true
         responses:
           '200':
             description: OK
@@ -69,6 +79,43 @@ components:
                 schema:
                   allOf:
                     - $ref: 'common.yaml#/components/errors/unauthorized'
+                    - $ref: 'common.yaml#/components/schemas/took'
+    blocking:
+      get:
+        summary: The blocking timers and overrides the cluster shares
+        tags:
+          - "Cluster"
+        operationId: "get_cluster_blocking"
+        description: |
+          The global blocking timer, the overrides for clients and groups and the
+          temporarily allowed domains, as the members of a cluster take them from
+          each other. The newest list replaces the others as a whole. Overrides
+          for a loopback client are not included, as that is another machine on
+          each member. Use `/api/dns/blocking` to read or change the status.
+        responses:
+          '200':
+            description: OK
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'cluster.yaml#/components/schemas/blocking'
+                    - $ref: 'common.yaml#/components/schemas/took'
+          '401':
+            description: Unauthorized
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'common.yaml#/components/errors/unauthorized'
+                    - $ref: 'common.yaml#/components/schemas/took'
+          '500':
+            description: The gravity database is unavailable
+            content:
+              application/json:
+                schema:
+                  allOf:
+                    - $ref: 'cluster.yaml#/components/errors/internal_error'
                     - $ref: 'common.yaml#/components/schemas/took'
     leases:
       get:
@@ -535,6 +582,44 @@ components:
       example: 56983211
 
   schemas:
+    blocking:
+      type: object
+      properties:
+        changed:
+          type: number
+          description: |
+            When this list last changed, as a Unix timestamp. Zero if it did not
+            since FTL started and none was taken from another member.
+          example: 1735689600.5
+        overrides:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            required: [scope, target, domain, blocking, timer]
+            properties:
+              scope:
+                type: string
+                enum: [global, group, client, address]
+                description: |
+                  What `target` is: nothing for the global timer, a group, a
+                  client configured in the group management, or a single address.
+                example: address
+              target:
+                type: string
+                example: 192.168.1.42
+              domain:
+                type: string
+                description: The only domain that is allowed, empty for a pause of everything
+                example: example.org
+              blocking:
+                type: boolean
+                description: Whether this override enables blocking
+                example: false
+              timer:
+                type: number
+                description: Seconds remaining, or zero for an untimed override
+                example: 29.5
     status:
       type: object
       properties:
@@ -1095,3 +1180,13 @@ components:
                 cannot - for instance a gravity database whose list tables it
                 cannot read after a rebuild.
               example: "cannot read the lists after the rebuild"
+        blocking:
+          type: object
+          properties:
+            changed:
+              type: number
+              description: |
+                When the blocking timers and overrides the cluster shares last
+                changed, as a Unix timestamp. Zero if they did not since FTL
+                started and none were taken from another member.
+              example: 1735689600.5

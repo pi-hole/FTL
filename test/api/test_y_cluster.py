@@ -204,6 +204,9 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
     clock_offset = 0
     # The lease file it serves DHCP with, None while it does not
     leases = None
+    # Its blocking overrides and when they changed, and the notices it got
+    blocking = {"changed": 0, "overrides": []}
+    blocking_notices = 0
 
     def log_message(self, *args):
         pass
@@ -252,10 +255,15 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/cluster/leases" and _FakePeer.leases is not None:
             self._answer(_FakePeer.leases)
             return
+        if self.path == "/api/cluster/blocking":
+            self._answer(_FakePeer.blocking)
+            return
         if not self.path.startswith("/api/cluster/status"):
             self.send_response(404)
             self.end_headers()
             return
+        if "blocking=true" in self.path:
+            _FakePeer.blocking_notices += 1
         sender = self.headers.get(HDR_FROM, "")
         _FakePeer.polls += 1
         confhash = f"{_FakePeer.polls:016x}" if _FakePeer.hash_moves else "0000000000000000"
@@ -278,6 +286,7 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
                                "pinned": "", "pinned_credentials": "",
                                "items": _FakePeer.items},
                     "gravity": {"changed": 0, "hash": "", "owed": False},
+                    "blocking": {"changed": _FakePeer.blocking["changed"]},
                 },
             },
             "peers": [{"id": sender, "url": _FakePeer.node_url, "reachable": True,
@@ -887,7 +896,8 @@ class TestClusterPushAnswer:
         somebody changed. An item that starts to travel with an upgrade is
         undated everywhere, and a default offered as one would replace a real
         value settled by identity, e.g., an empty dhcp.hosts on a standby
-        wiping the static leases of the node serving DHCP."""
+        wiping the static leases of the node serving DHCP. Blocking is the
+        exception: the nodes start with it enabled."""
         data = _j(addressed["session"].get(f"{FTL_URL}/api/cluster/status", timeout=10))
         items = data["cluster"]["node"]["sync"]["config"]["items"]
         baseline = [key for key, stamp in items.items() if 0.0 < stamp <= 1.0]
@@ -898,7 +908,11 @@ class TestClusterPushAnswer:
             leaf = detailed["config"]
             for part in key.split("."):
                 leaf = leaf[part]
+            if key == "dns.blocking.active":
+                assert leaf["value"], "disabled blocking is offered as a starting point"
+                continue
             assert leaf["modified"], f"{key} is offered as a starting point at its default"
+        assert "dns.blocking.active" in baseline
 
 
 # ---------------------------------------------------------------------------
@@ -1812,6 +1826,202 @@ class TestClusterTotp:
             _patch(api_session, {"cluster": {"members": members, "sync": {"credentials": False}}},
                    expect_restart=True)
             assert _relogin(api_session), "could not log in after the restart"
+
+
+# ---------------------------------------------------------------------------
+# Pausing blocking on all members
+# ---------------------------------------------------------------------------
+
+def _override(scope, target="", domain="", blocking=False, timer=300):
+    return {"scope": scope, "target": target, "domain": domain, "blocking": blocking,
+            "timer": timer}
+
+
+def _dig(domain, client):
+    """The answer a client gets. Its address is sent along, as the clients on
+    this machine are all loopback ones."""
+    return subprocess.run(["dig", "+short", "+tries=1", "+time=5", f"+subnet={client}/32",
+                           "@127.0.0.1", domain, "A"],
+                          capture_output=True, text=True, timeout=20, check=True).stdout.strip()
+
+
+class TestClusterBlocking:
+
+    @pytest.fixture()
+    def peer(self, addressed, api_session):
+        if addressed["fake"] is None:
+            pytest.skip("requires a stand-in peer")
+        # The notices below are only acted on once this node knows the peer
+        deadline = time.time() + 60
+        while not any(p["url"] == _FakePeer.url and p["reachable"]
+                      for p in _poll(addressed["secret"], OTHER_NODE)["peers"]):
+            assert time.time() < deadline, "the peer is not reachable"
+            time.sleep(0.5)
+        yield lambda *overrides: self._hand_over(addressed, api_session, overrides)
+        _FakePeer.blocking = {"changed": 0, "overrides": []}
+        api_session.post(f"{FTL_URL}/api/dns/blocking", json={"blocking": True}, timeout=10)
+
+    @staticmethod
+    def _shared(session):
+        return _j(session.get(f"{FTL_URL}/api/cluster/blocking", timeout=10))
+
+    @staticmethod
+    def _status(session):
+        return _j(session.get(f"{FTL_URL}/api/dns/blocking", timeout=10))
+
+    @staticmethod
+    def _set(session, **body):
+        r = session.post(f"{FTL_URL}/api/dns/blocking", json=body, timeout=10)
+        assert r.status_code == 200, r.text[:200]
+        return _j(r)
+
+    def _hand_over(self, addressed, session, overrides):
+        """The peer changes its list and says so, and this node takes it."""
+        changed = round(max(time.time(), self._shared(session)["changed"]) + 0.002, 3)
+        _FakePeer.blocking = {"changed": changed, "overrides": list(overrides)}
+        # Long before this node would poll the peer anyway
+        deadline = time.time() + 5
+        _poll(addressed["secret"], FAKE_NODE, "?dhcp=false&vip=false&blocking=true")
+        while self._shared(session)["changed"] < changed:
+            assert time.time() < deadline, "the list of the peer was not taken"
+            time.sleep(0.05)
+        return self._status(session)
+
+    def test_global_timer_is_taken_and_ended(self, peer):
+        status = peer(_override("global", timer=300))
+        assert status["blocking"] == "disabled"
+        assert 290 < status["timer"] <= 300
+        status = peer()
+        assert status["blocking"] == "enabled" and status["timer"] is None
+
+    def test_unknown_client_and_domain_apply_from_the_first_query(self, peer):
+        """The peer has seen them, this node has not. The first query is the one
+        somebody makes right after allowing the domain."""
+        assert _dig("gravity.ftl", "198.51.100.9") == "0.0.0.0"
+        status = peer(_override("address", "198.51.100.7"),
+                      _override("address", "198.51.100.8", "gravity-aaaa.ftl"))
+        assert [o["client"] for o in status["overrides"]] == ["198.51.100.7"]
+        assert [(a["client"], a["domain"]) for a in status["allowances"]] == \
+            [("198.51.100.8", "gravity-aaaa.ftl")]
+
+        assert _dig("gravity.ftl", "198.51.100.7") != "0.0.0.0"
+        assert _dig("gravity-aaaa.ftl", "198.51.100.8") != "0.0.0.0"
+        assert _dig("gravity.ftl", "198.51.100.8") == "0.0.0.0"
+        assert _dig("gravity-aaaa.ftl", "198.51.100.9") == "0.0.0.0"
+
+        peer()
+        assert _dig("gravity.ftl", "198.51.100.7") == "0.0.0.0"
+        assert _dig("gravity-aaaa.ftl", "198.51.100.8") == "0.0.0.0"
+
+    def test_waiting_override_can_be_changed_here(self, peer, api_session):
+        peer(_override("address", "2001:db8::7"), _override("group", "Not here yet"),
+             _override("address", "198.51.100.17", "never-seen.ftl"))
+        status = self._set(api_session, client="2001:DB8:0::7", blocking=True, timer=60)
+        changed = [o for o in status["overrides"] if o.get("client") == "2001:db8::7"]
+        assert len(changed) == 1 and changed[0]["blocking"] and changed[0]["timer"] <= 60
+        self._set(api_session, client="2001:db8::7", blocking=None)
+        self._set(api_session, group="Not here yet", blocking=None)
+        status = self._set(api_session, client="198.51.100.17", domain="Never-Seen.ftl",
+                           blocking=None)
+        assert status["overrides"] == [] and status["allowances"] == []
+        assert self._shared(api_session)["overrides"] == []
+
+    def test_loopback_clients_stay_on_their_machine(self, peer, api_session):
+        """127.0.0.1 is another machine on each member."""
+        assert _dig("denied.ftl", "198.51.100.9") == "0.0.0.0"
+        before = self._shared(api_session)["changed"]
+        self._set(api_session, client="127.0.0.1", blocking=False, timer=300)
+        assert self._shared(api_session)["changed"] == before
+        assert self._shared(api_session)["overrides"] == []
+
+        # Not replaced by the list of a peer, and none of its own is taken
+        status = peer(_override("client", "127.0.0.2"), _override("address", "127.0.0.9"),
+                      _override("address", "::1"), _override("client", "127.0.0.0/8"),
+                      _override("group", "Second test group"))
+        assert [o.get("client", o.get("group")) for o in status["overrides"]] == \
+            ["127.0.0.1", "Second test group"]
+        status = self._set(api_session, client="127.0.0.1", blocking=None)
+        assert [o.get("group") for o in status["overrides"]] == ["Second test group"]
+
+    def test_invalid_entries_are_ignored(self, peer, api_session):
+        status = peer({"scope": "global"}, _override("nonsense", "x"), _override("global", timer=0),
+                      _override("group", "Default", domain="denied.ftl"),
+                      _override("address", "198.51.100.7", "a" * 300), "text",
+                      _override("group", "Third test group"))
+        assert status["blocking"] == "enabled"
+        assert [o["group"] for o in status["overrides"]] == ["Third test group"]
+        assert status["allowances"] == []
+
+        # Neither is an older list taken, nor one from the future
+        for changed in (1, time.time() + 3600):
+            _FakePeer.blocking = {"changed": changed, "overrides": []}
+            _poll(_read_secret(), FAKE_NODE, "?dhcp=false&vip=false&blocking=true")
+            time.sleep(1)
+            assert len(self._status(api_session)["overrides"]) == 1
+
+    def test_change_after_a_peer_with_a_clock_ahead(self, peer, api_session):
+        """A change made here replaces the list it was made on, also when that
+        one is dated a moment from now."""
+        ahead = round(time.time() + 1.5, 3)
+        _FakePeer.blocking = {"changed": ahead, "overrides": [_override("global")]}
+        _poll(_read_secret(), FAKE_NODE, "?dhcp=false&vip=false&blocking=true")
+        deadline = time.time() + 5
+        while self._shared(api_session)["changed"] != ahead:
+            assert time.time() < deadline, "the list of the peer was not taken"
+            time.sleep(0.05)
+        self._set(api_session, blocking=None)
+        assert self._shared(api_session)["changed"] >= ahead + 0.0009
+        assert self._status(api_session)["blocking"] == "enabled"
+
+    def test_change_made_here_is_announced(self, peer, api_session):
+        peer()
+        for body in ({"blocking": False, "timer": 300},
+                     {"group": "Default", "blocking": True},
+                     {"blocking": None}):
+            notices = _FakePeer.blocking_notices
+            self._set(api_session, **body)
+            deadline = time.time() + 5
+            while _FakePeer.blocking_notices == notices:
+                assert time.time() < deadline, f"the peer was not told about {body}"
+                time.sleep(0.05)
+        shared = self._shared(api_session)["overrides"]
+        assert shared == [_override("group", "Default", blocking=True, timer=0)]
+        self._set(api_session, group="Default", blocking=None)
+
+    def test_disabled_blocking_is_no_starting_point(self, peer, api_session):
+        """A node that has blocking disabled from before the cluster must not
+        disable it on the others. Nobody asked for that."""
+        def edit(toml):
+            with open("/etc/pihole/cluster.state", encoding="utf-8") as handle:
+                state = handle.readlines()
+            with open("/etc/pihole/cluster.state", "w", encoding="utf-8") as handle:
+                handle.writelines(line for line in state if "dns.blocking.active" not in line)
+            toml, count = re.subn(r"(\[dns\.blocking\].*?\n    active = )true", r"\1false", toml,
+                                  count=1, flags=re.DOTALL)
+            assert count == 1, "blocking was not enabled"
+            return toml
+
+        _cold_start(api_session, edit)
+        assert self._status(api_session)["blocking"] == "disabled"
+        polls = _FakePeer.polls
+        deadline = time.time() + 60
+        while _FakePeer.polls < polls + 2:
+            assert time.time() < deadline, "the peer is no longer polled"
+            time.sleep(0.5)
+        status = _j(api_session.get(f"{FTL_URL}/api/cluster/status", timeout=10))
+        assert "dns.blocking.active" not in status["cluster"]["node"]["sync"]["config"]["items"]
+
+    def test_permanent_status_is_a_shared_setting(self, peer, addressed, api_session):
+        before = time.time()
+        pushes = len(_FakePeer.pushes)
+        self._set(api_session, blocking=False)
+        items = _poll(addressed["secret"], OTHER_NODE)["node"]["sync"]["config"]["items"]
+        assert items.get("dns.blocking.active", 0) >= before - 1
+        deadline = time.time() + 10
+        while not any("dns.blocking.active" in json.loads(body)["changed"]
+                      for _, body in _FakePeer.pushes[pushes:]):
+            assert time.time() < deadline, "the peer was not handed the status"
+            time.sleep(0.1)
 
 
 # ---------------------------------------------------------------------------

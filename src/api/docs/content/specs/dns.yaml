@@ -37,7 +37,7 @@ components:
           The optional `timer` may be used to set a timer in seconds. Once this timer elapsed, the opposite blocking mode is automatically set.
           For instance, you can request `{"blocking":false,"timer":60}` to disable Pi-hole for one minute.
           Blocking will be automatically resumed afterwards.
-          Such a temporary status is not stored in the configuration (`dns.blocking.active`) and ends when FTL restarts.
+          Such a temporary status is not stored in the configuration (`dns.blocking.active`) and ends when FTL restarts, unless another member of the cluster still has it.
           If the requested mode is the one `dns.blocking.active` already holds, that setting is changed to the opposite mode, which then applies once the timer has elapsed.
 
           A missing, zero or null timer makes the requested mode permanent and ends a running global timer.
@@ -63,6 +63,11 @@ components:
           membership take effect when FTL reloads the client. A new request for the same
           target replaces its override. Expiration restores the applicable underlying setting.
           All overrides are in memory only and disappear on restart.
+
+          In a cluster, a change applies to all members, whichever of them it is made on. A
+          restarted member takes running overrides back from the others. A client or domain
+          a member has not seen yet is listed there as well and applies from its first query on.
+          Overrides for a loopback client (e.g. `127.0.0.1`) stay on the member they are made on.
         requestBody:
           required: true
           content:
