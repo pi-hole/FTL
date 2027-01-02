@@ -527,6 +527,8 @@ static bool conn_connect(struct tls_pool *p, struct tls_conn *c,
 	// with the remaining budget, so a slow-drip peer cannot outlast the deadline.
 	// A verification failure returns a hard error here - fail-closed.
 	int rc;
+	// SSL_get_error() would report errors left by other connections
+	ERR_clear_error();
 	while((rc = SSL_connect(c->ssl)) != 1)
 	{
 		const int err = SSL_get_error(c->ssl, rc);
@@ -578,6 +580,7 @@ static bool ssl_write_all(struct tls_conn *c, const uint8_t *buf, size_t len, ui
 	size_t off = 0;
 	while(off < len)
 	{
+		ERR_clear_error();
 		const int w = SSL_write(c->ssl, buf + off, (int)(len - off));
 		if(w > 0)
 		{
@@ -807,6 +810,7 @@ static ssize_t conn_do_h2(struct tls_conn *c, const struct upstream_uri *u,
 			break;
 		if(now_ms() >= deadline)
 			return -1;
+		ERR_clear_error();
 		const int r = SSL_read(c->ssl, c->rbuf, (int)sizeof(c->rbuf));
 		if(r <= 0)
 		{
@@ -870,6 +874,7 @@ static ssize_t conn_do(struct tls_conn *c, const struct upstream_uri *u,
 		// A bounded buffer stops a peer padding the response indefinitely.
 		if(have >= bufcap || now_ms() >= deadline)
 			return -1;
+		ERR_clear_error();
 		const int r = SSL_read(c->ssl, buf + have, (int)(bufcap - have));
 		if(r <= 0)
 		{

@@ -551,6 +551,8 @@ static int drive_read(struct dot_conn *c)
 	{
 		if(c->have >= RBUF_SZ)
 			return -1; // a frame larger than we will ever accept
+		// SSL_get_error() would report errors left by other connections
+		ERR_clear_error();
 		const int r = SSL_read(c->ssl, c->rbuf + c->have, (int)(RBUF_SZ - c->have));
 		if(r > 0) { c->have += (size_t)r; return 1; } // try to deframe again
 		const int e = SSL_get_error(c->ssl, r);
@@ -753,6 +755,7 @@ static int drive_conn(struct dot_conn *c)
 		{
 		case DS_HANDSHAKE:
 		{
+			ERR_clear_error();
 			const int r = SSL_accept(c->ssl);
 			if(r == 1)
 			{
@@ -808,6 +811,7 @@ static int drive_conn(struct dot_conn *c)
 		{
 			while(c->woff < c->wlen)
 			{
+				ERR_clear_error();
 				const int w = SSL_write(c->ssl, c->wbuf + c->woff, (int)(c->wlen - c->woff));
 				if(w > 0) { c->woff += (size_t)w; continue; }
 				const int e = SSL_get_error(c->ssl, w);
