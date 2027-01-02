@@ -935,21 +935,26 @@ static void poll_peer(struct cluster_peer *peer)
 			peer->item_changed[i] = stamp->valuedouble;
 	}
 	const cJSON *theircreds = cJSON_GetObjectItem(theirconf, "credentials");
-	strncpy(peer->credhash, cJSON_IsString(theircreds) ? theircreds->valuestring : "",
-	        sizeof(peer->credhash) - 1);
-	peer->credhash[sizeof(peer->credhash) - 1] = '\0';
-	peer->accepts_credentials = cJSON_IsTrue(cJSON_GetObjectItem(theirconf, "accepts_credentials"));
-	peer->wants_credentials = cJSON_IsTrue(cJSON_GetObjectItem(theirconf, "wants_credentials"));
+	const char *credhash = cJSON_IsString(theircreds) ? theircreds->valuestring : "";
+	const bool accepts_credentials = cJSON_IsTrue(cJSON_GetObjectItem(theirconf, "accepts_credentials"));
+	const bool wants_credentials = cJSON_IsTrue(cJSON_GetObjectItem(theirconf, "wants_credentials"));
 	const cJSON *theirpinned = cJSON_GetObjectItem(theirconf, "pinned");
 	const cJSON *theirpinnedcreds = cJSON_GetObjectItem(theirconf, "pinned_credentials");
 	const char *pinned = cJSON_IsString(theirpinned) ? theirpinned->valuestring : "";
 	const char *pinned_creds = cJSON_IsString(theirpinnedcreds) ? theirpinnedcreds->valuestring : "";
-	// Forget the last push once the peer moved on or its overrides changed:
-	// dropping one that equals the default leaves its fingerprint as it was
+	// Forget the last push once the peer moved on, its credential state
+	// changed, or its overrides changed: dropping one that equals the default
+	// leaves its fingerprint as it was
 	if(strcmp(peer->confhash, peer->pushed_confhash) != 0 ||
+	   strncmp(peer->credhash, credhash, sizeof(peer->credhash) - 1) != 0 ||
+	   peer->accepts_credentials != accepts_credentials ||
 	   strncmp(peer->pinned, pinned, sizeof(peer->pinned) - 1) != 0 ||
 	   strncmp(peer->pinned_credentials, pinned_creds, sizeof(peer->pinned_credentials) - 1) != 0)
 		peer->pushed_confhash[0] = '\0';
+	strncpy(peer->credhash, credhash, sizeof(peer->credhash) - 1);
+	peer->credhash[sizeof(peer->credhash) - 1] = '\0';
+	peer->accepts_credentials = accepts_credentials;
+	peer->wants_credentials = wants_credentials;
 	strncpy(peer->pinned, pinned, sizeof(peer->pinned) - 1);
 	peer->pinned[sizeof(peer->pinned) - 1] = '\0';
 	strncpy(peer->pinned_credentials, pinned_creds, sizeof(peer->pinned_credentials) - 1);

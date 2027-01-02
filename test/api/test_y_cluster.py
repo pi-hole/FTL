@@ -188,6 +188,8 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
     # The item stamps it publishes, and whether its fingerprint moves with
     # every poll - which has the node compare what it holds against it again
     items = {}
+    credentials = ""
+    accepts_credentials = False
     hash_moves = False
     polls = 0
     url = ""
@@ -269,8 +271,10 @@ class _FakePeer(http.server.BaseHTTPRequestHandler):
                          "leases": _leases_hash(_FakePeer.leases)},
                 "vip": {"address": "", "held": _FakePeer.vip_held},
                 "sync": {
-                    "config": {"changed": 0, "hash": confhash, "credentials": "",
-                               "accepts_credentials": False, "wants_credentials": False,
+                    "config": {"changed": 0, "hash": confhash,
+                               "credentials": _FakePeer.credentials,
+                               "accepts_credentials": _FakePeer.accepts_credentials,
+                               "wants_credentials": False,
                                "pinned": "", "pinned_credentials": "",
                                "items": _FakePeer.items},
                     "gravity": {"changed": 0, "hash": "", "owed": False},
@@ -1008,6 +1012,57 @@ class TestClusterPush:
         assert all(stamp > 0.0 for stamp in document["changed"].values()), body[:200]
         # Credentials only travel to https:// members
         assert signed["pwhash"] not in body
+
+    def test_push_retries_when_peer_credential_state_changes(self, signed, api_session):
+        """A peer whose config fingerprint stays apart latches further pushes
+        until something moves. Turning credential acceptance on or changing the
+        peer's credential hash must clear that latch even when the config hash
+        stays unchanged."""
+        if signed["fake"] is None:
+            pytest.skip("clustering was already on, so there is no stand-in peer")
+
+        deadline = time.time() + 60
+        while time.time() < deadline and not _FakePeer.pushes:
+            time.sleep(1)
+        assert _FakePeer.pushes, "the node never handed its configuration to the peer"
+
+        # Wait for quiet polls and confirm the push latch stays silent.
+        polls = _FakePeer.polls
+        quiet = len(_FakePeer.pushes)
+        deadline = time.time() + 30
+        while time.time() < deadline and _FakePeer.polls < polls + 2:
+            time.sleep(1)
+        assert _FakePeer.polls >= polls + 2, "the node stopped polling the stand-in"
+        assert len(_FakePeer.pushes) == quiet, "the push latch did not hold across quiet polls"
+
+        try:
+            before = len(_FakePeer.pushes)
+            _FakePeer.accepts_credentials = True
+            deadline = time.time() + 35
+            while time.time() < deadline and len(_FakePeer.pushes) == before:
+                time.sleep(1)
+            assert len(_FakePeer.pushes) > before, \
+                "turning on peer credential acceptance did not clear the push latch"
+
+            # Wait for the latch to re-arm and stay quiet before testing a credential hash change.
+            polls = _FakePeer.polls
+            quiet = len(_FakePeer.pushes)
+            deadline = time.time() + 30
+            while time.time() < deadline and _FakePeer.polls < polls + 2:
+                time.sleep(1)
+            assert _FakePeer.polls >= polls + 2, "the node stopped polling the stand-in"
+            assert len(_FakePeer.pushes) == quiet, "the push latch did not re-arm after the retry"
+
+            before = len(_FakePeer.pushes)
+            _FakePeer.credentials = "1111111111111111"
+            deadline = time.time() + 35
+            while time.time() < deadline and len(_FakePeer.pushes) == before:
+                time.sleep(1)
+            assert len(_FakePeer.pushes) > before, \
+                "changing the peer credential hash did not clear the push latch"
+        finally:
+            _FakePeer.accepts_credentials = False
+            _FakePeer.credentials = ""
 
     def test_starting_points_are_handed_over_once(self, signed, api_session):
         """Two nodes holding the same starting point of an item settle it by
