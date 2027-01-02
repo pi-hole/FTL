@@ -33,6 +33,12 @@ components:
           `dns.ignoreLocalhost` was enabled at startup. With `disk=true`, the log
           includes all stored queries, including previously saved localhost queries.
 
+          The in-memory log lists a query as soon as FTL receives it. While no reply
+          has arrived, its reply type is `UNKNOWN`. Its `status`, `cname`, `list_id`,
+          and `reply` can still change when the reply arrives: deep CNAME inspection,
+          for example, changes `FORWARDED` to `GRAVITY_CNAME`, `REGEX_CNAME`, or
+          `DENYLIST_CNAME`.
+
           If wildcards are supported for a parameter, you may specify `*` at any position in the parameter to match any number of characters. All other characters are matched literally.
 
           Each time bound is optional. Supply a decimal Unix timestamp, including
