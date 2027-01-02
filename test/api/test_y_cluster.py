@@ -1988,6 +1988,38 @@ class TestClusterBlocking:
         assert shared == [_override("group", "Default", blocking=True, timer=0)]
         self._set(api_session, group="Default", blocking=None)
 
+    def test_status_changed_back_and_forth_reaches_a_returning_peer(self, peer, addressed,
+                                                                    api_session):
+        """The peer misses the same change twice, and holds the same as before
+        each time. Having been sent it once is no reason to skip it."""
+        def reachable(expected):
+            deadline = time.time() + 60
+            while any(p["reachable"] for p in _poll(addressed["secret"], OTHER_NODE)["peers"]
+                      if p["url"] == _FakePeer.url) != expected:
+                assert time.time() < deadline, f"the peer did not become reachable: {expected}"
+                time.sleep(0.2)
+
+        def handed(pushes, value):
+            deadline = time.time() + 30
+            while not any(json.loads(body)["config"].get("dns", {}).get("blocking", {})
+                          .get("active") is value for _, body in _FakePeer.pushes[pushes:]):
+                assert time.time() < deadline, f"the peer was not handed {value}"
+                time.sleep(0.1)
+
+        try:
+            for _ in range(2):
+                _FakePeer.down = True
+                reachable(False)
+                pushes = len(_FakePeer.pushes)
+                self._set(api_session, blocking=False)
+                _FakePeer.down = False
+                handed(pushes, False)
+                pushes = len(_FakePeer.pushes)
+                self._set(api_session, blocking=True)
+                handed(pushes, True)
+        finally:
+            _FakePeer.down = False
+
     def test_disabled_blocking_is_no_starting_point(self, peer, api_session):
         """A node that has blocking disabled from before the cluster must not
         disable it on the others. Nobody asked for that."""

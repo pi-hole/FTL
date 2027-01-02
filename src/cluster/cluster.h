@@ -157,6 +157,7 @@ struct cluster_peer {
 	char pushed_confhash[CLUSTER_HASHLEN]; // what the peer held when we last caught it up
 	char pushed_ourhash[CLUSTER_HASHLEN];  // ...and what we held ourselves at the time
 	char pushed_credhash[CLUSTER_HASHLEN]; // ...and our credentials, which neither of those covers
+	double pushed_changed;             // ...and when we had last changed something, as a value can come back
 	bool stuck_valid;                  // ...and the same for its lists
 	double stuck_changed;
 	double retry_leases_at;            // when to try a failed lease download again

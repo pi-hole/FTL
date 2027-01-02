@@ -3670,6 +3670,7 @@ static void catch_up(void)
 		// change or a restart here would ever say anything again
 		if(strcmp(peer->confhash, peer->pushed_confhash) == 0 &&
 		   strcmp(published_confhash, peer->pushed_ourhash) == 0 &&
+		   our_changed() <= peer->pushed_changed &&
 		   strcmp(ourcreds, peer->pushed_credhash) == 0)
 		{
 			// ...with one exception: a peer that refused the document
@@ -3690,6 +3691,7 @@ static void catch_up(void)
 
 		// Only what this peer lacks, and only if there is somebody to send
 		// it to
+		const double changed = our_changed();
 		char *body = document_for(include);
 		if(body == NULL)
 			break;
@@ -3715,6 +3717,7 @@ static void catch_up(void)
 			strncpy(peer->pushed_credhash, ourcreds,
 			        sizeof(peer->pushed_credhash) - 1);
 			peer->pushed_credhash[sizeof(peer->pushed_credhash) - 1] = '\0';
+			peer->pushed_changed = changed;
 
 			if(possible)
 			{
@@ -3742,6 +3745,7 @@ static void catch_up(void)
 		peer->pushed_ourhash[sizeof(peer->pushed_ourhash) - 1] = '\0';
 		strncpy(peer->pushed_credhash, ourcreds, sizeof(peer->pushed_credhash) - 1);
 		peer->pushed_credhash[sizeof(peer->pushed_credhash) - 1] = '\0';
+		peer->pushed_changed = changed;
 		peer->push_backoff = 0.0;
 		peer->retry_push_at = 0.0;
 
