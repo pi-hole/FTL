@@ -2151,6 +2151,55 @@ static void write_state_file(const struct cluster_sync_state *state)
 	restore_cancelstate(cancelstate);
 }
 
+// Only the vip line, for a process that never read the file: the rest is kept
+// as it is for the next run that loads it
+static void write_vip_line(void)
+{
+	int cancelstate = PTHREAD_CANCEL_ENABLE;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+	pthread_mutex_lock(&state_file_lock);
+
+	FILE *in = fopen(CLUSTER_STATE_FILE, "r");
+	char tmpfile[sizeof(CLUSTER_STATE_FILE) + 32] = "";
+	snprintf(tmpfile, sizeof(tmpfile), "%s.%u.tmp", CLUSTER_STATE_FILE, (unsigned int)getpid());
+	const int fd = in == NULL ? -1 : open(tmpfile, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+	                                      S_IRUSR | S_IWUSR | S_IRGRP);
+	FILE *out = fd < 0 ? NULL : fdopen(fd, "w");
+	if(out != NULL)
+	{
+		char line[512] = "";
+		while(fgets(line, sizeof(line), in) != NULL)
+			if(strncmp(line, "vip ", 4) != 0)
+				fputs(line, out);
+
+		char placed[CLUSTER_STRLEN] = "";
+		if(vip_placed_address(placed, sizeof(placed)))
+			fprintf(out, "vip %s\n", placed);
+
+		const bool flushed = fflush(out) == 0 && fsync(fileno(out)) == 0;
+		if(fclose(out) != 0 || !flushed || rename(tmpfile, CLUSTER_STATE_FILE) != 0)
+		{
+			log_err("cluster: cannot write %s: %s", tmpfile, strerror(errno));
+			unlink(tmpfile);
+		}
+	}
+	else if(in != NULL)
+	{
+		log_err("cluster: cannot write %s: %s", tmpfile, strerror(errno));
+		if(fd >= 0)
+		{
+			close(fd);
+			unlink(tmpfile);
+		}
+	}
+
+	if(in != NULL)
+		fclose(in);
+
+	pthread_mutex_unlock(&state_file_lock);
+	restore_cancelstate(cancelstate);
+}
+
 // state == NULL saves what is already known, for the callers that only changed
 // an item version
 void cluster_state_save(const struct cluster_sync_state *state)
@@ -2158,7 +2207,38 @@ void cluster_state_save(const struct cluster_sync_state *state)
 	if(state_forgotten)
 		return;
 
+	// Nothing was read yet, so the file written from memory would carry no
+	// identity and the next start would mint a new one
+	if(strlen(node_id) == 0)
+	{
+		write_vip_line();
+		return;
+	}
+
 	write_state_file(state);
+}
+
+void cluster_state_release_vip(void)
+{
+	FILE *state = fopen(CLUSTER_STATE_FILE, "r");
+	if(state == NULL)
+		return;
+
+	char line[512] = "";
+	char vip[CLUSTER_STRLEN] = "";
+	while(fgets(line, sizeof(line), state) != NULL)
+		if(sscanf(line, "vip %63s", vip) == 1 && strlen(vip) > 0)
+			break;
+	fclose(state);
+
+	if(strlen(vip) == 0)
+		return;
+
+	// vip_release() removes it only where it is genuinely on an interface
+	// and this machine recorded placing it; anything else it leaves alone
+	// and says so
+	vip_note_placed(vip, "");
+	vip_release(vip);
 }
 
 // A node joining a cluster takes what the cluster holds rather than handing its
@@ -2179,26 +2259,7 @@ void cluster_state_forget(void)
 	// the interface. Asking cluster_vip_shutdown() got "nothing to do" every
 	// time, which is a fix that never fired on the case it was written for
 	cluster_vip_shutdown();
-
-	FILE *state = fopen(CLUSTER_STATE_FILE, "r");
-	if(state != NULL)
-	{
-		char line[512] = "";
-		while(fgets(line, sizeof(line), state) != NULL)
-		{
-			char vip[CLUSTER_STRLEN] = "";
-			if(sscanf(line, "vip %63s", vip) != 1 || strlen(vip) == 0)
-				continue;
-
-			// vip_release() removes it only where it is genuinely on an
-			// interface and this machine recorded placing it; anything
-			// else it leaves alone and says so
-			vip_note_placed(vip, "");
-			vip_release(vip);
-			break;
-		}
-		fclose(state);
-	}
+	cluster_state_release_vip();
 
 	state_forgotten = true;
 	pthread_mutex_lock(&item_changed_lock);

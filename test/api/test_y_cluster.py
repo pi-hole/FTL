@@ -1085,6 +1085,7 @@ class TestClusterPush:
 LEASES_FILE = "/etc/pihole/dhcp.leases"
 
 TOML_FILE = "/etc/pihole/pihole.toml"
+STATE_FILE = "/etc/pihole/cluster.state"
 PID_FILE = "/run/pihole-FTL.pid"
 # Where test/run.sh puts the binary it starts
 FTL_BINARY = "/home/pihole/pihole-FTL"
@@ -1452,6 +1453,42 @@ class TestClusterVip:
         }}})
         assert r.status_code == 400, r.text[:200]
         assert "address of a cluster member" in r.text, r.text[:200]
+
+    def test_restart_without_members_gives_the_address_back(self, cluster, api_session):
+        """A node holding the address keeps it across a restart for the next
+        process to adopt. One that then cannot start clustering has to give it
+        back itself, and leave the rest of cluster.state alone."""
+        if os.geteuid() != 0:
+            pytest.skip("editing cluster.state needs root")
+
+        def state():
+            with open(STATE_FILE, encoding="utf-8") as handle:
+                return handle.read()
+
+        members = _j(api_session.get(f"{FTL_URL}/api/config/cluster/members", timeout=10))
+        members = members["config"]["cluster"]["members"]
+        _patch(api_session, {"cluster": {"members": []}}, expect_restart=True)
+        try:
+            assert _relogin(api_session), "could not log in after the restart"
+            kept = state()
+            assert not [line for line in kept.splitlines() if line.startswith("vip ")]
+
+            # What the run holding the address leaves behind. It is on no
+            # interface here, so giving it back only clears the record
+            with open(STATE_FILE, "a", encoding="utf-8") as handle:
+                handle.write("vip 192.0.2.123\n")
+            starts = _starts()
+            r = api_session.post(f"{FTL_URL}/api/action/restartdns", timeout=25)
+            assert r.status_code == 200, r.text[:200]
+            assert _wait_for_restart(api_session, starts), "FTL did not come back"
+            assert _relogin(api_session), "could not log in after the restart"
+            deadline = time.time() + 30
+            while state() != kept and time.time() < deadline:
+                time.sleep(1)
+            assert state() == kept
+        finally:
+            _patch(api_session, {"cluster": {"members": members}}, expect_restart=True)
+            assert _relogin(api_session), "could not log in after the restart"
 
 
 # ---------------------------------------------------------------------------

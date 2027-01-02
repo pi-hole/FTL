@@ -93,6 +93,10 @@ bool cluster_state_known(void) __attribute__ ((pure));
 void cluster_state_save(const struct cluster_sync_state *state);
 void cluster_state_forget(void);
 
+// Give back the address the file says an earlier run placed, where no cluster
+// thread is going to run and do it
+void cluster_state_release_vip(void);
+
 // What this node hands to a peer: exactly what GET /api/config answers, minus
 // the items that never leave a node and the ones include leaves out, with when
 // each item was changed under "changed"

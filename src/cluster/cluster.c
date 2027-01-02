@@ -4067,6 +4067,7 @@ static void *run_cluster_thread(void *val)
 	if(!cluster_http_init())
 	{
 		cluster_dhcp_not_running();
+		cluster_state_release_vip();
 		return NULL;
 	}
 
@@ -4185,6 +4186,9 @@ bool cluster_start_thread(pthread_attr_t *attr)
 	if(!create_cluster_secret())
 	{
 		log_err("cluster: no secret in %s, not starting", CLUSTER_SECRET_FILE);
+		// The previous run may have kept the virtual IP across the
+		// restart, and without this thread no round gives it back
+		cluster_state_release_vip();
 		return false;
 	}
 
@@ -4192,6 +4196,7 @@ bool cluster_start_thread(pthread_attr_t *attr)
 	   cJSON_GetArraySize(config.cluster.members.v.json) == 0)
 	{
 		log_warn("cluster: enabled but no members configured, not starting");
+		cluster_state_release_vip();
 		return false;
 	}
 
@@ -4200,6 +4205,7 @@ bool cluster_start_thread(pthread_attr_t *attr)
 	{
 		running = false;
 		log_err("Unable to create cluster thread");
+		cluster_state_release_vip();
 		return false;
 	}
 
