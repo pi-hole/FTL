@@ -48,6 +48,11 @@
 #   doh3cancel <host> <port> <download|upload>    cancel requests, then print the
 #                                                 status of one more on the same
 #                                                 HTTP/3 connection
+#   h3streams <host> <port> <src>                 hold 200 requests on two HTTP/3
+#                                                 connections, print how many FTL
+#                                                 rejects and answers afterwards
+#   h3stall <host> <port> <secs>                  keep one request at its first
+#                                                 byte, print how FTL closes it
 #   tcpkeep <host> <port> <count> <suffix>        <count> plain TCP queries, one
 #                                                 at a time, keeping each open
 #   tcpcross <ip#port> <ip#port> <count> <domain> <count> idle answered TCP
@@ -924,6 +929,76 @@ def doh3_cancel(host, port, how):
     return asyncio.run(run())
 
 
+def h3_streams(host, port, source):
+    """Send 100 requests on each of two HTTP/3 connections from source that
+    accept 1000 bytes of all responses together and never grant more. Returns
+    how many requests were rejected with H3_REQUEST_REJECTED and, once both are
+    closed, how many of 150 requests on a new connection were answered 200."""
+    import asyncio
+    from aioquic.quic.events import StreamReset
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        rejected = []
+        held = []
+        for _ in range(2):
+            a = await open_client(source, 1000)
+            # Keep aioquic from extending the limit
+            a._quic._write_connection_limits = lambda *args, **kwargs: None
+
+            def hook(event, handler=a.quic_event_received):
+                if isinstance(event, StreamReset) and event.error_code == 0x10b:
+                    rejected.append(event.stream_id)
+                handler(event)
+            a.quic_event_received = hook
+            for _ in range(100):
+                a.request(b"GET", b"/api/docs/pi-hole.js")
+            held.append(a)
+            await asyncio.sleep(1)
+        n = len(rejected)
+        for a in held:
+            a.close()
+        await asyncio.sleep(0.5)
+        b = await open_client(source)
+        answered = 0
+        for _ in range(3):
+            for sid in [b.request(b"GET", b"/api/info/login") for _ in range(50)]:
+                if await b.wait(sid) == "200":
+                    answered += 1
+        b.close()
+        return n, answered
+
+    return asyncio.run(run())
+
+
+def h3_stall(host, port, secs):
+    """Open an HTTP/3 connection with one request that never gets past its first
+    byte and keep the connection alive with PINGs. Returns the code FTL closes it
+    with within secs and after how many seconds."""
+    import asyncio
+
+    open_client = doh3_client(host, port)
+
+    async def run():
+        a = await open_client("127.0.0.2")
+        a._quic.send_stream_data(a._quic.get_next_available_stream_id(), b"\x01")
+        a.transmit()
+        start = time.monotonic()
+        uid = 0
+        while a.closed is None and time.monotonic() - start < secs:
+            a._quic.send_ping(uid)
+            uid += 1
+            a.transmit()
+            await asyncio.sleep(1)
+        elapsed = time.monotonic() - start
+        code = a.closed
+        a.close()
+        return code, elapsed
+
+    return asyncio.run(run())
+
+
 # --- DoQ (DNS-over-QUIC, RFC 9250) client -----------------------------------
 #
 # aioquic's asyncio connect() always binds the wildcard address, but the inbound
@@ -1759,6 +1834,13 @@ def main():
     elif cmd == "doh3cancel":
         _, _, host, port, how = sys.argv[:5]
         print(doh3_cancel(host, int(port), how))
+    elif cmd == "h3streams":
+        _, _, host, port, source = sys.argv[:5]
+        print("rejected %d, then %d answered" % h3_streams(host, int(port), source))
+    elif cmd == "h3stall":
+        _, _, host, port, secs = sys.argv[:5]
+        code, elapsed = h3_stall(host, int(port), float(secs))
+        print("closed %s after %d s" % (code, elapsed))
     elif cmd == "doq":
         # RFC 9250 Sec. 4.2.1: a DoQ query carries Message ID 0.
         _, _, host, port, domain, source, expected_ip = sys.argv[:7]
