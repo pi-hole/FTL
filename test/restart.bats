@@ -211,25 +211,25 @@ wait_for_blocking() {
   curl -fsS "$FTL_URL/api/dns/blocking" | jq -e '.overrides[0].group == "Renamed group"' >/dev/null
 
   # A Teleporter archive or another cluster node brings its own rows
-  added=$(./pihole-FTL sqlite3 /etc/pihole/gravity.db "SELECT date_added FROM \"group\" WHERE name = 'Renamed group';")
+  added=$(./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "SELECT date_added FROM \"group\" WHERE name = 'Renamed group';")
   before=$(stat -c%s "$FTL_LOG")
-  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "UPDATE \"group\" SET name = 'Second test group', date_added = 1 WHERE name = 'Renamed group';"
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "UPDATE \"group\" SET name = 'Second test group', date_added = 1 WHERE name = 'Renamed group';"
   kill -HUP "$(cat /run/pihole-FTL.pid)"
   ./pihole-FTL wait-for "deny regex for" "$FTL_LOG" 10 "$before"
   run curl -fsS "$FTL_URL/api/dns/blocking"
-  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "UPDATE \"group\" SET date_added = $added WHERE name = 'Second test group';"
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "UPDATE \"group\" SET date_added = $added WHERE name = 'Second test group';"
   echo "$output" | jq -e '.overrides == []' >/dev/null
 }
 
 @test "A configured client is found in either case and may be gone from the database" {
-  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "INSERT INTO client (ip) VALUES ('2001:DB8::81');"
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "INSERT INTO client (ip) VALUES ('2001:DB8::81');"
   set_blocking '{"blocking":false,"client":"2001:DB8::81"}' >/dev/null
   run set_blocking '{"blocking":null,"client":"2001:db8::81"}'
   echo "$output" | jq -e '.overrides == []' >/dev/null
 
   set_blocking '{"blocking":false,"client":"2001:db8::81"}' >/dev/null
   before=$(stat -c%s "$FTL_LOG")
-  ./pihole-FTL sqlite3 /etc/pihole/gravity.db "DELETE FROM client WHERE ip = '2001:DB8::81';"
+  ./pihole-FTL sqlite3 /etc/pihole/gravity.db ".timeout 5000" "DELETE FROM client WHERE ip = '2001:DB8::81';"
   run curl -fsS "$FTL_URL/api/dns/blocking"
   echo "$output" | jq -e '.overrides == []' >/dev/null
   kill -HUP "$(cat /run/pihole-FTL.pid)"
